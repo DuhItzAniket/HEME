@@ -41,41 +41,43 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("heme-check-" + [System.
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
-    Write-Host "==> [1/9] Workspace & Security Verification (verify_workspace.py --strict-security)"
+    Write-Host "==> [1/11] Workspace & Security Verification (verify_workspace.py --strict-security)"
     & $Python (Join-Path $RepoRoot 'tools\verify_workspace.py') --strict-security
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [2/9] Blood Version"
+    Write-Host "==> [2/11] Blood Version"
     & $Blood --version
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [3/9] Blood Check (workspace)"
+    Write-Host "==> [3/11] Blood Check (workspace)"
     & $Blood check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [4/9] Blood Lint (workspace)"
+    Write-Host "==> [4/11] Blood Lint (workspace)"
     & $Blood lint
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [5/9] Blood Test (auto-routed workspace)"
+    Write-Host "==> [5/11] Blood Test (auto-routed workspace)"
     & $Blood test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [6/9] Blood Test (--engine native)"
+    Write-Host "==> [6/11] Blood Test (--engine native)"
     & $Blood test --engine native
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [7/9] Blood Test (--guard)"
+    Write-Host "==> [7/11] Blood Test (--guard)"
     & $Blood test --guard
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $OutBin = Join-Path $TempDir 'hello_heme.exe'
     $WorkerBin = Join-Path $TempDir 'resilient_worker.exe'
+    $PipelineBin = Join-Path $TempDir 'event_pipeline.exe'
+    $HttpBin = Join-Path $TempDir 'http_service.exe'
     if ($Release) {
-        Write-Host "==> [8/9] Blood Build (--release) & Smoke Run (heme.hello_heme.main)"
+        Write-Host "==> [8/11] Blood Build (--release) & Smoke Run (heme.hello_heme.main)"
         & $Blood build --release heme.hello_heme.main -o $OutBin
     } else {
-        Write-Host "==> [8/9] Blood Build (--dev) & Smoke Run (heme.hello_heme.main)"
+        Write-Host "==> [8/11] Blood Build (--dev) & Smoke Run (heme.hello_heme.main)"
         & $Blood build --dev heme.hello_heme.main -o $OutBin
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -84,15 +86,39 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if ($Release) {
-        Write-Host "==> [9/9] Blood Build (--release) & Smoke Run (heme.resilient_worker.main)"
+        Write-Host "==> [9/11] Blood Build (--release) & Smoke Run (heme.resilient_worker.main)"
         & $Blood build --release heme.resilient_worker.main -o $WorkerBin
     } else {
-        Write-Host "==> [9/9] Blood Build (--dev) & Smoke Run (heme.resilient_worker.main)"
+        Write-Host "==> [9/11] Blood Build (--dev) & Smoke Run (heme.resilient_worker.main)"
         & $Blood build --dev heme.resilient_worker.main -o $WorkerBin
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     & $WorkerBin
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($Release) {
+        Write-Host "==> [10/11] Blood Build (--release) & Smoke Run (heme.event_pipeline.main)"
+        & $Blood build --release heme.event_pipeline.main -o $PipelineBin
+    } else {
+        Write-Host "==> [10/11] Blood Build (--dev) & Smoke Run (heme.event_pipeline.main)"
+        & $Blood build --dev heme.event_pipeline.main -o $PipelineBin
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & $PipelineBin
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($Release) {
+        Write-Host "==> [11/11] Blood Build (--release) & Smoke Run (heme.http_service.main)"
+        & $Blood build --release heme.http_service.main -o $HttpBin
+    } else {
+        Write-Host "==> [11/11] Blood Build (--dev) & Smoke Run (heme.http_service.main)"
+        & $Blood build --dev heme.http_service.main -o $HttpBin
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & $HttpBin
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "ALL CHECKS PASSED."

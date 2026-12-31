@@ -1,9 +1,9 @@
 # Getting Started with Project HEME
 
 > **Verified Toolchain:** `anomalyco/blood` `v0.0.28` (`blood 0.0.28`)  
-> **Project Status:** Phase 0 (Research & Biology), Phase 1 (System Architecture & ADRs), and Phase 2 (Workspace Foundation & CI) complete; Phase 3 Core packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`) are next on the [ROADMAP.md](../../ROADMAP.md).
+> **Project Status:** Phases 0–4 (Waves 4A–4C) are merged on `main` (`d3d3ec1`, 13 pure-Blood library packages + 27/27 clean-Clang Linux benchmarks published); Phase 5 adds the 13-package `examples/event_pipeline`, official `pkg/http` `examples/http_service`, `tests/phase5_e2e` chaos suite, and 31 total benchmarks across **21 workspace packages** (**204/204** tests, `0` lint findings).
 
-This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and exploring the starter `examples/hello_heme` application.
+This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running all four included Blood applications (`hello_heme`, `resilient_worker`, `event_pipeline`, and `http_service`).
 
 ---
 
@@ -11,7 +11,7 @@ This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning
 
 | Platform | Requirements |
 |---|---|
-| **Linux x86-64 / ARM64** | glibc 2.27+, Clang 16+ (avoid Clang `23.1.0..=23.1.6` for `--release`; see `BLK-001`), Python 3.9+, Git |
+| **Linux x86-64 / ARM64** | glibc 2.27+, Clang 16+ (avoid Clang `23.1.0..=23.1.6` for `--release`; see [BLOCKERS.md](../project/BLOCKERS.md) `BLK-001`), Python 3.9+, Git |
 | **macOS ARM64 (15+)** | Xcode Command Line Tools, Python 3.9+, Git |
 | **Windows 10/11 x86-64** | Clang 16+ (`clang.exe` + `lld-link.exe`), Visual Studio Build Tools (C++ workload + Windows SDK), Python 3.9+, Git *(Blood Windows support is experimental in `0.x`)* |
 
@@ -39,10 +39,11 @@ blood --version
 
 ## 3. Clone & Verify the HEME Workspace
 
-Clone with LF line endings preserved:
+Clone with LF line endings preserved and hydrate locked official Blood dependencies (`package.lock`):
 ```sh
 git clone -c core.autocrlf=false -c core.eol=lf https://github.com/DuhItzAniket/HEME.git
 cd HEME
+blood pkg fetch
 ```
 
 Run the complete local verification suite:
@@ -57,35 +58,78 @@ Run the complete local verification suite:
   ```
 
 Expected output summary:
-- `verify_workspace (strict-security): toolchain=0.0.28 ... ok: workspace verification passed`
+- `verify_workspace (strict-security): toolchain=0.0.28 packages=21 ... ok: workspace verification passed`
 - `ok: check`
 - `ok: 0 lint findings`
-- `ok listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0`
-- `HEME ready: hello, Blood!`
+- `blood test`, `blood test --engine native`, and `blood test --guard`: `204/204` passed (`0 failed, 0 skipped, 0 refused`)
 - `ALL CHECKS PASSED.`
 
 ---
 
-## 4. Explore the Starter Example (`examples/hello_heme`)
+## 4. Build & Run All Four Examples
 
-Open [examples/hello_heme/package.blood](../../examples/hello_heme/package.blood), [examples/hello_heme/src/main.blood](../../examples/hello_heme/src/main.blood), and [examples/hello_heme/src/main_tests.blood](../../examples/hello_heme/src/main_tests.blood) to see HEME's core Blood idioms in action:
+Always direct compiled binaries into `target/` (gitignored) so the workspace stays clean.
 
-1. **Explicit minimal capabilities (`package.blood`):** Declares `caps: [.Stdio]` so the compiler statically prevents accidental filesystem, network, or process access.
-2. **Compile-time `service` / `layer` wiring (`main.blood`):** `greet` declares `needs { Greeter } fails { GreetError }`, separating domain validation from formatting and stdout I/O.
-3. **Zero-mock testing & property tests (`main_tests.blood`):** Swaps `Greeter.Plain` for `Greeter.Stub` inside `provide { Greeter.Stub } { ... }` and runs a `std.Tape` property test automatically across randomized inputs under Blood's VM.
+### 4.1 Starter Example (`examples/hello_heme` — `caps: [.Stdio]`)
 
-Try running individual commands on the example:
+Minimal `service`/`layer` + VM `std.Tape` property-test starter:
+
 ```sh
-blood map examples/hello_heme
-blood show --docs heme.hello_heme.greet
-blood test examples/hello_heme/src/main_tests.blood
+blood test examples/hello_heme
+blood build --dev heme.hello_heme.main -o target/hello_heme
+./target/hello_heme
+# Expected: HEME ready: hello, Blood!
+```
+
+### 4.2 Phase 3 Core Resilience Worker (`examples/resilient_worker`)
+
+Demonstrates all five Phase 3 core packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`):
+
+```sh
+blood test examples/resilient_worker
+blood build --dev heme.resilient_worker.main -o target/resilient_worker
+./target/resilient_worker
+```
+
+### 4.3 Flagship 13-Package Event & Order Pipeline (`examples/event_pipeline`)
+
+Composes **all 13 HEME library packages** across 9 deterministic stages (ingress shield -> context -> AuthZ + SSRF/leases -> `HME1` CRC-32 framing -> `TopicBus` fan-out -> `coagulation` + `t_reg` + `chemokine` + `platelets` -> `workflow` crash-replay & LIFO rollback -> graceful drain):
+
+```sh
+blood test examples/event_pipeline
+blood build --dev heme.event_pipeline.main -o target/event_pipeline
+./target/event_pipeline
+```
+
+Read the full annotated guide in [EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md).
+
+### 4.4 Official Blood `pkg/http` API Service (`examples/http_service`)
+
+Wraps Blood's official pure-Blood `pkg/http` (`http.App`, zero-socket `http.call_req` / `http.call_raw`) with HEME's layered middleware stack (`200`, `400` CRLF/bidi/JSON-bomb, `403` cross-tenant/SSRF, `429` HashDoS-safe rate limit, and `503` load shedding & `/readyz` drain flip):
+
+```sh
+blood test examples/http_service
+blood build --dev heme.http_service.main -o target/http_service
+./target/http_service
+```
+
+See [integrations/README.md](../../integrations/README.md) for how HEME integrates official Blood `pkg/*` packages with zero FFI.
+
+### 4.5 Inspect Live Package Docs Offline
+
+```sh
+blood map packages/platelets
+blood map --docs packages/immune
+blood show --docs heme.workflow.WorkflowRun
+blood test tests/phase5_e2e
 ```
 
 ---
 
 ## 5. Where to Read Next
 
-- [VISION.md](../../VISION.md) — Why Project HEME exists for Blood.
-- [ARCHITECTURE.md](../../ARCHITECTURE.md) — Master system architecture & Blood `v0.0.28` engineering rules (`R1`–`R10`).
-- [docs/architecture/MODULE_SPECS.md](../architecture/MODULE_SPECS.md) — Deep API specifications for Phase 3 (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`).
+- [docs/packages/README.md](../packages/README.md) — API guides & threat models for all 13 implemented HEME libraries.
+- [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md) — Step-by-step 13-package architecture walkthrough.
+- [docs/performance/RESULTS.md](../performance/RESULTS.md) — Authoritative clean-Clang Linux benchmark report (`27/27` measured benchmarks).
+- [VISION.md](../../VISION.md) & [ARCHITECTURE.md](../../ARCHITECTURE.md) — System design & Blood `v0.0.28` rules (`R1`–`R10`).
 - [docs/contributing/WORKFLOW.md](../contributing/WORKFLOW.md) — Day-to-day branch, lint, test, and package creation workflow.

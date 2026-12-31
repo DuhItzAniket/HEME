@@ -2,7 +2,7 @@
 
 **A modular, clean-room, open-source infrastructure, resilience, security, workflow, and AI-runtime ecosystem for the [Blood programming language](https://blood-lang.org/) (`anomalyco/blood`).**
 
-> **Current Status:** Phase 4 Differentiated Ecosystem (**Waves 4A–4C Complete on `feat/phase4-ecosystem` — 13 Pure-Blood Library Packages, 18 Workspace Packages, `193/193` Tests, `0` Lint Findings, 27 Benchmarks**), pinned to `blood 0.0.28` (Pre-Alpha). Phases 0–3 are merged on `main` (`774413e`, PRs `#1` & `#2`) with 100% green Linux + Windows GitHub Actions CI and authoritative clean-Clang Linux Phase 3 benchmarks (`52939462044`); Phase 4 PR `#3` and clean-Clang Linux Phase 4 benchmarks are next.
+> **Current Status:** Phase 5 End-to-End Integrated Applications & Ecosystem Maturity (**13 Pure-Blood Library Packages, 4 Runnable Examples, 2 E2E/Integration Suites, 2 Benchmark Suites = 21 Workspace Packages, `204/204` Tests, `0` Lint Findings, 31 Compiled Benchmarks**), pinned to `blood 0.0.28` (Pre-Alpha). Phases 0–4 (Waves 4A–4C) are merged on `main` (`d3d3ec1`, PRs `#1`–`#3`) with 100% green Linux + Windows GitHub Actions CI and **27/27** clean-Clang Linux benchmarks published (`Run 52947963056`); Phase 5 PR `#4` is completing on `feat/phase5-integration`.
 
 ---
 
@@ -58,6 +58,27 @@ Biological names in Project HEME are strictly governed by the **5-Gate Naming Ru
 
 ---
 
+## Headline Verified Clean-Clang Linux Benchmarks (`Run 52947963056`, `-O3`)
+
+Measured on GitHub Actions `ubuntu-latest` (`Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `blood 0.0.28`, `samples = 20`, `-O3`) — full 27-benchmark tables & paired baselines in [docs/performance/RESULTS.md](./docs/performance/RESULTS.md):
+
+| Component / Hot Path | Median (ns/iter) | p95 (ns/iter) | Allocs / Iter |
+|---|---:|---:|---:|
+| `heme.core` `BasisPoints` ratio (vs `0.64 ns` `u64` div) | **0.48 ns** | 0.48 ns | `0.0` |
+| `heme.platelets` `CircuitBreaker.allow` + `record_success` (`Closed`) | **1.12 ns** | 1.13 ns | `0.0` |
+| `heme.t_reg` `VegasLimiter` / `AimdLimiter` (`try_acquire` + `complete_ok`) | **1.84 ns** / **1.97 ns** | 1.90 / 2.12 ns | `0.0` |
+| `heme.capabilities` `NetScope.check_resolved_ip` (IPv4/IPv6/NAT64/6to4 SSRF) | **4.66 ns** | 4.74 ns | `0.0` |
+| `heme.plasma` `Baggage.get_view` (`std.SecureMap` vs `5.16 ns` `std.Map`) | **11.62 ns** | 11.71 ns | `0.0` |
+| `heme.chemokine` Smooth WRR / P2C+EWMA / SipHash-1-3 HRW (8 endpoints) | **14.59** / **33.56** / **177.15 ns** | 14.77 / 35.45 / 179.23 ns | `0.0` |
+| `heme.neutrophil` `BoundaryRateGuard` (`std.SecureMap` vs `3.15 ns` `ratelimit`) | **18.45 ns** | 18.82 ns | `0.0` |
+| `heme.t_reg` `QuotaGovernor` (`try_admit` + `complete_with_actual`, 4 tenants) | **19.65 ns** | 20.38 ns | `0.0` |
+| `heme.immune` `PolicyEngine.evaluate_verdict` (`Allow` / `Deny`) | **62.51** / **70.46 ns** | 64.53 / 71.53 ns | `0.0` |
+| `heme.cytokine` `TopicBus<u64>.publish` + `Subscription.try_recv` | **92.61 ns** | 93.31 ns | `0.0` |
+| `heme.neutrophil` Streaming JSON guard (128-deep bomb / 93 B valid JSON) | **132.26** / **151.73 ns** | 133.01 / 155.87 ns | `0.0` |
+| `heme.workflow` `WorkflowRun.resume` + 4× cached `execute_step` replay | **257.61 ns** | 261.59 ns | `5.0` (`1,064` B) |
+
+---
+
 ## Current Implementation Status
 
 | Phase | Milestone | Status |
@@ -66,8 +87,19 @@ Biological names in Project HEME are strictly governed by the **5-Gate Naming Ru
 | **Phase 1** | Master Architecture, Phase 3 Deep API Specs, Acyclic DAG, `VISION.md`, `ROADMAP.md`, `ADR-0001`–`ADR-0008` | **Complete & Merged** (`8039024`) |
 | **Phase 2** | Workspace Root (`workspace.blood`), Starter Example (`examples/hello_heme`), Governance Docs, Policy Validator & Linux/Windows CI | **Complete & Merged** (PR #1, `4372240`) |
 | **Phase 3** | Core 5 Packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`), Threat Models, Integration Suite, Resilient Worker Example & Clean-Clang Linux Benchmarks | **Complete & Merged** (PR #2, `774413e`) |
-| **Phase 4** | Waves 4A–4C (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `THREAT_MODEL_IMMUNE`, `phase4_bench`) + Wave 4D (`ai`, `mcp`, `agent`, adapters & facades) | **Waves 4A–4C Final Gate** (`feat/phase4-ecosystem`, 18 pkgs / `193` tests) |
-| **Phase 5–7** | End-to-End Reference Gateway App, Chaos Benchmarks, Multi-Node Extensions & `1.0` Hardening | **Planned** (see [ROADMAP.md](./ROADMAP.md)) |
+| **Phase 4** | Waves 4A–4C (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `THREAT_MODEL_IMMUNE`, `phase4_bench`, 27/27 Linux CI benchmarks) + Wave 4D (`ai`, `mcp`, `agent`, adapters & facades) | **Waves 4A–4C Merged** (PR #3, `d3d3ec1`; Wave 4D Planned) |
+| **Phase 5** | Flagship 13-Package `examples/event_pipeline`, Official `pkg/http` `examples/http_service`, `tests/phase5_e2e` Chaos Suite, 31 Benchmarks & Published Phase 4 Benchmark Report | **Final Gate** (`feat/phase5-integration`, 21 pkgs / `204` tests) |
+| **Phase 6–7** | Remaining Wave 4D Adapters/AI/MCP, Multi-Node Extensions, Independent Security Audit & `1.0` Hardening | **Planned** (see [ROADMAP.md](./ROADMAP.md)) |
+
+---
+
+## Runnable Examples & E2E Suites
+
+- **[`examples/hello_heme`](./examples/hello_heme/package.blood):** Minimal `caps: [.Stdio]` starter showcasing Blood `service`/`layer` and VM `std.Tape` property tests.
+- **[`examples/resilient_worker`](./examples/resilient_worker/package.blood):** Phase 3 5-package worker (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`).
+- **[`examples/event_pipeline`](./examples/event_pipeline/package.blood):** Flagship **13-package** order-fulfillment & event pipeline — see step-by-step [EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md).
+- **[`examples/http_service`](./examples/http_service/package.blood):** Official pure-Blood `pkg/http` API service integrating HEME ingress shields, AuthZ, SSRF blocking, load shedding, routing, resilience, and `/healthz` + `/readyz` drain probes — see [integrations/README.md](./integrations/README.md).
+- **[`tests/phase5_e2e`](./tests/phase5_e2e/package.blood):** Full 13-package chaos & adversarial integration suite (`e2e_chaos_tests.blood`).
 
 ---
 
@@ -100,15 +132,17 @@ blood test
 blood test --engine native
 blood test --guard
 blood build --dev heme.resilient_worker.main -o target/resilient_worker
+blood build --dev heme.event_pipeline.main -o target/event_pipeline
+blood build --dev heme.http_service.main -o target/http_service
 ```
 
-See [docs/tutorials/GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) for full setup and troubleshooting instructions.
+See [docs/tutorials/GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) and [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md) for full setup, walkthrough, and troubleshooting instructions.
 
 ---
 
 ## Core Documentation Map
 
-- **Package Guides & Threat Models:** [docs/packages/README.md](./docs/packages/README.md) (all 13 implemented packages: `core`, `plasma`, `capabilities`, `lifecycle`, `platelets`, `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) · [docs/security/README.md](./docs/security/README.md) (`THREAT_MODEL_CAPABILITIES`, `THREAT_MODEL_PLATELETS`, `THREAT_MODEL_IMMUNE`)
+- **Package Guides, Walkthroughs & Integrations:** [docs/packages/README.md](./docs/packages/README.md) (all 13 implemented packages) · [EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md) · [integrations/README.md](./integrations/README.md) · [docs/security/README.md](./docs/security/README.md) (`THREAT_MODEL_CAPABILITIES`, `THREAT_MODEL_PLATELETS`, `THREAT_MODEL_IMMUNE`)
 - **Strategy & Architecture:** [VISION.md](./VISION.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [ROADMAP.md](./ROADMAP.md) · [MODULE_SPECS.md](./docs/architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md)
 - **Architecture Decision Records:** [docs/decisions/README.md](./docs/decisions/README.md) (`ADR-0001` through `ADR-0008`)
 - **Phase 0 Research & Biology:** [BLOOD_LANGUAGE_AUDIT.md](./docs/research/BLOOD_LANGUAGE_AUDIT.md) · [EXISTING_ECOSYSTEM_AUDIT.md](./docs/research/EXISTING_ECOSYSTEM_AUDIT.md) · [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) · [COMPETITIVE_ANALYSIS.md](./docs/research/COMPETITIVE_ANALYSIS.md) · [DEPENDENCY_AUDIT.md](./docs/research/DEPENDENCY_AUDIT.md) · [NAMING_RATIONALE.md](./docs/biology/NAMING_RATIONALE.md)

@@ -14,8 +14,8 @@
 | **Phase 1** | System Architecture, Module Contracts & ADRs | **Complete (Verified)** | `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `MODULE_SPECS.md`, `DEPENDENCY_GRAPH.md`, `ADR-0001`–`ADR-0008`, live multi-package workspace probe |
 | **Phase 2** | Repository Foundation, Workspace & CI/CD | **Complete & Merged (PR #1)** | Merged `4372240` w/ green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`); verified `workspace.blood`, `examples/hello_heme`, `tools/verify_workspace.py`, `scripts/check_all.*`, OSS governance |
 | **Phase 3** | Core 5 Packages, Threat Models, Integration & Benchmarks | **Complete & Merged (PR #2)** | Merged `774413e` w/ green Linux + Windows CI (`99/99` tests, `0` lint findings) + 13/13 clean-Clang Linux benchmarks (`52939462044`); thin facades (`config`/`observability`/`test`) carried into Phase 4 |
-| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4D) | **Waves 4A–4C Ready for PR #3** | Waves 4A–4C delivered 8 new library packages (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) + `THREAT_MODEL_IMMUNE.md` + `benchmarks/phase4_bench` (**18 packages, `193/193` tests, `0` lint findings, 27 benchmarks**) on `feat/phase4-ecosystem`; Wave 4D (`ai`, `mcp`, `agent`, adapters & facades) next |
-| **Phase 5** | End-to-End Reference Application & Chaos Benchmark Suite | **Planned** | Production-shaped Blood service + AI/MCP agent app integrating Phases 3–4 end-to-end, deterministic chaos tests, reproducible perf benchmarks |
+| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4C Merged; Wave 4D Planned) | **Waves 4A–4C Merged (PR #3)** | Merged `d3d3ec1` w/ 100% green Linux + Windows CI (`193/193` tests, `0` lint findings) & 27/27 clean-Clang Linux benchmarks (`52947963056`): `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `THREAT_MODEL_IMMUNE.md`, `phase4_bench`; Wave 4D (`ai`, `mcp`, `agent`, adapters & facades) planned |
+| **Phase 5** | End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity | **Pre-Gate (`feat/phase5-integration`)** | Flagship 13-pkg `examples/event_pipeline` + walkthrough, official `pkg/http` `examples/http_service` + `integrations/README.md`, `tests/phase5_e2e` chaos suite, 31 compiled benchmarks (+4 `rbc`/`coagulation`), and published Phase 4 benchmarks (**21 packages, `204/204` tests**); PR #4 CI & 31-bench Linux run next |
 | **Phase 6** | Advanced Modules & Multi-Node Extensions | **Planned** | Deferred adaptive immunity (`dendritic`, `nk`, `thymus`), adaptive coordination (`t_helper`, `t_cytotoxic`, `t_memory`), adaptive resilience (`homeostasis`, `spleen`), `memory`, `rag`, multi-node transports |
 | **Phase 7** | Ecosystem Maturity, Security Audit & `1.0` Readiness | **Planned** | Blood `1.0` alignment, independent security review of immunity & FFI boundaries, semver stability guarantees, cross-platform releases & docs |
 
@@ -87,47 +87,53 @@
 
 ---
 
-## Phase 4 — First Differentiated Ecosystem Modules (`WAVES 4A–4C COMPLETE ON feat/phase4-ecosystem — PR #3 PENDING`)
+## Phase 4 — First Differentiated Ecosystem Modules (`WAVES 4A–4C MERGED — PR #3 d3d3ec1; WAVE 4D PLANNED`)
 
 **Scope:** Deliver the 4 high-impact vertical waves identified in [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) §5.2, cleanly integrating Blood's first-party `pkg/*` libraries rather than rewriting protocols.
 
-**Delivered Waves (Waves 4A–4C on `feat/phase4-ecosystem` — 8 New Library Packages, 13 Total Library Packages, 18 Workspace Packages, `193/193` Tests):**
-- **Wave 4A — Pure Signaling, Load Balancing, Adaptive Concurrency & Benchmark Report (Verified `#105`):**
+**Merged Waves (Waves 4A–4C Merged to `main` in PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) @ `d3d3ec1` — 8 New Library Packages, 13 Total Library Packages, 18 Workspace Packages, `193/193` Tests):**
+- **Wave 4A — Pure Signaling, Load Balancing, Adaptive Concurrency & Benchmark Report (Merged `d3d3ec1`):**
   - `docs/performance/RESULTS.md` + `docs/packages/{core,plasma,capabilities,platelets}.md` §9 (`a663842`, 13/13 clean-Clang Linux Phase 3 benchmarks).
-  - `heme.cytokine` (`packages/cytokine`, `caps: []`, `1b13be6`, 12/12 tests): bounded typed `linear TopicBus<E>` / `Subscription<E>` event bus over `std.sync.Channel`.
-  - `heme.chemokine` (`packages/chemokine`, `caps: []`, `164b2cd`, 13/13 tests incl. VM): HashDoS-safe `EndpointRegistry`, P2C+EWMA, smooth WRR, SipHash-1-3 Rendezvous HRW.
-  - `heme.t_reg` (`packages/t_reg`, `caps: []`, `4092542`, 15/15 tests incl. VM): overflow-free integer `AimdLimiter`, `VegasLimiter`, `QuotaGovernor`, `linear` leases.
-- **Wave 4B — Domain C Immunity Core & Compile-Time Deterministic Durable Workflows (Verified `#120`):**
+  - `heme.cytokine` (`packages/cytokine`, `caps: []`, `1b13be6`, 12/12 tests; `92.61 ns` publish+try_recv): bounded typed `linear TopicBus<E>` / `Subscription<E>` event bus over `std.sync.Channel`.
+  - `heme.chemokine` (`packages/chemokine`, `caps: []`, `164b2cd`, 13/13 tests incl. VM; `14.59 ns` WRR, `33.56 ns` P2C+EWMA, `177.15 ns` HRW): HashDoS-safe `EndpointRegistry`, P2C+EWMA, smooth WRR, SipHash-1-3 Rendezvous HRW.
+  - `heme.t_reg` (`packages/t_reg`, `caps: []`, `4092542`, 15/15 tests incl. VM; `1.84 ns` Vegas, `1.97 ns` AIMD, `19.65 ns` Quota): overflow-free integer `AimdLimiter`, `VegasLimiter`, `QuotaGovernor`, `linear` leases.
+- **Wave 4B — Domain C Immunity Core & Compile-Time Deterministic Durable Workflows (Merged `d3d3ec1`):**
   - `docs/security/THREAT_MODEL_IMMUNE.md` + `docs/security/README.md` (`72eaeb3`, `INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`).
-  - `heme.immune` (`packages/immune`, `caps: []`, `9e10ec6`, 10/10 auto/native/guard tests, `BUG-0003` hardened): default-deny, explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, `Authz.DenyAll` default service, `CryptoProvenance` guard, `heme.capabilities` bridges.
-  - `heme.neutrophil` (`packages/neutrophil`, `caps: []`, `b0df408`, 9/9 VM/native/guard tests): RFC 9110/UTF-8 bidi sanitizers, SQL identifier safelist, zero-alloc `O(n)` streaming JSON-bomb guard, `std.SecureMap` `BoundaryRateGuard` over locked Blood `ratelimit`.
-  - `heme.workflow` (`packages/workflow`, `caps: []`, `b514293`, 13/13 VM/native/guard tests): pure compile-time deterministic event-sourced `WorkflowJournal`, crash-replay + `NonDeterminismDetected`, idempotent LIFO compensating sagas, `service JournalStore` (achieving pure `caps: []`, tighter than planned `[.Clock, .Fs, .Scheduler]`).
-- **Wave 4C — Binary Wire Framing, Secondary Coagulation Containment, Phase 4 Benchmarks & Living Docs (Pre-Gate on `feat/phase4-ecosystem`):**
-  - `heme.rbc` (`packages/rbc`, `caps: []`, 8/8 VM/native/guard tests): `HME1` 22-byte binary frame codec + IEEE CRC-32 `0xCBF43926`, slow-loris-safe `FrameDecoder`, ordered `ChunkAssembler`, `heme.plasma` correlation framing.
-  - `heme.coagulation` (`packages/coagulation`, `caps: [.Clock, .Scheduler]`, 10/10 auto/native/guard + 8/8 VM tests): 5-stage containment cascade, hysteresis anti-flapping, priority load-shedding, controlled fibrinolysis canary ramp, `@inline execute_with_fallback`, live `heme.platelets` + `heme.t_reg` integration.
-  - `benchmarks/phase4_bench` (`heme.phase4_bench`, `caps: []`, 4/4 tests + 14/14 compiled `pub fn bench_*` smoke-verified locally) + living docs & `DEPENDENCY_GRAPH.md` manifest sync.
+  - `heme.immune` (`packages/immune`, `caps: []`, `9e10ec6`, 10/10 auto/native/guard tests, `BUG-0003` hardened; `62.51`/`70.46 ns` verdict): default-deny, explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, `Authz.DenyAll` default service, `CryptoProvenance` guard, `heme.capabilities` bridges.
+  - `heme.neutrophil` (`packages/neutrophil`, `caps: []`, `b0df408`, 9/9 VM/native/guard tests; `18.45 ns` rate guard vs `3.15 ns` baseline, `132.26 ns` JSON bomb): RFC 9110/UTF-8 bidi sanitizers, SQL identifier safelist, zero-alloc `O(n)` streaming JSON-bomb guard, `std.SecureMap` `BoundaryRateGuard` over locked Blood `ratelimit`.
+  - `heme.workflow` (`packages/workflow`, `caps: []`, `b514293`, 13/13 VM/native/guard tests; `257.61 ns` 4-step resume+replay): pure compile-time deterministic event-sourced `WorkflowJournal`, crash-replay + `NonDeterminismDetected`, idempotent LIFO compensating sagas, `service JournalStore` (achieving pure `caps: []`, tighter than planned `[.Clock, .Fs, .Scheduler]`).
+- **Wave 4C — Binary Wire Framing, Secondary Coagulation Containment, Phase 4 Benchmarks & Living Docs (Merged `d3d3ec1`):**
+  - `heme.rbc` (`packages/rbc`, `caps: []`, `cce3d4d`, 8/8 VM/native/guard tests): `HME1` 22-byte binary frame codec + IEEE CRC-32 `0xCBF43926`, slow-loris-safe `FrameDecoder`, ordered `ChunkAssembler`, `heme.plasma` correlation framing.
+  - `heme.coagulation` (`packages/coagulation`, `caps: [.Clock, .Scheduler]`, `5a3cc38`, 10/10 auto/native/guard + 8/8 VM tests): 5-stage containment cascade, hysteresis anti-flapping, priority load-shedding, controlled fibrinolysis canary ramp, `@inline execute_with_fallback`, live `heme.platelets` + `heme.t_reg` integration.
+  - `benchmarks/phase4_bench` (`ed04c1b`, `heme.phase4_bench`, 4/4 tests + 14/14 clean-Clang Linux benchmarks in Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056)) + living docs & CI pure-VM sync (`aa902a4`).
 
-**Remaining Phase 4 Scope (Wave 4D & Thin Facades — Next):**
+**Remaining Phase 4 Scope (Wave 4D & Thin Facades — Planned):**
 - **Wave 4D — Transport Adapters, Credential/Sanitization Security & AI/MCP Runtime:** `heme.vascular`, `heme.capillary`, `heme.macrophage`, `heme.antibody` (strict JWT/JWKS/Argon2id over `crypto.awslc`), `heme.complement`, `heme.ai`, `heme.mcp` (hardening Blood's 10 official `pkg/mcp*` packages), `heme.agent`, and thin foundation facades (`heme.config`, `heme.observability`, `heme.test`).
 
 **Measurable Exit Criteria:**
-- [x] Waves 4A–4C packages (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) + `benchmarks/phase4_bench` pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/native/`--guard`), pure VM suites, and `verify_workspace.py --strict-security` locally (**18 workspace packages, `193/193` tests**).
+- [x] Waves 4A–4C packages (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) + `benchmarks/phase4_bench` pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/native/`--guard`), 7-pkg pure VM (**84/84**), and `verify_workspace.py --strict-security` (**18 workspace packages, `193/193` tests**).
 - [x] **Compile-Time Determinism & Replay Gate (`heme.workflow`):** `packages/workflow` enforces pure `caps: []` (forbidding ambient `Clock`/`Random`/`Net`/`Fs` at compile time via Blood's `needs` effect row and manifest ceiling) and passes crash-replay, `NonDeterminismDetected`, and idempotent LIFO saga tests (`13/13` VM/native/guard).
 - [x] **Domain C Policy & Perimeter Security Gate (`heme.immune`, `heme.neutrophil`):** `THREAT_MODEL_IMMUNE.md` (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`), `require_audited_crypto` rejection of `.UnauditedTestOnly`, and `BUG-0003` hardening verified (`#120`).
-- [ ] **Phase 4 PR #3 CI & Clean-Clang Linux Benchmark Gate:** Independent `@verifier` Wave 4C sign-off, PR #3 green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`) merged to `main`, and authoritative clean-Clang Linux `benchmarks.yml` run capturing all 27 Phase 3 + Phase 4 benchmarks.
+- [x] **Phase 4 PR #3 CI & Clean-Clang Linux Benchmark Gate:** Independent `@verifier` Wave 4C sign-off (`#132`), PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) 100% green Linux + Windows GitHub Actions CI (`Security` `52947442383`, `CI` `52947442339`) merged to `main` (`d3d3ec1`), and authoritative clean-Clang Linux `benchmarks.yml` Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) capturing **27/27** Phase 3 + Phase 4 benchmarks published in `docs/performance/RESULTS.md` & 6 package guides §9.
 - [ ] **Wave 4D Credential & AI/MCP Gate:** Complete `heme.antibody` (RFC 7515/7519 JWT negative vectors + `crypto.awslc`), `heme.macrophage`, `heme.complement`, `heme.vascular`, `heme.capillary`, `heme.ai`, `heme.mcp`, `heme.agent`, and thin facades (`config`/`observability`/`test`), with every added `.Blood` or FFI dependency registered in `DEPENDENCY_AUDIT.md` and pinned in `package.lock`.
 
 ---
 
-## Phase 5 — End-to-End Integration Reference Application (`PLANNED`)
+## Phase 5 — End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (`PRE-GATE ON feat/phase5-integration`)
 
-**Scope:** Build and stress-test a real, non-trivial, production-shaped Blood application (**HEME Reference Service & Sandboxed AI/MCP Agent Gateway**) exercising every Phase 3 and Phase 4 package together over live HTTP, SSE, SQLite/PostgreSQL, OTLP telemetry, and MCP.
+**Scope:** Prove all 13 implemented Phase 3–4 HEME library packages compose cleanly end-to-end inside real runnable Blood applications (including official Blood `pkg/http`), pass multi-layer adversarial chaos testing with zero linear resource leaks, and achieve full benchmark coverage across the workspace.
+
+**Deliverables (`feat/phase5-integration` — 21 Workspace Packages, `204/204` Tests, 4 Runnable Examples, 31 Compiled Benchmarks):**
+- **Flagship 13-Package Application (`examples/event_pipeline`):** `heme.event_pipeline` uniting all 13 HEME libraries across 9 deterministic stages (`4/4` tests + verified runnable stdout) with end-to-end guide [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md).
+- **Official `pkg/http` API Showcase (`examples/http_service`):** `heme.http_service` integrating pure-Blood `pkg/http` (`http.App`, zero-socket `http.call_req`/`http.call_raw`) with HEME ingress, context, AuthZ, SSRF blocking, load shedding, routing, resilience, and `/healthz` + `/readyz` drain probes (`3/3` tests + verified runnable stdout + pure-Blood `http`/`html`/`tls`/`tls.io` lockfile entries + `integrations/README.md`).
+- **Full-Ecosystem Chaos E2E Suite (`tests/phase5_e2e`):** 4 deterministic 13-package chaos scenarios (`4/4` tests: 7-attack security gauntlet, cascading outage -> coagulation -> LIFO saga -> fibrinolysis recovery, `rbc` CRC tamper + `DropNewest` + `SIGTERM` bulkhead drain, crash-resume replay under `QuotaGovernor`).
+- **Complete Benchmark Coverage & Published Phase 4 Numbers:** Published all 14 Phase 4 clean-Clang Linux benchmarks (`Run 52947963056`) in `docs/performance/RESULTS.md` & 6 package guides §9, and expanded `benchmarks/phase4_bench` with 4 new `heme.rbc` & `heme.coagulation` benchmarks (**18** in `phase4_bench`, **31** workspace total).
 
 **Measurable Exit Criteria:**
-- [ ] Reference app builds cleanly (`--dev` and clean-Clang `--release`) and runs on Linux x86_64 and Windows x86_64.
-- [ ] Full request path verified end-to-end: HTTP/MCP ingress -> `capillary` + `plasma` W3C trace -> `neutrophil` + `antibody` + `complement` -> `platelets` + `coagulation` -> `workflow` + `ai` + `agent` -> `observability` OTLP export + `lifecycle` zero-dropped-request graceful shutdown.
-- [ ] Deterministic chaos simulation (`std.sim.SimHost` + `Tasks.Deterministic` network partitions, disk crashes, slow upstreams, and failing downstreams) passes 100% with zero leaked linear handles and zero corrupted workflow replays.
-- [ ] Published benchmark report (`blood bench --save` + `blood profile --alloc`) quantifying overhead of `plasma`, `platelets`, `neutrophil`, `complement`, and `workflow` replay.
+- [x] `examples/event_pipeline` (13 libs, 4/4 tests), `examples/http_service` (official `pkg/http`, 3/3 tests), `tests/phase5_e2e` (4/4 chaos tests), and expanded `benchmarks/phase4_bench` (4/4 tests, 18 benchmarks) build cleanly (`--dev`), pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), and execute deterministically with zero `sleep()` and zero leaked linear leases.
+- [x] Authoritative Phase 4 clean-Clang Linux benchmarks (`Run 52947963056`, 27/27 benchmarks) published with zero transcription errors across `docs/performance/RESULTS.md` and `docs/packages/{cytokine,chemokine,t_reg,immune,neutrophil,workflow}.md` §9.
+- [ ] Unified 21-package verification (`scripts/check_all.*` + CI smoke runs across all 4 examples + `DEPENDENCY_AUDIT.md` `http` lock registration), independent `@verifier` Phase 5 sign-off, PR #4 100% green Linux + Windows GitHub Actions CI merged to `main`, and post-PR #4 clean-Clang Linux `benchmarks.yml` run capturing all **31** benchmarks (including `rbc` & `coagulation`).
+- [ ] Future Phase 5B/Wave 4D Gateway Extension: integrate Wave 4D AI/MCP (`heme.ai`, `heme.mcp`, `heme.agent`, `heme.observability`) into a production-shaped AI/MCP gateway once Wave 4D lands.
 
 ---
 
