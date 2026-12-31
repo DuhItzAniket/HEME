@@ -1,0 +1,943 @@
+/// SSRF-safe outbound network capability attenuation (`NetScope`), opaque target witnesses
+/// (`SafeTarget`), and two-phase resolved IP validation for DNS-rebinding defense.
+///
+/// Enforces strict scheme/port/host allowlists, blocks all non-globally-routable IPv4 and IPv6
+/// ranges (loopback, RFC 1918, link-local & cloud IMDS `169.254.169.254`, CGNAT `100.64.0.0/10`,
+/// `0.0.0.0/8`, multicast/reserved/broadcast, `::1`, `::`, ULA `fc00::/7`, link-local `fe80::/10`,
+/// IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo, documentation),
+/// blocks obfuscated decimal/hex/octal/shorthand IPv4 literals, and requires downstream `.Net`
+/// adapters to re-validate every resolved `std.sys.IpAddr` immediately before connect and on
+/// every HTTP redirect hop.
+namespace heme.capabilities
+
+/// Maximum permitted byte length of an untrusted URL input (`NetScope.check_url`).
+pub const MAX_URL_BYTES: u64 = 4096u64
+
+/// Maximum number of host allowlist rules permitted on a single `NetScope`.
+pub const MAX_ALLOWED_HOSTS: u64 = 256u64
+
+/// Maximum number of port allowlist entries permitted on a single `NetScope`.
+pub const MAX_ALLOWED_PORTS: u64 = 32u64
+
+/// Opaque witness proving an outbound endpoint passed scheme, port, host, and literal-IP SSRF checks.
+/// All fields are `priv` so callers outside `namespace heme.capabilities` cannot forge a `SafeTarget`.
+@derive(Eq, Show)
+pub struct SafeTarget {
+    priv scheme: str
+    priv host: str
+    priv port: u16
+    priv path: str
+    priv is_ip_literal: bool
+}
+
+/// Returns the canonical lowercase scheme (`"https"` or `"http"`) without allocating.
+pub fn SafeTarget.scheme(t: SafeTarget) -> view str from { t } {
+    t.scheme
+}
+
+/// Returns the canonical normalized hostname or bare IP literal (without IPv6 brackets) without allocating.
+pub fn SafeTarget.host(t: SafeTarget) -> view str from { t } {
+    t.host
+}
+
+/// Returns the explicit effective destination port (never `0`).
+pub fn SafeTarget.port(t: SafeTarget) -> u16 {
+    t.port
+}
+
+/// Returns the canonicalized URL path component without allocating.
+pub fn SafeTarget.path(t: SafeTarget) -> view str from { t } {
+    t.path
+}
+
+/// Returns `true` when `host()` is an IPv4 or IPv6 literal rather than a DNS hostname.
+pub fn SafeTarget.is_ip_literal(t: SafeTarget) -> bool {
+    t.is_ip_literal
+}
+
+/// SSRF-safe outbound network attenuation policy.
+@derive(Eq, Show)
+pub struct NetScope {
+    priv allowed_hosts: Vec<str>
+    priv allowed_ports: Vec<u16>
+    priv allow_http: bool = false
+    priv allow_private_ips: bool = false
+    priv allow_any_public_host: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Pure, zero-allocation global IPv4 / IPv6 classification (`INV-CAP-09`, `INV-CAP-10`)
+// ---------------------------------------------------------------------------
+
+/// Returns `true` iff `ip` is globally routable under IANA/RFC 6890 rules.
+/// Rejects `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8` (loopback),
+/// `169.254.0.0/16` (link-local & cloud IMDS), `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`,
+/// `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
+/// `224.0.0.0/4` (multicast), and `240.0.0.0/4` (reserved & broadcast).
+pub fn is_global_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let a = o[0u64]
+    let b = o[1u64]
+    let c = o[2u64]
+
+    if a == 0u8 { return false }                                      // 0.0.0.0/8
+    if a == 10u8 { return false }                                     // 10.0.0.0/8 (RFC 1918)
+    if a == 100u8 && (b & 0xC0u8) == 64u8 { return false }            // 100.64.0.0/10 (CGNAT)
+    if a == 127u8 { return false }                                    // 127.0.0.0/8 (loopback)
+    if a == 169u8 && b == 254u8 { return false }                      // 169.254.0.0/16 (link-local / IMDS)
+    if a == 172u8 && (b & 0xF0u8) == 16u8 { return false }            // 172.16.0.0/12 (RFC 1918)
+    if a == 192u8 && b == 0u8 && c == 0u8 { return false }            // 192.0.0.0/24 (IETF protocol)
+    if a == 192u8 && b == 0u8 && c == 2u8 { return false }            // 192.0.2.0/24 (TEST-NET-1)
+    if a == 192u8 && b == 88u8 && c == 99u8 { return false }          // 192.88.99.0/24 (6to4 relay)
+    if a == 192u8 && b == 168u8 { return false }                      // 192.168.0.0/16 (RFC 1918)
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return false }        // 198.18.0.0/15 (benchmarking)
+    if a == 198u8 && b == 51u8 && c == 100u8 { return false }         // 198.51.100.0/24 (TEST-NET-2)
+    if a == 203u8 && b == 0u8 && c == 113u8 { return false }          // 203.0.113.0/24 (TEST-NET-3)
+    if a >= 224u8 { return false }                                    // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    true
+}
+
+/// Extracts an embedded IPv4 address from known IPv6 transition prefixes (`::ffff:0:0/96`,
+/// `::/96`, `64:ff9b::/96`, `2002::/16`) for inspection and defense-in-depth checks.
+pub fn extract_embedded_ipv4(ip: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    let b = ip.octets()
+    let zero_0_9 = b[0u64] == 0u8 && b[1u64] == 0u8 && b[2u64] == 0u8 && b[3u64] == 0u8
+        && b[4u64] == 0u8 && b[5u64] == 0u8 && b[6u64] == 0u8 && b[7u64] == 0u8
+        && b[8u64] == 0u8 && b[9u64] == 0u8
+
+    // IPv4-mapped `::ffff:0:0/96`
+    if zero_0_9 && b[10u64] == 0xFFu8 && b[11u64] == 0xFFu8 {
+        return .Some(std.sys.Ipv4Addr.from_octets([b[12u64], b[13u64], b[14u64], b[15u64]]))
+    }
+    // Deprecated IPv4-compatible `::/96` (excluding `::` and `::1`)
+    if zero_0_9 && b[10u64] == 0u8 && b[11u64] == 0u8 {
+        let is_unspec_or_loop = b[12u64] == 0u8 && b[13u64] == 0u8 && b[14u64] == 0u8 && b[15u64] <= 1u8
+        if !is_unspec_or_loop {
+            return .Some(std.sys.Ipv4Addr.from_octets([b[12u64], b[13u64], b[14u64], b[15u64]]))
+        }
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`
+    if b[0u64] == 0x00u8 && b[1u64] == 0x64u8 && b[2u64] == 0xFFu8 && b[3u64] == 0x9Bu8
+        && b[4u64] == 0u8 && b[5u64] == 0u8 && b[6u64] == 0u8 && b[7u64] == 0u8
+        && b[8u64] == 0u8 && b[9u64] == 0u8 && b[10u64] == 0u8 && b[11u64] == 0u8
+    {
+        return .Some(std.sys.Ipv4Addr.from_octets([b[12u64], b[13u64], b[14u64], b[15u64]]))
+    }
+    // 6to4 `2002::/16` (IPv4 embedded in bytes 2..6)
+    if b[0u64] == 0x20u8 && b[1u64] == 0x02u8 {
+        return .Some(std.sys.Ipv4Addr.from_octets([b[2u64], b[3u64], b[4u64], b[5u64]]))
+    }
+    .None
+}
+
+/// Returns `true` iff `ip` is a globally routable IPv6 unicast address under IANA/RFC 6890 rules.
+/// Rejects `::`, `::1`, IPv4-mapped `::ffff:0:0/96`, IPv4-translated `::ffff:0:0:0/96`,
+/// IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, Discard `100::/64`,
+/// Teredo `2001::/32`, Benchmarking `2001:2::/48`, ORCHID `2001:10::/28` & `2001:20::/28`,
+/// Documentation `2001:db8::/32` & `3fff::/20`, 6to4 `2002::/16`, ULA `fc00::/7`,
+/// Link-Local `fe80::/10`, Site-Local `fec0::/10`, Multicast `ff00::/8`, and all prefixes
+/// outside IANA Global Unicast `2000::/3`.
+pub fn is_global_ipv6(ip: std.sys.Ipv6Addr) -> bool {
+    let b = ip.octets()
+
+    // Explicit non-global & tunneling prefix checks
+    if extract_embedded_ipv4(ip) is .Some(_) {
+        return false
+    }
+    // Outside IANA Global Unicast `2000::/3` (covers ::, ::1, ::/96, ::ffff:0:0/96,
+    // ::ffff:0:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10,
+    // fec0::/10, ff00::/8, and all unallocated space).
+    if (b[0u64] & 0xE0u8) != 0x20u8 {
+        return false
+    }
+
+    // Special-purpose ranges inside `2000::/3`:
+    // 2002::/16 (6to4) already blocked above; also check 2001:* special prefixes and 3fff::/20.
+    if b[0u64] == 0x20u8 && b[1u64] == 0x01u8 {
+        // 2001:0000::/32 (Teredo)
+        if b[2u64] == 0x00u8 && b[3u64] == 0x00u8 {
+            return false
+        }
+        // 2001:0002::/48 (Benchmarking)
+        if b[2u64] == 0x00u8 && b[3u64] == 0x02u8 && b[4u64] == 0x00u8 && b[5u64] == 0x00u8 {
+            return false
+        }
+        // 2001:0010::/28 (ORCHID) and 2001:0020::/28 (ORCHIDv2)
+        if b[2u64] == 0x00u8 && ((b[3u64] & 0xF0u8) == 0x10u8 || (b[3u64] & 0xF0u8) == 0x20u8) {
+            return false
+        }
+        // 2001:0db8::/32 (Documentation RFC 3849)
+        if b[2u64] == 0x0Du8 && b[3u64] == 0xB8u8 {
+            return false
+        }
+    }
+    // 3fff::/20 (Documentation RFC 9637)
+    if b[0u64] == 0x3Fu8 && b[1u64] == 0xFFu8 && (b[2u64] & 0xF0u8) == 0x00u8 {
+        return false
+    }
+    true
+}
+
+/// Returns `true` iff `ip` is globally routable (dispatches to `is_global_ipv4` / `is_global_ipv6`).
+pub fn is_global_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_global_ipv4(v4)
+        .V6(v6) => is_global_ipv6(v6)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Obfuscated IPv4 parser & host normalization helpers (`INV-CAP-08`, `INV-CAP-11`)
+// ---------------------------------------------------------------------------
+
+priv fn net_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10u64)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10u64)
+    } else {
+        .None
+    }
+}
+
+/// Parses one WHATWG/BSD IPv4 number part (`0x...` hex, `0...` octal, or decimal).
+/// Returns `.Some(val)` iff every byte in `s[start..end]` is a valid numeric part within `u32`.
+priv fn parse_ipv4_number_part(s: str, start: u64, end: u64) -> Option<u64> {
+    let n = end - start
+    if n == 0u64 {
+        return .None
+    }
+    let radix = 10u64
+    let pos = start
+    if n >= 2u64 && s.byte(pos) == '0' && (s.byte(pos + 1u64) == 'x' || s.byte(pos + 1u64) == 'X') {
+        radix = 16u64
+        pos = pos + 2u64
+        if pos == end {
+            return .Some(0u64)
+        }
+    } else if n >= 2u64 && s.byte(pos) == '0' {
+        radix = 8u64
+        pos = pos + 1u64
+    }
+
+    let acc = 0u64
+    while pos < end {
+        let d_opt = hex_digit_val(s.byte(pos))
+        match d_opt {
+            .None => return .None
+            .Some(d) => {
+                if d >= radix {
+                    return .None
+                }
+                if acc > 0xFFFF_FFFFu64 {
+                    return .None
+                }
+                acc = acc * radix + d
+                if acc > 0xFFFF_FFFFu64 {
+                    return .None
+                }
+            }
+        }
+        pos = pos + 1u64
+    }
+    .Some(acc)
+}
+
+/// Attempts to parse `host` (without trailing dot) as ANY WHATWG/BSD IPv4 representation:
+/// 1-part (`2130706433`, `0x7f000001`, `0`), 2-part (`127.1`, `10.1`), 3-part (`169.254.43518`),
+/// or 4-part decimal/octal/hex (`0177.0.0.1`, `0x7f.0.0.1`, `127.0.0.1`).
+/// Returns `.Some(Ipv4Addr)` when `host` parses as an IPv4 literal in any of these forms.
+priv fn try_parse_obfuscated_ipv4(host: str) -> Option<std.sys.Ipv4Addr> {
+    let n = host.len()
+    if n == 0u64 {
+        return .None
+    }
+    let parts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let count = 0u64
+    let pos = 0u64
+    while pos < n {
+        if count >= 4u64 {
+            return .None
+        }
+        let seg_start = pos
+        while pos < n && host.byte(pos) != '.' {
+            pos = pos + 1u64
+        }
+        let seg_end = pos
+        match parse_ipv4_number_part(host, seg_start, seg_end) {
+            .None => return .None
+            .Some(v) => {
+                parts[count] = v
+                count = count + 1u64
+            }
+        }
+        if pos < n && host.byte(pos) == '.' {
+            pos = pos + 1u64
+            if pos == n {
+                // Trailing dot handled by caller; disallow empty final label here.
+                return .None
+            }
+        }
+    }
+    if count == 0u64 {
+        return .None
+    }
+    if count == 1u64 {
+        if parts[0u64] > 0xFFFF_FFFFu64 { return .None }
+        return .Some(std.sys.Ipv4Addr.from_bits(parts[0u64].to_u32()))
+    }
+    if count == 2u64 {
+        if parts[0u64] > 255u64 || parts[1u64] > 0x00FF_FFFFu64 { return .None }
+        let bits = (parts[0u64] << 24u64) | parts[1u64]
+        return .Some(std.sys.Ipv4Addr.from_bits(bits.to_u32()))
+    }
+    if count == 3u64 {
+        if parts[0u64] > 255u64 || parts[1u64] > 255u64 || parts[2u64] > 0xFFFFu64 { return .None }
+        let bits = (parts[0u64] << 24u64) | (parts[1u64] << 16u64) | parts[2u64]
+        return .Some(std.sys.Ipv4Addr.from_bits(bits.to_u32()))
+    }
+    if parts[0u64] > 255u64 || parts[1u64] > 255u64 || parts[2u64] > 255u64 || parts[3u64] > 255u64 {
+        return .None
+    }
+    .Some(std.sys.Ipv4Addr.from_octets([
+        parts[0u64].to_u8(),
+        parts[1u64].to_u8(),
+        parts[2u64].to_u8(),
+        parts[3u64].to_u8(),
+    ]))
+}
+
+priv fn bytes_to_net_str(move buf: std.bytes.Bytes) -> str fails { CapError } {
+    try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail CapError.InvalidUrl { reason: "invalid UTF-8 in host" }
+    }
+}
+
+priv fn slice_str(s: str, from: u64, to: u64) -> str fails { CapError } {
+    let buf = std.bytes.Bytes.with_capacity(to - from)
+    buf.push_str_range(s, from, to - from)
+    bytes_to_net_str(move buf)?
+}
+
+priv fn strip_single_trailing_dot(s: str) -> str fails { CapError } {
+    let n = s.len()
+    if n > 1u64 && s.byte(n - 1u64) == '.' {
+        return slice_str(s, 0u64, n - 1u64)?
+    }
+    s.clone()
+}
+
+priv fn is_valid_dns_ascii_domain(domain: str) -> bool {
+    let n = domain.len()
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    let label_len = 0u64
+    let pos = 0u64
+    while pos < n {
+        let b = domain.byte(pos)
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 {
+                return false
+            }
+            if domain.byte(pos - 1u64) == '-' {
+                return false
+            }
+            label_len = 0u64
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok {
+                return false
+            }
+            if label_len == 0u64 && b == '-' {
+                return false
+            }
+            label_len = label_len + 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        }
+        pos = pos + 1u64
+    }
+    if label_len == 0u64 || label_len > 63u64 {
+        return false
+    }
+    if domain.byte(n - 1u64) == '-' {
+        return false
+    }
+    true
+}
+
+priv fn is_localhost_domain(host: str) -> bool {
+    if host == "localhost" {
+        return true
+    }
+    std.text.ends_with(host, ".localhost")
+}
+
+/// Normalizes a domain name via strict IDNA (`std.url.domain_to_ascii`), ASCII lowercasing,
+/// trailing-dot normalization, and DNS label syntax checks.
+priv fn normalize_domain_name(raw_host: str) -> str fails { CapError } {
+    if raw_host.len() == 0u64 {
+        fail CapError.HostDenied { host: "" }
+    }
+    for i in 0u64..raw_host.len() {
+        let b = raw_host.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' || b == ':' {
+            fail CapError.HostDenied { host: raw_host.clone() }
+        }
+    }
+    let stripped = strip_single_trailing_dot(raw_host)?
+    if stripped.len() == 0u64 || stripped.byte(stripped.len() - 1u64) == '.' {
+        fail CapError.HostDenied { host: raw_host.clone() }
+    }
+    let ascii = try {
+        std.url.domain_to_ascii(stripped)?
+    } catch {
+        std.Malformed { .. } => fail CapError.HostDenied { host: raw_host.clone() }
+    }
+    let lowered = std.bytes.Bytes.with_capacity(ascii.len())
+    for i in 0u64..ascii.len() {
+        lowered.push_byte(net_ascii_lower(ascii.byte(i)))
+    }
+    let norm = bytes_to_net_str(move lowered)?
+    if !is_valid_dns_ascii_domain(norm) {
+        fail CapError.HostDenied { host: raw_host.clone() }
+    }
+    norm
+}
+
+/// Normalizes an entry in `NetScope.allowed_hosts`.
+/// Accepts:
+/// - Exact domain: `"api.example.com"`
+/// - Explicit subdomain suffix: `".example.com"` or `"*.example.com"` (stored as `".example.com"`)
+/// - Canonical IPv4 literal: `"93.184.216.34"`
+/// - Canonical IPv6 literal (with or without brackets): `"2606:2800:220:1:248:1893:25c8:1946"`
+priv fn normalize_allowlist_rule(raw_rule: str) -> str fails { CapError } {
+    let n = raw_rule.len()
+    if n == 0u64 || n > 255u64 {
+        fail CapError.InvalidConfig { reason: "allowed_hosts entry must be 1..=255 bytes" }
+    }
+    for i in 0u64..n {
+        let b = raw_rule.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' {
+            fail CapError.InvalidConfig { reason: "invalid character in allowed_hosts entry" }
+        }
+    }
+
+    // Subdomain suffix pattern: `*.example.com` or `.example.com`
+    if raw_rule.byte(0u64) == '*' {
+        if n < 3u64 || raw_rule.byte(1u64) != '.' {
+            fail CapError.InvalidConfig { reason: "wildcard host rule must have form '*.domain'" }
+        }
+        let tail = slice_str(raw_rule, 2u64, n)?
+        let norm_tail = try {
+            normalize_domain_name(tail)?
+        } catch {
+            CapError.HostDenied { .. } => fail CapError.InvalidConfig { reason: "invalid wildcard suffix domain" }
+            _ => ?
+        }
+        let out = std.bytes.Bytes.with_capacity(norm_tail.len() + 1u64)
+        out.push_byte('.')
+        out.push_str(norm_tail)
+        return bytes_to_net_str(move out)?
+    }
+    if raw_rule.byte(0u64) == '.' {
+        if n < 2u64 {
+            fail CapError.InvalidConfig { reason: "suffix host rule must not be bare '.'" }
+        }
+        let tail = slice_str(raw_rule, 1u64, n)?
+        let norm_tail = try {
+            normalize_domain_name(tail)?
+        } catch {
+            CapError.HostDenied { .. } => fail CapError.InvalidConfig { reason: "invalid suffix domain" }
+            _ => ?
+        }
+        let out = std.bytes.Bytes.with_capacity(norm_tail.len() + 1u64)
+        out.push_byte('.')
+        out.push_str(norm_tail)
+        return bytes_to_net_str(move out)?
+    }
+
+    // Bracketed IPv6 literal
+    if raw_rule.byte(0u64) == '[' {
+        if n < 3u64 || raw_rule.byte(n - 1u64) != ']' {
+            fail CapError.InvalidConfig { reason: "malformed bracketed IPv6 in allowed_hosts" }
+        }
+        let inner = slice_str(raw_rule, 1u64, n - 1u64)?
+        let ip6 = try {
+            std.sys.Ipv6Addr.parse(inner)?
+        } catch {
+            std.Malformed { .. } => fail CapError.InvalidConfig { reason: "invalid IPv6 literal in allowed_hosts" }
+        }
+        return ip6.text()
+    }
+
+    // Unbracketed IPv6 literal (contains ':')
+    if std.text.contains(raw_rule, ":") {
+        let ip6 = try {
+            std.sys.Ipv6Addr.parse(raw_rule)?
+        } catch {
+            std.Malformed { .. } => fail CapError.InvalidConfig { reason: "invalid IPv6 literal in allowed_hosts" }
+        }
+        return ip6.text()
+    }
+
+    // Canonical IPv4 literal
+    let ipv4_opt: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(raw_rule)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if ipv4_opt is .Some(ip4) {
+        return ip4.text()
+    }
+
+    // Reject obfuscated IPv4 literals in allowlist rules so config is always canonical.
+    if try_parse_obfuscated_ipv4(raw_rule) is .Some(_) {
+        fail CapError.InvalidConfig { reason: "non-canonical IPv4 literal forbidden in allowed_hosts" }
+    }
+
+    // Exact domain hostname
+    try {
+        normalize_domain_name(raw_rule)?
+    } catch {
+        CapError.HostDenied { .. } => fail CapError.InvalidConfig { reason: "invalid hostname in allowed_hosts" }
+        _ => ?
+    }
+}
+
+/// Returns `true` iff normalized `host` (canonical domain or bare IP) matches normalized `rule`.
+priv fn host_matches_rule(host: str, rule: str) -> bool {
+    if rule.len() == 0u64 {
+        return false
+    }
+    if rule.byte(0u64) == '.' {
+        // Explicit subdomain boundary: requires at least one non-empty label before `.suffix`.
+        return host.len() > rule.len() && std.text.ends_with(host, rule)
+    }
+    host == rule
+}
+
+/// Returns `true` iff child allowlist rule `child_rule` is completely subsumed by `parent_rule`.
+priv fn rule_subsumed_by(child_rule: str, parent_rule: str) -> bool {
+    if child_rule == parent_rule {
+        return true
+    }
+    if parent_rule.len() > 0u64 && parent_rule.byte(0u64) == '.' {
+        if child_rule.len() > 0u64 && child_rule.byte(0u64) == '.' {
+            // `.sub.example.com` is narrower than `.example.com`
+            return child_rule.len() > parent_rule.len() && std.text.ends_with(child_rule, parent_rule)
+        }
+        // Exact host `api.example.com` is narrower than `.example.com`
+        return host_matches_rule(child_rule, parent_rule)
+    }
+    false
+}
+
+priv fn validate_hosts_and_ports(
+    raw_hosts: Vec<str>,
+    raw_ports: Vec<u16>,
+) -> (Vec<str>, Vec<u16>) fails { CapError } {
+    if raw_hosts.len() == 0u64 {
+        fail CapError.InvalidConfig { reason: "allowed_hosts must not be empty" }
+    }
+    if raw_hosts.len() > MAX_ALLOWED_HOSTS {
+        fail CapError.InvalidConfig { reason: "allowed_hosts exceeds MAX_ALLOWED_HOSTS" }
+    }
+    if raw_ports.len() == 0u64 {
+        fail CapError.InvalidConfig { reason: "allowed_ports must not be empty" }
+    }
+    if raw_ports.len() > MAX_ALLOWED_PORTS {
+        fail CapError.InvalidConfig { reason: "allowed_ports exceeds MAX_ALLOWED_PORTS" }
+    }
+
+    let norm_hosts: Vec<str> = Vec.new()
+    for i in 0u64..raw_hosts.len() {
+        let rule = normalize_allowlist_rule(raw_hosts[i])?
+        norm_hosts.push(move rule)
+    }
+
+    let norm_ports: Vec<u16> = Vec.new()
+    for i in 0u64..raw_ports.len() {
+        let p = raw_ports[i]
+        if p == 0u16 {
+            fail CapError.InvalidConfig { reason: "port 0 is forbidden in allowed_ports" }
+        }
+        norm_ports.push(p)
+    }
+    (norm_hosts, norm_ports)
+}
+
+/// Extracts the raw authority slice (between `://` and first `/`, `?`, `#`) from `raw_url`
+/// to detect backslashes, `@`, and obfuscated IPv4 spellings before WHATWG normalization hides them.
+priv fn extract_raw_authority(raw_url: str) -> str fails { CapError } {
+    let n = raw_url.len()
+    let sep_pos = try {
+        std.text.find(raw_url, "://")?
+    } catch {
+        std.NotFound => fail CapError.InvalidUrl { reason: "URL missing '://' authority separator" }
+    }
+    let auth_start = sep_pos + 3u64
+    if auth_start >= n {
+        fail CapError.InvalidUrl { reason: "URL missing host authority" }
+    }
+    let auth_end = auth_start
+    while auth_end < n {
+        let b = raw_url.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        if b == '\\' {
+            fail CapError.InvalidUrl { reason: "backslash forbidden in URL authority" }
+        }
+        auth_end = auth_end + 1u64
+    }
+    slice_str(raw_url, auth_start, auth_end)?
+}
+
+/// Strips optional `:port` suffix from a raw (non-userinfo) authority to yield the raw host token.
+priv fn extract_raw_host_from_authority(authority: str) -> str fails { CapError } {
+    let n = authority.len()
+    if n == 0u64 {
+        fail CapError.HostDenied { host: "" }
+    }
+    if authority.byte(0u64) == '[' {
+        let close = try {
+            std.text.find(authority, "]")?
+        } catch {
+            std.NotFound => fail CapError.InvalidUrl { reason: "unclosed IPv6 bracket in authority" }
+        }
+        return slice_str(authority, 0u64, close + 1u64)?
+    }
+    // Non-bracketed authority: split before first ':' (port delimiter).
+    let colon_opt: Option<u64> = try {
+        .Some(std.text.find(authority, ":")?)
+    } catch {
+        std.NotFound => .None
+    }
+    match colon_opt {
+        .Some(idx) => slice_str(authority, 0u64, idx)?
+        .None => authority.clone()
+    }
+}
+
+priv fn port_is_allowed(scope: NetScope, port: u16) -> bool {
+    for i in 0u64..scope.allowed_ports.len() {
+        if scope.allowed_ports[i] == port {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_is_allowed(scope: NetScope, canonical_host: str) -> bool {
+    if scope.allow_any_public_host {
+        return true
+    }
+    for i in 0u64..scope.allowed_hosts.len() {
+        if host_matches_rule(canonical_host, scope.allowed_hosts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Constructs an HTTPS-only (`port 443`, `allow_http == false`, `allow_private_ips == false`)
+/// `NetScope` restricted to `allowed_hosts`.
+pub fn NetScope.https_only(move allowed_hosts: Vec<str>) -> NetScope fails { CapError } {
+    let ports: Vec<u16> = Vec.new()
+    ports.push(443u16)
+    let (norm_hosts, norm_ports) = validate_hosts_and_ports(allowed_hosts, ports)?
+    NetScope {
+        allowed_hosts: norm_hosts,
+        allowed_ports: norm_ports,
+        allow_http: false,
+        allow_private_ips: false,
+        allow_any_public_host: false,
+    }
+}
+
+/// Constructs a `NetScope` with explicit host and port allowlists and optional plaintext HTTP,
+/// strictly enforcing SSRF private-IP blocking (`allow_private_ips == false`).
+pub fn NetScope.new(
+    move allowed_hosts: Vec<str>,
+    move allowed_ports: Vec<u16>,
+    allow_http: bool,
+) -> NetScope fails { CapError } {
+    let (norm_hosts, norm_ports) = validate_hosts_and_ports(allowed_hosts, allowed_ports)?
+    NetScope {
+        allowed_hosts: norm_hosts,
+        allowed_ports: norm_ports,
+        allow_http,
+        allow_private_ips: false,
+        allow_any_public_host: false,
+    }
+}
+
+/// Constructs a root `NetScope` permitting HTTPS on port 443 to any globally routable public host,
+/// while still enforcing all SSRF / private-IP / loopback / cloud-IMDS blocks.
+pub fn NetScope.public_https_only() -> NetScope {
+    let hosts: Vec<str> = Vec.new()
+    let ports: Vec<u16> = Vec.new()
+    ports.push(443u16)
+    NetScope {
+        allowed_hosts: hosts,
+        allowed_ports: ports,
+        allow_http: false,
+        allow_private_ips: false,
+        allow_any_public_host: true,
+    }
+}
+
+/// Explicit opt-in root constructor permitting private/loopback IPs (e.g. trusted internal VPC
+/// gateways or local development). Never widen an existing `NetScope` to enable private IPs.
+pub fn NetScope.new_allow_private(
+    move allowed_hosts: Vec<str>,
+    move allowed_ports: Vec<u16>,
+    allow_http: bool,
+) -> NetScope fails { CapError } {
+    let (norm_hosts, norm_ports) = validate_hosts_and_ports(allowed_hosts, allowed_ports)?
+    NetScope {
+        allowed_hosts: norm_hosts,
+        allowed_ports: norm_ports,
+        allow_http,
+        allow_private_ips: true,
+        allow_any_public_host: false,
+    }
+}
+
+pub fn NetScope.allow_http(scope: NetScope) -> bool {
+    scope.allow_http
+}
+
+pub fn NetScope.allow_private_ips(scope: NetScope) -> bool {
+    scope.allow_private_ips
+}
+
+/// Monotonically disables private/loopback IP access on a copy of `scope`.
+pub fn NetScope.deny_private_ips(scope: NetScope) -> NetScope {
+    NetScope {
+        allowed_hosts: scope.allowed_hosts.clone(),
+        allowed_ports: scope.allowed_ports.clone(),
+        allow_http: scope.allow_http,
+        allow_private_ips: false,
+        allow_any_public_host: scope.allow_any_public_host,
+    }
+}
+
+/// Monotonically narrows `parent` to a stricter subset of hosts, ports, and `allow_http`.
+/// Fails `CapError.AttenuationWidening` on any attempt to enable HTTP, add a disallowed port,
+/// or permit a host rule outside `parent`'s allowlist.
+pub fn NetScope.attenuate(
+    parent: NetScope,
+    move allowed_hosts: Vec<str>,
+    move allowed_ports: Vec<u16>,
+    allow_http: bool,
+) -> NetScope fails { CapError } {
+    if allow_http && !parent.allow_http {
+        fail CapError.AttenuationWidening
+    }
+    let (norm_hosts, norm_ports) = validate_hosts_and_ports(allowed_hosts, allowed_ports)?
+    for i in 0u64..norm_ports.len() {
+        if !port_is_allowed(parent, norm_ports[i]) {
+            fail CapError.AttenuationWidening
+        }
+    }
+    if !parent.allow_any_public_host {
+        for i in 0u64..norm_hosts.len() {
+            let covered = for j in 0u64..parent.allowed_hosts.len() {
+                if rule_subsumed_by(norm_hosts[i], parent.allowed_hosts[j]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !covered {
+                fail CapError.AttenuationWidening
+            }
+        }
+    }
+    NetScope {
+        allowed_hosts: norm_hosts,
+        allowed_ports: norm_ports,
+        allow_http,
+        allow_private_ips: parent.allow_private_ips,
+        allow_any_public_host: false,
+    }
+}
+
+/// Phase-1 pre-DNS validation: checks URL syntax, scheme, embedded credentials, port,
+/// literal/obfuscated IP SSRF rules, and host allowlist, minting an opaque `SafeTarget`.
+///
+/// IMPORTANT (`INV-CAP-12`): Passing `check_url` alone does NOT defeat DNS rebinding!
+/// Downstream `.Net` adapters MUST resolve DNS once, pass EVERY resolved `std.sys.IpAddr` to
+/// `NetScope.check_resolved_ip` / `check_resolved_ips`, and connect directly to the validated IP.
+pub fn NetScope.check_url(scope: NetScope, raw_url: str) -> SafeTarget fails { CapError } {
+    let n = raw_url.len()
+    if n == 0u64 || n > MAX_URL_BYTES {
+        fail CapError.InvalidUrl { reason: "URL empty or exceeds MAX_URL_BYTES" }
+    }
+    // Reject whitespace and all ASCII control / NUL bytes BEFORE WHATWG parsing so
+    // `std.url.parse` control stripping cannot mask injection or parser differentials.
+    for i in 0u64..n {
+        let b = raw_url.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            fail CapError.InvalidUrl { reason: "whitespace or control character forbidden in URL" }
+        }
+    }
+
+    let url = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => fail CapError.InvalidUrl { reason: "malformed URL" }
+    }
+
+    // Scheme allowlist (`INV-CAP-07`): only `https`, plus `http` when explicitly enabled.
+    let is_https = url.scheme == "https"
+    let is_http = url.scheme == "http"
+    if !is_https && !(is_http && scope.allow_http) {
+        fail CapError.SchemeDenied { scheme: url.scheme.clone() }
+    }
+
+    // Verify explicit `://` authority separator and reject `\` or `@` credentials in raw authority.
+    let raw_auth = extract_raw_authority(raw_url)?
+    if url.userinfo.len() > 0u64 || std.text.contains(raw_auth, "@") {
+        fail CapError.HostDenied { host: url.host.clone() }
+    }
+
+    if url.host.len() == 0u64 {
+        fail CapError.HostDenied { host: "" }
+    }
+
+    // Effective port check (`INV-CAP-08`): explicit `:0` or non-allowlisted ports fail `PortDenied`.
+    let eff_port = match url.port {
+        .Some(p) => p
+        .None => if is_https { 443u16 } else { 80u16 }
+    }
+    if eff_port == 0u16 || !port_is_allowed(scope, eff_port) {
+        fail CapError.PortDenied { port: eff_port }
+    }
+
+    // Case 1: IPv6 literal host (`[...]` in `url.host`).
+    if url.host.byte(0u64) == '[' {
+        if url.host.len() < 3u64 || url.host.byte(url.host.len() - 1u64) != ']' {
+            fail CapError.InvalidUrl { reason: "malformed IPv6 host" }
+        }
+        let inner = slice_str(url.host, 1u64, url.host.len() - 1u64)?
+        let ip6 = try {
+            std.sys.Ipv6Addr.parse(inner)?
+        } catch {
+            std.Malformed { .. } => fail CapError.InvalidUrl { reason: "invalid IPv6 address literal" }
+        }
+        NetScope.check_resolved_ip(scope, .V6(ip6))?
+        let canon_ip6 = ip6.text()
+        if !host_is_allowed(scope, canon_ip6) {
+            fail CapError.HostDenied { host: canon_ip6 }
+        }
+        return SafeTarget {
+            scheme: url.scheme.clone(),
+            host: canon_ip6,
+            port: eff_port,
+            path: url.path.clone(),
+            is_ip_literal: true,
+        }
+    }
+
+    // Extract raw host (before WHATWG normalization) to catch obfuscated IPv4 literals (`INV-CAP-11`).
+    let raw_host = extract_raw_host_from_authority(raw_auth)?
+    let raw_host_no_dot = strip_single_trailing_dot(raw_host)?
+
+    // Case 2: IPv4 literal (canonicalized by WHATWG OR detected in obfuscated decimal/hex/octal/shorthand form).
+    let parsed_v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(url.host)?)
+    } catch {
+        std.Malformed { .. } => {
+            let host_no_dot = strip_single_trailing_dot(url.host)?
+            try_parse_obfuscated_ipv4(host_no_dot)
+        }
+    }
+    let resolved_v4: Option<std.sys.Ipv4Addr> = match parsed_v4 {
+        .Some(v4) => .Some(v4)
+        .None => try_parse_obfuscated_ipv4(raw_host_no_dot)
+    }
+
+    if resolved_v4 is .Some(ip4) {
+        // Always check SSRF private/loopback/IMDS rules first so private obfuscated IPs report `PrivateIpBlocked`.
+        NetScope.check_resolved_ip(scope, .V4(ip4))?
+        let canon_ip4 = ip4.text()
+        // Reject non-canonical/obfuscated IPv4 spellings (decimal, hex, octal, shorthand, trailing dot).
+        if raw_host != canon_ip4 {
+            fail CapError.HostDenied { host: raw_host }
+        }
+        if !host_is_allowed(scope, canon_ip4) {
+            fail CapError.HostDenied { host: canon_ip4 }
+        }
+        return SafeTarget {
+            scheme: url.scheme.clone(),
+            host: canon_ip4,
+            port: eff_port,
+            path: url.path.clone(),
+            is_ip_literal: true,
+        }
+    }
+
+    // Case 3: DNS domain hostname (`INV-CAP-08`).
+    let norm_host = normalize_domain_name(url.host)?
+    if !scope.allow_private_ips && is_localhost_domain(norm_host) {
+        fail CapError.PrivateIpBlocked { ip: norm_host }
+    }
+    if !host_is_allowed(scope, norm_host) {
+        fail CapError.HostDenied { host: norm_host }
+    }
+    SafeTarget {
+        scheme: url.scheme.clone(),
+        host: norm_host,
+        port: eff_port,
+        path: url.path.clone(),
+        is_ip_literal: false,
+    }
+}
+
+/// Validates an HTTP redirect target URL against `scope` (`INV-CAP-13`).
+/// Downstream HTTP clients MUST call `check_redirect` (and subsequently `check_resolved_ip`)
+/// on every `Location` hop instead of following unvalidated redirects.
+pub fn NetScope.check_redirect(scope: NetScope, redirect_url: str) -> SafeTarget fails { CapError } {
+    NetScope.check_url(scope, redirect_url)?
+}
+
+/// Phase-2 post-DNS validation (`INV-CAP-09`, `INV-CAP-10`, `INV-CAP-12`):
+/// MUST be invoked on EVERY resolved `std.sys.IpAddr` immediately before `Net.connect`.
+/// Fails `CapError.PrivateIpBlocked` whenever `allow_private_ips == false` and `ip` is not globally routable.
+pub fn NetScope.check_resolved_ip(scope: NetScope, ip: std.sys.IpAddr) fails { CapError } {
+    if scope.allow_private_ips {
+        return
+    }
+    if !is_global_ip(ip) {
+        fail CapError.PrivateIpBlocked { ip: ip.text() }
+    }
+}
+
+/// Alias for `NetScope.check_resolved_ip` for DNS-rebinding defense at connect boundaries.
+pub fn NetScope.validate_resolved_ip(scope: NetScope, ip: std.sys.IpAddr) fails { CapError } {
+    NetScope.check_resolved_ip(scope, ip)?
+}
+
+/// Validates a non-empty slice of DNS-resolved IP addresses, failing closed if empty
+/// or if ANY address in the answer set is non-globally-routable (`INV-CAP-12`).
+pub fn NetScope.check_resolved_ips(scope: NetScope, ips: [std.sys.IpAddr]) fails { CapError } {
+    if ips.len() == 0u64 {
+        fail CapError.HostDenied { host: "" }
+    }
+    for i in 0u64..ips.len() {
+        NetScope.check_resolved_ip(scope, ips[i])?
+    }
+}

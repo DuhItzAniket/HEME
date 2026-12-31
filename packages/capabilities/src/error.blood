@@ -1,0 +1,65 @@
+/// Fine-grained runtime capability attenuation primitives and error taxonomy for Project HEME.
+///
+/// Narrows Blood's coarse package-level OS capabilities (`.Fs`, `.Net`) into scoped,
+/// monotonically attenuatable runtime policies (`FsScope`, `NetScope`, `ToolBudget`) that mint
+/// opaque unforgeable witnesses (`SafePath`, `SafeTarget`) and compiler-checked `linear`
+/// execution leases (`CapabilityLease`), while keeping `heme.capabilities` strictly `caps: []`.
+namespace heme.capabilities
+
+/// Filesystem access mode granted by an `FsScope` or witnessed by a `SafePath`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AccessMode {
+    ReadOnly
+    ReadWrite
+}
+
+/// Typed failure modes returned by `FsScope`, `NetScope`, `ToolBudget`, and `CapabilityLease`.
+@derive(Eq, Show)
+pub enum CapError {
+    PathTraversal { attempted: str }
+    InvalidPath { reason: str }
+    ReadOnlyViolation
+    HostDenied { host: str }
+    PrivateIpBlocked { ip: str }
+    SchemeDenied { scheme: str }
+    PortDenied { port: u16 }
+    InvalidUrl { reason: str }
+    BudgetExhausted { resource: str }
+    LeaseExpired
+    AttenuationWidening
+    InvalidConfig { reason: str }
+}
+
+impl heme.core.ClassifyError for CapError {
+    fn error_class(e: CapError) -> heme.core.ErrorClass {
+        match e {
+            .BudgetExhausted { .. } => .BudgetExceeded
+            .InvalidPath { .. } | .InvalidUrl { .. } | .InvalidConfig { .. } => .InvalidInput
+            .PathTraversal { .. } | .ReadOnlyViolation | .HostDenied { .. } | .PrivateIpBlocked { .. } | .SchemeDenied { .. } | .PortDenied { .. } | .LeaseExpired | .AttenuationWidening => .Forbidden
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn CapError.code(e: CapError) -> str {
+    match e {
+        .PathTraversal { .. } => "CAP_PATH_TRAVERSAL"
+        .InvalidPath { .. } => "CAP_INVALID_PATH"
+        .ReadOnlyViolation => "CAP_READ_ONLY_VIOLATION"
+        .HostDenied { .. } => "CAP_HOST_DENIED"
+        .PrivateIpBlocked { .. } => "CAP_PRIVATE_IP_BLOCKED"
+        .SchemeDenied { .. } => "CAP_SCHEME_DENIED"
+        .PortDenied { .. } => "CAP_PORT_DENIED"
+        .InvalidUrl { .. } => "CAP_INVALID_URL"
+        .BudgetExhausted { .. } => "CAP_BUDGET_EXHAUSTED"
+        .LeaseExpired => "CAP_LEASE_EXPIRED"
+        .AttenuationWidening => "CAP_ATTENUATION_WIDENING"
+        .InvalidConfig { .. } => "CAP_INVALID_CONFIG"
+    }
+}
+
+/// Converts a `CapError` into a sanitized cross-module `heme.core.HemeError`.
+pub fn CapError.to_heme_error(e: CapError, move detail: str) -> heme.core.HemeError {
+    let code = CapError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
