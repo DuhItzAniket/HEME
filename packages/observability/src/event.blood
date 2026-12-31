@@ -118,28 +118,70 @@ pub fn StructuredEvent.from_ctx(
     StructuredEvent.from_request_ctx(level, event, timestamp_ns, ctx)?
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for start in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if ascii_lower_byte(haystack.byte(start + j)) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+/// Returns `true` if `key` names a sensitive credential field (extending `heme.plasma` with
+/// `"bearer"` and `"jwt"` for defense in depth).
+priv fn is_sensitive_field_key(key: str) -> bool {
+    heme.plasma.is_sensitive_baggage_key(key)
+        || contains_ascii_ci(key, "bearer")
+        || contains_ascii_ci(key, "jwt")
+}
+
 priv fn push_field_checked(
     mut ev: StructuredEvent,
     key: str,
     move value: FieldValue,
 ) fails { ObsError } {
     validate_field_key(key)?
-    if ev.fields.len() >= MAX_EVENT_FIELDS {
+    let new_red = value.is_redacted()
+    // Deduplicate: overwrite existing key in place (updating redacted_field_count accurately)
+    let n = ev.fields.len()
+    for i in 0u64..n {
+        if ev.fields[i].key == key {
+            let old_red = ev.fields[i].value.is_redacted()
+            ev.fields[i].value = move value
+            if old_red && !new_red {
+                ev.redacted_field_count = heme.core.saturating_sub_u64(ev.redacted_field_count, 1u64)
+            } else if !old_red && new_red {
+                ev.redacted_field_count = heme.core.saturating_add_u64(ev.redacted_field_count, 1u64)
+            }
+            return
+        }
+    }
+    if n >= MAX_EVENT_FIELDS {
         fail ObsError.FieldLimitExceeded { max: MAX_EVENT_FIELDS }
     }
-    let is_red = value.is_redacted()
     ev.fields.push(LogField { key: key.clone(), value: move value })
-    if is_red {
+    if new_red {
         ev.redacted_field_count = heme.core.saturating_add_u64(ev.redacted_field_count, 1u64)
     }
 }
 
-/// Attaches a text field `(key, value)` to `ev`.
+/// Attaches (or overwrites) a text field `(key, value)` on `ev`.
 ///
-/// Fail-safe secret defense: if `heme.plasma.is_sensitive_baggage_key(key)` matches common
-/// credential names (`authorization`, `token`, `secret`, `password`, `api_key`, `cookie`, etc.),
-/// `value` is automatically wrapped in `FieldValue.Redacted(std.Redacted.new(...))` so plaintext
-/// credentials can never leak into `Show` or `render_logfmt`.
+/// Fail-safe secret defense: if `key` matches common credential names (`authorization`, `bearer`,
+/// `jwt`, `token`, `secret`, `password`, `api_key`, `cookie`, etc.), `value` is automatically
+/// wrapped in `FieldValue.Redacted(std.Redacted.new(...))` so plaintext credentials can never
+/// leak into `Show` or `render_logfmt`.
 pub fn StructuredEvent.with_field(
     mut ev: StructuredEvent,
     key: str,
@@ -149,7 +191,7 @@ pub fn StructuredEvent.with_field(
     if value.len() > MAX_FIELD_VALUE_BYTES {
         fail ObsError.FieldValueTooLong { max: MAX_FIELD_VALUE_BYTES, actual: value.len() }
     }
-    if heme.plasma.is_sensitive_baggage_key(key) {
+    if is_sensitive_field_key(key) {
         push_field_checked(mut ev, key, .Redacted(std.Redacted.new(value.clone())))?
     } else {
         push_field_checked(mut ev, key, .Text(value.clone()))?
@@ -206,31 +248,87 @@ pub fn StructuredEvent.get_field_view(ev: StructuredEvent, key: str) -> Option<v
     .None
 }
 
+/// Appends `s` as a double-quoted, UTF-8-safe, CRLF/Unicode-line-separator-safe logfmt string.
+/// Multi-byte UTF-8 sequences are flushed via `push_str` slices (never passing bytes `>= 0x80`
+/// to ASCII-only `Builder.push_byte`).
 priv fn push_quoted_safe(mut b: std.text.Builder, s: str) {
     b.push_byte('"')
     let n = s.len()
-    for i in 0u64..n {
+    let seg_start = 0u64
+    let i = 0u64
+    while i < n {
         let ch = s.byte(i)
-        if ch == '"' {
-            b.push_str("\\\"")
-        } else if ch == '\\' {
-            b.push_str("\\\\")
-        } else if ch == '\n' {
-            b.push_str("\\n")
-        } else if ch == '\r' {
-            b.push_str("\\r")
-        } else if ch == '\t' {
-            b.push_str("\\t")
-        } else if ch < 0x20u8 || ch == 0x7Fu8 {
-            b.push_byte('?')
+        if ch == '"' || ch == '\\' || ch == '\n' || ch == '\r' || ch == '\t' || ch < 0x20u8 || ch == 0x7Fu8 {
+            if i > seg_start {
+                b.push_str(s[seg_start..i])
+            }
+            if ch == '"' {
+                b.push_str("\\\"")
+            } else if ch == '\\' {
+                b.push_str("\\\\")
+            } else if ch == '\n' {
+                b.push_str("\\n")
+            } else if ch == '\r' {
+                b.push_str("\\r")
+            } else if ch == '\t' {
+                b.push_str("\\t")
+            } else {
+                b.push_byte('?')
+            }
+            i = i + 1u64
+            seg_start = i
+        } else if ch == 0xE2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8
+            && (s.byte(i + 2u64) == 0xA8u8 || s.byte(i + 2u64) == 0xA9u8)
+        {
+            // Escape Unicode U+2028 Line Separator / U+2029 Paragraph Separator
+            if i > seg_start {
+                b.push_str(s[seg_start..i])
+            }
+            if s.byte(i + 2u64) == 0xA8u8 {
+                b.push_str("\\u2028")
+            } else {
+                b.push_str("\\u2029")
+            }
+            i = i + 3u64
+            seg_start = i
         } else {
-            b.push_byte(ch)
+            i = i + 1u64
         }
+    }
+    if seg_start < n {
+        b.push_str(s[seg_start..n])
     }
     b.push_byte('"')
 }
 
-/// Renders `ev` as a single-line, CRLF-injection-safe logfmt record.
+priv fn is_bare_logfmt_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '.'
+            || ch == '_'
+            || ch == ':'
+            || ch == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Writes a logfmt header value bare if strictly safe ASCII `[A-Za-z0-9._:-]`, or double-quoted
+/// via `push_quoted_safe` otherwise (preventing `=`/quote/space/CRLF logfmt injection).
+priv fn push_logfmt_val_safe(mut b: std.text.Builder, s: str) {
+    if is_bare_logfmt_token(s) {
+        b.push_str(s)
+    } else {
+        push_quoted_safe(mut b, s)
+    }
+}
+
+/// Renders `ev` as a single-line, UTF-8-safe, CRLF-injection-safe logfmt record.
 /// Any `.Redacted` field unconditionally renders as `"<REDACTED>"`.
 pub fn StructuredEvent.render_logfmt(ev: StructuredEvent) -> str {
     let b = std.text.Builder.with_capacity(256u64)
@@ -239,47 +337,47 @@ pub fn StructuredEvent.render_logfmt(ev: StructuredEvent) -> str {
     b.push_str(" level=")
     b.push_str(ev.level.as_str())
     b.push_str(" event=")
-    b.push_str(ev.event)
+    push_logfmt_val_safe(mut b, ev.event)
 
     match ev.correlation_id {
         .Some(cid) => {
             b.push_str(" correlation_id=")
-            b.push_str(cid.as_str())
+            push_logfmt_val_safe(mut b, cid.as_str())
         }
         .None => ()
     }
     match ev.request_id {
         .Some(rid) => {
             b.push_str(" request_id=")
-            b.push_str(rid.as_str())
+            push_logfmt_val_safe(mut b, rid.as_str())
         }
         .None => ()
     }
     match ev.trace_id {
         .Some(tid) => {
             b.push_str(" trace_id=")
-            b.push_str(tid)
+            push_logfmt_val_safe(mut b, tid)
         }
         .None => ()
     }
     match ev.span_id {
         .Some(sid) => {
             b.push_str(" span_id=")
-            b.push_str(sid)
+            push_logfmt_val_safe(mut b, sid)
         }
         .None => ()
     }
     match ev.tenant_id {
         .Some(t) => {
             b.push_str(" tenant_id=")
-            b.push_str(t)
+            push_logfmt_val_safe(mut b, t)
         }
         .None => ()
     }
     match ev.principal_subject {
         .Some(sub) => {
             b.push_str(" principal=")
-            b.push_str(sub)
+            push_logfmt_val_safe(mut b, sub)
         }
         .None => ()
     }

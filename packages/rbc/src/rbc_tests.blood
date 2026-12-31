@@ -497,7 +497,7 @@ test "prop: arbitrary random bytes fed to peek_header and decode_frame never pan
         assert fr.payload.len() <= 32u64
         true
     } catch {
-        RbcError.InvalidConfig | RbcError.FrameTooLarge { .. } | RbcError.TruncatedHeader { .. } | RbcError.TruncatedPayload { .. } | RbcError.InvalidMagic | RbcError.UnsupportedVersion { .. } | RbcError.ChecksumMismatch { .. } | RbcError.BufferLimitExceeded { .. } | RbcError.ChunkSequenceInvalid { .. } | RbcError.ChunkLimitExceeded { .. } | RbcError.EmptyPayload | RbcError.InvalidCorrelation => false
+        RbcError.InvalidConfig | RbcError.FrameTooLarge { .. } | RbcError.TruncatedHeader { .. } | RbcError.TruncatedPayload { .. } | RbcError.InvalidMagic | RbcError.UnsupportedVersion { .. } | RbcError.ChecksumMismatch { .. } | RbcError.BufferLimitExceeded { .. } | RbcError.ChunkSequenceInvalid { .. } | RbcError.StreamIdMismatch { .. } | RbcError.ChunkLimitExceeded { .. } | RbcError.EmptyPayload | RbcError.InvalidCorrelation => false
     }
     // Arbitrary random bytes almost never have valid magic + version + CRC, and never trap
     assert decoded_ok || !decoded_ok
@@ -533,4 +533,36 @@ test "prop: 256-entry IEEE CRC-32 LUT matches bit-by-bit oracle across arbitrary
         let part2 = crc32_ieee_range(part1, buf, split, n - split)
         assert part2 == oracle
     }
+}
+
+test "regression CORE-30/BB-13: ChunkAssembler rejects stream_id mismatch and FLAG_HAS_CORRELATION frames" {
+    let cfg = FrameConfig.new(128u64, 512u64)?
+    let lim = heme.core.ByteLimit.new(512u64)?
+    let asm = ChunkAssembler.new(7u32, lim, 8u64)?
+
+    // Wrong stream_id with matching seq == 0 must fail StreamIdMismatch (not misleading ChunkSequenceInvalid 0 vs 0)
+    let body: [u8; 3] = ['A', 'B', 'C']
+    let wrong_stream_wire = encode_frame(FrameMeta { flags: FLAG_END_STREAM, stream_id: 99u32, seq: 0u32 }, body, cfg)?
+    let wrong_stream_fr = decode_frame(wrong_stream_wire, cfg)?
+    let sid_err = try {
+        let _ = asm.push_frame(wrong_stream_fr)?
+        false
+    } catch {
+        RbcError.StreamIdMismatch { expected, actual } => expected == 7u32 && actual == 99u32
+        _ => ?
+    }
+    assert sid_err && asm.chunks_received() == 0u64
+
+    // BB-13: Correlated frame must NOT silently corrupt ChunkAssembler payload with [cid_len][cid] bytes
+    let cid = heme.core.CorrelationId.parse("corr-abc-123")?
+    let corr_wire = encode_correlated_frame(FrameMeta { flags: FLAG_END_STREAM, stream_id: 7u32, seq: 0u32 }, cid, body, cfg)?
+    let corr_fr = decode_frame(corr_wire, cfg)?
+    let corr_rej = try {
+        let _ = asm.push_frame(corr_fr)?
+        false
+    } catch {
+        RbcError.InvalidCorrelation => true
+        _ => ?
+    }
+    assert corr_rej && asm.chunks_received() == 0u64 && !asm.is_complete()
 }

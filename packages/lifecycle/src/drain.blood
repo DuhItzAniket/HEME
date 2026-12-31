@@ -11,12 +11,14 @@ namespace heme.lifecycle
 /// The compiler statically requires every `DrainGuard` to be consumed by `DrainCoordinator.finish_work`,
 /// preventing hung graceful drains caused by early `?` returns or forgotten decrements.
 pub linear struct DrainGuard {
+    priv coord_id: u64
     priv active: bool
 }
 
 /// Thread-safe, lock-free (`Portable + Shareable`) lifecycle phase and graceful-drain coordinator.
 /// Uses atomic phase/in-flight counters and a zero-FD `std.sync.WaitFlag` (zero heap allocations).
 pub struct DrainCoordinator {
+    priv coord_id: u64
     priv phase: std.sync.Atomic<u8>
     priv in_flight: std.sync.Atomic<u64>
     priv drained_flag: std.sync.WaitFlag
@@ -25,6 +27,7 @@ pub struct DrainCoordinator {
 /// Constructs a new `DrainCoordinator` in `LifecyclePhase.Created` with `0` in-flight work.
 pub fn DrainCoordinator.new() -> DrainCoordinator {
     DrainCoordinator {
+        coord_id: std.sync.next_unique_id(),
         phase: std.sync.Atomic.new<u8>(LifecyclePhase.Created.to_u8()),
         in_flight: std.sync.Atomic.new<u64>(0u64),
         drained_flag: std.sync.WaitFlag.new(),
@@ -155,16 +158,35 @@ pub fn DrainCoordinator.enter_work(c: DrainCoordinator) -> Option<DrainGuard> {
         }
         return .None
     }
-    .Some(DrainGuard { active: true })
+    .Some(DrainGuard { coord_id: c.coord_id, active: true })
 }
 
 /// Consumes a `DrainGuard`, decrementing in-flight count and waking drain waiters
 /// immediately when the count reaches `0` during `Draining`.
+/// Guards originating from a different `DrainCoordinator` are ignored safely without
+/// underflowing `in_flight`.
 pub fn DrainCoordinator.finish_work(c: DrainCoordinator, move guard: DrainGuard) {
-    let DrainGuard { active: _ } = move guard
-    let prev = c.in_flight.fetch_sub(1u64, std.sync.Ordering.SeqCst)
-    if prev == 1u64 && c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Draining.to_u8() {
-        c.drained_flag.notify_all()
+    let DrainGuard { coord_id, active: _ } = move guard
+    if coord_id != c.coord_id {
+        return
+    }
+    loop {
+        let cur = c.in_flight.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 {
+            return
+        }
+        let (_, swapped) = c.in_flight.compare_exchange(
+            cur,
+            cur - 1u64,
+            std.sync.Ordering.SeqCst,
+            std.sync.Ordering.Acquire,
+        )
+        if swapped {
+            if cur == 1u64 && c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Draining.to_u8() {
+                c.drained_flag.notify_all()
+            }
+            return
+        }
     }
 }
 
@@ -238,6 +260,9 @@ pub fn DrainCoordinator.wait_drained_clock(
     if c.is_drained() {
         return
     }
+    if c.phase().is_terminal() {
+        fail LifecycleError.DrainTimeout { stage: stage.clone(), elapsed_ms: 0u64 }
+    }
     let step = if poll_step_ns == 0u64 { 1_000_000u64 } else { poll_step_ns }
     let deadline = heme.core.deadline_at(start, timeout_ns)
     loop {
@@ -245,7 +270,7 @@ pub fn DrainCoordinator.wait_drained_clock(
             return
         }
         let now = std.sys.Clock.now()
-        if heme.core.is_expired(now, deadline) {
+        if c.phase().is_terminal() || heme.core.is_expired(now, deadline) {
             let elapsed_ms = heme.core.elapsed_ns(start, now) / 1_000_000u64
             fail LifecycleError.DrainTimeout { stage: stage.clone(), elapsed_ms }
         }
@@ -264,7 +289,7 @@ pub fn open_shutdown_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals 
 
 /// Waits on an already-open `std.sys.SignalWatcher`, consumes and closes it on every exit
 /// path, and bridges any received signal into `DrainCoordinator.request_drain` +
-/// `CancelSource.cancel`.
+/// `CancelSource.cancel` immediately upon signal receipt (before propagating any `close()` error).
 pub fn watch_shutdown_watcher(
     move watcher: std.sys.SignalWatcher,
     coord: std.sync.Shared<DrainCoordinator>,
@@ -277,19 +302,21 @@ pub fn watch_shutdown_watcher(
         .Ok(sig) => sig
         .Err(err) => fail err
     }
-    match close_res {
-        .Ok(_) => ()
-        .Err(err) => fail err
-    }
     match received {
         .Some(sig) => {
             coord.with { c =>
                 let _ = c.request_drain()
             }
             cancel_src.cancel()
-            .Some(sig)
+            match close_res {
+                .Ok(_) => .Some(sig)
+                .Err(err) => fail err
+            }
         }
-        .None => .None
+        .None => match close_res {
+            .Ok(_) => .None
+            .Err(err) => fail err
+        }
     }
 }
 

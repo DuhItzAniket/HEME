@@ -23,6 +23,12 @@ pub const MAX_BAGGAGE_KEY_BYTES: u64 = 64
 /// Maximum byte length of a single baggage value.
 pub const MAX_BAGGAGE_VALUE_BYTES: u64 = 512
 
+/// Hard upper bound on an inbound W3C `baggage` header string (W3C Baggage §3.2.1.3).
+pub const MAX_BAGGAGE_HEADER_BYTES: u64 = 8_192
+
+/// Hard upper bound on total comma-separated members in an inbound W3C `baggage` header (§3.2.1.3).
+pub const MAX_BAGGAGE_HEADER_MEMBERS: u64 = 180
+
 /// Maximum byte length of `PrincipalRef` string fields (`subject`, `tenant`, `auth_scheme`).
 pub const MAX_PRINCIPAL_FIELD_BYTES: u64 = 128
 
@@ -76,7 +82,9 @@ priv fn is_baggage_key_byte(b: u8) -> bool {
         || b == '-'
 }
 
-/// Strict W3C `baggage-octet` subset: printable ASCII `0x21..=0x7E` excluding `,`, `;`, `"`, `\`, `=`.
+/// Strict W3C `baggage-octet` subset: printable ASCII `0x21..=0x7E` excluding `,`, `;`, `"`, `\`.
+/// Permits `'='` (`0x3D`, e.g., Base64 padding in W3C baggage values) because `parse_baggage_header`
+/// splits each member strictly on its first `'='`.
 priv fn is_baggage_value_byte(b: u8) -> bool {
     b >= 0x21u8
         && b <= 0x7Eu8
@@ -84,7 +92,6 @@ priv fn is_baggage_value_byte(b: u8) -> bool {
         && b != ';'
         && b != '"'
         && b != '\\'
-        && b != '='
 }
 
 priv fn ascii_lower(b: u8) -> u8 {
@@ -114,6 +121,8 @@ priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
 /// Returns `true` if `key` matches common credential/secret header names (case-insensitive).
 pub fn is_sensitive_baggage_key(key: str) -> bool {
     contains_ascii_ci(key, "authorization")
+        || contains_ascii_ci(key, "bearer")
+        || contains_ascii_ci(key, "jwt")
         || contains_ascii_ci(key, "cookie")
         || contains_ascii_ci(key, "token")
         || contains_ascii_ci(key, "secret")
@@ -153,6 +162,26 @@ priv fn validate_baggage_value(val: str) fails { PlasmaError } {
     }
     for i in 0u64..n {
         if !is_baggage_value_byte(val.byte(i)) {
+            fail PlasmaError.InvalidValue
+        }
+    }
+}
+
+/// Validates a secret value stored via `put_redacted`: never serialized onto outbound W3C
+/// `baggage` headers, so spaces, `=`, `;`, `,`, `"`, `\` and realistic token lengths up to
+/// `max_bytes` (e.g., `Bearer eyJ...`, cookies, RS256 JWTs) are permitted while control bytes
+/// (`< 0x20` or `0x7F`) remain rejected.
+priv fn validate_redacted_secret_value(val: str, max_bytes: u64) fails { PlasmaError } {
+    let n = val.len()
+    if n == 0u64 {
+        fail PlasmaError.InvalidValue
+    }
+    if n > max_bytes {
+        fail PlasmaError.ValueTooLong { max: max_bytes, actual: n }
+    }
+    for i in 0u64..n {
+        let b = val.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
             fail PlasmaError.InvalidValue
         }
     }
@@ -264,10 +293,11 @@ pub fn Baggage.put(mut b: Baggage, key: str, value: str) fails { PlasmaError } {
 
 /// Inserts or updates a secret-safe `std.Redacted<str>` baggage entry.
 /// Redacted entries always render as `"<REDACTED>"` in `Show`, are invisible to `get_view`/`get_cloned`,
-/// and are omitted from outbound W3C `baggage` headers.
+/// and are omitted from outbound W3C `baggage` headers; real credentials containing spaces, `=`, `;`,
+/// `,`, or exceeding 512 bytes (up to `b.max_bytes`) are accepted while control characters remain rejected.
 pub fn Baggage.put_redacted(mut b: Baggage, key: str, move secret: std.Redacted<str>) fails { PlasmaError } {
     validate_baggage_key(key)?
-    validate_baggage_value(secret.expose())?
+    validate_redacted_secret_value(secret.expose(), b.max_bytes)?
     let vlen = secret.expose().len()
     baggage_insert_checked(mut b, key, vlen, .Secret(move secret))?
 }
@@ -370,10 +400,60 @@ priv fn slice_ascii(s: str, start: u64, end: u64) -> str fails { PlasmaError } {
     }
 }
 
+priv fn validate_baggage_properties(header: str, prop_start: u64, seg_end: u64) fails { PlasmaError } {
+    let pos = prop_start
+    while pos < seg_end {
+        // Must start at `;`
+        if header.byte(pos) != ';' {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        let next_semi = pos + 1u64
+        while next_semi < seg_end && header.byte(next_semi) != ';' {
+            next_semi += 1u64
+        }
+        let (p_lo, p_hi) = trim_ows_range(header, pos + 1u64, next_semi)
+        if p_lo == p_hi {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        // Property is either `key` or `key=val`
+        let eq = p_lo
+        while eq < p_hi && header.byte(eq) != '=' {
+            eq += 1u64
+        }
+        let (pk_lo, pk_hi) = trim_ows_range(header, p_lo, eq)
+        if pk_lo == pk_hi || (pk_hi - pk_lo) > MAX_BAGGAGE_KEY_BYTES {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        for i in pk_lo..pk_hi {
+            if !is_baggage_key_byte(header.byte(i)) {
+                fail PlasmaError.InvalidBaggageHeader
+            }
+        }
+        if eq < p_hi {
+            let (pv_lo, pv_hi) = trim_ows_range(header, eq + 1u64, p_hi)
+            if pv_lo == pv_hi || (pv_hi - pv_lo) > MAX_BAGGAGE_VALUE_BYTES {
+                fail PlasmaError.InvalidBaggageHeader
+            }
+            for i in pv_lo..pv_hi {
+                if !is_baggage_value_byte(header.byte(i)) {
+                    fail PlasmaError.InvalidBaggageHeader
+                }
+            }
+        }
+        pos = next_semi
+    }
+}
+
 /// Parses a W3C `baggage` header (`k1=v1,k2=v2`) into a bounded HashDoS-safe `Baggage`.
-/// Rejects control characters (CR/LF/NUL), malformed pairs, sensitive keys, and limit overflows.
+/// Enforces W3C §3.2.1.3 entry ceilings (`MAX_BAGGAGE_HEADER_BYTES = 8_192`,
+/// `MAX_BAGGAGE_HEADER_MEMBERS = 180`), splits each member on its first `'='` (preserving
+/// Base64 `'='` padding in values), validates optional `;` properties strictly, and rejects
+/// control characters, malformed pairs, sensitive keys, and limit overflows.
 pub fn parse_baggage_header(header: str, key: std.crypto.SipKey) -> Baggage fails { PlasmaError } {
     let n = header.len()
+    if n > MAX_BAGGAGE_HEADER_BYTES {
+        fail PlasmaError.InvalidBaggageHeader
+    }
     for i in 0u64..n {
         let b = header.byte(i)
         if b < 0x20u8 && b != '\t' {
@@ -389,7 +469,12 @@ pub fn parse_baggage_header(header: str, key: std.crypto.SipKey) -> Baggage fail
         return b
     }
     let pos = h_lo
+    let members = 0u64
     while pos <= h_hi {
+        members += 1u64
+        if members > MAX_BAGGAGE_HEADER_MEMBERS {
+            fail PlasmaError.InvalidBaggageHeader
+        }
         // Find next comma delimiter
         let seg_end = pos
         while seg_end < h_hi && header.byte(seg_end) != ',' {
@@ -399,12 +484,15 @@ pub fn parse_baggage_header(header: str, key: std.crypto.SipKey) -> Baggage fail
         if s_lo == s_hi {
             fail PlasmaError.InvalidBaggageHeader
         }
-        // Strip optional W3C member properties after `;`
+        // Validate optional W3C member properties after `;`
         let pair_end = s_lo
         while pair_end < s_hi && header.byte(pair_end) != ';' {
             pair_end += 1u64
         }
-        // Find `=` separating key and value
+        if pair_end < s_hi {
+            validate_baggage_properties(header, pair_end, s_hi)?
+        }
+        // Find first `=` separating key and value
         let eq_pos = s_lo
         while eq_pos < pair_end && header.byte(eq_pos) != '=' {
             eq_pos += 1u64

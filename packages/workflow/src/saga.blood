@@ -38,16 +38,19 @@ priv fn record_comp_err(
     let seq = run.completed_steps[idx].seq
     let step_name = run.completed_steps[idx].step_name.clone()
     let err_code = error_class_code(class)
+    let retryable = class.is_retryable()
     let _ = try {
         run.journal.append(.CompensationFailed {
             seq,
             step_name: step_name.clone(),
             error_code: err_code,
         })?
-        run.journal.append(.Finished {
-            status: .Failed,
-            finished_at_ns: now_ns,
-        })?
+        if !retryable {
+            run.journal.append(.Finished {
+                status: .Failed,
+                finished_at_ns: now_ns,
+            })?
+        }
         true
     } catch {
         WorkflowError.JournalCorrupt { event_index } => {
@@ -61,7 +64,11 @@ priv fn record_comp_err(
             remaining = remaining + 1u64
         }
     }
-    run.status = .Failed
+    if retryable {
+        run.status = .Compensating
+    } else {
+        run.status = .Failed
+    }
     run.failed_comp_name = .Some(step_name)
     WorkflowError.CompensationFailed {
         seq,

@@ -409,6 +409,7 @@ pub struct BreakerRegistry {
     priv entries: std.SecureMap<str, CircuitBreaker>
     priv default_cfg: BreakerConfig
     priv max_entries: u64
+    priv next_epoch: u64
 }
 
 /// Creates a `BreakerRegistry` keyed by `key` with `default_cfg` and strict `max_entries`
@@ -426,6 +427,7 @@ pub fn BreakerRegistry.new(
         entries: heme.core.secure_map_with_key<str, CircuitBreaker>(key),
         default_cfg,
         max_entries,
+        next_epoch: 1u64,
     }
 }
 
@@ -442,16 +444,27 @@ pub fn BreakerRegistry.contains(reg: BreakerRegistry, name: str) -> bool {
 }
 
 /// Registers (or replaces) a named circuit breaker with custom `cfg`.
+/// Advances the monotonic registry epoch past any previous breaker at `name` so stale
+/// `BreakerTicket`s minted before replacement can never pollute the new breaker (`CORE-25`).
 /// Fails `PlateletError.RegistryFull` if inserting a new key would exceed `max_entries`.
 pub fn BreakerRegistry.register(
     mut reg: BreakerRegistry,
     name: str,
     cfg: BreakerConfig,
 ) fails { PlateletError } {
-    if !reg.entries.contains_str(name) && reg.entries.len() >= reg.max_entries {
-        fail PlateletError.RegistryFull { max_entries: reg.max_entries }
+    let min_epoch = match reg.entries.get_view_str(name) {
+        .Some(old) => heme.core.saturating_add_u64(old.epoch, 1u64)
+        .None => {
+            if reg.entries.len() >= reg.max_entries {
+                fail PlateletError.RegistryFull { max_entries: reg.max_entries }
+            }
+            1u64
+        }
     }
+    let assigned_epoch = if reg.next_epoch > min_epoch { reg.next_epoch } else { min_epoch }
+    reg.next_epoch = heme.core.saturating_add_u64(assigned_epoch, 1u64)
     let cb = CircuitBreaker.new(cfg)?
+    cb.epoch = assigned_epoch
     reg.entries.insert(name.clone(), move cb)
 }
 
@@ -489,7 +502,10 @@ pub fn BreakerRegistry.allow(
             if reg.entries.len() >= reg.max_entries {
                 fail PlateletError.RegistryFull { max_entries: reg.max_entries }
             }
+            let assigned_epoch = reg.next_epoch
+            reg.next_epoch = heme.core.saturating_add_u64(assigned_epoch, 1u64)
             let fresh = CircuitBreaker.new(reg.default_cfg)?
+            fresh.epoch = assigned_epoch
             reg.entries.put(name.clone(), move fresh)
         }
     }

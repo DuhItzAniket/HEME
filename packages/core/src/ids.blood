@@ -277,12 +277,51 @@ priv fn validate_meta_field(input: str) fails { CoreError } {
     }
 }
 
+@derive(std.Json)
+priv struct ServiceMetaWire {
+    name: ComponentId
+    version: str
+    environment: str = "dev"
+}
+
 /// Validated metadata identifying a running service or subsystem.
-@derive(Eq, Show, std.Json)
+/// Enforces `ServiceMeta.new` validation on JSON decode (rejecting empty, overlong, or CRLF fields).
+@derive(Eq, Show)
 pub struct ServiceMeta {
     pub name: ComponentId
     pub version: str
     pub environment: str = "dev"
+}
+
+impl std.Json for ServiceMeta {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = ServiceMetaWire {
+            name: x.name.clone(),
+            version: x.version.clone(),
+            environment: x.environment.clone(),
+        }
+        std.Json.to_json(wire, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<ServiceMeta>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw = std.Json.from_json_at<ServiceMetaWire>(bytes, mut at, depth)?
+        try {
+            ServiceMeta.new(move raw.name, raw.version, raw.environment)?
+        } catch {
+            CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } | CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => {
+                fail std.json.Bad { at: start, expected: "ServiceMeta", found: .Open }
+            }
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "ServiceMeta", found: .Missing }
+    }
 }
 
 /// Constructs validated `ServiceMeta`, rejecting empty, overlong, or control-character fields.

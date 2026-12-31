@@ -448,10 +448,23 @@ test "identifier validated JSON encoding and adversarial JSON decoding" {
     }
     assert bad_meta_name
 
-    // ServiceMeta.validate catches bad version/environment if decoded from untrusted JSON
-    let untrusted_meta = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0 bad\",\"environment\":\"prod\"}")?
+    // CORE-27: ServiceMeta JSON decode rejects invalid version/environment AT DECODE TIME (no bypass)
+    let bad_meta_decode = try {
+        let _ = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0 bad\",\"environment\":\"prod\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_meta_decode
+
+    // ServiceMeta.validate also catches bad version/environment on manually constructed struct literals
+    let forged_meta = ServiceMeta {
+        name: ComponentId.parse("heme.core")?,
+        version: "0.1.0 bad",
+        environment: "prod",
+    }
     let bad_meta_val = try {
-        untrusted_meta.validate()?
+        forged_meta.validate()?
         false
     } catch {
         CoreError.InvalidChar { at } => at == 5u64
@@ -1215,4 +1228,31 @@ test "property: health_status combine preserves liveness, readiness, and worst-c
     assert HealthStatus.combine(ab, c) == HealthStatus.combine(a, HealthStatus.combine(b, c))
     assert ab.is_live() == (a.is_live() && b.is_live())
     assert ab.is_ready() == (a.is_ready() && b.is_ready())
+}
+
+test "regression CORE-27: ServiceMeta custom std.Json rejects empty, overlong, and CRLF fields" {
+    let cid = ComponentId.parse("heme.core")?
+    let meta = ServiceMeta.new(move cid, "0.1.0", "prod")?
+    let encoded = std.json.encode(meta)
+    let decoded = std.json.decode<ServiceMeta>(encoded)?
+    assert decoded == meta
+
+    // Default environment "dev" works when omitted
+    let with_default = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0\"}")?
+    assert with_default.environment == "dev"
+
+    // CRLF version or empty environment MUST fail decode
+    let bad_ver = try {
+        let _ = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0\\r\\n\",\"environment\":\"prod\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    let bad_env = try {
+        let _ = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0\",\"environment\":\"\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_ver && bad_env
 }

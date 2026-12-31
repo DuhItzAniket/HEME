@@ -102,7 +102,10 @@ pub fn ChunkAssembler.push_frame(
         fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }
     }
     if frame.header.stream_id != asm.stream_id {
-        fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }
+        fail RbcError.StreamIdMismatch { expected: asm.stream_id, actual: frame.header.stream_id }
+    }
+    if frame.header.has_correlation() {
+        fail RbcError.InvalidCorrelation
     }
     if frame.header.seq != asm.expected_seq {
         fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }

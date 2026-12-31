@@ -14,6 +14,7 @@ priv fn wf_sip_key() -> std.crypto.SipKey {
 @derive(Copy, Eq, Show)
 priv enum SampleStepErr {
     DownstreamDown
+    TempTimeout
     BadRequest
     CompCrash
 }
@@ -22,6 +23,7 @@ impl heme.core.ClassifyError for SampleStepErr {
     fn error_class(e: SampleStepErr) -> heme.core.ErrorClass {
         match e {
             .DownstreamDown => .Transient
+            .TempTimeout => .Timeout
             .BadRequest => .InvalidInput
             .CompCrash => .Internal
         }
@@ -966,4 +968,122 @@ test "property: failure at arbitrary step k compensates [k-1..0] in strict LIFO 
     }
     let snap = resumed.snapshot()?
     assert snap.status == .Compensated && snap.completed_steps == fail_idx && snap.compensated_steps == fail_idx
+}
+
+// ---------------------------------------------------------------------------
+// 10. Wave 6B Red-Team Regression Tests (CORE-15, CORE-16, CORE-17)
+// ---------------------------------------------------------------------------
+
+test "CORE-15: replaying a failed step after crash-resume preserves exact ErrorClass (not hardcoded Internal)" {
+    let cfg = WorkflowConfig.new(16u64, 1_024u64, .None)?
+    let run = WorkflowRun.new("wf-core15", cfg, wf_sip_key(), 10u64)?
+    let _ = execute_step<SampleStepErr>(mut run, "s1", 20u64) { Result<str, SampleStepErr>.Ok("ok1") }
+    let r2 = execute_step<SampleStepErr>(mut run, "s2", 30u64) { Result<str, SampleStepErr>.Err(.TempTimeout) }
+    assert r2 == .Err(WorkflowError.StepFailed { seq: 2u64, class: .Timeout })
+
+    // Crash and resume from persisted journal -> replaying s1 succeeds from cache, replaying s2 MUST restore .Timeout!
+    let j = run.journal().to_owned()
+    let resumed = WorkflowRun.resume(move j, cfg, wf_sip_key())?
+    let r1_re = execute_step<SampleStepErr>(mut resumed, "s1", 40u64) { Result<str, SampleStepErr>.Ok("SHOULD_NOT_RUN") }
+    assert r1_re == .Ok("ok1")
+    let r2_re = execute_step<SampleStepErr>(mut resumed, "s2", 50u64) { Result<str, SampleStepErr>.Ok("SHOULD_NOT_RUN") }
+    assert r2_re == .Err(WorkflowError.StepFailed { seq: 2u64, class: .Timeout })
+
+    // Also verify ERR_OUTPUT_TOO_LARGE replays as .BudgetExceeded
+    let tight = WorkflowConfig.new(16u64, 4u64, .None)?
+    let run_big = WorkflowRun.new("wf-core15-big", tight, wf_sip_key(), 10u64)?
+    let rbig = execute_step<SampleStepErr>(mut run_big, "big", 20u64) { Result<str, SampleStepErr>.Ok("oversized_payload") }
+    assert rbig == .Err(WorkflowError.StepFailed { seq: 1u64, class: .BudgetExceeded })
+    let resumed_big = WorkflowRun.resume(run_big.journal().to_owned(), tight, wf_sip_key())?
+    let rbig_re = execute_step<SampleStepErr>(mut resumed_big, "big", 30u64) { Result<str, SampleStepErr>.Ok("x") }
+    assert rbig_re == .Err(WorkflowError.StepFailed { seq: 1u64, class: .BudgetExceeded })
+}
+
+test "CORE-16: fold_journal rejects illegal Finished transitions, non-LIFO compensation, and duplicate StepFailed names" {
+    // (a) Finished{.Completed} after StepFailed -> JournalCorrupt
+    let ev_a: Vec<JournalEvent> = Vec.new()
+    ev_a.push(.Started { workflow_id: "wf-a", started_at_ns: 1u64 })
+    ev_a.push(.StepCompleted { seq: 1u64, step_name: "a", output: "x" })
+    ev_a.push(.StepFailed { seq: 2u64, step_name: "b", error_code: "ERR_TIMEOUT" })
+    ev_a.push(.Finished { status: .Completed, finished_at_ns: 2u64 })
+    let rej_a = try { let _ = fold_journal(ev_a)?; false } catch { WorkflowError.JournalCorrupt { event_index: 3u64 } => true, _ => ? }
+    assert rej_a
+
+    // (b) Finished{.Compensated} with 0 compensated steps -> JournalCorrupt
+    let ev_b: Vec<JournalEvent> = Vec.new()
+    ev_b.push(.Started { workflow_id: "wf-b", started_at_ns: 1u64 })
+    ev_b.push(.StepCompleted { seq: 1u64, step_name: "a", output: "x" })
+    ev_b.push(.StepFailed { seq: 2u64, step_name: "b", error_code: "ERR_TIMEOUT" })
+    ev_b.push(.Finished { status: .Compensated, finished_at_ns: 2u64 })
+    let rej_b = try { let _ = fold_journal(ev_b)?; false } catch { WorkflowError.JournalCorrupt { event_index: 3u64 } => true, _ => ? }
+    assert rej_b
+
+    // (c) Non-LIFO CompensationCompleted(1, "a") while step 2 ("b") is uncompensated -> JournalCorrupt
+    let ev_c: Vec<JournalEvent> = Vec.new()
+    ev_c.push(.Started { workflow_id: "wf-c", started_at_ns: 1u64 })
+    ev_c.push(.StepCompleted { seq: 1u64, step_name: "a", output: "x" })
+    ev_c.push(.StepCompleted { seq: 2u64, step_name: "b", output: "y" })
+    ev_c.push(.CompensationCompleted { seq: 1u64, step_name: "a" })
+    let rej_c = try { let _ = fold_journal(ev_c)?; false } catch { WorkflowError.JournalCorrupt { event_index: 3u64 } => true, _ => ? }
+    assert rej_c
+
+    // (d) Duplicate step_name on StepFailed matching already-completed step "a" -> JournalCorrupt
+    let ev_d: Vec<JournalEvent> = Vec.new()
+    ev_d.push(.Started { workflow_id: "wf-d", started_at_ns: 1u64 })
+    ev_d.push(.StepCompleted { seq: 1u64, step_name: "a", output: "x" })
+    ev_d.push(.StepFailed { seq: 2u64, step_name: "a", error_code: "ERR_TIMEOUT" })
+    let rej_d = try { let _ = fold_journal(ev_d)?; false } catch { WorkflowError.JournalCorrupt { event_index: 2u64 } => true, _ => ? }
+    assert rej_d
+}
+
+test "CORE-17: retryable compensation failure keeps status Compensating so subsequent retry finishes LIFO rollback" {
+    let cfg = WorkflowConfig.new(16u64, 1_024u64, .None)?
+    let run = WorkflowRun.new("wf-core17", cfg, wf_sip_key(), 10u64)?
+    let _ = execute_step<SampleStepErr>(mut run, "s1", 20u64) { Result<str, SampleStepErr>.Ok("o1") }
+    let _ = execute_step<SampleStepErr>(mut run, "s2", 30u64) { Result<str, SampleStepErr>.Ok("o2") }
+    let _ = execute_step<SampleStepErr>(mut run, "s3", 40u64) { Result<str, SampleStepErr>.Ok("o3") }
+    let _ = execute_step<SampleStepErr>(mut run, "s4", 50u64) { Result<str, SampleStepErr>.Err(.BadRequest) }
+
+    // Pass 1: s3 succeeds, s2 fails with retryable TempTimeout -> status stays .Compensating (NOT .Failed!)
+    let s3_runs = 0u64
+    let s2_runs = 0u64
+    let s1_runs = 0u64
+    let pass1 = compensate_lifo<SampleStepErr>(mut run, 60u64) { step_name, _ =>
+        if step_name == "s3" {
+            s3_runs = s3_runs + 1u64
+            Result<(), SampleStepErr>.Ok(())
+        } else if step_name == "s2" {
+            s2_runs = s2_runs + 1u64
+            Result<(), SampleStepErr>.Err(.TempTimeout)
+        } else {
+            s1_runs = s1_runs + 1u64
+            Result<(), SampleStepErr>.Ok(())
+        }
+    }
+    assert pass1 == .Err(WorkflowError.CompensationFailed { seq: 2u64, compensated: 1u64, failed_remaining: 2u64 })
+    assert run.status() == .Compensating && run.needs_compensation()
+
+    // Pass 2 (even after crash-resume from journal!): s3 skipped, s2 retried and succeeds, s1 rolls back -> .Compensated!
+    let resumed = WorkflowRun.resume(run.journal().to_owned(), cfg, wf_sip_key())?
+    assert resumed.status() == .Compensating
+    let pass2 = compensate_lifo<SampleStepErr>(mut resumed, 70u64) { step_name, _ =>
+        if step_name == "s3" {
+            s3_runs = s3_runs + 1u64
+        } else if step_name == "s2" {
+            s2_runs = s2_runs + 1u64
+        } else if step_name == "s1" {
+            s1_runs = s1_runs + 1u64
+        }
+        Result<(), SampleStepErr>.Ok(())
+    }
+    assert pass2 == .Ok(CompensationReport {
+        compensated_now: 2u64,
+        skipped_already_compensated: 1u64,
+        failed: 0u64,
+        final_status: .Compensated,
+    })
+    assert s3_runs == 1u64 && s2_runs == 2u64 && s1_runs == 1u64
+    assert resumed.status() == .Compensated
+    let snap = resumed.snapshot()?
+    assert snap.status == .Compensated && snap.compensated_steps == 3u64 && snap.failed_compensation is .None
 }

@@ -85,50 +85,72 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
     let done_ch = std.sync.Channel.new<bool>(total_attempts + 1u64)
     let primary_failed = std.sync.WaitFlag.new()
     let won = std.sync.Atomic.new<bool>(false)
-    let pre_cancelled = false
+    let cancelled_without_winner = false
 
     scope {
         let tok = std.tasks.scope_token()
         if tok.is_cancelled() {
-            pre_cancelled = true
+            cancelled_without_winner = true
         } else {
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for idx in 0u64..total_attempts {
                 let wait_ns = heme.core.saturating_mul_u64(cfg.delay_ns, idx)
+                let stagger_ns = if idx >= 2u64 {
+                    heme.core.saturating_mul_u64(cfg.delay_ns, idx - 1u64)
+                } else {
+                    0u64
+                }
                 let t = fork {
-                    let should_run = if idx == 0u64 {
-                        true
-                    } else {
-                        if !won.load(.Acquire) && wait_ns > 0u64 {
-                            let _ = primary_failed.wait_cancel(.Some(wait_ns))
-                        }
-                        !won.load(.Acquire) && budget.try_spend(cfg.hedge_cost)
-                    }
-                    if should_run {
-                        let r = attempt(idx)
-                        if r is .Ok(_) {
-                            won.store(true, .Release)
-                            let _ = budget.record_success()
-                            let _ = out_ch.try_send(move r)
-                            let _ = done_ch.try_send(true)
+                    scope {
+                        let child_tok = std.tasks.scope_token()
+                        let should_run = if idx == 0u64 {
+                            !child_tok.is_cancelled()
                         } else {
-                            if idx == 0u64 {
-                                let _ = out_ch.try_send(move r)
-                                primary_failed.notify_all()
+                            if !won.load(.Acquire) && !child_tok.is_cancelled() && wait_ns > 0u64 {
+                                let woke = primary_failed.wait_cancel(.Some(wait_ns))
+                                // Stagger backups `idx >= 2` when `primary_failed` fires early so
+                                // failing primaries never trigger an unstaggered backup herd (`CORE-02`).
+                                if woke && stagger_ns > 0u64 && !won.load(.Acquire) && !child_tok.is_cancelled() {
+                                    let _ = try {
+                                        std.tasks.sleep(std.time.Duration { ns: stagger_ns.to_i64() })?
+                                        true
+                                    } catch {
+                                        std.tasks.Cancelled {} => false
+                                    }
+                                }
                             }
+                            !won.load(.Acquire) && !child_tok.is_cancelled() && budget.try_spend(cfg.hedge_cost)
+                        }
+                        if should_run && !won.load(.Acquire) && !child_tok.is_cancelled() {
+                            let r = attempt(idx)
+                            if r is .Ok(_) {
+                                won.store(true, .Release)
+                                let _ = budget.record_success()
+                                let _ = out_ch.try_send(move r)
+                                let _ = done_ch.try_send(true)
+                            } else {
+                                if idx == 0u64 {
+                                    let _ = out_ch.try_send(move r)
+                                    primary_failed.notify_all()
+                                }
+                                let _ = done_ch.try_send(false)
+                            }
+                        } else {
                             let _ = done_ch.try_send(false)
                         }
-                    } else {
-                        let _ = done_ch.try_send(false)
                     }
                 }
                 tasks.push_linear(move t)
             }
 
-            // Wait for either the first `.Ok` winner or all attempts completing;
+            // Wait for either the first `.Ok` winner, outer cancellation, or all attempts completing;
             // immediately cancel the scope on first winner so slow losing tasks abort cleanly.
             let finished = 0u64
             while finished < total_attempts {
+                if tok.is_cancelled() && !won.load(.Acquire) {
+                    cancelled_without_winner = true
+                    break
+                }
                 let sig: Option<bool> = try {
                     .Some(done_ch.recv()?)
                 } catch {
@@ -144,6 +166,9 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
                         finished = finished + 1u64
                     }
                     .None => {
+                        if !won.load(.Acquire) && tok.is_cancelled() {
+                            cancelled_without_winner = true
+                        }
                         won.store(true, .Release)
                         tok.cancel()
                         break
@@ -154,6 +179,9 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
             Vec.drain_with(move tasks) { move t =>
                 std.tasks.Task.join_ok(move t)
             }
+            if !won.load(.Acquire) && tok.is_cancelled() {
+                cancelled_without_winner = true
+            }
         }
     }
 
@@ -161,7 +189,7 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
     std.sync.Channel.release(move done_ch)
     let results = std.sync.Channel.into_vec(move out_ch)
 
-    if pre_cancelled {
+    if cancelled_without_winner {
         fail PlateletError.Cancelled
     }
 
@@ -260,11 +288,16 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
             fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
         }
 
-        // 2. Bulkhead (acquire linear permit; guaranteed release on every exit path)
+        // 2. Bulkhead (acquire linear permit; guaranteed release on every exit path;
+        // honors `cancel_detached == true` via uncancelled clock wait per `CORE-07`)
         let permit = if cfg.bulkhead_wait_ns > 0u64 {
             let rem_for_wait = heme.core.remaining_ns(start_ns, total_deadline)
             let wait_ns = if cfg.bulkhead_wait_ns < rem_for_wait { cfg.bulkhead_wait_ns } else { rem_for_wait }
-            Bulkhead.acquire_timeout(bulkhead, wait_ns)?
+            if cancel_detached {
+                Bulkhead.acquire_timeout_detached(bulkhead, wait_ns)?
+            } else {
+                Bulkhead.acquire_timeout(bulkhead, wait_ns)?
+            }
         } else {
             Bulkhead.try_acquire(bulkhead)?
         }
@@ -337,9 +370,9 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                 .Some(.Err(err)) => {
                     let err_class = heme.core.ClassifyError.error_class(err)
                     let retryable = err_class.is_retryable()
-                    if err_class.is_caller_fault() {
-                        // Caller faults (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`)
-                        // must not trip a healthy downstream's circuit breaker or trigger retries.
+                    if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded {
+                        // Caller faults, client cancellations, and local budget caps MUST NOT
+                        // trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
                         record_breaker_ignored(breaker, move ticket)
                     } else {
                         record_breaker_failure(breaker, move ticket, after_ns)
@@ -368,15 +401,20 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                                 break .Err(err)
                             }
                             if delay_ns > 0u64 {
-                                let slept = try {
-                                    std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
-                                    true
-                                } catch {
-                                    std.tasks.Cancelled {} => false
-                                }
-                                if !slept && !cancel_detached {
-                                    Bulkhead.release(bulkhead, move permit)
-                                    fail PlateletError.Cancelled
+                                if cancel_detached {
+                                    // Avoid 0ns tight-loop when outer task scope is cancelled (`CORE-07`).
+                                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                                } else {
+                                    let slept = try {
+                                        std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
+                                        true
+                                    } catch {
+                                        std.tasks.Cancelled {} => false
+                                    }
+                                    if !slept {
+                                        Bulkhead.release(bulkhead, move permit)
+                                        fail PlateletError.Cancelled
+                                    }
                                 }
                             }
                         }
@@ -402,15 +440,19 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                                 fail PlateletError.Timeout { limit_ns: attempt_limit_ns }
                             }
                             if delay_ns > 0u64 {
-                                let slept = try {
-                                    std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
-                                    true
-                                } catch {
-                                    std.tasks.Cancelled {} => false
-                                }
-                                if !slept && !cancel_detached {
-                                    Bulkhead.release(bulkhead, move permit)
-                                    fail PlateletError.Cancelled
+                                if cancel_detached {
+                                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                                } else {
+                                    let slept = try {
+                                        std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
+                                        true
+                                    } catch {
+                                        std.tasks.Cancelled {} => false
+                                    }
+                                    if !slept {
+                                        Bulkhead.release(bulkhead, move permit)
+                                        fail PlateletError.Cancelled
+                                    }
                                 }
                             }
                         }

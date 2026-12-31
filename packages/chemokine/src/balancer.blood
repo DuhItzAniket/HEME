@@ -38,10 +38,10 @@ priv fn weighted_hrw_score(hash_word: u64, weight: u64) -> u64 {
     let frac_idx = (shifted >> 59u64) & 15u64
     let sub = (shifted >> 51u64) & 255u64
     let ln_tbl_q16: [u64; 17] = [
-        0u64, 3974u64, 7719u64, 11262u64,
-        14624u64, 17822u64, 20872u64, 23785u64,
-        26573u64, 29246u64, 31812u64, 34280u64,
-        36657u64, 38949u64, 41162u64, 43301u64,
+        0u64, 3973u64, 7719u64, 11262u64,
+        14624u64, 17821u64, 20870u64, 23783u64,
+        26573u64, 29248u64, 31818u64, 34292u64,
+        36675u64, 38975u64, 41196u64, 43345u64,
         45426u64,
     ]
     let lo = ln_tbl_q16[frac_idx]
@@ -128,53 +128,119 @@ pub fn select_p2c_ewma(
         fail ChemokineError.NoHealthyEndpoints
     }
 
-    let score1 = vals[idx1].load_score()
-    let score2 = vals[idx2].load_score()
-    if score2 < score1 {
+    // Exact overflow-free rational comparison `n2/w2 < n1/w1` via `(q, r)` cross-multiplication,
+    // eliminating floor-division truncation to 0 when `n < weight` (`CORE-23`).
+    let n1 = vals[idx1].load_score_numerator()
+    let w1 = vals[idx1].effective_weight()
+    let n2 = vals[idx2].load_score_numerator()
+    let w2 = vals[idx2].effective_weight()
+    let q1 = n1 / w1
+    let r1 = n1 % w1
+    let q2 = n2 / w2
+    let r2 = n2 % w2
+    if q2 < q1 || (q2 == q1 && r2 * w1 < r1 * w2) {
         vals[idx2]
     } else {
         vals[idx1]
     }
 }
 
-/// Cursor state for Nginx-style Smooth Weighted Round-Robin (`select_weighted_round_robin`).
-/// Pre-size via `WrrCursor.with_capacity` for zero heap allocations on steady-state selections.
+priv fn wrr_key_a() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x43u8, 0x48u8, 0x45u8, 0x4Du8, 0x57u8, 0x52u8, 0x52u8, 0x31u8,
+        0x9Eu8, 0x37u8, 0x79u8, 0xB9u8, 0x7Fu8, 0x4Au8, 0x7Cu8, 0x15u8,
+    ])
+}
+
+priv fn wrr_key_b() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xB9u8, 0x79u8, 0x37u8, 0x9Eu8, 0x15u8, 0x7Cu8, 0x4Au8, 0x7Fu8,
+        0x32u8, 0x52u8, 0x52u8, 0x57u8, 0x4Du8, 0x45u8, 0x48u8, 0x43u8,
+    ])
+}
+
+@derive(Copy, Eq, Show)
+priv struct WrrSlot {
+    pub id_h1: u64
+    pub id_h2: u64
+    pub current_weight: i64
+}
+
+/// Cursor state for Nginx-style Smooth Weighted Round-Robin (`select_weighted_round_robin`),
+/// keyed by endpoint `ComponentId` (128-bit SipHash-1-3 pair, zero `str` clones on lookup) so
+/// deregistration swap-deletes, zone alternation, and eject/restore never corrupt weights (`CORE-10`).
+/// Pre-size via `WrrCursor.with_capacity` for zero heap allocations even on cold selections.
 pub struct WrrCursor {
-    priv current_weights: Vec<i64>
+    priv slots: Vec<WrrSlot>
+    priv key_a: std.crypto.SipKey
+    priv key_b: std.crypto.SipKey
     priv selections: u64
 }
 
-/// Creates an empty `WrrCursor` that grows lazily to match the registry size.
+/// Creates an empty `WrrCursor` keyed by endpoint `ComponentId`.
 pub fn WrrCursor.new() -> WrrCursor {
     WrrCursor {
-        current_weights: Vec.new(),
+        slots: Vec.new<WrrSlot>(),
+        key_a: wrr_key_a(),
+        key_b: wrr_key_b(),
         selections: 0u64,
     }
 }
 
-/// Creates a `WrrCursor` pre-sized for `capacity` endpoints (zero allocations during steady-state routing).
+/// Creates a `WrrCursor` pre-sized for `capacity` endpoints (zero allocations on cold & steady-state routing).
 pub fn WrrCursor.with_capacity(capacity: u64) -> WrrCursor {
-    let cw: Vec<i64> = Vec.with_capacity(capacity)
-    for _ in 0u64..capacity {
-        cw.push(0i64)
-    }
     WrrCursor {
-        current_weights: cw,
+        slots: Vec.with_capacity<WrrSlot>(capacity),
+        key_a: wrr_key_a(),
+        key_b: wrr_key_b(),
+        selections: 0u64,
+    }
+}
+
+/// Creates a `WrrCursor` with caller-supplied `SipKey` and pre-allocated `capacity`.
+pub fn WrrCursor.with_key(sip_key: std.crypto.SipKey, capacity: u64) -> WrrCursor {
+    WrrCursor {
+        slots: Vec.with_capacity<WrrSlot>(capacity),
+        key_a: sip_key,
+        key_b: wrr_key_b(),
         selections: 0u64,
     }
 }
 
 /// Resets accumulated smooth WRR weights and selection count to zero without freeing capacity.
 pub fn WrrCursor.reset(mut c: WrrCursor) {
-    for i in 0u64..c.current_weights.len() {
-        c.current_weights[i] = 0i64
-    }
+    c.slots.clear()
     c.selections = 0u64
 }
 
 /// Total number of selections made through `c` since creation or last `reset`.
 pub fn WrrCursor.selections(c: WrrCursor) -> u64 {
     c.selections
+}
+
+priv fn wrr_find_or_insert_slot(mut c: WrrCursor, id_str: str) -> u64 {
+    let h1 = std.SipHash.sip_hash(id_str, c.key_a)
+    let h2 = std.SipHash.sip_hash(id_str, c.key_b)
+    let len = c.slots.len()
+    for i in 0u64..len {
+        if c.slots[i].id_h1 == h1 && c.slots[i].id_h2 == h2 {
+            return i
+        }
+    }
+    c.slots.push(WrrSlot { id_h1: h1, id_h2: h2, current_weight: 0i64 })
+    len
+}
+
+priv fn wrr_zero_if_present(mut c: WrrCursor, id_str: str) {
+    let h1 = std.SipHash.sip_hash(id_str, c.key_a)
+    let h2 = std.SipHash.sip_hash(id_str, c.key_b)
+    let len = c.slots.len()
+    for i in 0u64..len {
+        if c.slots[i].id_h1 == h1 && c.slots[i].id_h2 == h2 {
+            c.slots[i].current_weight = 0i64
+            return
+        }
+    }
 }
 
 /// Selects a routable endpoint using Nginx-style Smooth Weighted Round-Robin:
@@ -189,7 +255,8 @@ pub fn select_weighted_round_robin(
 
 /// Zone-aware variant of `select_weighted_round_robin`: runs Nginx-style Smooth Weighted
 /// Round-Robin over `preferred_zone` when at least one healthy endpoint exists in that zone,
-/// falling back across all zones otherwise. Zero heap allocations once `cursor` is sized.
+/// falling back across all zones otherwise. Keyed by endpoint `ComponentId` so deregistration
+/// swap-deletes, zone alternation, and eject/restore never starve healthy endpoints (`CORE-10`).
 pub fn select_weighted_round_robin_in_zone(
     registry: EndpointRegistry,
     preferred_zone: str,
@@ -201,18 +268,6 @@ pub fn select_weighted_round_robin_in_zone(
         fail ChemokineError.NoHealthyEndpoints
     }
 
-    if cursor.current_weights.len() < n {
-        let extra = n - cursor.current_weights.len()
-        cursor.current_weights.reserve(extra)
-        for _ in 0u64..extra {
-            cursor.current_weights.push(0i64)
-        }
-    } else if cursor.current_weights.len() > n {
-        for i in n..cursor.current_weights.len() {
-            cursor.current_weights[i] = 0i64
-        }
-    }
-
     let has_pref = preferred_zone.len() > 0u64
     let zone_count = 0u64
     let total_count = 0u64
@@ -222,6 +277,9 @@ pub fn select_weighted_round_robin_in_zone(
             if has_pref && vals[i].zone == preferred_zone {
                 zone_count = zone_count + 1u64
             }
+        } else {
+            // Reset ejected/unhealthy endpoint weight so re-entry starts cleanly without drift
+            wrr_zero_if_present(mut cursor, vals[i].id.as_str())
         }
     }
     if total_count == 0u64 {
@@ -229,30 +287,51 @@ pub fn select_weighted_round_robin_in_zone(
     }
     let use_zone = has_pref && zone_count > 0u64
 
+    // Compute total active weight first so any leftover negative weight from an ejected heavy
+    // peer is clamped to `-total_weight` (preventing multi-thousand-call starvation, `CORE-10`).
     let total_weight: i64 = 0i64
+    for i in 0u64..n {
+        if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            total_weight = total_weight + vals[i].weight.to_i64()
+        }
+    }
+    if total_weight <= 0i64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
     let best_idx = n
+    let best_slot = 0u64
     let best_weight: i64 = 0i64
 
     for i in 0u64..n {
         if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            let slot_idx = wrr_find_or_insert_slot(mut cursor, vals[i].id.as_str())
+            let prev_cw = cursor.slots[slot_idx].current_weight
+            let clamped_cw = if prev_cw < -total_weight {
+                -total_weight
+            } else if prev_cw > total_weight {
+                total_weight
+            } else {
+                prev_cw
+            }
             let w = vals[i].weight.to_i64()
-            let updated = cursor.current_weights[i] + w
-            cursor.current_weights[i] = updated
-            total_weight = total_weight + w
+            let updated = clamped_cw + w
+            cursor.slots[slot_idx].current_weight = updated
             if best_idx == n || updated > best_weight {
                 best_idx = i
+                best_slot = slot_idx
                 best_weight = updated
             }
-        } else {
-            cursor.current_weights[i] = 0i64
         }
+        // Note: endpoints in OTHER zones are intentionally untouched so alternating
+        // `preferred_zone` calls preserve independent smooth WRR weights per zone (`CORE-10`).
     }
 
-    if best_idx >= n || total_weight <= 0i64 {
+    if best_idx >= n {
         fail ChemokineError.NoHealthyEndpoints
     }
 
-    cursor.current_weights[best_idx] = cursor.current_weights[best_idx] - total_weight
+    cursor.slots[best_slot].current_weight = cursor.slots[best_slot].current_weight - total_weight
     cursor.selections = heme.core.saturating_add_u64(cursor.selections, 1u64)
     vals[best_idx]
 }

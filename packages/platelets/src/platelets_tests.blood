@@ -492,3 +492,164 @@ test "ADV-PLT-07: execute_resilient enforces canonical ordering, zero retries on
         assert bh.available() == 2u64
     }
 }
+
+
+test "CORE-01 / BB-04 / BB-06 & CORE-25: shutdown Bulkhead refuses permits, cross-bulkhead release is safe, and BreakerRegistry bumps epoch" {
+    // (a) CORE-01 / BB-04: shut-down idle Bulkhead MUST reject try_acquire & try_run with in_flight == 0
+    let bh = Bulkhead.new(2u64)?
+    bh.shutdown()
+    assert bh.is_closed()
+    assert bh.available() == 0u64
+    assert bh.in_flight() == 0u64
+    let r_acq = try bh.try_acquire()
+    assert match move r_acq {
+        .Ok(p) => {
+            bh.release(move p)
+            false
+        }
+        .Err(e) => e == .BulkheadClosed
+    }
+    assert bh.in_flight() == 0u64
+    let r_run = bh.try_run(|| 42u64)
+    assert r_run is .None
+    assert bh.in_flight() == 0u64
+    Bulkhead.close(move bh)
+
+    // (b) BB-06: cross-bulkhead release MUST NOT decrement bh2.in_flight or corrupt bh2.slots
+    let bh1 = Bulkhead.new(2u64)?
+    defer Bulkhead.close(move bh1)
+    let bh2 = Bulkhead.new(2u64)?
+    defer Bulkhead.close(move bh2)
+    let p1 = bh1.try_acquire()?
+    let p2_res = try bh2.try_acquire()
+    match move p2_res {
+        .Ok(p2) => {
+            assert bh1.in_flight() == 1u64
+            assert bh2.in_flight() == 1u64
+            bh2.release(move p1) // mismatched bulkhead_id -> safe no-op on bh2!
+            assert bh2.in_flight() == 1u64
+            bh2.release(move p2)
+            assert bh2.in_flight() == 0u64
+        }
+        .Err(_) => {
+            bh1.release(move p1)
+            assert false
+        }
+    }
+
+    // (c) CORE-25: BreakerRegistry.register replacement bumps epoch so stale ticket cannot pollute new breaker
+    let key = std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ])
+    let cfg = BreakerConfig {
+        window_size: 4u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 1_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+    let reg = BreakerRegistry.new(key, cfg, 8u64)?
+    let (old_ticket, _) = reg.allow("svc-a", 1_000u64)?
+    let reg_res = try reg.register("svc-a", cfg)
+    assert reg_res.is_ok()
+    let _ = reg.record_failure("svc-a", move old_ticket, 2_000u64)
+    let st = match reg.stats("svc-a") {
+        .Some(s) => s
+        .None => fail PlateletError.InvalidConfig
+    }
+    assert st.window_total == 0u64
+    assert st.window_failures == 0u64
+}
+
+test "CORE-02 / CORE-03 / BB-06 / CORE-07: Cancelled/BudgetExceeded ignored by breaker, hedged respects outer cancel, and cancel_detached runs cleanly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb_cfg = BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5_000u64,
+            open_duration_ns: 5_000_000_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        }
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(cb_cfg)?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(2u64)?
+        defer Bulkhead.close(move bh)
+        let sched = schedule.recurs(0u64)
+        let rbudget = schedule.RetryBudget.new(100u64, 1u64)
+        let pcfg = PipelineConfig {
+            per_attempt_timeout_ns: 1_000_000_000u64,
+            total_timeout_ns: 5_000_000_000u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        // (a) CORE-03 / BB-06: 3 Cancelled & 3 BudgetExceeded errors MUST NOT trip breaker!
+        for _ in 0u64..3u64 {
+            let res = execute_resilient(pcfg, cb, bh, sched, rbudget, 7u64) {
+                Result<u64, heme.core.HemeError>.Err(heme.core.HemeError.cancelled("CLIENT_CANCEL", "gone"))
+            }?
+            assert res.is_err()
+            let res2 = execute_resilient(pcfg, cb, bh, sched, rbudget, 7u64) {
+                Result<u64, heme.core.HemeError>.Err(heme.core.HemeError.budget_exceeded("QUOTA", "over quota"))
+            }?
+            assert res2.is_err()
+        }
+        let st = std.sync.Shared.with_mutex(cb) { mut b => b.stats() }
+        assert st.state == .Closed
+        assert st.window_failures == 0u64
+
+        // (b) CORE-02: Cancelled outer scope aborts execute_hedged with PlateletError.Cancelled and spends 0 hedge budget!
+        let hbudget = schedule.RetryBudget.new(20u64, 0u64)
+        let hedge_attempts = std.sync.Atomic.new<u64>(0u64)
+        let hedged_cancelled = scope {
+            let outer_tok = std.tasks.scope_token()
+            outer_tok.cancel()
+            try {
+                let _ = execute_hedged(
+                    HedgeConfig { delay_ns: 5_000_000_000u64, max_extra_attempts: 2u64, hedge_cost: 10u64 },
+                    hbudget,
+                ) { _ =>
+                    let _ = hedge_attempts.fetch_add(1u64, .AcqRel)
+                    Result<u64, DownstreamError>.Ok(1u64)
+                }?
+                false
+            } catch {
+                PlateletError.Cancelled => true
+                _ => ?
+            }
+        }
+        assert hedged_cancelled
+        assert hedge_attempts.load(.Acquire) == 0u64
+        assert hbudget.available() == 20u64
+
+        // (c) CORE-07: cancel_detached == true ignores outer cancelled scope during retry backoff & bulkhead acquire!
+        let cid = heme.core.CorrelationId.parse("corr-detached-07")?
+        let sip_key = std.crypto.SipKey.from_bytes([
+            0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8,
+            0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8, 0x11u8,
+        ])
+        let ctx = heme.plasma.RequestContext.new(move cid, sip_key).detach_cancellation()
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let retry_sched = schedule.recurs(2u64)
+        let det_calls = std.sync.Atomic.new<u64>(0u64)
+        let det_res = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            scope {
+                let tok = std.tasks.scope_token()
+                tok.cancel()
+                execute_resilient_in_ctx(pcfg, unlim, cb, bh, retry_sched, rbudget, 7u64) {
+                    let n = det_calls.fetch_add(1u64, .AcqRel) + 1u64
+                    if n < 2u64 {
+                        Result<u64, DownstreamError>.Err(.TransientReset)
+                    } else {
+                        Result<u64, DownstreamError>.Ok(404u64)
+                    }
+                }?
+            }
+        }
+        assert det_res == .Ok(404u64)
+        assert det_calls.load(.Acquire) == 2u64
+    }
+}

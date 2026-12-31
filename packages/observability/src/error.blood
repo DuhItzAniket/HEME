@@ -33,6 +33,10 @@ pub const MAX_EVENT_NAME_BYTES: u64 = 128
 /// Maximum byte length of a metric namespace prefix (`MetricsConfig.prefix`).
 pub const MAX_METRIC_PREFIX_BYTES: u64 = 64
 
+/// Maximum distinct `stage` label series permitted on `security_denials_by_stage_total`
+/// (prevents unbounded Prometheus cardinality explosion / OOM).
+pub const MAX_SECURITY_STAGES: u64 = 64
+
 /// Zero-allocation, secret-free failure taxonomy returned by `heme.observability`.
 @derive(Copy, Eq, Show)
 pub enum ObsError {
@@ -50,6 +54,8 @@ pub enum ObsError {
     FieldValueTooLong { max: u64, actual: u64 }
     /// Structured event exceeded `MAX_EVENT_FIELDS`.
     FieldLimitExceeded { max: u64 }
+    /// Distinct `stage` label cardinality reached `MAX_SECURITY_STAGES`.
+    StageLimitExceeded { max: u64 }
     /// Underlying `pkg/metrics` registry or metric operation reported an error.
     MetricsBackendError
 }
@@ -58,7 +64,7 @@ impl heme.core.ClassifyError for ObsError {
     fn error_class(e: ObsError) -> heme.core.ErrorClass {
         match e {
             .InvalidConfig | .InvalidMetricName | .InvalidLabelName | .InvalidLabelValue | .InvalidFieldKey => .InvalidInput
-            .FieldValueTooLong { .. } | .FieldLimitExceeded { .. } => .BudgetExceeded
+            .FieldValueTooLong { .. } | .FieldLimitExceeded { .. } | .StageLimitExceeded { .. } => .BudgetExceeded
             .MetricsBackendError => .Internal
         }
     }
@@ -74,6 +80,7 @@ pub fn ObsError.code(e: ObsError) -> str {
         .InvalidFieldKey => "OBS_INVALID_FIELD_KEY"
         .FieldValueTooLong { .. } => "OBS_FIELD_VALUE_TOO_LONG"
         .FieldLimitExceeded { .. } => "OBS_FIELD_LIMIT_EXCEEDED"
+        .StageLimitExceeded { .. } => "OBS_STAGE_LIMIT_EXCEEDED"
         .MetricsBackendError => "OBS_METRICS_BACKEND_ERROR"
     }
 }

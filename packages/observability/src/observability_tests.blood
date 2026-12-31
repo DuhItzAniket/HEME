@@ -346,11 +346,13 @@ test "property: StructuredEvent never leaks sensitive field values in render_log
     for i in 0u64..n_fields {
         let secret_mode = tape.pick(3u64)
         if secret_mode == 0u64 {
-            let k = match tape.pick(4u64) {
-                0u64 => "authorization"
-                1u64 => "api_key"
-                2u64 => "user_token"
-                _ => "db_password"
+            let k = match tape.pick(6u64) {
+                0u64 => "authorization_$i"
+                1u64 => "api_key_$i"
+                2u64 => "user_token_$i"
+                3u64 => "db_password_$i"
+                4u64 => "bearer_$i"
+                _ => "jwt_$i"
             }
             ev.with_field(k, "LEAK_CANARY_9911")?
             expected_redacted = expected_redacted + 1u64
@@ -365,4 +367,87 @@ test "property: StructuredEvent never leaks sensitive field values in render_log
     assert ev.redacted_count() == expected_redacted
     let rendered = ev.render_logfmt()
     assert !str_contains(rendered, "LEAK_CANARY_9911")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave 6B Red-Team Regression Tests (BB-01, CORE-18, CORE-28, BB-09, BB-15)
+// ---------------------------------------------------------------------------
+
+test "BB-01 & CORE-18: render_logfmt preserves multi-byte UTF-8 without trapping and safely quotes untrusted header fields" {
+    let key = obs_sip_key()
+    let cid = heme.core.CorrelationId.parse("corr-utf8-1")?
+    // Principal containing `=` and tenant containing `"` (accepted by PrincipalRef printable ASCII)
+    let p = heme.plasma.PrincipalRef.new("alice=admin", .Some("t\"1"), "jwt")?
+    let ctx = heme.plasma.RequestContext.new(move cid, key).with_principal(move p)
+
+    let ev = StructuredEvent.from_request_ctx(.Info, "utf8.greeting", 500u64, ctx)?
+    // Multi-byte UTF-8 (2-byte, 3-byte CJK, 4-byte emoji) MUST NOT trap Builder.push_byte!
+    ev.with_field("latin", "café")?
+    ev.with_field("cjk", "日本語")?
+    ev.with_field("emoji", "🚀")?
+    // Direct struct-mutation CRLF injection into trace_id / principal_subject MUST be safely quoted & escaped!
+    ev.trace_id = .Some("bad\r\nlevel=error event=forged")
+    ev.principal_subject = .Some("u\r\nlevel=error")
+
+    let line = ev.render_logfmt()
+    assert !str_contains(line, "\r") && !str_contains(line, "\n")
+    assert str_contains(line, "latin=\"café\"")
+    assert str_contains(line, "cjk=\"日本語\"")
+    assert str_contains(line, "emoji=\"🚀\"")
+    assert str_contains(line, "tenant_id=\"t\\\"1\"")
+    assert str_contains(line, "trace_id=\"bad\\r\\nlevel=error event=forged\"")
+    assert str_contains(line, "principal=\"u\\r\\nlevel=error\"")
+}
+
+test "BB-15: StructuredEvent auto-redacts bearer/jwt keys and deduplicates overwritten field keys" {
+    let ev = StructuredEvent.new(.Info, "auth.check", 10u64)?
+    ev.with_field("bearer", "SECRET_BEARER_111")?
+    ev.with_field("jwt", "eyJ.SECRET.JWT")?
+    ev.with_field("dup_key", "first")?
+    ev.with_field("dup_key", "second")?
+
+    assert ev.field_count() == 3u64
+    assert ev.redacted_count() == 2u64
+    let line = ev.render_logfmt()
+    assert !str_contains(line, "SECRET_BEARER_111")
+    assert !str_contains(line, "eyJ.SECRET.JWT")
+    assert !str_contains(line, "first")
+    assert str_contains(line, "dup_key=\"second\"")
+    assert str_contains(line, "bearer=\"<REDACTED>\"")
+    assert str_contains(line, "jwt=\"<REDACTED>\"")
+}
+
+test "CORE-28 & BB-09: observe_latency_seconds rejects NaN/Inf/negative and stage cardinality caps at MAX_SECURITY_STAGES" {
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+
+    m.observe_latency_seconds(0.25)
+    m.observe_latency_seconds(0.0 / 0.0)
+    m.observe_latency_seconds(1.0 / 0.0)
+    m.observe_latency_seconds(-1.0 / 0.0)
+    m.observe_latency_seconds(-10.0)
+
+    assert m.snapshot().latency_count == 1u64
+    let prom = m.render_prometheus()
+    assert !str_contains(prom, "NaN") && !str_contains(prom, "-10")
+    assert str_contains(prom, "heme_request_duration_seconds_count{env=\"prod\",service=\"heme_service\"} 1")
+
+    // Fill all MAX_SECURITY_STAGES (64) distinct stage labels cleanly
+    for i in 0u64..MAX_SECURITY_STAGES {
+        m.record_security_denial("stage_$i")?
+    }
+    // Re-incrementing an existing stage STILL succeeds at the ceiling
+    m.record_security_denial("stage_0")?
+    assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 1u64
+
+    // 65th distinct stage fails closed with StageLimitExceeded!
+    let cap_hit = try {
+        m.record_security_denial("stage_overflow_65")?
+        false
+    } catch {
+        ObsError.StageLimitExceeded { max } => max == MAX_SECURITY_STAGES
+        _ => ?
+    }
+    assert cap_hit
+    assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 1u64
 }

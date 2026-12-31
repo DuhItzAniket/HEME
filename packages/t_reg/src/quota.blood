@@ -132,9 +132,15 @@ pub struct GovernorStats {
 /// `QuotaGovernor.complete_with_actual`, or `QuotaGovernor.cancel`, ensuring per-tenant and
 /// global `in_flight` counts and reserved cost units can never drift or leak.
 pub linear struct TenantLease {
+    priv limiter_id: u64
     priv tenant_id: str
     priv epoch: u64
     priv reserved_cost: u64
+}
+
+/// Returns the originating `QuotaGovernor` identifier stored on this lease.
+pub fn TenantLease.limiter_id(lease: TenantLease) -> u64 {
+    lease.limiter_id
 }
 
 /// Borrows the tenant identifier owning this lease without allocating.
@@ -180,11 +186,19 @@ priv fn entry_to_stats(e: TenantEntry) -> TenantStats {
     }
 }
 
+@derive(Copy)
+priv struct OrphanedEpoch {
+    pub epoch: u64
+    pub in_flight: u64
+}
+
 /// Multi-tenant bounded concurrency and cost-unit governor backed by keyed `std.SecureMap`
 /// (SipHash-1-3) with strict `max_tenants` and `global_max_in_flight` ceilings defending against
 /// HashDoS, noisy-neighbor starvation, and unbounded registry growth.
 pub struct QuotaGovernor {
+    priv limiter_id: u64
     priv tenants: std.SecureMap<str, TenantEntry>
+    priv orphaned_epochs: Vec<OrphanedEpoch>
     priv max_tenants: u64
     priv global_max_in_flight: u64
     priv global_in_flight: u64
@@ -200,6 +214,22 @@ pub fn QuotaGovernor.new(
     max_tenants: u64,
     global_max_in_flight: u64,
 ) -> QuotaGovernor fails { TregError } {
+    let default_id = mix_limiter_id(
+        std.SipHash.sip_hash("heme.t_reg.quota", key)
+            ^ max_tenants.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+            ^ global_max_in_flight,
+    )
+    QuotaGovernor.with_id(key, max_tenants, global_max_in_flight, default_id)?
+}
+
+/// Constructs a `QuotaGovernor` with an explicit caller-assigned `limiter_id` so leases minted
+/// by distinct governor instances can never corrupt another governor's counters.
+pub fn QuotaGovernor.with_id(
+    key: std.crypto.SipKey,
+    max_tenants: u64,
+    global_max_in_flight: u64,
+    limiter_id: u64,
+) -> QuotaGovernor fails { TregError } {
     if max_tenants == 0u64 || max_tenants > MAX_TENANTS {
         fail TregError.InvalidConfig
     }
@@ -207,7 +237,9 @@ pub fn QuotaGovernor.new(
         fail TregError.InvalidConfig
     }
     QuotaGovernor {
+        limiter_id,
         tenants: heme.core.secure_map_with_key<str, TenantEntry>(key),
+        orphaned_epochs: Vec.new<OrphanedEpoch>(),
         max_tenants,
         global_max_in_flight,
         global_in_flight: 0u64,
@@ -215,6 +247,10 @@ pub fn QuotaGovernor.new(
         total_rejected_registry: 0u64,
         total_rejected_global: 0u64,
     }
+}
+
+pub fn QuotaGovernor.limiter_id(gov: QuotaGovernor) -> u64 {
+    gov.limiter_id
 }
 
 pub fn QuotaGovernor.tenant_count(gov: QuotaGovernor) -> u64 {
@@ -345,15 +381,46 @@ pub fn QuotaGovernor.refill_tenant(
 }
 
 /// Removes `tenant_id` from `gov`, returning `true` if present.
-/// Subtracts any active `in_flight` count of the removed tenant from `global_in_flight`; any
-/// outstanding `TenantLease`s from the removed registration are ignored cleanly when consumed.
+/// Any still-active `TenantLease`s from the removed registration remain counted in
+/// `global_in_flight` (tracked by epoch in `orphaned_epochs`) until they complete or cancel,
+/// ensuring true active concurrency can never exceed `global_max_in_flight` while also preventing
+/// stale leases from corrupting a re-registered tenant.
 pub fn QuotaGovernor.remove_tenant(mut gov: QuotaGovernor, tenant_id: str) -> bool {
     match gov.tenants.remove(tenant_id) {
         .Some(entry) => {
-            gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, entry.in_flight)
+            if entry.in_flight > 0u64 {
+                gov.orphaned_epochs.push(OrphanedEpoch {
+                    epoch: entry.epoch,
+                    in_flight: entry.in_flight,
+                })
+            }
             true
         }
         .None => false
+    }
+}
+
+priv fn release_orphan_epoch(mut gov: QuotaGovernor, epoch: u64) {
+    let n = gov.orphaned_epochs.len()
+    for i in 0u64..n {
+        if gov.orphaned_epochs[i].epoch == epoch {
+            gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+            if gov.orphaned_epochs[i].in_flight <= 1u64 {
+                let last = n - 1u64
+                if i != last {
+                    gov.orphaned_epochs[i] = gov.orphaned_epochs[last]
+                }
+                let _ = try {
+                    let _ = gov.orphaned_epochs.pop()?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+            } else {
+                gov.orphaned_epochs[i].in_flight = gov.orphaned_epochs[i].in_flight - 1u64
+            }
+            return
+        }
     }
 }
 
@@ -413,6 +480,7 @@ pub fn QuotaGovernor.try_admit(
     let epoch = vals[idx].epoch
     gov.global_in_flight = gov.global_in_flight + 1u64
     .Ok(TenantLease {
+        limiter_id: gov.limiter_id,
         tenant_id: tenant_id.clone(),
         epoch,
         reserved_cost: cost,
@@ -432,19 +500,29 @@ pub fn QuotaGovernor.admit(
 }
 
 /// Consumes `lease` after full execution, releasing its concurrency slot while keeping
-/// `reserved_cost` spent. Stale or removed-tenant leases are consumed harmlessly.
+/// `reserved_cost` spent. Removed-tenant leases release their orphaned `global_in_flight` slot
+/// cleanly; leases from a different `QuotaGovernor` instance are ignored safely.
 pub fn QuotaGovernor.complete(mut gov: QuotaGovernor, move lease: TenantLease) {
-    let TenantLease { tenant_id, epoch, .. } = move lease
-    match gov.tenants.index_of_str_opt(tenant_id) {
+    let TenantLease { limiter_id, tenant_id, epoch, .. } = move lease
+    if limiter_id != gov.limiter_id {
+        return
+    }
+    let matched_active = match gov.tenants.index_of_str_opt(tenant_id) {
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
             if vals[idx].epoch == epoch {
                 vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
                 vals[idx].total_completed = heme.core.saturating_add_u64(vals[idx].total_completed, 1u64)
                 gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+                true
+            } else {
+                false
             }
         }
-        .None => ()
+        .None => false
+    }
+    if !matched_active {
+        release_orphan_epoch(mut gov, epoch)
     }
 }
 
@@ -455,10 +533,13 @@ pub fn QuotaGovernor.complete_with_actual(
     move lease: TenantLease,
     actual_cost: u64,
 ) -> u64 {
-    let TenantLease { tenant_id, epoch, reserved_cost } = move lease
+    let TenantLease { limiter_id, tenant_id, epoch, reserved_cost } = move lease
     let used = if actual_cost > reserved_cost { reserved_cost } else { actual_cost }
     let unused = reserved_cost - used
-    match gov.tenants.index_of_str_opt(tenant_id) {
+    if limiter_id != gov.limiter_id {
+        return used
+    }
+    let matched_active = match gov.tenants.index_of_str_opt(tenant_id) {
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
             if vals[idx].epoch == epoch {
@@ -466,9 +547,15 @@ pub fn QuotaGovernor.complete_with_actual(
                 vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
                 vals[idx].total_completed = heme.core.saturating_add_u64(vals[idx].total_completed, 1u64)
                 gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+                true
+            } else {
+                false
             }
         }
-        .None => ()
+        .None => false
+    }
+    if !matched_active {
+        release_orphan_epoch(mut gov, epoch)
     }
     used
 }
@@ -476,8 +563,11 @@ pub fn QuotaGovernor.complete_with_actual(
 /// Consumes `lease` without executing, refunding its full `reserved_cost` back to the tenant's
 /// `TokenBudget` and releasing its concurrency slot cleanly.
 pub fn QuotaGovernor.cancel(mut gov: QuotaGovernor, move lease: TenantLease) {
-    let TenantLease { tenant_id, epoch, reserved_cost } = move lease
-    match gov.tenants.index_of_str_opt(tenant_id) {
+    let TenantLease { limiter_id, tenant_id, epoch, reserved_cost } = move lease
+    if limiter_id != gov.limiter_id {
+        return
+    }
+    let matched_active = match gov.tenants.index_of_str_opt(tenant_id) {
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
             if vals[idx].epoch == epoch {
@@ -485,8 +575,14 @@ pub fn QuotaGovernor.cancel(mut gov: QuotaGovernor, move lease: TenantLease) {
                 vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
                 vals[idx].total_cancelled = heme.core.saturating_add_u64(vals[idx].total_cancelled, 1u64)
                 gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+                true
+            } else {
+                false
             }
         }
-        .None => ()
+        .None => false
+    }
+    if !matched_active {
+        release_orphan_epoch(mut gov, epoch)
     }
 }

@@ -116,8 +116,8 @@ test "baggage enforces key/value grammar, sensitive-key blocking, and Redacted i
         assert rejected
     }
 
-    let bad_vals: [str; 8] = ["", "has space", "a,b", "a;b", "a=b", "a\"b", "a\\b", "v\r\n"]
-    for i in 0u64..8u64 {
+    let bad_vals: [str; 7] = ["", "has space", "a,b", "a;b", "a\"b", "a\\b", "v\r\n"]
+    for i in 0u64..7u64 {
         let rejected = try {
             b.put("good_key", bad_vals[i])?
             false
@@ -334,9 +334,15 @@ test "w3c traceparent parse and format vectors" {
     assert sc.is_remote
     assert format_traceparent(sc) == valid
 
-    // Leading/trailing OWS trimmed
-    let ows = parse_traceparent(" \t $valid \t ")?
-    assert ows == sc
+    // BB-12: Leading/trailing spaces and tab control bytes MUST be rejected strictly
+    let ows_rejected = try {
+        let _ = parse_traceparent(" \t $valid \t ")?
+        false
+    } catch {
+        PlasmaError.InvalidTraceparent => true
+        _ => ?
+    }
+    assert ows_rejected
 
     // Future version `01` with trailing extension field accepted with flags masked to sampled bit
     let future = parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-ext")?
@@ -704,4 +710,109 @@ test "property: baggage header format then parse preserves all plaintext entries
     for i in 0u64..count {
         assert rt.get_cloned("k$i") == b.get_cloned("k$i")
     }
+}
+
+test "regression CORE-11/CORE-12/CORE-27/BB-12/BB-15: strict traceparent, W3C baggage bounds/properties, real redacted secrets, PrincipalRef JSON" {
+    // BB-12: parse_traceparent rejects leading/trailing spaces & tabs
+    let bad_tps: [str; 4] = [
+        " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "\t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\t",
+    ]
+    for i in 0u64..4u64 {
+        let rej = try {
+            let _ = parse_traceparent(bad_tps[i])?
+            false
+        } catch {
+            PlasmaError.InvalidTraceparent => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // CORE-11: W3C baggage allows '=' in base64 values, enforces 8192B/180-member limits, and rejects malformed ';' properties
+    let b64 = parse_baggage_header("tok=abc==,enc=ZGF0YQ==;ttl=60", test_sip_key())?
+    assert b64.get_cloned("tok") == .Some("abc==")
+    assert b64.get_cloned("enc") == .Some("ZGF0YQ==")
+
+    let bad_props: [str; 3] = ["k=v;", "k=v;;p=1", "k=v;===;\"bad\\"]
+    for i in 0u64..3u64 {
+        let rej = try {
+            let _ = parse_baggage_header(bad_props[i], test_sip_key())?
+            false
+        } catch {
+            PlasmaError.InvalidBaggageHeader => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    let huge_buf = std.bytes.Bytes.with_capacity(MAX_BAGGAGE_HEADER_BYTES + 16u64)
+    huge_buf.push_str("a=1;")
+    for _ in 0u64..MAX_BAGGAGE_HEADER_BYTES { huge_buf.push_byte('x') }
+    let huge_hdr = huge_buf.into_str()?
+    let huge_rej = try {
+        let _ = parse_baggage_header(huge_hdr, test_sip_key())?
+        false
+    } catch {
+        PlasmaError.InvalidBaggageHeader => true
+        _ => ?
+    }
+    assert huge_rej
+
+    let many_buf = std.bytes.Bytes.new()
+    for i in 0u64..(MAX_BAGGAGE_HEADER_MEMBERS + 1u64) {
+        if i > 0u64 { many_buf.push_byte(',') }
+        many_buf.push_str("a=1")
+    }
+    let many_hdr = many_buf.into_str()?
+    let many_rej = try {
+        let _ = parse_baggage_header(many_hdr, test_sip_key())?
+        false
+    } catch {
+        PlasmaError.InvalidBaggageHeader => true
+        _ => ?
+    }
+    assert many_rej
+
+    // CORE-12 + BB-15: put_redacted accepts real Bearer/Cookie/long JWT credentials; bearer/jwt blocked from plaintext put
+    assert is_sensitive_baggage_key("bearer") && is_sensitive_baggage_key("X-JWT-Assertion")
+    let b = Baggage.new(test_sip_key())
+    b.put_redacted("authorization", std.Redacted.new("Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig=="))?
+    b.put_redacted("cookie", std.Redacted.new("sid=1; a=2, b=\"3\""))?
+    let big_jwt = std.text.repeat("x", 700u64)
+    b.put_redacted("jwt", std.Redacted.new(big_jwt))?
+    assert b.is_redacted("authorization") && b.is_redacted("cookie") && b.is_redacted("jwt")
+    assert format_baggage_header(b) == ""
+
+    // Control characters remain rejected even in put_redacted
+    let ctl_rej = try {
+        b.put_redacted("bearer", std.Redacted.new("bad\r\nsecret"))?
+        false
+    } catch {
+        PlasmaError.InvalidValue => true
+        _ => ?
+    }
+    assert ctl_rej
+
+    // CORE-27: PrincipalRef custom std.Json rejects empty / CRLF JSON payloads
+    let good_p = PrincipalRef.new("svc-a", .Some("tenant-1"), "mtls")?
+    let p_json = std.json.encode(good_p)
+    let p_dec = std.json.decode<PrincipalRef>(p_json)?
+    assert p_dec == good_p
+
+    let bad_p1 = try {
+        let _ = std.json.decode<PrincipalRef>("{\"subject\":\"\",\"tenant\":\"t1\",\"auth_scheme\":\"mtls\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    let bad_p2 = try {
+        let _ = std.json.decode<PrincipalRef>("{\"subject\":\"u\\r\\nforged\",\"tenant\":\"t1\",\"auth_scheme\":\"mtls\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_p1 && bad_p2
 }

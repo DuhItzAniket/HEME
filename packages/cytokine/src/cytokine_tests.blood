@@ -944,3 +944,68 @@ test "prop: TopicConfig.validate enforces exact capacity and max_subscribers cei
     assert updated.published_at_ns == ts
     assert updated.payload == payload
 }
+
+test "regression CORE-14/CORE-26/CORE-06/CORE-13: cross-bus unsubscribe isolation, release BusClosed, and publish_timeout skipped accounting" {
+    // CORE-14: bus1.unsubscribe(move sub2) MUST NOT remove bus1's live sub1!
+    let bus1 = TopicBus.new<u64>("events.bus1", TopicConfig { subscriber_capacity: 4u64, max_subscribers: 4u64, policy: .FailFast })?
+    defer TopicBus.close(move bus1)
+    let bus2 = TopicBus.new<u64>("events.bus2", TopicConfig { subscriber_capacity: 4u64, max_subscribers: 4u64, policy: .FailFast })?
+    defer TopicBus.close(move bus2)
+
+    let sub1 = bus1.subscribe()?
+    defer Subscription.close(move sub1)
+    let sub2 = bus2.subscribe()?
+    assert sub1.id() == 1u64 && sub2.id() == 1u64
+
+    assert !bus1.unsubscribe(move sub2)
+    assert bus1.stats().active_subscribers == 1u64
+    let r = bus1.publish(77u64, 100u64)?
+    assert r.delivered == 1u64
+    match sub1.try_recv()? {
+        .Some(env) => assert env.payload == 77u64
+        .None => assert false
+    }
+
+    // CORE-26: Dropping the last handle via TopicBus.release MUST expose BusClosed (not SubscriberClosed)
+    let bus3 = TopicBus.new<u64>("events.bus3", TopicConfig { subscriber_capacity: 4u64, max_subscribers: 4u64, policy: .DropNewest })?
+    let sub3_res = try bus3.subscribe()
+    TopicBus.release(move bus3)
+    let sub3 = sub3_res?
+    defer Subscription.close(move sub3)
+    let saw_bus_closed = try {
+        let _ = sub3.try_recv()?
+        false
+    } catch {
+        CytokineError.BusClosed => true
+        _ => ?
+    }
+    assert saw_bus_closed
+
+    // CORE-06d/CORE-13b: publish_timeout accounts skipped subscribers in dropped/fanout_attempts,
+    // and TopicBusHandle.publish_timeout preserves bus liveness for subsequent publishes.
+    provide { std.tasks.PoolTasks } {
+        let bus4 = TopicBus.new<u64>("events.bus4", TopicConfig { subscriber_capacity: 1u64, max_subscribers: 4u64, policy: .FailFast })?
+        defer TopicBus.close(move bus4)
+        let s4a = bus4.subscribe()?
+        defer Subscription.close(move s4a)
+        let s4b = bus4.subscribe()?
+        defer Subscription.close(move s4b)
+
+        // Fill both subscribers (cap = 1) via TopicBusHandle.publish_timeout (must NOT close bus!)
+        let rep0 = TopicBusHandle.publish_timeout(bus4.handle(), 1u64, .None, 10u64, 5_000_000u64)?
+        assert rep0.event_seq == 1u64 && rep0.delivered == 2u64
+        assert !bus4.is_closed()
+        // publish_timeout with 0ns fails on s4a AND counts skipped s4b in dropped/fanout_attempts!
+        let timed_out = try {
+            let _ = bus4.publish_timeout(2u64, .None, 20u64, 0u64)?
+            false
+        } catch {
+            CytokineError.SendTimedOut { .. } => true
+            _ => ?
+        }
+        assert timed_out
+        let st4 = bus4.stats()
+        assert st4.total_dropped == 2u64
+        assert st4.total_fanout_attempts == 4u64
+    }
+}

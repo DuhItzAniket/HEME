@@ -392,7 +392,7 @@ test "priority load-shedding matrix across all 5 stages and @inline execute_with
     )
     assert r_trans == .Ok(99u64) && prim_calls == 2u64 && fb_calls == 2u64
 
-    // 4. Non-retryable caller fault does NOT invoke fallback
+    // 4. Non-retryable caller fault does NOT invoke fallback and preserves ErrorClass (CORE-08)
     let r_bad = execute_with_fallback(
         coord,
         .High,
@@ -400,7 +400,7 @@ test "priority load-shedding matrix across all 5 stages and @inline execute_with
         || { prim_calls = prim_calls + 1u64; Result<u64, SampleAppError>.Err(.BadRequest) },
         || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(99u64) },
     )
-    assert r_bad == .Err(.FallbackFailed) && prim_calls == 3u64 && fb_calls == 2u64
+    assert r_bad == .Err(.PrimaryRejected { class: .InvalidInput }) && prim_calls == 3u64 && fb_calls == 2u64
 
     // 5. Failing fallback returns FallbackFailed
     let r_fb_fail = execute_with_fallback(
@@ -535,4 +535,46 @@ test "property (std.Tape): CascadeCoordinator maintains bounded history and over
             assert coord.recovery_canary_bps() == 0u64
         }
     }
+}
+
+
+test "CORE-08 & CORE-09: execute_with_fallback preserves non-retryable ErrorClass and Degraded->Recovering keeps Normal at 100%" {
+    // (a) CORE-08: non-retryable primary Forbidden returns PrimaryRejected(.Forbidden), NOT retryable Transient!
+    let coord = CascadeCoordinator.with_defaults(1_000u64)
+    let fb_called = false
+    let res = execute_with_fallback(
+        coord,
+        .Normal,
+        0u64,
+        || Result<u64, heme.core.HemeError>.Err(heme.core.HemeError.new(.Forbidden, "AUTH_DENY", "no access")),
+        || {
+            fb_called = true
+            Result<u64, heme.core.HemeError>.Ok(99u64)
+        },
+    )
+    assert !fb_called
+    assert match res {
+        .Ok(_) => false
+        .Err(err) => {
+            err == .PrimaryRejected { class: .Forbidden }
+                && heme.core.ClassifyError.error_class(err) == .Forbidden
+                && !heme.core.ClassifyError.is_retryable(err)
+        }
+    }
+
+    // (b) CORE-09: Normal -> Degraded -> Recovering MUST keep Normal admitted at 100% (even slot 9_999)!
+    let deg_sig = CascadeSignal.from_metrics(2_000u64, 0u64, 0u64, 0u64)?
+    let _ = coord.evaluate(deg_sig, 2_000u64)
+    assert coord.stage() == .Degraded
+    assert coord.admit(.Normal, 9_999u64) is .Ok(.Admit)
+    assert coord.admit(.BestEffort, 0u64) is .Err(.ShedByPriority { .. })
+
+    let heal_sig = CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    let _ = coord.evaluate(heal_sig, 2_000u64 + DEFAULT_MIN_DWELL_NS)
+    assert coord.stage() == .Recovering
+    // Normal MUST stay 100% admitted across ALL slots (never regressed to 25%!)
+    assert coord.admit(.Normal, 9_999u64) is .Ok(.Admit)
+    // BestEffort ramps gradually via canary
+    assert coord.admit(.BestEffort, 100u64) is .Ok(.AdmitCanary { .. })
+    assert coord.admit(.BestEffort, 9_999u64) is .Err(.ShedByPriority { .. })
 }
