@@ -81,10 +81,19 @@ jobs:
           echo "${EXPECTED}  ${STAGE}/${ARCHIVE}" | sha256sum -c -
 
           tar -xzf "${STAGE}/${ARCHIVE}" -C "$INSTALL_DIR"
-          echo "${INSTALL_DIR}/bin" >> "$GITHUB_PATH"
+          if [ -x "${INSTALL_DIR}/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}"
+          elif [ -x "${INSTALL_DIR}/bin/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}/bin"
+          else
+            echo "::error::blood executable not found after extracting ${ARCHIVE}"
+            ls -la "${INSTALL_DIR}"
+            exit 1
+          fi
+          echo "${BLOOD_BIN_DIR}" >> "$GITHUB_PATH"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version_line=$("${INSTALL_DIR}/bin/blood" --version)" >> "$GITHUB_OUTPUT"
-          "${INSTALL_DIR}/bin/blood" --version
+          echo "version_line=$("${BLOOD_BIN_DIR}/blood" --version)" >> "$GITHUB_OUTPUT"
+          "${BLOOD_BIN_DIR}/blood" --version
 
       - name: Run compatibility probe against upstream Blood (non-blocking report)
         id: probe
