@@ -1,0 +1,211 @@
+/// Deterministic zero-socket HTTP/1.1 integration tests for `heme.http_service` (`pkg/http` +
+/// all 10 composed HEME packages). Covers status codes `200`, `400`, `403`, `404`, `413`, `429`,
+/// and `503`, correlation & W3C `traceparent` round-trip, raw CRLF wire injection, UTF-8 bidi
+/// override rejection, 2,048-deep JSON nesting bombs, burst exhaustion & virtual-clock refill,
+/// cross-tenant & missing-principal AuthZ denials, SSRF IMDS/IPv6-mapped blocking, coagulation
+/// priority load-shedding, and drain readiness flip — ZERO `sleep()`, ZERO flaky network ports.
+namespace heme.http_service
+
+test "end-to-end deterministic demo report verifies every HTTP status and security control" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let r = run_http_service_demo()?
+        assert r.healthz_status == 200u16
+        assert r.readyz_status == 200u16
+        assert r.order_ok_status == 200u16
+        assert r.order_upstream == "orders-east-1"
+        assert r.order_correlation_echo == "corr-http-demo-01"
+        assert r.order_traceparent_echo == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        assert r.raw_crlf_status == 400u16
+        assert r.bidi_header_status == 400u16
+        assert r.json_bomb_status == 400u16
+        assert r.rate_limit_status == 429u16
+        assert r.rate_limit_retry_after == "1"
+        assert r.cross_tenant_status == 403u16
+        assert r.ssrf_blocked_status == 403u16
+        assert r.webhook_ok_status == 200u16
+        assert r.post_drain_readyz_status == 503u16
+        assert r.post_drain_healthz_status == 200u16
+
+        let formatted = format_demo_report(r)
+        assert std.text.contains(formatted, "order.ok status=200")
+        assert std.text.contains(formatted, "lifecycle.drain readyz=503 healthz=200")
+    }
+}
+
+test "HTTP 404, 413 payload ceiling, missing principal 403, IPv6-mapped SSRF 403, and virtual-clock rate refill" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let core_state = build_core_state(1u64, std.sys.Clock.now())?
+        let store = std.sync.Shared.new_mutex<HttpCoreState>(move core_state)
+        defer std.sync.Shared.release_mutex(move store)
+
+        let drain_raw = heme.lifecycle.DrainCoordinator.new()
+        drain_raw.mark_starting()?
+        drain_raw.mark_ready()?
+        let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
+        defer std.sync.Shared.release(move drain)
+
+        let bh = heme.platelets.Bulkhead.new(4u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        let bh_handle = bh.handle()
+        let cfg = http.Config {}
+
+        provide { HemeHttpApp(store, drain, bh_handle) } {
+            // Unknown route returns 404 from pkg/http router
+            let res_404 = http.call_req(http.TestReq.get("/does-not-exist"), cfg)
+            assert res_404.status == 404u16
+
+            // Oversized JSON (> 8_192 bytes) returns 413 Payload Too Large before DOM decode
+            let big_body = std.text.concat("{\"tenant\":\"tenant-a\",\"item\":\"", std.text.concat(std.text.repeat("a", 9_000u64), "\",\"quantity\":1}"))
+            let res_413 = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-big")
+                    .body_json(big_body),
+                cfg,
+            )
+            assert res_413.status == 413u16
+
+            // Missing principal header fails closed with 403 IMM_PRINCIPAL_MISSING
+            let res_no_princ = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-anon")
+                    .header("X-Role", "order-writer")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"x\",\"quantity\":1}"),
+                cfg,
+            )
+            assert res_no_princ.status == 403u16
+
+            // Explicit deny role (`suspended`) overrides everything with 403
+            let res_susp = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-susp")
+                    .header("X-Subject", "bob")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "suspended")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"x\",\"quantity\":1}"),
+                cfg,
+            )
+            assert res_susp.status == 403u16
+
+            // IPv4-mapped IPv6 SSRF (`https://[::ffff:127.0.0.1]/`) blocked with 403
+            let res_v6_ssrf = http.call_req(
+                http.TestReq.post("/api/v1/webhooks")
+                    .header("X-Client-Key", "client-v6")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .body_json("{\"tenant\":\"tenant-a\",\"target_url\":\"https://[::ffff:127.0.0.1]/admin\"}"),
+                cfg,
+            )
+            assert res_v6_ssrf.status == 403u16
+
+            // Burst = 1 at 2 tok/s: 1st request 200, 2nd at same timestamp 429, advance 500ms -> 200!
+            let r1 = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-refill")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"a\",\"quantity\":1}"),
+                cfg,
+            )
+            assert r1.status == 200u16
+
+            let r2 = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-refill")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"b\",\"quantity\":1}"),
+                cfg,
+            )
+            assert r2.status == 429u16
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 500_000_000i64 })
+            let r3 = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-refill")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"c\",\"quantity\":1}"),
+                cfg,
+            )
+            assert r3.status == 200u16
+        }
+    }
+}
+
+test "coagulation priority shedding returns 503 for BestEffort while admitting Critical, and drain blocks orders with 503" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let core_state = build_core_state(10u64, std.sys.Clock.now())?
+        let store = std.sync.Shared.new_mutex<HttpCoreState>(move core_state)
+        defer std.sync.Shared.release_mutex(move store)
+
+        let drain_raw = heme.lifecycle.DrainCoordinator.new()
+        drain_raw.mark_starting()?
+        drain_raw.mark_ready()?
+        let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
+        defer std.sync.Shared.release(move drain)
+
+        let bh = heme.platelets.Bulkhead.new(4u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        let bh_handle = bh.handle()
+        let cfg = http.Config {}
+
+        // Escalate coagulation coordinator to Shedding (50% pressure -> sheds Normal & BestEffort, admits Critical & High)
+        let sig = heme.coagulation.CascadeSignal.from_metrics(5_000u64, 0u64, 0u64, 0u64)?
+        std.sync.Shared.with_mutex<HttpCoreState, ()>(store, |mut st: HttpCoreState| {
+            let _ = st.cascade.evaluate(sig, std.sys.Clock.now())
+        })
+
+        provide { HemeHttpApp(store, drain, bh_handle) } {
+            // During Shedding, /readyz flips 503 (Draining), BestEffort gets 503, Critical gets 200!
+            let rz_shed = http.call_req(http.TestReq.get("/readyz"), cfg)
+            assert rz_shed.status == 503u16
+
+            let res_be = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-prio")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .header("X-Priority", "best-effort")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"low\",\"quantity\":1}"),
+                cfg,
+            )
+            assert res_be.status == 503u16
+
+            let res_crit = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-prio")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .header("X-Priority", "critical")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"urgent\",\"quantity\":1}"),
+                cfg,
+            )
+            assert res_crit.status == 200u16
+
+            // Once DrainCoordinator enters Draining, even Critical orders return 503 SVC_DRAINING!
+            let _ = drain.with { d => d.request_drain() }
+            let res_drained = http.call_req(
+                http.TestReq.post("/api/v1/orders")
+                    .header("X-Client-Key", "client-prio")
+                    .header("X-Subject", "alice")
+                    .header("X-Tenant", "tenant-a")
+                    .header("X-Role", "order-writer")
+                    .header("X-Priority", "critical")
+                    .body_json("{\"tenant\":\"tenant-a\",\"item\":\"after-drain\",\"quantity\":1}"),
+                cfg,
+            )
+            assert res_drained.status == 503u16
+            assert bh.available() == 4u64
+        }
+    }
+}

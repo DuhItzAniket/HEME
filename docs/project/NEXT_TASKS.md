@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 4 — **Waves 4A–4C Complete on `feat/phase4-ecosystem` (PR #3 Gate & Clean-Clang Linux Benchmarks Next)** — 18 workspace packages, `193/193` tests, `0` lint findings
+> **Current Phase:** Phase 5 — **End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (`feat/phase5-integration`, PR #4 Gate Next)** — 21 workspace packages, `204/204` tests, `0` lint findings, 31 compiled benchmarks
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -98,28 +98,42 @@
 
 ---
 
-## Phase 4 — Differentiated Ecosystem Modules (`feat/phase4-ecosystem` — Waves 4A–4C Ready for PR #3)
+## Phase 4 — Differentiated Ecosystem Modules (Waves 4A–4C Merged — PR #3 `d3d3ec1`; Wave 4D Planned)
 
-1. **Wave 4A — Pure Signaling, Load Balancing, Adaptive Concurrency & Benchmark Docs (Complete & Verified `#105`):**
+1. **Wave 4A — Pure Signaling, Load Balancing, Adaptive Concurrency & Benchmark Docs (Complete & Merged `d3d3ec1`):**
    - [x] Publish authoritative Run `52939462044` Phase 3 benchmarks (`a663842`: `docs/performance/RESULTS.md`, `docs/packages/{core,plasma,capabilities,platelets}.md`, `ROADMAP.md`, `docs/project/*`).
    - [x] Implement & verify `heme.cytokine` (`1b13be6`: `packages/cytokine`, `caps: []`, 12/12 tests) + `docs/packages/cytokine.md`.
    - [x] Implement & verify `heme.chemokine` (`164b2cd`: `packages/chemokine`, `caps: []`, 13/13 VM/native/guard tests) + `docs/packages/chemokine.md`.
    - [x] Implement & verify `heme.t_reg` (`4092542`: `packages/t_reg`, `caps: []`, 15/15 VM/native/guard tests) + `docs/packages/t_reg.md`.
    - [x] Unified 12-package verification (`139/139` passed, `0` lint findings, `scripts/check_all.ps1` 9/9 passed) and `@verifier` Wave 4A sign-off (`#105`).
-2. **Wave 4B — Domain C Threat Model, Policy Authorization, Perimeter Defense & Durable Workflows (Complete & Verified `#120`):**
+2. **Wave 4B — Domain C Threat Model, Policy Authorization, Perimeter Defense & Durable Workflows (Complete & Merged `d3d3ec1`):**
    - [x] Author `docs/security/THREAT_MODEL_IMMUNE.md` (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`) & update `docs/security/README.md` (`72eaeb3`).
    - [x] Implement & verify `heme.immune` (`9e10ec6`: `packages/immune`, `caps: []`, 10/10 auto/native/guard tests, `BUG-0003` hardened) + `docs/packages/immune.md`.
    - [x] Implement & verify `heme.neutrophil` (`b0df408`: `packages/neutrophil`, `caps: []`, 9/9 VM/native/guard tests) + `docs/packages/neutrophil.md`.
    - [x] Implement & verify `heme.workflow` (`b514293`: `packages/workflow`, `caps: []`, 13/13 VM/native/guard tests) + `docs/packages/workflow.md`.
    - [x] Unified 15-package verification (`171/171` passed, `0` lint findings, 76/76 pure VM, `scripts/check_all.ps1` 9/9 passed) and `@verifier` Wave 4B sign-off (`#120`).
-3. **Wave 4C — Wire Framing, Secondary Coagulation Containment, Phase 4 Benchmarks, Living Docs & PR #3 (Pre-Gate):**
-   - [x] Implement & verify `heme.rbc` (`packages/rbc`, `caps: []`, 8/8 VM/native/guard tests) + `docs/packages/rbc.md`.
-   - [x] Implement & verify `heme.coagulation` (`packages/coagulation`, `caps: [.Clock, .Scheduler]`, 10/10 auto/native/guard + 8/8 VM tests) + `docs/packages/coagulation.md`.
-   - [x] Implement & verify `benchmarks/phase4_bench` (`heme.phase4_bench`, `caps: []`, 4/4 tests + 14/14 smoke-verified `pub fn bench_*`) + `benchmarks/README.md`.
-   - [x] Sync Phase 4 living docs (`BUG_REGISTER.md` `BUG-0003`, `TEST_REPORTS.md` 18-pkg `193/193`, `docs/packages/README.md` all 13 libs, `DEPENDENCY_GRAPH.md`, `CHANGELOG.md`, `README.md`, `ROADMAP.md`, `docs/project/*`).
-   - [ ] Update `.github/workflows/ci.yml` pure-VM list (all 7 pure VM packages: `core`, `chemokine`, `t_reg`, `neutrophil`, `workflow`, `rbc`, `hello_heme`), run unified 18-package verification, commit Wave 4C atomically, and pass independent `@verifier` final Phase 4 gate.
-   - [ ] Push `feat/phase4-ecosystem`, open **PR #3**, verify 100% green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`), merge PR #3 to `main`, run clean-Clang Linux `benchmarks.yml` across all 27 Phase 3 + Phase 4 benchmarks, and publish Phase 4 benchmark numbers in `docs/performance/RESULTS.md`.
-4. **Wave 4D — Remaining Adapters, Credential/Sanitization Security, AI/MCP & Thin Facades (Next):**
-   - [ ] Transport adapters & thin foundation facades: `heme.vascular`, `heme.capillary`, `heme.config`, `heme.observability`, `heme.test`.
-   - [ ] Remaining immunity modules: `heme.macrophage`, `heme.antibody` (strict JWT/JWKS/Argon2id over `crypto.awslc`), `heme.complement`.
+3. **Wave 4C — Wire Framing, Secondary Coagulation Containment, Phase 4 Benchmarks, Living Docs & PR #3 (Complete & Merged `d3d3ec1`):**
+   - [x] Implement & verify `heme.rbc` (`cce3d4d`: `packages/rbc`, `caps: []`, 8/8 VM/native/guard tests) + `docs/packages/rbc.md`.
+   - [x] Implement & verify `heme.coagulation` (`5a3cc38`: `packages/coagulation`, `caps: [.Clock, .Scheduler]`, 10/10 auto/native/guard + 8/8 VM tests) + `docs/packages/coagulation.md`.
+   - [x] Implement & verify `benchmarks/phase4_bench` (`ed04c1b`: `heme.phase4_bench`, 4/4 tests + 14/14 `pub fn bench_*`) + `benchmarks/README.md`.
+   - [x] Sync Phase 4 living docs & 7-pkg pure-VM CI list (`aa902a4`), pass `@verifier` Wave 4C gate (`#132`, `193/193` tests across 18 packages), merge PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) to `main` (`d3d3ec1`) with 100% green CI (`Security` `52947442383`, `CI` `52947442339`), and capture **27/27** clean-Clang Linux benchmarks in Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056).
+
+---
+
+## Phase 5 — End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (`feat/phase5-integration` — Pre-Gate)
+
+1. **Authoritative Phase 4 Benchmark Publication & Living Docs (Complete):**
+   - [x] Publish all 14/14 Phase 4 + 13/13 Phase 3 clean-Clang Linux Run `52947963056` benchmarks in `docs/performance/RESULTS.md` and `docs/packages/{cytokine,chemokine,t_reg,immune,neutrophil,workflow}.md` §9 (programmatically verified 0 JSON mismatches).
+   - [x] Sync Phase 5 living docs (`TEST_REPORTS.md` 21-pkg `204/204`, `CHANGELOG.md`, `README.md`, `ROADMAP.md`, `GETTING_STARTED.md`, `docs/project/*`).
+2. **Integrated Applications, Chaos E2E & Full Benchmark Coverage (Complete):**
+   - [x] Probe & lock pure-Blood official `pkg/http` (`http`, `html`, `tls`, `tls.io`, zero FFI, 2 `workspace.blood` `grants`).
+   - [x] Implement & verify `examples/event_pipeline` (`heme.event_pipeline`, all 13 HEME libs, 4/4 tests + verified stdout) + `docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md`.
+   - [x] Implement & verify `examples/http_service` (`heme.http_service`, official `pkg/http` `http.App`, 3/3 tests + verified stdout) + `integrations/README.md`.
+   - [x] Implement & verify `tests/phase5_e2e` (`heme.phase5_e2e`, 4 full-ecosystem chaos scenarios, 4/4 tests) + `tests/README.md`.
+   - [x] Expand `benchmarks/phase4_bench` with 4 new `heme.rbc` & `heme.coagulation` benchmarks (**18** in `phase4_bench`, **31** workspace total, 4/4 tests) + `benchmarks/README.md`.
+3. **Phase 5 Final Gate, PR #4 CI & 31-Benchmark Linux Run (Next):**
+   - [ ] Update `scripts/check_all.{ps1,sh}` + `.github/workflows/{ci,release-validation}.yml` to build & smoke-run `event_pipeline` & `http_service`, register `http`/`html`/`tls`/`tls.io` in `docs/research/DEPENDENCY_AUDIT.md` §3.1, run unified 21-package verification, commit atomically on `feat/phase5-integration`, and pass independent `@verifier` Phase 5 sign-off.
+   - [ ] Push `feat/phase5-integration`, open **PR #4**, verify 100% green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`), merge PR #4 to `main`, and run clean-Clang Linux `benchmarks.yml` capturing all **31** benchmarks (including `rbc` & `coagulation`).
+4. **Wave 4D / Phase 6 Follow-On (Planned):**
+   - [ ] Remaining adapters, thin facades & immunity modules: `heme.vascular`, `heme.capillary`, `heme.config`, `heme.observability`, `heme.test`, `heme.macrophage`, `heme.antibody` (`crypto.awslc`), `heme.complement`.
    - [ ] Intelligence & Hardened MCP runtime: `heme.ai`, `heme.mcp` (hardening Blood's 10 official `pkg/mcp*` packages), `heme.agent`.

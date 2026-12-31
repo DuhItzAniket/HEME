@@ -277,11 +277,13 @@ pub fn wait_one_event(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Benchmarks:** Phase 4 microbenchmarks for `heme.cytokine` are **pending** clean-Clang Linux CI benchmark integration (see [docs/performance/RESULTS.md](../performance/RESULTS.md) for current Phase 3 clean-Clang Linux baselines). No unmeasured numbers are reported here.
+- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_cytokine_publish_try_recv` (`TopicBus<u64>.publish` + `Subscription<u64>.try_recv` round-trip, 1 subscriber): **92.61 ns** median (`93.31 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter, `0.0` buffer copies/iter, peak RSS `2,613,248` B).
 - **Complexity & Allocation Profile:**
   - `publish*` is `O(active_subscribers)` under the bus mutex, cloning the `EventEnvelope<E>` once per live subscriber and using non-blocking `Channel.try_send` (plus at most one `Channel.try_recv` under `DropOldest`).
   - `Subscription.try_recv` and `Subscription.recv_timeout` move received `EventEnvelope<E>` values directly out of the subscriber channel with **zero payload clones**.
   - Dead-slot pruning uses `Vec.swap_remove` (`O(1)` per closed subscriber) without shifting remaining subscribers.
+  - *(Note: Multi-threaded producer/consumer contention across `PoolTasks` workers has not yet been benchmarked and is disclosed in [RESULTS.md](../performance/RESULTS.md) §6.)*
 
 ---
 

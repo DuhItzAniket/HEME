@@ -1,14 +1,14 @@
 /// Reproducible Phase 4 `blood bench` microbenchmark suite for Project HEME
 /// (`namespace heme.phase4_bench`): hot-path benchmarks for `heme.chemokine`, `heme.t_reg`,
 /// `heme.immune`, `heme.neutrophil` (paired against direct `ratelimit.Limiter`),
-/// `heme.workflow`, and `heme.cytokine`.
-/// Zero host capabilities (`caps: []`), zero FFI, zero `std.Unsafe`.
+/// `heme.workflow`, `heme.cytokine`, `heme.rbc`, and `heme.coagulation`.
+/// Explicit minimal capabilities (`caps: [.Clock, .Scheduler]`), zero FFI, zero `std.Unsafe`.
 Package {
     name: "heme.phase4_bench"
     version: "0.1.0"
     src: "src"
-    caps: []
-    test_caps: []
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
         Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
@@ -19,6 +19,8 @@ Package {
         Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
         Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
         Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.rbc", source: .Path { path: "../../packages/rbc" } }
+        Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
     test_deps: []

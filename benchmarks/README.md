@@ -1,8 +1,8 @@
 # Project HEME Benchmarks
 
-This directory houses reproducible Blood microbenchmarks (`blood bench`) and macrobenchmarks for Project HEME packages:
+This directory houses reproducible Blood microbenchmarks (`blood bench`) and macrobenchmarks for Project HEME packages (**31** total benchmark functions across all **13** HEME library packages):
 - **Phase 3 suite:** [`benchmarks/phase3_bench`](./phase3_bench/package.blood) (`namespace heme.phase3_bench`, 13 benchmarks)
-- **Phase 4 suite:** [`benchmarks/phase4_bench`](./phase4_bench/package.blood) (`namespace heme.phase4_bench`, 14 benchmarks)
+- **Phase 4 suite:** [`benchmarks/phase4_bench`](./phase4_bench/package.blood) (`namespace heme.phase4_bench`, 18 benchmarks covering all 8 Phase 4 packages including `heme.rbc` and `heme.coagulation`)
 
 ## Governance & `BLK-001` Clean-Clang Rule
 - Every benchmark follows [docs/performance/BENCHMARK_METHODOLOGY.md](../docs/performance/BENCHMARK_METHODOLOGY.md) and [ADR-0008](../docs/decisions/ADR-0008-testing-verification-and-benchmarking.md).
@@ -43,6 +43,10 @@ All benchmark functions use Blood `v0.0.28`'s verified signature (`pub fn bench_
 | `bench_baseline_ratelimit_direct` | Direct single-bucket `ratelimit.Limiter.check_n` paired baseline | `ratelimit` |
 | `bench_workflow_replay_cached_step` | Deterministic `WorkflowRun.resume` + 4x cached `execute_step` replays (`0` side effects) | `heme.workflow` |
 | `bench_cytokine_publish_try_recv` | Bounded typed `TopicBus<u64>.publish` + `Subscription<u64>.try_recv` round-trip | `heme.cytokine` |
+| `bench_rbc_crc32_ieee_1kb` | Zero-allocation IEEE 802.3 `crc32_ieee` over a 1,024-byte buffer | `heme.rbc` |
+| `bench_rbc_peek_header` | Zero-allocation 22-byte `HME1` `peek_header` validation | `heme.rbc` |
+| `bench_rbc_encode_decode_frame` | Full `encode_frame` + `decode_frame` + IEEE CRC-32 round-trip (64-byte payload) | `heme.rbc` |
+| `bench_coagulation_admit_hot` | Zero-allocation `CascadeCoordinator.admit` priority & canary-slot gate (`Recovering`) | `heme.coagulation` |
 
 ## Reproducible Commands
 
@@ -61,5 +65,5 @@ blood bench --samples 20 --warmup-ms 100 --min-ms 100 --json
 blood bench benchmarks/phase4_bench --samples 3 --warmup-ms 10 --min-ms 10
 ```
 
-## Planned Suites (Phase 5)
-- **Phase 5:** `heme.rbc` wire framing & CRC-32 throughput, `heme.coagulation` cascade stage evaluation, and end-to-end reference service throughput / p95 / p99 latency under multi-threaded contention.
+## Planned Suites (Phase 6+)
+- **Phase 6+:** End-to-end multi-threaded service contention throughput / p95 / p99 latency and freestanding `wasm32-unknown-unknown` binary size regressions.

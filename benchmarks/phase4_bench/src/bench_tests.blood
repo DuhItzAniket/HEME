@@ -16,9 +16,13 @@ priv fn check_zero_alloc_phase4_hot_paths(
     json_bomb: str,
     mut rate_guard: heme.neutrophil.BoundaryRateGuard,
     mut direct_lim: ratelimit.Limiter,
+    rbc_1kb: [u8],
+    rbc_frame: [u8],
+    coag: heme.coagulation.CascadeCoordinator,
 ) -> bool {
     let key = bench_sip_key()
     let jcfg = heme.neutrophil.JsonGuardConfig {}
+    let fcfg = heme.rbc.FrameConfig {}
     let r_p2c = step_chemokine_p2c(reg, 42u64) > 0u64
     let r_wrr = step_chemokine_wrr(reg, mut cursor) > 0u64
     let r_hrw = step_chemokine_hrw(reg, key, "user:1001") > 0u64
@@ -31,7 +35,10 @@ priv fn check_zero_alloc_phase4_hot_paths(
     let r_jbomb = step_neutrophil_json_guard(json_bomb, jcfg) == 0u64
     let r_rg = step_neutrophil_rate_guard(mut rate_guard, "client-0", 10_000u64) == 1u64
     let r_dir = step_baseline_ratelimit_direct(mut direct_lim, 10_000u64) == 1u64
-    r_p2c && r_wrr && r_hrw && r_aimd && r_vegas && r_quota && r_allow && r_deny && r_jok && r_jbomb && r_rg && r_dir
+    let r_crc = step_rbc_crc32_1kb(rbc_1kb) > 0u64
+    let r_peek = step_rbc_peek_header(rbc_frame, fcfg) == 86u64
+    let r_coag = step_coagulation_admit(coag, .Critical, 0u64) == 1u64
+    r_p2c && r_wrr && r_hrw && r_aimd && r_vegas && r_quota && r_allow && r_deny && r_jok && r_jbomb && r_rg && r_dir && r_crc && r_peek && r_coag
 }
 
 test "phase4_bench chemokine selectors return valid weighted endpoints" {
@@ -87,6 +94,21 @@ test "phase4_bench immune verdicts, neutrophil JSON/rate guards, workflow replay
     let sub = bus.subscribe()?
     defer heme.cytokine.Subscription.close(move sub)
     assert step_cytokine_publish_recv(bus, sub, 77u64, 100u64) == 77u64
+
+    // rbc & coagulation benchmark steps
+    let rbc_1kb = build_bench_rbc_1kb()
+    assert step_rbc_crc32_1kb(rbc_1kb) > 0u64
+    let .Some(rbc_frame) = build_bench_rbc_frame_64() else { assert false; return }
+    assert step_rbc_peek_header(rbc_frame, heme.rbc.FrameConfig {}) == 86u64
+    let p64: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { p64.push((i & 255u64).to_u8()) }
+    assert step_rbc_encode_decode(p64, heme.rbc.FrameConfig {}, 1u32) == 64u64
+
+    let coag = build_bench_coagulation_recovering()
+    assert coag.stage() == .Recovering
+    assert step_coagulation_admit(coag, .Critical, 0u64) == 1u64
+    assert step_coagulation_admit(coag, .Normal, 1_000u64) == 2u64
+    assert step_coagulation_admit(coag, .BestEffort, 9_000u64) == 0u64
 }
 
 test "phase4_bench zero-allocation hot paths hold (@budget max_heap_allocs: 0)" {
@@ -102,6 +124,9 @@ test "phase4_bench zero-allocation hot paths hold (@budget max_heap_allocs: 0)" 
     let bomb = build_json_bomb_128()
     let .Some(rg) = build_bench_rate_guard() else { assert false; return }
     let direct = ratelimit.Limiter.new(ratelimit.Config.per_second(1_000_000u64, 1_000u64))
+    let rbc_1kb = build_bench_rbc_1kb()
+    let .Some(rbc_frame) = build_bench_rbc_frame_64() else { assert false; return }
+    let coag = build_bench_coagulation_recovering()
 
     assert check_zero_alloc_phase4_hot_paths(
         reg,
@@ -116,5 +141,8 @@ test "phase4_bench zero-allocation hot paths hold (@budget max_heap_allocs: 0)" 
         bomb,
         mut rg,
         mut direct,
+        rbc_1kb,
+        rbc_frame,
+        coag,
     )
 }

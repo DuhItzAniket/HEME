@@ -1,0 +1,32 @@
+/// Flagship Phase 5 end-to-end runnable application uniting all 13 Project HEME library
+/// packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`,
+/// `heme.cytokine`, `heme.chemokine`, `heme.t_reg`, `heme.immune`, `heme.neutrophil`,
+/// `heme.workflow`, `heme.rbc`, `heme.coagulation`) into a single deterministic order-fulfillment
+/// and event-ingestion pipeline with explicit least-privilege capabilities, zero FFI, and zero
+/// `std.Unsafe`.
+Package {
+    name: "heme.event_pipeline"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.event_pipeline.main"
+    caps: [.Clock, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" } }
+        Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.rbc", source: .Path { path: "../../packages/rbc" } }
+        Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

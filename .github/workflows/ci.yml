@@ -145,15 +145,25 @@ jobs:
           blood build --dev heme.resilient_worker.main -o target/ci/resilient_worker-dev
           ./target/ci/resilient_worker-dev
 
+          blood build --dev heme.event_pipeline.main -o target/ci/event_pipeline-dev
+          ./target/ci/event_pipeline-dev
+
+          blood build --dev heme.http_service.main -o target/ci/http_service-dev
+          ./target/ci/http_service-dev
+
           REL_LOG="${RUNNER_TEMP}/release-build.log"
           blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel 2>&1 | tee "$REL_LOG"
           blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel 2>&1 | tee -a "$REL_LOG"
+          blood build --release heme.event_pipeline.main -o target/ci/event_pipeline-rel 2>&1 | tee -a "$REL_LOG"
+          blood build --release heme.http_service.main -o target/ci/http_service-rel 2>&1 | tee -a "$REL_LOG"
           if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
             echo "::error::Clang BLK-001 miscompile warning emitted during release build!"
             exit 1
           fi
           ./target/ci/hello_heme-rel
           ./target/ci/resilient_worker-rel
+          ./target/ci/event_pipeline-rel
+          ./target/ci/http_service-rel
 
           blood build --target wasm32-wasip1 heme.hello_heme.main -o target/ci/hello_heme.wasm
           ls -la target/ci/hello_heme.wasm
@@ -290,6 +300,16 @@ jobs:
           & .\target\ci\resilient_worker-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          blood build --dev heme.event_pipeline.main -o target/ci/event_pipeline-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\event_pipeline-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          blood build --dev heme.http_service.main -o target/ci/http_service-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\http_service-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           if ($env:CLEAN_CLANG -eq "true") {
             blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -299,6 +319,16 @@ jobs:
             blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & .\target\ci\resilient_worker-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            blood build --release heme.event_pipeline.main -o target/ci/event_pipeline-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\target\ci\event_pipeline-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            blood build --release heme.http_service.main -o target/ci/http_service-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\target\ci\http_service-rel.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 

@@ -294,7 +294,10 @@ try {
 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** [`packages/t_reg/src/t_reg_tests.blood`](../../packages/t_reg/src/t_reg_tests.blood) verifies `@budget(max_heap_allocs: 0)` on `AimdLimiter.{try_acquire, complete_ok, complete_dropped, cancel, limit, in_flight, available, stats}`, `VegasLimiter.{try_acquire, complete_ok, complete_dropped, cancel, limit, in_flight, available, min_rtt_ns, last_queue_estimate, stats}`, `TregError` classification, `QuotaGovernor.{try_admit, complete, complete_with_actual, cancel, stats, contains_tenant}` (for SSO tenant IDs `<= 23` bytes), and invalid/unknown tenant rejection paths (even for `> 23`-byte attacker strings).
 - **O(1) Fast-Path Integer Math:** `AimdLimiter` and `VegasLimiter` use zero floating-point operations and O(1) integer division on all realistic RTT/in-flight products (`a * b <= std.u64.MAX`), falling back to bounded `<= 64`-iteration modular accumulation only for synthetic products exceeding `2^64 - 1`.
-- **Benchmarks Status (Honest Pending Disclosure):** Dedicated `blood bench` microbenchmarks for `heme.t_reg` (`bench_aimd_acquire_complete`, `bench_vegas_acquire_complete`, `bench_quota_governor_admit_complete`) are **pending a Phase 4 clean-Clang Linux CI benchmark run** (per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark latency numbers are fabricated or estimated here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_treg_vegas_acquire_complete` (`VegasLimiter.try_acquire` + `complete_ok` + `linear ConcurrencyLease`): **1.84 ns** median (`1.90 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_treg_aimd_acquire_complete` (`AimdLimiter.try_acquire` + `complete_ok` + `linear ConcurrencyLease`): **1.97 ns** median (`2.12 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_treg_quota_admit_complete` (`QuotaGovernor.try_admit` + `complete_with_actual` across 4 SSO tenants): **19.65 ns** median (`20.38 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
 
 ---
 

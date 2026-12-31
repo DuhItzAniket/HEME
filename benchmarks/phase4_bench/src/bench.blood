@@ -1,10 +1,11 @@
 /// Reproducible Phase 4 microbenchmarks for Project HEME (`namespace heme.phase4_bench`).
 ///
-/// Plain-English summary: measures hot-path latency and allocation behavior across Phase 4
+/// Plain-English summary: measures hot-path latency and allocation behavior across all 8 Phase 4
 /// packages (`heme.chemokine`, `heme.t_reg`, `heme.immune`, `heme.neutrophil` paired against
-/// direct `ratelimit.Limiter`, `heme.workflow`, and `heme.cytokine`) using the live
-/// `blood bench` contract (`pub fn bench_*(mut b: std.perf.Bencher) -> u64`, zero
-/// `needs`/`fails`/`requires`, loop via `while b.step()`, keep live via `.black_box()`).
+/// direct `ratelimit.Limiter`, `heme.workflow`, `heme.cytokine`, `heme.rbc`, and
+/// `heme.coagulation`) using the live `blood bench` contract
+/// (`pub fn bench_*(mut b: std.perf.Bencher) -> u64`, zero `needs`/`fails`/`requires`, loop via
+/// `while b.step()`, keep live via `.black_box()`).
 ///
 /// Authoritative `--release` numbers MUST be gathered on clean-Clang Linux CI (`benchmarks.yml`,
 /// Clang `<=22.x` or `>=23.1.8`) per `docs/project/BLOCKERS.md` (`BLK-001`).
@@ -514,6 +515,132 @@ pub fn bench_cytokine_publish_try_recv(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         acc = acc.wrapping_add(step_cytokine_publish_recv(bus, sub, seq.black_box(), seq).black_box())
         seq = seq.wrapping_add(1u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 7. heme.rbc: IEEE CRC-32 (1 KiB), Zero-Alloc Header Peek & Frame Round-Trip
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_rbc_1kb() -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity(1_024u64)
+    for i in 0u64..1_024u64 {
+        data.push(((i * 31u64 + 17u64) & 255u64).to_u8())
+    }
+    data
+}
+
+priv fn build_bench_rbc_frame_64() -> Option<Vec<u8>> {
+    let payload: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { payload.push((i & 255u64).to_u8()) }
+    try {
+        let cfg = heme.rbc.FrameConfig.new(4_096u64, 16_384u64)?
+        let meta = heme.rbc.FrameMeta { flags: heme.rbc.FLAG_END_STREAM, stream_id: 1u32, seq: 0u32 }
+        .Some(heme.rbc.encode_frame(meta, payload, cfg)?)
+    } catch {
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => .None
+    }
+}
+
+priv fn step_rbc_crc32_1kb(data: [u8]) -> u64 {
+    heme.rbc.crc32_ieee(data).to_u64()
+}
+
+priv fn step_rbc_peek_header(frame: [u8], cfg: heme.rbc.FrameConfig) -> u64 {
+    try {
+        let hdr = heme.rbc.peek_header(frame, cfg)?
+        hdr.total_frame_bytes()
+    } catch {
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => 0u64
+    }
+}
+
+priv fn step_rbc_encode_decode(payload: [u8], cfg: heme.rbc.FrameConfig, seq: u32) -> u64 {
+    try {
+        let meta = heme.rbc.FrameMeta { flags: heme.rbc.FLAG_END_STREAM, stream_id: 1u32, seq }
+        let encoded = heme.rbc.encode_frame(meta, payload, cfg)?
+        let decoded = heme.rbc.decode_frame(encoded, cfg)?
+        decoded.payload.len()
+    } catch {
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => 0u64
+    }
+}
+
+/// Benchmarks zero-allocation IEEE 802.3 `heme.rbc.crc32_ieee` over a 1,024-byte buffer.
+pub fn bench_rbc_crc32_ieee_1kb(mut b: std.perf.Bencher) -> u64 {
+    let data = build_bench_rbc_1kb()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_rbc_crc32_1kb(data).black_box())
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation `heme.rbc.peek_header` validating a 22-byte `HME1` frame header.
+pub fn bench_rbc_peek_header(mut b: std.perf.Bencher) -> u64 {
+    let .Some(frame) = build_bench_rbc_frame_64() else { return 0u64 }
+    let cfg = heme.rbc.FrameConfig {}
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_rbc_peek_header(frame, cfg).black_box())
+    }
+    acc
+}
+
+/// Benchmarks `heme.rbc.encode_frame` + `decode_frame` (including IEEE CRC-32) on a 64-byte payload.
+pub fn bench_rbc_encode_decode_frame(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { payload.push((i & 255u64).to_u8()) }
+    let cfg = heme.rbc.FrameConfig {}
+    let acc: u64 = 0u64
+    let seq: u32 = 0u32
+    while b.step() {
+        acc = acc.wrapping_add(step_rbc_encode_decode(payload, cfg, seq.black_box()).black_box())
+        seq = seq.wrapping_add(1u32)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 8. heme.coagulation: Zero-Alloc Priority Load-Shedding Admission Hot Path
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_coagulation_recovering() -> heme.coagulation.CascadeCoordinator {
+    let coord = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
+    let _ = coord.force_isolate(1_000u64, .None)
+    let sig_ok = try {
+        heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    } catch {
+        heme.coagulation.CoagulationError.InvalidConfig | heme.coagulation.CoagulationError.ShedByPriority { .. } | heme.coagulation.CoagulationError.Isolated | heme.coagulation.CoagulationError.FallbackFailed | heme.coagulation.CoagulationError.StageTransitionBlocked | heme.coagulation.CoagulationError.InvalidSignal => return coord
+    }
+    // Advance past DEFAULT_MIN_DWELL_NS (5s) into Recovering (2_500 bps canary)
+    let _ = coord.evaluate(sig_ok, 10_000_000_000u64)
+    coord
+}
+
+priv fn step_coagulation_admit(
+    coord: heme.coagulation.CascadeCoordinator,
+    priority: heme.coagulation.PriorityTier,
+    slot_bps: u64,
+) -> u64 {
+    match coord.admit(priority, slot_bps) {
+        .Ok(d) => if d.is_canary() { 2u64 } else { 1u64 }
+        .Err(_) => 0u64
+    }
+}
+
+/// Benchmarks zero-allocation `heme.coagulation.CascadeCoordinator.admit` across tiers & canary slots.
+pub fn bench_coagulation_admit_hot(mut b: std.perf.Bencher) -> u64 {
+    let coord = build_bench_coagulation_recovering()
+    let tiers: [heme.coagulation.PriorityTier; 4] = [.Critical, .High, .Normal, .BestEffort]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let p = tiers[(i & 3u64).black_box()]
+        let slot = ((i * 997u64) % 10_000u64).black_box()
+        acc = acc.wrapping_add(step_coagulation_admit(coord, p, slot).black_box())
+        i = i.wrapping_add(1u64)
     }
     acc
 }

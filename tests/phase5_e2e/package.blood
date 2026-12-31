@@ -1,0 +1,31 @@
+/// Full-ecosystem Phase 5 end-to-end chaos and adversarial integration test suite exercising
+/// all 13 HEME library packages together (`core`, `plasma`, `capabilities`, `lifecycle`,
+/// `platelets`, `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`,
+/// and `coagulation`) under deterministic `Clock.Test`, `Signals.Test`, and `PoolTasks`.
+/// Explicit least-privilege capabilities (`caps: [.Clock, .Process, .Scheduler]`), zero FFI,
+/// zero `std.Unsafe`, and zero wall-clock `sleep()` calls.
+Package {
+    name: "heme.phase5_e2e"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Process, .Scheduler]
+    test_caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" } }
+        Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.rbc", source: .Path { path: "../../packages/rbc" } }
+        Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

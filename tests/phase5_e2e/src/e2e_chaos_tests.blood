@@ -1,0 +1,749 @@
+/// Full-ecosystem Phase 5 end-to-end chaos and adversarial integration tests uniting all 13
+/// HEME library packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`,
+/// `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`).
+///
+/// Strictly deterministic under `std.sys.Clock.Test`, `std.sys.Signals.Test`, and
+/// `std.tasks.PoolTasks` with ZERO wall-clock `sleep()` calls, ZERO FFI, and ZERO `std.Unsafe`.
+namespace heme.phase5_e2e
+
+priv fn e2e_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x31u8, 0x41u8, 0x59u8, 0x26u8, 0x53u8, 0x58u8, 0x97u8, 0x93u8,
+        0x23u8, 0x84u8, 0x62u8, 0x64u8, 0x33u8, 0x83u8, 0x27u8, 0x95u8,
+    ])
+}
+
+@derive(Copy, Eq, Show)
+priv enum E2eDomainErr {
+    DownstreamOutage
+    PaymentDeclined
+}
+
+impl heme.core.ClassifyError for E2eDomainErr {
+    fn error_class(e: E2eDomainErr) -> heme.core.ErrorClass {
+        match e {
+            .DownstreamOutage => .Transient
+            .PaymentDeclined => .Overloaded
+        }
+    }
+}
+
+priv fn make_json_bomb_2048() -> str {
+    let buf = std.bytes.Bytes.with_capacity(4_096u64)
+    for _ in 0u64..2_048u64 { buf.push_byte('[') }
+    for _ in 0u64..2_048u64 { buf.push_byte(']') }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => "[[[]]]"
+    }
+}
+
+priv fn enter_work_refused(coord: heme.lifecycle.DrainCoordinator) -> bool {
+    match coord.enter_work() {
+        .None => true
+        .Some(guard) => {
+            coord.finish_work(move guard)
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Multi-Layer Security Gauntlet
+// (`neutrophil` + `capabilities` + `immune` + `t_reg` + `platelets` + `cytokine`)
+// ---------------------------------------------------------------------------
+
+test "e2e_chaos scenario 1: multi-layer security gauntlet blocks all 7 attacks with zero leaks or breaker trips" {
+    let key = e2e_sip_key()
+
+    // Downstream components that MUST remain completely untouched by rejected hostile requests
+    let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+        window_size: 16u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 10_000_000u64,
+        half_open_max_probes: 2u64,
+        half_open_successes_to_close: 1u64,
+    })?
+    let bp = heme.core.BasisPoints.new(8_000u64)?
+    let aimd = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 4u64, 16u64, bp, 50_000_000u64)?)?
+    let bus = heme.cytokine.TopicBus.new<u64>("orders.ingest", heme.cytokine.TopicConfig {})?
+    defer heme.cytokine.TopicBus.close(move bus)
+    let sub = bus.subscribe()?
+    defer heme.cytokine.Subscription.close(move sub)
+
+    // Perimeter & capability guards
+    let jcfg = heme.neutrophil.JsonGuardConfig {}
+    let rate_guard = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 5u64, 3u64)?
+    let fs_scope = heme.capabilities.FsScope.read_only("/srv/uploads", 65_536u64)?
+    let allowed_hosts: Vec<str> = Vec.new()
+    allowed_hosts.push("webhooks.example.com")
+    let net_scope = heme.capabilities.NetScope.https_only(move allowed_hosts)?
+    let tool_budget = heme.capabilities.ToolBudget.new(10u64, 10_000u64, .None)
+
+    // Default-deny tenant-isolated AuthZ engine
+    let policy = heme.immune.PolicyEngine.with_defaults(key)
+    policy.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-tenant-writer",
+        role: "writer",
+        action: "orders.create",
+        resource: "orders/*",
+    })?)?
+
+    // Attack 1: CRLF HTTP header response splitting
+    let crlf_blocked = try {
+        heme.neutrophil.validate_header_value("ok\r\nSet-Cookie: evil=1", 1_024u64)?
+        false
+    } catch {
+        heme.neutrophil.NeutrophilError.HeaderInjection { .. } => true
+        _ => ?
+    }
+    assert crlf_blocked
+
+    // Attack 2: 2,048-deep JSON nesting bomb
+    let bomb = make_json_bomb_2048()
+    let bomb_blocked = try {
+        let _ = heme.neutrophil.validate_json_complexity(bomb, jcfg)?
+        false
+    } catch {
+        heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } => true
+        _ => ?
+    }
+    assert bomb_blocked
+
+    // Attack 3: SQL dynamic identifier injection
+    let sqli_blocked = try {
+        heme.neutrophil.validate_sql_identifier("users; DROP TABLE accounts--", 64u64)?
+        false
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidIdentifier { .. } => true
+        _ => ?
+    }
+    assert sqli_blocked
+
+    // Attack 4: SSRF (AWS IMDS 169.254.169.254 & IPv4-mapped IPv6 ::ffff:127.0.0.1)
+    let imds_blocked = try {
+        let _ = net_scope.check_url("https://169.254.169.254/latest/meta-data/")?
+        false
+    } catch {
+        heme.capabilities.CapError.PrivateIpBlocked { .. } => true
+        _ => ?
+    }
+    assert imds_blocked
+
+    let v4mapped_ip = std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFFu8, 0xFFu8, 127u8, 0u8, 0u8, 1u8,
+    ]))
+    let v6_ssrf_blocked = try {
+        net_scope.check_resolved_ip(v4mapped_ip)?
+        false
+    } catch {
+        heme.capabilities.CapError.PrivateIpBlocked { .. } => true
+        _ => ?
+    }
+    assert v6_ssrf_blocked
+
+    // Attack 5: Filesystem traversal & Windows Alternate Data Stream (ADS) escape
+    let trav_blocked = try {
+        let _ = fs_scope.resolve_read("../../etc/passwd")?
+        false
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. } => true
+        _ => ?
+    }
+    assert trav_blocked
+
+    let ads_blocked = try {
+        let _ = fs_scope.resolve_read("report.txt:hidden")?
+        false
+    } catch {
+        heme.capabilities.CapError.InvalidPath { .. } => true
+        _ => ?
+    }
+    assert ads_blocked
+
+    // Attack 6: Cross-tenant AuthZ privilege escalation (MUST NOT debit ToolBudget!)
+    let attacker_p = heme.plasma.PrincipalRef.new("mallory", .Some("tenant-a"), "jwt")?
+    let attacker_roles: Vec<str> = Vec.new()
+    attacker_roles.push("writer")
+    let cross_req = heme.immune.AuthzRequest.new(
+        move attacker_p,
+        move attacker_roles,
+        "orders.create",
+        "orders/42",
+        .Some("tenant-b"),
+    )?
+    let cross_blocked = try {
+        let (_, cap_lease) = heme.immune.authorize_with_lease(policy, cross_req, tool_budget, 1u64, 512u64, 100i64)?
+        cap_lease.release(tool_budget)
+        false
+    } catch {
+        heme.immune.ImmuneError.TenantMismatch => true
+        heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => false
+        _ => ?
+    }
+    assert cross_blocked
+
+    // Attack 7: Rate-limit client key flood hits ClientRegistryFull ceiling (max_clients = 3)
+    let _ = rate_guard.check_client("legit-1", 1_000u64)?
+    let _ = rate_guard.check_client("legit-2", 1_000u64)?
+    let _ = rate_guard.check_client("legit-3", 1_000u64)?
+    for i in 0u64..20u64 {
+        let atk = "flood-attacker-$i"
+        let full = try {
+            let _ = rate_guard.check_client(atk, 1_000u64)?
+            false
+        } catch {
+            heme.neutrophil.NeutrophilError.ClientRegistryFull { max_clients } => max_clients == 3u64
+            _ => ?
+        }
+        assert full
+    }
+
+    // Verify ZERO downstream contamination after all 7 hostile attacks!
+    assert cb.state(1_000u64) == .Closed
+    assert cb.stats().window_total == 0u64 && cb.stats().window_failures == 0u64
+    assert tool_budget.remaining_calls() == 10u64 && tool_budget.remaining_bytes() == 10_000u64
+    assert aimd.in_flight() == 0u64
+    assert bus.stats().total_published == 0u64
+    assert sub.try_recv()? is .None
+
+    // Verify 1 legitimate request passes EVERY layer cleanly and conserves all linear leases!
+    heme.neutrophil.validate_header_value("application/json", 1_024u64)?
+    let _ = heme.neutrophil.validate_json_complexity("{\"order\":101}", jcfg)?
+    assert rate_guard.check_client("legit-1", 2_000u64)?.is_allowed()
+    let legit_p = heme.plasma.PrincipalRef.new("alice", .Some("tenant-a"), "jwt")?
+    let legit_roles: Vec<str> = Vec.new()
+    legit_roles.push("writer")
+    let legit_req = heme.immune.AuthzRequest.new(
+        move legit_p,
+        move legit_roles,
+        "orders.create",
+        "orders/101",
+        .Some("tenant-a"),
+    )?
+    let (audit, cap_lease) = heme.immune.authorize_with_lease(policy, legit_req, tool_budget, 2u64, 256u64, 200i64)?
+    assert audit.decision.is_allowed()
+    let pipe_ok = try {
+        let conc_lease = aimd.acquire()?
+        let inner_ok = try {
+            let (ticket, _) = cb.allow(2_000u64)?
+            let pub_ok = try {
+                let rep = bus.publish(101u64, 2_000u64)?
+                rep.delivered == 1u64
+            } catch {
+                heme.cytokine.CytokineError.InvalidConfig { .. } | heme.cytokine.CytokineError.TopicFull { .. } | heme.cytokine.CytokineError.SubscriberClosed { .. } | heme.cytokine.CytokineError.BusClosed | heme.cytokine.CytokineError.MaxSubscribersReached { .. } | heme.cytokine.CytokineError.SendTimedOut { .. } | heme.cytokine.CytokineError.Cancelled => false
+            }
+            let _ = cb.record_success(move ticket, 2_100u64)
+            pub_ok
+        } catch {
+            heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.Cancelled | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+        }
+        let complete_ok = try {
+            aimd.complete_ok(move conc_lease, 1_000u64)?
+            true
+        } catch {
+            heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => false
+        }
+        inner_ok && complete_ok
+    } catch {
+        heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => false
+    }
+    let used_bytes = cap_lease.commit_and_refund(tool_budget, 128u64)
+    assert pipe_ok
+    assert used_bytes == 128u64
+
+    let received = sub.try_recv()?
+    assert received is .Some(_)
+    assert aimd.in_flight() == 0u64
+    assert tool_budget.remaining_calls() == 9u64 && tool_budget.remaining_bytes() == 9_872u64
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Cascading Outage -> Breaker Trip -> Chemokine Ejection ->
+//             Coagulation Shedding -> Workflow LIFO Saga -> Fibrinolysis Recovery
+// ---------------------------------------------------------------------------
+
+test "e2e_chaos scenario 2: cascading outage triggers ejection, coagulation shedding, LIFO rollback, and fibrinolysis recovery" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let key = e2e_sip_key()
+        let start_ns = std.sys.Clock.now()
+
+        // 1. Two-replica chemokine registry + platelets breaker + t_reg limiter + coagulation coordinator
+        let reg = heme.chemokine.EndpointRegistry.with_defaults(key)
+        reg.register(heme.chemokine.EndpointConfig.new("ep.primary", "10.0.1.1:8080", "az1", 10u64)?.with_initial_rtt(5_000_000u64))?
+        reg.register(heme.chemokine.EndpointConfig.new("ep.backup", "10.0.1.2:8080", "az1", 10u64)?.with_initial_rtt(8_000_000u64))?
+        let primary_id = heme.core.ComponentId.parse("ep.primary")?
+
+        let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5_000u64,
+            open_duration_ns: 2_000_000_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+        let bp = heme.core.BasisPoints.new(8_000u64)?
+        let aimd = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 4u64, 8u64, bp, 50_000_000u64)?)?
+
+        let coag = heme.coagulation.CascadeCoordinator.new(heme.coagulation.CascadeConfig {
+            deescalate_bps: 750u64,
+            degraded_bps: 1_500u64,
+            shedding_bps: 4_000u64,
+            isolated_bps: 7_500u64,
+            min_dwell_ns: 1_000_000_000u64,
+            healthy_probes_to_recover: 2u64,
+            recovery_step_bps: 5_000u64,
+            allow_critical_when_isolated: true,
+            max_incident_history: 64u64,
+        }, start_ns)?
+        assert coag.stage() == .Normal
+
+        // 2. Primary replica fails repeatedly -> CircuitBreaker trips Closed -> Open -> chemokine ejects ep.primary
+        let (t1, _) = cb.allow(start_ns)?
+        let _ = cb.record_failure(move t1, start_ns + 10u64)
+        let (t2, _) = cb.allow(start_ns + 20u64)?
+        let tr_open = cb.record_failure(move t2, start_ns + 30u64)
+        assert tr_open is .Some(heme.platelets.BreakerTransition { from: .Closed, to: .Open, .. })
+
+        reg.eject(primary_id)?
+        assert reg.healthy_count() == 1u64
+        for s in 0u64..16u64 {
+            let chosen = heme.chemokine.select_p2c_ewma(reg, "az1", s + 1u64)?
+            assert chosen.id.as_str() == "ep.backup"
+        }
+
+        // 3. Progressive escalation Normal -> Degraded -> Shedding -> Isolated driven by live signals
+        let sig_deg = heme.coagulation.CascadeSignal.from_metrics(2_000u64, 0u64, 1_000u64, 0u64)?
+        let _ = coag.evaluate_now(sig_deg)
+        assert coag.stage() == .Degraded
+
+        let sig_shed = heme.coagulation.CascadeSignal.from_metrics(5_000u64, 0u64, 2_000u64, 0u64)?
+        let _ = coag.evaluate_now(sig_shed)
+        assert coag.stage() == .Shedding
+
+        // Feed real open CircuitBreaker + AimdLimiter snapshot -> escalates to Isolated!
+        let sig_iso = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 0u64)?
+        assert sig_iso.pressure_bps() == 10_000u64
+        let _ = coag.evaluate_now(sig_iso)
+        assert coag.stage() == .Isolated
+        assert coag.readiness() == .NotReady
+
+        // 4. Priority shedding under Isolated: BestEffort & Normal shed, Critical admitted, fallback serves cleanly!
+        assert coag.admit(.BestEffort, 0u64) is .Err(heme.coagulation.CoagulationError.Isolated)
+        assert coag.admit(.Normal, 0u64) is .Err(heme.coagulation.CoagulationError.Isolated)
+        assert coag.admit(.Critical, 0u64) is .Ok(_)
+
+        let fb_res = heme.coagulation.execute_with_fallback<u64, E2eDomainErr>(
+            coag,
+            .Normal,
+            0u64,
+            { => Result<u64, E2eDomainErr>.Ok(999u64) },
+            { => Result<u64, E2eDomainErr>.Ok(42u64) },
+        )
+        assert fb_res == .Ok(42u64)
+
+        // 5. Mid-flight workflow fails on step 3 due to outage -> automatic strict LIFO compensation!
+        let wf = heme.workflow.WorkflowRun.new("wf-outage-01", heme.workflow.WorkflowConfig {}, key, start_ns)?
+        let _ = heme.workflow.execute_step<E2eDomainErr>(mut wf, "reserve_stock", start_ns + 100u64) {
+            Result<str, E2eDomainErr>.Ok("sku-77")
+        }
+        let _ = heme.workflow.execute_step<E2eDomainErr>(mut wf, "debit_wallet", start_ns + 200u64) {
+            Result<str, E2eDomainErr>.Ok("wtx-88")
+        }
+        let step3 = heme.workflow.execute_step<E2eDomainErr>(mut wf, "notify_carrier", start_ns + 300u64) {
+            Result<str, E2eDomainErr>.Err(.DownstreamOutage)
+        }
+        assert step3 is .Err(heme.workflow.WorkflowError.StepFailed { seq: 3u64, .. })
+        assert wf.needs_compensation()
+
+        let comp_log: Vec<str> = Vec.new()
+        let comp_res = heme.workflow.compensate_lifo<E2eDomainErr>(mut wf, start_ns + 400u64) { step_name, _ =>
+            comp_log.push(step_name.clone())
+            Result<(), E2eDomainErr>.Ok(())
+        }
+        assert comp_res == .Ok(heme.workflow.CompensationReport {
+            compensated_now: 2u64,
+            skipped_already_compensated: 0u64,
+            failed: 0u64,
+            final_status: .Compensated,
+        })
+        assert comp_log.len() == 2u64 && comp_log[0u64] == "debit_wallet" && comp_log[1u64] == "reserve_stock"
+
+        // 6. Controlled fibrinolysis recovery under deterministic Clock.Test dwell + healthy probes!
+        let _ = cb.reset(std.sys.Clock.now())
+        reg.restore(primary_id)?
+        assert reg.healthy_count() == 2u64
+
+        // Before min_dwell_ns (1s) elapses, healthy probes MUST NOT exit Isolated (hysteresis!)
+        let healthy_sig = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 2u64)?
+        assert healthy_sig.pressure_bps() == 0u64
+        let _ = coag.evaluate_now(healthy_sig)
+        assert coag.stage() == .Isolated
+
+        // Advance virtual Clock.Test by 1s -> Isolated -> Recovering (5_000 bps canary)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let _ = coag.evaluate_now(healthy_sig)
+        assert coag.stage() == .Recovering
+        assert coag.recovery_canary_bps() == 5_000u64
+        assert coag.admit(.Normal, 1_000u64) is .Ok(heme.coagulation.AdmitDecision.AdmitCanary { canary_bps: 5_000u64 })
+        assert coag.admit(.Normal, 7_000u64) is .Err(heme.coagulation.CoagulationError.ShedByPriority { .. })
+
+        // Advance virtual Clock.Test another 1s -> Recovering ramps 5_000 -> 10_000 -> Normal!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let _ = coag.evaluate_now(healthy_sig)
+        assert coag.stage() == .Normal
+        assert coag.readiness() == .Ready
+        assert coag.incident_count() >= 5u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Wire Corruption, Multi-Chunk Cytokine Backpressure &
+//             SIGTERM Concurrent Graceful Drain (`PoolTasks` + `Signals.Test`)
+// ---------------------------------------------------------------------------
+
+test "e2e_chaos scenario 3: wire bit-flip rejection, chunked cytokine backpressure, and SIGTERM concurrent drain" {
+    provide { std.sys.Clock.Test, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        // Part A: `heme.rbc` bit-flip rejection + multi-chunk reassembly -> `heme.cytokine` fast/slow fan-out
+        let fcfg = heme.rbc.FrameConfig.new(4_096u64, 16_384u64)?
+        let bus = heme.cytokine.TopicBus.new<u64>("wire.frames", heme.cytokine.TopicConfig {
+            subscriber_capacity: 2u64,
+            max_subscribers: 4u64,
+            policy: .DropNewest,
+        })?
+        defer heme.cytokine.TopicBus.close(move bus)
+        let fast_sub = bus.subscribe()?
+        defer heme.cytokine.Subscription.close(move fast_sub)
+        let slow_sub = bus.subscribe()?
+        defer heme.cytokine.Subscription.close(move slow_sub)
+
+        let raw_frame = heme.rbc.encode_frame(
+            heme.rbc.FrameMeta { flags: heme.rbc.FLAG_END_STREAM, stream_id: 7u32, seq: 0u32 },
+            b"hello-heme-wire-frame",
+            fcfg,
+        )?
+        let bp = heme.core.BasisPoints.new(8_000u64)?
+        let aimd = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 4u64, 8u64, bp, 50_000_000u64)?)?
+
+        // Flip 1 bit in payload -> CRC-32 rejects BEFORE bus dispatch and AimdLimiter backs off on drop!
+        let corrupted = raw_frame.clone()
+        let last_idx = corrupted.len() - 1u64
+        corrupted[last_idx] = corrupted[last_idx] ^ 0x01u8
+        let drop_lease = aimd.acquire()?
+        let crc_rejected = try {
+            let _ = heme.rbc.decode_frame(corrupted, fcfg)?
+            false
+        } catch {
+            heme.rbc.RbcError.ChecksumMismatch { .. } => true
+            heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => false
+        }
+        aimd.complete_dropped(move drop_lease)
+        assert crc_rejected
+        assert aimd.limit() < 4u64 && aimd.in_flight() == 0u64
+        assert bus.stats().total_published == 0u64
+
+        // Split 160-byte payload into 5 chunks, stream through FrameDecoder + ChunkAssembler under AimdLimiter!
+        let big_payload: Vec<u8> = Vec.with_capacity(160u64)
+        for i in 0u64..160u64 { big_payload.push((i % 251u64).to_u8()) }
+        let chunks = heme.rbc.split_payload(9u32, big_payload, 32u64, fcfg)?
+        assert chunks.len() == 5u64
+
+        let dec = heme.rbc.FrameDecoder.new(fcfg)?
+        let asm = heme.rbc.ChunkAssembler.new(9u32, heme.core.ByteLimit.new(1_024u64)?, 16u64)?
+        for i in 0u64..chunks.len() {
+            let cl = aimd.acquire()?
+            let dec_ok = try {
+                dec.push_bytes(chunks[i])?
+                match dec.next_frame()? {
+                    .Some(frame) => {
+                        let _ = asm.push_frame(frame)?
+                        true
+                    }
+                    .None => false
+                }
+            } catch {
+                heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => false
+            }
+            aimd.complete_ok(move cl, 1_000u64)?
+            assert dec_ok
+        }
+        assert aimd.in_flight() == 0u64
+        assert asm.is_complete()
+        let reassembled = asm.take_payload()?
+        assert reassembled == big_payload
+
+        // Fan-out 5 frames to fast + slow subscribers under DropNewest (cap=2 -> slow drops 3)
+        let fast_count = 0u64
+        for seq in 1u64..6u64 {
+            let _ = bus.publish(seq, seq * 10u64)?
+            if fast_sub.try_recv()? is .Some(_) {
+                fast_count = fast_count + 1u64
+            }
+        }
+        let slow_buffered = slow_sub.drain_buffered()
+        assert fast_count == 5u64
+        assert slow_buffered.len() == 2u64
+        assert bus.stats().total_dropped == 3u64
+
+        // Part B: Concurrent `PoolTasks` workers holding linear BulkheadPermit + linear DrainGuard
+        //         + `Signals.Test` SIGTERM cancelling queued waiter and draining cleanly!
+        let coord = heme.lifecycle.DrainCoordinator.new()
+        coord.mark_starting()?
+        coord.mark_ready()?
+        let shared_coord = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move coord)
+        defer std.sync.Shared.release(move shared_coord)
+
+        let bh = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        let h_bh = bh.handle()
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+
+        let w1_ready = std.sync.WaitFlag.new()
+        let w2_ready = std.sync.WaitFlag.new()
+        let queued_ready = std.sync.WaitFlag.new()
+        let release_workers = std.sync.WaitFlag.new()
+
+        let workers_done = std.sync.Atomic.new<u64>(0u64)
+        let worker_errs = std.sync.Atomic.new<u64>(0u64)
+        let queued_cancelled = std.sync.Atomic.new<bool>(false)
+        let sigterm_seen = std.sync.Atomic.new<bool>(false)
+        let new_work_refused = std.sync.Atomic.new<bool>(false)
+        let drain_ok = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let t_w1 = fork {
+                shared_coord.with { c =>
+                    match c.enter_work() {
+                        .Some(guard) => {
+                            defer c.finish_work(move guard)
+                            let ok = try {
+                                let permit = h_bh.try_acquire()?
+                                defer heme.platelets.BulkheadHandle.release(h_bh, move permit)
+                                w1_ready.notify_all()
+                                let _ = release_workers.wait_timeout(5_000_000_000u64)
+                                let _ = workers_done.fetch_add(1u64, .AcqRel)
+                                true
+                            } catch {
+                                heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.Cancelled | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                            }
+                            if !ok { let _ = worker_errs.fetch_add(1u64, .AcqRel) }
+                        }
+                        .None => { let _ = worker_errs.fetch_add(1u64, .AcqRel) }
+                    }
+                }
+            }
+
+            let t_w2 = fork {
+                shared_coord.with { c =>
+                    match c.enter_work() {
+                        .Some(guard) => {
+                            defer c.finish_work(move guard)
+                            let ok = try {
+                                let permit = h_bh.try_acquire()?
+                                defer heme.platelets.BulkheadHandle.release(h_bh, move permit)
+                                w2_ready.notify_all()
+                                let _ = release_workers.wait_timeout(5_000_000_000u64)
+                                let _ = workers_done.fetch_add(1u64, .AcqRel)
+                                true
+                            } catch {
+                                heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.Cancelled | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                            }
+                            if !ok { let _ = worker_errs.fetch_add(1u64, .AcqRel) }
+                        }
+                        .None => { let _ = worker_errs.fetch_add(1u64, .AcqRel) }
+                    }
+                }
+            }
+
+            let t_orchestrator = fork {
+                let _ = w1_ready.wait_timeout(5_000_000_000u64)
+                let _ = w2_ready.wait_timeout(5_000_000_000u64)
+
+                // Child scope: queued waiter wakes immediately when SIGTERM fires CancelSource!
+                scope {
+                    let q_tok = std.tasks.scope_token()
+                    let t_queued = fork {
+                        queued_ready.notify_all()
+                        let got_cancel = try {
+                            let p = h_bh.acquire_timeout(60_000_000_000u64)?
+                            heme.platelets.BulkheadHandle.release(h_bh, move p)
+                            false
+                        } catch {
+                            heme.platelets.PlateletError.Cancelled => true
+                            heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                        }
+                        queued_cancelled.store(got_cancel, .Release)
+                    }
+
+                    let t_sig = fork {
+                        let _ = queued_ready.wait_timeout(5_000_000_000u64)
+                        let got_sig = try {
+                            let watcher = heme.lifecycle.open_shutdown_watcher()?
+                            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+                            let s = heme.lifecycle.watch_shutdown_watcher(
+                                move watcher,
+                                shared_coord,
+                                cancel_src,
+                                .Some(1_000_000_000u64),
+                            )?
+                            s == .Some(std.sys.Signal.Term)
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        sigterm_seen.store(got_sig, .Release)
+                        new_work_refused.store(shared_coord.with { c => enter_work_refused(c) }, .Release)
+                        // Bridge CancelSource cancellation to the waiter's scope token
+                        if cancel_src.token().is_cancelled() {
+                            q_tok.cancel()
+                        }
+                    }
+
+                    std.tasks.Task.join_ok(move t_queued)
+                    std.tasks.Task.join_ok(move t_sig)
+                }
+
+                // Let active workers complete & drain cleanly
+                release_workers.notify_all()
+                let drained = shared_coord.with { c => c.wait_drained(5_000_000_000u64) }
+                drain_ok.store(drained, .Release)
+            }
+
+            std.tasks.Task.join_ok(move t_w1)
+            std.tasks.Task.join_ok(move t_w2)
+            std.tasks.Task.join_ok(move t_orchestrator)
+        }
+
+        std.sync.WaitFlag.close(move w1_ready)
+        std.sync.WaitFlag.close(move w2_ready)
+        std.sync.WaitFlag.close(move queued_ready)
+        std.sync.WaitFlag.close(move release_workers)
+
+        assert worker_errs.load(.Acquire) == 0u64
+        assert sigterm_seen.load(.Acquire)
+        assert queued_cancelled.load(.Acquire)
+        assert new_work_refused.load(.Acquire)
+        assert drain_ok.load(.Acquire)
+        assert workers_done.load(.Acquire) == 2u64
+        assert shared_coord.with { c => c.is_drained() && c.in_flight() == 0u64 }
+        assert bh.available() == 2u64
+        assert aimd.in_flight() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Crash-Resume Workflow Replay Under `heme.t_reg` Quota &
+//             `heme.plasma` Monotonic Deadline
+// ---------------------------------------------------------------------------
+
+test "e2e_chaos scenario 4: crash-resume workflow replay under QuotaGovernor TenantLease and plasma deadline" {
+    let key = e2e_sip_key()
+    let cid = heme.core.CorrelationId.parse("corr-e2e-wf-4")?
+    let req_ctx = heme.plasma.RequestContext.new(move cid, key).with_tighter_deadline(1_000u64)
+    let cfg = heme.workflow.WorkflowConfig.from_request_ctx(16u64, 4_096u64, req_ctx)?
+    let runner = heme.workflow.SagaRunner.new(cfg, key)?
+
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 8u64)?
+    gov.register_tenant("tenant-gold", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let store = heme.workflow.InMemoryJournalStore.new(key, 16u64)?
+
+    let step1_runs = 0u64
+    let step2_runs = 0u64
+    let step3_runs = 0u64
+
+    // Pass 1: admit under QuotaGovernor TenantLease, commit steps 1 & 2, checkpoint, simulate crash!
+    let (run1, lease1) = runner.start_with_quota(mut gov, "tenant-gold", 30u64, "wf-e2e-crash-4", 100u64)?
+    let o1_res = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run1, req_ctx, "lock_funds", 200u64) {
+        step1_runs = step1_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("hold-501")
+    }
+    let o2_res = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run1, req_ctx, "allocate_sku", 300u64) {
+        step2_runs = step2_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("sku-502")
+    }
+    assert o1_res == .Ok("hold-501") && o2_res == .Ok("sku-502")
+    // Save checkpoint and release lease1 (refunding 10 unused cost units -> 80 remaining)
+    let saved_ok = try {
+        run1.checkpoint_to(mut store)?
+        true
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+    }
+    let settled = gov.complete_with_actual(move lease1, 20u64)
+    assert saved_ok && settled == 20u64
+    assert gov.global_in_flight() == 0u64
+
+    // Pass 2 (Crash Recovery): load journal, acquire fresh TenantLease, replay steps 1-2 (0 side effects!) & finish step 3!
+    let pre_crash_j = match store.load_journal("wf-e2e-crash-4")? {
+        .Some(j) => j
+        .None => {
+            assert false
+            heme.workflow.WorkflowJournal.new("wf-e2e-crash-4", 100u64)?
+        }
+    }
+    let bad_order_j = pre_crash_j.clone()
+    let expired_j = pre_crash_j.clone()
+
+    let run2 = runner.resume(move pre_crash_j)?
+    let lease2 = gov.admit("tenant-gold", 15u64)?
+    let r1 = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run2, req_ctx, "lock_funds", 400u64) {
+        step1_runs = step1_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("SHOULD_NOT_EXECUTE")
+    }
+    let r2 = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run2, req_ctx, "allocate_sku", 450u64) {
+        step2_runs = step2_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("SHOULD_NOT_EXECUTE")
+    }
+    let r3 = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run2, req_ctx, "dispatch_shipment", 500u64) {
+        step3_runs = step3_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("ship-503")
+    }
+    let done_ok = try {
+        run2.complete(550u64)?
+        true
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+    }
+    gov.complete(move lease2)
+
+    assert done_ok
+    assert r1 == .Ok("hold-501") && r2 == .Ok("sku-502") && r3 == .Ok("ship-503")
+    assert step1_runs == 1u64 && step2_runs == 1u64 && step3_runs == 1u64
+    assert run2.status() == .Completed
+    assert gov.global_in_flight() == 0u64
+    match gov.tenant_stats("tenant-gold") {
+        .Some(st) => assert st.in_flight == 0u64 && st.budget_remaining == 65u64
+        .None => assert false
+    }
+
+    // Mutated step order on resume MUST fail closed with NonDeterminismDetected (0 side effects)
+    let run_mut = runner.resume(move bad_order_j)?
+    let mut_side_effects = 0u64
+    let nd = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run_mut, req_ctx, "allocate_sku", 600u64) {
+        mut_side_effects = mut_side_effects + 1u64
+        Result<str, E2eDomainErr>.Ok("mutated")
+    }
+    assert nd == .Err(heme.workflow.WorkflowError.NonDeterminismDetected { seq: 1u64 })
+    assert mut_side_effects == 0u64
+
+    // Expired plasma RequestContext deadline blocks live step 3 cleanly with DeadlineExceeded
+    let run_exp = runner.resume(move expired_j)?
+    let _ = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run_exp, req_ctx, "lock_funds", 600u64) {
+        Result<str, E2eDomainErr>.Ok("x")
+    }
+    let _ = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run_exp, req_ctx, "allocate_sku", 650u64) {
+        Result<str, E2eDomainErr>.Ok("y")
+    }
+    let late_runs = 0u64
+    let expired_res = heme.workflow.execute_step_with_ctx<E2eDomainErr>(mut run_exp, req_ctx, "dispatch_shipment", 1_000u64) {
+        late_runs = late_runs + 1u64
+        Result<str, E2eDomainErr>.Ok("too-late")
+    }
+    assert expired_res == .Err(heme.workflow.WorkflowError.DeadlineExceeded { deadline_ns: 1_000u64, now_ns: 1_000u64 })
+    assert late_runs == 0u64
+}

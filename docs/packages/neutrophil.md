@@ -228,7 +228,10 @@ Every perimeter rejection returns a `Copy`, secret-free `NeutrophilError` mapped
   - `validate_header_name`, `validate_header_value`, `validate_sql_identifier`, `reject_control_chars`, and `contains_bidi_override`.
   - Repeat `BoundaryRateGuard.check_client` updates on existing clients (`std.SecureMap.index_of_str_opt` + in-place `values_view_mut()`).
 - **Single-Pass `O(n)` Stack Machine:** `validate_json_complexity` and `validate_json_bytes` use a fixed 512-byte stack array (`[u8; 512]`), guaranteeing constant stack footprint with zero recursion and zero heap allocations regardless of input shape.
-- **Micro-Benchmark Status (Pending Phase 4 Benchmark Wave):** Clean-Clang Linux release micro-benchmarks (`blood bench`) for `validate_json_complexity`, `validate_header_value`, and `BoundaryRateGuard.check_client` are scheduled for the Phase 4 benchmark wave and will be published in [RESULTS.md](../performance/RESULTS.md) once captured on CI (no fabricated numbers are reported here).
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_neutrophil_rate_guard_check` (`BoundaryRateGuard.check_client` across 4 pre-registered clients): **18.45 ns** median (`18.82 ns` p95, `0.0` allocs/iter) vs. paired `bench_baseline_ratelimit_direct` (**3.15 ns** median, `3.18 ns` p95, `0.0` allocs/iter) — an exact **`+15.29 ns` (`5.85x`)** zero-allocation overhead for HashDoS-safe keyed `std.SecureMap` lookup, client-key validation, and idle-timestamp tracking.
+  - `bench_neutrophil_json_guard_bomb_reject` (128-deep nesting bomb rejected at depth `65`): **132.26 ns** median (`133.01 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_neutrophil_json_guard_valid` (93-byte realistic nested JSON object): **151.73 ns** median (`155.87 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
 
 ---
 
