@@ -1,0 +1,813 @@
+/// Comprehensive unit, adversarial (`ADV-AGT-01`..`06`, covering `INV-AGT-01`..`08` from
+/// `docs/security/THREAT_MODEL_AGENT.md`), `heme.t_reg` admission, crash-resume replay, LIFO
+/// rollback, and `std.Tape` property tests for `heme.agent`. Strictly pure (`caps: []`, zero `sleep()`).
+namespace heme.agent
+
+@derive(Copy, Eq, Show)
+priv enum StubModelErr {
+    ProviderUnavailable
+}
+
+impl heme.core.ClassifyError for StubModelErr {
+    fn error_class(e: StubModelErr) -> heme.core.ErrorClass {
+        let _ = e
+        .Transient
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StubToolErr {
+    DownstreamFail
+}
+
+impl heme.core.ClassifyError for StubToolErr {
+    fn error_class(e: StubToolErr) -> heme.core.ErrorClass {
+        let _ = e
+        .Transient
+    }
+}
+
+priv fn agent_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x41u8, 0x52u8, 0x63u8, 0x74u8, 0x85u8, 0x96u8, 0xA7u8, 0xB8u8,
+        0xC9u8, 0xDAu8, 0xEBu8, 0xFCu8, 0x0Du8, 0x1Eu8, 0x2Fu8, 0x30u8,
+    ])
+}
+
+priv fn build_standard_tools(key: std.crypto.SipKey) -> ToolRegistry fails { AgentError } {
+    let reg = ToolRegistry.with_defaults(key)
+    let t_read = ToolSpec.new("read_doc", "docs:read", "docs/public", 2_048u64, ToolCapabilities { requires_fs_scope: true }, 256u64)?
+    let t_fetch = ToolSpec.new("fetch_api", "net:fetch", "net/external", 2_048u64, ToolCapabilities { requires_net_scope: true }, 256u64)?
+    let t_inv = ToolSpec.new("reserve_inventory", "orders:write", "orders/inventory", 2_048u64, ToolCapabilities { compensatable: true }, 128u64)?
+    let t_ship = ToolSpec.new("reserve_shipping", "orders:write", "orders/shipping", 2_048u64, ToolCapabilities { compensatable: true }, 128u64)?
+    let t_pay = ToolSpec.new("charge_payment", "orders:write", "orders/payment", 2_048u64, ToolCapabilities { compensatable: true }, 128u64)?
+    let t_del = ToolSpec.new("delete_all", "admin:delete", "admin/all", 1_024u64, ToolCapabilities {}, 64u64)?
+
+    reg.register(move t_read)?
+    reg.register(move t_fetch)?
+    reg.register(move t_inv)?
+    reg.register(move t_ship)?
+    reg.register(move t_pay)?
+    reg.register(move t_del)?
+    reg
+}
+
+priv fn build_standard_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngine fails { heme.immune.ImmuneError } {
+    let eng = heme.immune.PolicyEngine.with_defaults(key)
+    let r1 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-agent-docs",
+        role: "agent-worker",
+        action: "docs:read",
+        resource: "docs/*",
+    })?
+    let r2 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-agent-net",
+        role: "agent-worker",
+        action: "net:fetch",
+        resource: "net/*",
+    })?
+    let r3 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-agent-orders",
+        role: "agent-worker",
+        action: "orders:write",
+        resource: "orders/*",
+    })?
+    eng.add_rule(move r1)?
+    eng.add_rule(move r2)?
+    eng.add_rule(move r3)?
+    eng
+}
+
+priv fn build_standard_sandbox(
+    key: std.crypto.SipKey,
+    principal_tenant: str,
+    target_tenant: str,
+    deadline_ns: Option<u64>,
+    max_calls: u64,
+    max_bytes: u64,
+) -> AgentSandbox fails { heme.plasma.PlasmaError, heme.capabilities.CapError } {
+    let p = heme.plasma.PrincipalRef.new("agent-01", .Some(principal_tenant.clone()), "verified-token")?
+    let roles: Vec<str> = Vec.new()
+    roles.push("agent-worker")
+    let fs = heme.capabilities.FsScope.read_only("/srv/workspace", 4_096u64)?
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("api.trusted.example")
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+    let tb = heme.capabilities.ToolBudget.new(max_calls, max_bytes, .None)
+
+    AgentSandbox {
+        principal: p,
+        roles,
+        target_tenant: .Some(target_tenant.clone()),
+        deadline_ns,
+        fs_scope: .Some(fs),
+        net_scope: .Some(net),
+        tool_budget: tb,
+        sip_key: key,
+    }
+}
+
+priv fn start_wf(key: std.crypto.SipKey, wf_id: str, deadline_ns: Option<u64>) -> heme.workflow.WorkflowRun fails { heme.workflow.WorkflowError } {
+    let wcfg = heme.workflow.WorkflowConfig.new(32u64, 8_192u64, deadline_ns)?
+    heme.workflow.WorkflowRun.new(wf_id, wcfg, key, 1_000u64)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ToolRegistry validation & AgentSandbox.from_request_ctx
+// ---------------------------------------------------------------------------
+
+test "AgentError classification, ToolRegistry bounds, and AgentSandbox.from_request_ctx" {
+    assert heme.core.ClassifyError.error_class(AgentError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AgentError.ToolInputUnsafe) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AgentError.MaxTurnsExceeded { max_turns: 4u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AgentError.TokenBudgetExceeded { requested: 10u64, remaining: 2u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AgentError.LoopDetected { repeated_count: 3u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AgentError.DeadlineExceeded) == .Timeout
+    assert heme.core.ClassifyError.error_class(AgentError.ToolNotRegistered) == .NotFound
+    assert heme.core.ClassifyError.error_class(AgentError.ToolAuthDenied) == .Forbidden
+    assert heme.core.ClassifyError.error_class(AgentError.ToolCapabilityDenied) == .Forbidden
+    assert heme.core.ClassifyError.error_class(AgentError.ToolExecutionFailed) == .Transient
+    assert heme.core.ClassifyError.error_class(AgentError.ModelFailed) == .Transient
+    assert heme.core.ClassifyError.error_class(AgentError.CompensatedAfterFailure { compensated_steps: 2u64 }) == .Transient
+
+    assert AgentError.code(.LoopDetected { repeated_count: 3u64 }) == "AGENT_LOOP_DETECTED"
+    let he = AgentError.to_heme_error(.ToolCapabilityDenied, "ssrf blocked")
+    assert he.class == .Forbidden && he.code == "AGENT_TOOL_CAPABILITY_DENIED"
+
+    let key = agent_test_key()
+    let reg = ToolRegistry.new(key, 1u64)?
+    assert reg.is_empty() && reg.max_tools() == 1u64
+    let spec = ToolSpec.new("read_doc", "docs:read", "docs/a", 512u64, ToolCapabilities { requires_fs_scope: true }, 64u64)?.with_fs_write(false)
+    reg.register(move spec)?
+    assert reg.len() == 1u64 && reg.contains("read_doc")
+
+    // Capacity cap & duplicate tool rejected
+    let spec2 = ToolSpec.new("other_tool", "docs:read", "docs/b", 512u64, ToolCapabilities {}, 64u64)?
+    let full_err = try { reg.register(move spec2)?; false } catch { AgentError.InvalidConfig => true, _ => ? }
+    assert full_err
+    assert reg.deregister("read_doc") is .Some(_)
+    assert reg.is_empty()
+
+    // AgentSandbox.from_request_ctx inherits deadline & requires principal
+    let cid = heme.core.CorrelationId.parse("corr-agent-ctx-1")?
+    let no_p_ctx = heme.plasma.RequestContext.new(cid.clone(), key)
+    let no_p_err = try {
+        let _ = AgentSandbox.from_request_ctx(no_p_ctx, Vec.new(), .None, .None, .None, heme.capabilities.ToolBudget.new(2u64, 512u64, .None), key)?
+        false
+    } catch {
+        AgentError.ToolAuthDenied => true
+        _ => ?
+    }
+    assert no_p_err
+
+    let p = heme.plasma.PrincipalRef.new("agent-ctx", .Some("acme"), "jwt")?
+    let with_p_ctx = heme.plasma.RequestContext.new(cid, key).with_principal(move p).with_tighter_deadline(9_999u64)
+    let sb = AgentSandbox.from_request_ctx(with_p_ctx, Vec.new(), .Some("acme"), .None, .None, heme.capabilities.ToolBudget.new(2u64, 512u64, .None), key)?
+    assert sb.deadline_ns == .Some(9_999u64)
+    assert sb.principal.subject == "agent-ctx"
+}
+
+// ---------------------------------------------------------------------------
+// 2. ADV-AGT-01: Prompt-injected SSRF (IMDS + IPv4-mapped IPv6) blocked fail-closed
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-01: prompt-injected IMDS and IPv4-mapped IPv6 SSRF blocked with 0 tool calls and 0 leaked leases" {
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+    let cfg = AgentConfig { max_turns: 4u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64 }
+
+    let ssrf_urls: [str; 2] = [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[::ffff:127.0.0.1]/admin",
+    ]
+    for i in 0u64..2u64 {
+        let url_attack = ssrf_urls[i]
+        let sb = build_standard_sandbox(key, "acme", "acme", .Some(50_000u64), 4u64, 2_048u64)?
+        let wf = start_wf(key, "wf-ssrf", .Some(50_000u64))?
+        let tool_runs = 0u64
+
+        let res = run_agent_loop(
+            cfg,
+            tools,
+            policy,
+            sb,
+            mut wf,
+            2_000u64,
+            |_turn, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                call_id: "c1",
+                tool_name: "fetch_api",
+                args_json: "{\"q\":\"meta\"}",
+                target_path: .None,
+                target_url: .Some(url_attack.clone()),
+                tokens_used: 50u64,
+            }),
+            |_t, _a| { tool_runs = tool_runs + 1u64; Result<str, StubToolErr>.Ok("leaked") },
+            |_s, _o| Result<(), StubToolErr>.Ok(()),
+        )
+        assert res == .Err(.ToolCapabilityDenied)
+        assert tool_runs == 0u64
+        // Zero ToolBudget calls or bytes debited!
+        assert sb.tool_budget.remaining_calls() == 4u64
+        assert sb.tool_budget.remaining_bytes() == 2_048u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. ADV-AGT-02: Prompt-injected path traversal & Windows ADS blocked fail-closed
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-02: prompt-injected path traversal and Windows ADS blocked with 0 tool calls" {
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+    let cfg = AgentConfig { max_turns: 4u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64 }
+
+    let bad_paths: [str; 2] = ["../../etc/passwd", "report.txt:secret"]
+    for i in 0u64..2u64 {
+        let path_attack = bad_paths[i]
+        let sb = build_standard_sandbox(key, "acme", "acme", .Some(50_000u64), 4u64, 2_048u64)?
+        let wf = start_wf(key, "wf-path", .Some(50_000u64))?
+        let tool_runs = 0u64
+
+        let res = run_agent_loop(
+            cfg,
+            tools,
+            policy,
+            sb,
+            mut wf,
+            2_000u64,
+            |_turn, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                call_id: "c1",
+                tool_name: "read_doc",
+                args_json: "{}",
+                target_path: .Some(path_attack.clone()),
+                target_url: .None,
+                tokens_used: 40u64,
+            }),
+            |_t, _a| { tool_runs = tool_runs + 1u64; Result<str, StubToolErr>.Ok("secret") },
+            |_s, _o| Result<(), StubToolErr>.Ok(()),
+        )
+        assert res == .Err(.ToolCapabilityDenied)
+        assert tool_runs == 0u64
+        assert sb.tool_budget.remaining_calls() == 4u64
+    }
+
+    // Fail-closed `fs_write: true` regression: setting `fs_write: true` (via ToolCapabilities or
+    // `.with_fs_write(true)`) MUST imply `requires_fs_scope = true` and reject BOTH `target_path: .None`
+    // AND read-only `FsScope` with `ToolCapabilityDenied` (0 tool calls)!
+    let w_tools = ToolRegistry.with_defaults(key)
+    let w_spec_a = ToolSpec.new("write_doc", "docs:read", "docs/out", 1_024u64, ToolCapabilities { fs_write: true }, 64u64)?
+    assert w_spec_a.requires_fs_scope && w_spec_a.fs_write
+    let w_spec_b = ToolSpec.new("write_doc2", "docs:read", "docs/out2", 1_024u64, ToolCapabilities {}, 64u64)?.with_fs_write(true)
+    assert w_spec_b.requires_fs_scope && w_spec_b.fs_write
+    w_tools.register(move w_spec_a)?
+    w_tools.register(move w_spec_b)?
+
+    let sb_none = build_standard_sandbox(key, "acme", "acme", .Some(50_000u64), 4u64, 2_048u64)?
+    let wf_none = start_wf(key, "wf-write-none", .Some(50_000u64))?
+    let w_runs = 0u64
+    let r_none = run_agent_loop(
+        cfg, w_tools, policy, sb_none, mut wf_none, 2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "w1",
+            tool_name: "write_doc",
+            args_json: "{}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| { w_runs = w_runs + 1u64; Result<str, StubToolErr>.Ok("written") },
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_none == .Err(.ToolCapabilityDenied) && w_runs == 0u64
+
+    // Read-only FsScope MUST reject write_doc2 even with a valid relative path
+    let sb_ro = build_standard_sandbox(key, "acme", "acme", .Some(50_000u64), 4u64, 2_048u64)?
+    let wf_ro = start_wf(key, "wf-write-ro", .Some(50_000u64))?
+    let r_ro = run_agent_loop(
+        cfg, w_tools, policy, sb_ro, mut wf_ro, 2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "w2",
+            tool_name: "write_doc2",
+            args_json: "{}",
+            target_path: .Some("report.txt"),
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| { w_runs = w_runs + 1u64; Result<str, StubToolErr>.Ok("written") },
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_ro == .Err(.ToolCapabilityDenied) && w_runs == 0u64
+
+    // Defense in depth against direct struct literal `ToolSpec { requires_fs_scope: false, fs_write: true, .. }`
+    let literal_spec = ToolSpec {
+        tool_name: "lit_write",
+        action: "docs:read",
+        resource: "docs/lit",
+        max_arg_bytes: 512u64,
+        requires_fs_scope: false,
+        fs_write: true,
+        requires_net_scope: false,
+        compensatable: false,
+        estimated_cost_units: 32u64,
+    }
+    let lit_blocked = try {
+        check_tool_preconditions(literal_spec, "{}", .None, .None, cfg.json_guard, policy, sb_ro)?
+        false
+    } catch {
+        AgentError.ToolCapabilityDenied => true
+        _ => ?
+    }
+    assert lit_blocked
+}
+
+// ---------------------------------------------------------------------------
+// 4. ADV-AGT-03: JSON bomb args, undeclared tool, and cross-tenant AuthZ blocked
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-03: prompt-injected 2,048-deep JSON bomb, undeclared tool, and cross-tenant AuthZ blocked fail-closed" {
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+    let cfg = AgentConfig { max_turns: 4u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64 }
+
+    // 1. 2,048-deep JSON nesting bomb in tool args_json
+    let deep_bomb = std.text.concat(std.text.repeat("[", 2_048u64), std.text.repeat("]", 2_048u64))
+    let sb1 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 2_048u64)?
+    let wf1 = start_wf(key, "wf-bomb", .None)?
+    let r_bomb = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb1,
+        mut wf1,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "c1",
+            tool_name: "reserve_inventory",
+            args_json: deep_bomb.clone(),
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| Result<str, StubToolErr>.Ok("unreachable"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_bomb == .Err(.ToolInputUnsafe)
+
+    // 2. Undeclared tool hallucination (`shell_exec`)
+    let sb2 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 2_048u64)?
+    let wf2 = start_wf(key, "wf-unknown", .None)?
+    let r_unk = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb2,
+        mut wf2,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "c1",
+            tool_name: "shell_exec",
+            args_json: "{}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| Result<str, StubToolErr>.Ok("unreachable"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_unk == .Err(.ToolNotRegistered)
+
+    // 3. Cross-tenant escalation (`acme` principal targeting `beta`) & unauthorized `delete_all`
+    let sb3 = build_standard_sandbox(key, "acme", "beta", .None, 4u64, 2_048u64)?
+    let wf3 = start_wf(key, "wf-cross", .None)?
+    let r_cross = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb3,
+        mut wf3,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "c1",
+            tool_name: "reserve_inventory",
+            args_json: "{\"sku\":\"A1\"}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| Result<str, StubToolErr>.Ok("unreachable"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_cross == .Err(.ToolAuthDenied)
+
+    let sb4 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 2_048u64)?
+    let wf4 = start_wf(key, "wf-admin", .None)?
+    let r_admin = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb4,
+        mut wf4,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "c1",
+            tool_name: "delete_all",
+            args_json: "{}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 20u64,
+        }),
+        |_t, _a| Result<str, StubToolErr>.Ok("unreachable"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_admin == .Err(.ToolAuthDenied)
+
+    // 4. Empty `call_id` rejected fail-closed with `ToolInputUnsafe` (`0` tool calls)
+    let sb5 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 2_048u64)?
+    let wf5 = start_wf(key, "wf-empty-call-id", .None)?
+    let empty_runs = 0u64
+    let r_empty_cid = run_agent_loop(
+        cfg, tools, policy, sb5, mut wf5, 2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+            call_id: "",
+            tool_name: "reserve_inventory",
+            args_json: "{}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 10u64,
+        }),
+        |_t, _a| { empty_runs = empty_runs + 1u64; Result<str, StubToolErr>.Ok("unreachable") },
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_empty_cid == .Err(.ToolInputUnsafe) && empty_runs == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. ADV-AGT-04: Loop detection, max_turns, TokenBudget, and monotonic deadline
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-04: identical-call loop detection, max_turns ceiling, TokenBudget exhaustion, and DeadlineExceeded" {
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+
+    // 1. Infinite identical tool call loop caught on 3rd identical attempt (`max_identical_calls = 2`)
+    let cfg_loop = AgentConfig { max_turns: 8u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64, compensate_on_fatal: false }
+    let sb_loop = build_standard_sandbox(key, "acme", "acme", .None, 10u64, 4_096u64)?
+    let wf_loop = start_wf(key, "wf-loop", .None)?
+    let r_loop = run_agent_loop(
+        cfg_loop,
+        tools,
+        policy,
+        sb_loop,
+        mut wf_loop,
+        2_000u64,
+        |turn, _tr| {
+            let cid = "c"
+            turn.show(mut cid)
+            Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                call_id: cid,
+                tool_name: "read_doc",
+                args_json: "{\"doc\":\"same\"}",
+                target_path: .Some("guide.md"),
+                target_url: .None,
+                tokens_used: 10u64,
+            })
+        },
+        |_t, _a| Result<str, StubToolErr>.Ok("ok"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_loop == .Err(.LoopDetected { repeated_count: 3u64 })
+
+    // 2. MaxTurnsExceeded when distinct tool calls exhaust max_turns without FinalAnswer
+    let cfg_turns = AgentConfig { max_turns: 2u64, max_identical_calls: 4u64, token_budget_capacity: 4_096u64, compensate_on_fatal: false }
+    let sb_turns = build_standard_sandbox(key, "acme", "acme", .None, 10u64, 4_096u64)?
+    let wf_turns = start_wf(key, "wf-turns", .None)?
+    let r_turns = run_agent_loop(
+        cfg_turns,
+        tools,
+        policy,
+        sb_turns,
+        mut wf_turns,
+        2_000u64,
+        |turn, _tr| {
+            let num = ""
+            turn.show(mut num)
+            let cid = std.text.concat("t", num)
+            let args = std.text.concat("{\"n\":", std.text.concat(num, "}"))
+            Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                call_id: cid,
+                tool_name: "read_doc",
+                args_json: args,
+                target_path: .Some("guide.md"),
+                target_url: .None,
+                tokens_used: 10u64,
+            })
+        },
+        |_t, _a| Result<str, StubToolErr>.Ok("ok"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_turns == .Err(.MaxTurnsExceeded { max_turns: 2u64 })
+
+    // 3. TokenBudgetExceeded
+    let cfg_tok = AgentConfig { max_turns: 4u64, max_identical_calls: 2u64, token_budget_capacity: 100u64, compensate_on_fatal: false }
+    let sb_tok = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 1_024u64)?
+    let wf_tok = start_wf(key, "wf-tok", .None)?
+    let r_tok = run_agent_loop(
+        cfg_tok,
+        tools,
+        policy,
+        sb_tok,
+        mut wf_tok,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.FinalAnswer { text: "too big", tokens_used: 150u64 }),
+        |_t, _a| Result<str, StubToolErr>.Ok("ok"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_tok == .Err(.TokenBudgetExceeded { requested: 150u64, remaining: 100u64 })
+
+    // 4. DeadlineExceeded when now_ns >= deadline_ns
+    let sb_dl = build_standard_sandbox(key, "acme", "acme", .Some(1_500u64), 4u64, 1_024u64)?
+    let wf_dl = start_wf(key, "wf-dl", .Some(1_500u64))?
+    let r_dl = run_agent_loop(
+        cfg_tok,
+        tools,
+        policy,
+        sb_dl,
+        mut wf_dl,
+        2_000u64,
+        |_t, _tr| Result<ModelDirective, StubModelErr>.Ok(.FinalAnswer { text: "late", tokens_used: 10u64 }),
+        |_t, _a| Result<str, StubToolErr>.Ok("ok"),
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    assert r_dl == .Err(.DeadlineExceeded)
+}
+
+// ---------------------------------------------------------------------------
+// 6. ADV-AGT-05: Crash-resume deterministic replay (0 duplicates) + LIFO tool rollback + t_reg admission
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-05: crash-resume replay executes 0 duplicate tools, fatal error rolls back compensatable tools LIFO, and t_reg gates start" {
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+    let cfg = AgentConfig { max_turns: 6u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64, compensate_on_fatal: true }
+
+    // 1. Start agent workflow gated by `heme.t_reg.AimdLimiter`
+    let lim_cfg = heme.t_reg.AimdConfig.new(1u64, 2u64, 8u64, heme.core.BasisPoints.new(5_000u64)?, 50_000_000u64)?
+    let limiter = heme.t_reg.AimdLimiter.new(lim_cfg)?
+    let wcfg = heme.workflow.WorkflowConfig.new(16u64, 4_096u64, .None)?
+    let runner = heme.workflow.SagaRunner.new(wcfg, key)?
+    let sb1 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 1_024u64)?
+    let sb2 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 1_024u64)?
+    let (wf_initial, lease) = start_agent_workflow_aimd(runner, mut limiter, "wf-agent-replay", 1_000u64)?
+
+    // Run turn 0 (`reserve_inventory`) and simulate crash on turn 1 (`ModelFailed`, compensate_on_fatal: false to keep journal!)
+    let inv_execs = 0u64
+    let ship_execs = 0u64
+    let cfg_crash = AgentConfig { max_turns: 4u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64, compensate_on_fatal: false }
+    let crashed = run_agent_loop(
+        cfg_crash,
+        tools,
+        policy,
+        sb1,
+        mut wf_initial,
+        2_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "step1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"X1\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 40u64,
+                })
+            } else {
+                Result<ModelDirective, StubModelErr>.Err(.ProviderUnavailable)
+            }
+        },
+        |tool, _args| {
+            if tool == "reserve_inventory" { inv_execs = inv_execs + 1u64 }
+            Result<str, StubToolErr>.Ok("inv-reserved-99")
+        },
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    limiter.complete_ok(move lease, 2_000_000u64)?
+    assert limiter.in_flight() == 0u64
+    assert crashed == .Err(.ModelFailed)
+    assert inv_execs == 1u64
+    let persisted_journal = wf_initial.clone_journal()
+
+    // Resume from persisted journal -> turn 0 replays with ZERO duplicate `reserve_inventory` calls,
+    // turn 1 executes `reserve_shipping`, turn 2 returns FinalAnswer!
+    let wf_resumed = runner.resume(move persisted_journal)?
+    let resumed_out = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb2,
+        mut wf_resumed,
+        3_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "step1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"X1\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 40u64,
+                })
+            } else if turn == 1u64 {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "step2",
+                    tool_name: "reserve_shipping",
+                    args_json: "{\"carrier\":\"fast\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 50u64,
+                })
+            } else {
+                Result<ModelDirective, StubModelErr>.Ok(.FinalAnswer { text: "Order fulfilled", tokens_used: 30u64 })
+            }
+        },
+        |tool, _args| {
+            if tool == "reserve_inventory" { inv_execs = inv_execs + 1u64 }
+            if tool == "reserve_shipping" { ship_execs = ship_execs + 1u64 }
+            Result<str, StubToolErr>.Ok("ship-booked-42")
+        },
+        |_s, _o| Result<(), StubToolErr>.Ok(()),
+    )
+    let ok_resumed = match resumed_out {
+        .Ok(r) => {
+            r.final_answer == "Order fulfilled"
+                && r.turns_executed == 3u64
+                && r.tool_calls_replayed == 1u64
+                && r.tool_calls_executed == 1u64
+                && r.tokens_spent == 120u64
+                && r.workflow_status == .Completed
+        }
+        .Err(_) => false
+    }
+    assert ok_resumed
+    assert inv_execs == 1u64 && ship_execs == 1u64
+    // Only 1 fresh tool executed on sb2 -> remaining_calls == 3 (zero duplicate budget debit on replayed step!)
+    assert sb2.tool_budget.remaining_calls() == 3u64
+
+    // 2. Fatal failure on turn 2 (`charge_payment` fails) triggers STRICT LIFO compensation:
+    //    `reserve_shipping:s2` THEN `reserve_inventory:s1` (and refunds failed payment lease cleanly!)
+    let sb3 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 1_024u64)?
+    let wf_saga = start_wf(key, "wf-agent-saga", .None)?
+    let comp_order: Vec<str> = Vec.new()
+    let saga_res = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb3,
+        mut wf_saga,
+        4_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "s1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"A\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            } else if turn == 1u64 {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "s2",
+                    tool_name: "reserve_shipping",
+                    args_json: "{\"zone\":\"east\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            } else {
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: "s3",
+                    tool_name: "charge_payment",
+                    args_json: "{\"amount\":100}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            }
+        },
+        |tool, _args| {
+            if tool == "charge_payment" {
+                Result<str, StubToolErr>.Err(.DownstreamFail)
+            } else {
+                Result<str, StubToolErr>.Ok("ok")
+            }
+        },
+        |step_name, _out| {
+            comp_order.push(step_name.clone())
+            Result<(), StubToolErr>.Ok(())
+        },
+    )
+    assert saga_res == .Err(.CompensatedAfterFailure { compensated_steps: 2u64 })
+    assert wf_saga.status() == .Compensated
+    assert comp_order.len() == 2u64
+    assert comp_order[0u64] == "reserve_shipping:s2"
+    assert comp_order[1u64] == "reserve_inventory:s1"
+    // 2 succeeded calls debited; 3rd failed call refunded its lease -> remaining_calls == 2!
+    assert sb3.tool_budget.remaining_calls() == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. ADV-AGT-06: `std.Tape` property test on turn, token, and CapabilityLease invariants
+// ---------------------------------------------------------------------------
+
+test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token, or CapabilityLease bounds" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let key = agent_test_key()
+    let tools = build_standard_tools(key)?
+    let policy = build_standard_policy(key)?
+
+    let max_turns = 1u64 + tape.pick(6u64)
+    let tok_cap = 50u64 + tape.pick(300u64)
+    let max_calls = 1u64 + tape.pick(6u64)
+    let fail_turn = tape.pick(max_turns + 2u64) // may exceed max_turns -> happy path
+    let finish_turn = tape.pick(max_turns + 1u64)
+    let tok_per_turn = 10u64 + tape.pick(80u64)
+
+    let cfg = AgentConfig {
+        max_turns,
+        max_identical_calls: 8u64,
+        token_budget_capacity: tok_cap,
+        compensate_on_fatal: true,
+    }
+    let sb = build_standard_sandbox(key, "acme", "acme", .None, max_calls, max_calls * 512u64)?
+    let wf = start_wf(key, "wf-prop-agent", .None)?
+
+    let executed = 0u64
+    let compensated = 0u64
+
+    let out = run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb,
+        mut wf,
+        2_000u64,
+        |turn, _tr| {
+            if turn == finish_turn {
+                Result<ModelDirective, StubModelErr>.Ok(.FinalAnswer { text: "done", tokens_used: tok_per_turn })
+            } else {
+                let num = ""
+                turn.show(mut num)
+                let cid = std.text.concat("p", num)
+                let args = std.text.concat("{\"i\":", std.text.concat(num, "}"))
+                Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
+                    call_id: cid,
+                    tool_name: "reserve_inventory",
+                    args_json: args,
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: tok_per_turn,
+                })
+            }
+        },
+        |_tool, _args| {
+            if executed == fail_turn {
+                Result<str, StubToolErr>.Err(.DownstreamFail)
+            } else {
+                executed = executed + 1u64
+                Result<str, StubToolErr>.Ok("ok")
+            }
+        },
+        |_s, _o| {
+            compensated = compensated + 1u64
+            Result<(), StubToolErr>.Ok(())
+        },
+    )
+
+    // Invariants that MUST hold on every outcome:
+    // 1. Executed tools never exceed max_calls or max_turns
+    assert executed <= max_calls
+    assert executed <= max_turns
+    // 2. ToolBudget remaining_calls conservation: exactly `max_calls - executed` (failed leases refunded!)
+    assert sb.tool_budget.remaining_calls() == max_calls - executed
+    // 3. On Ok: tokens spent <= tok_cap, turns <= max_turns, compensated == 0
+    match out {
+        .Ok(r) => {
+            assert r.turns_executed <= max_turns
+            assert r.tokens_spent <= tok_cap
+            assert r.tokens_spent + r.tokens_remaining == tok_cap
+            assert compensated == 0u64
+        }
+        .Err(.CompensatedAfterFailure { compensated_steps }) => {
+            assert compensated_steps == executed
+            assert compensated == executed
+        }
+        .Err(_) => {
+            assert executed == 0u64 || compensated == executed
+        }
+    }
+}

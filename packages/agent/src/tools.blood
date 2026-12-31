@@ -1,0 +1,168 @@
+/// Validated tool declarations (`ToolSpec`) and HashDoS-safe, cardinality-bounded `ToolRegistry`
+/// (`std.SecureMap<str, ToolSpec>`) for `heme.agent`.
+namespace heme.agent
+
+priv fn is_tool_name_start(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_tool_name_body(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+/// Validates a tool name (`1..=64` lowercase ASCII bytes `[a-z][a-z0-9._-]*`). Zero allocations.
+pub fn validate_tool_name(name: str) fails { AgentError } {
+    let n = name.len()
+    if n == 0u64 || n > MAX_TOOL_NAME_BYTES {
+        fail AgentError.InvalidConfig
+    }
+    if !is_tool_name_start(name.byte(0u64)) {
+        fail AgentError.InvalidConfig
+    }
+    for i in 1u64..n {
+        if !is_tool_name_body(name.byte(i)) {
+            fail AgentError.InvalidConfig
+        }
+    }
+}
+
+/// Named capability and rollback flags for a `ToolSpec`, preventing boolean-flag transposition.
+@derive(Copy, Eq, Show)
+pub struct ToolCapabilities {
+    pub requires_fs_scope: bool = false
+    pub fs_write: bool = false
+    pub requires_net_scope: bool = false
+    pub compensatable: bool = false
+}
+
+/// Static security and budget contract for a single callable agent tool.
+@derive(Eq, Show)
+pub struct ToolSpec {
+    pub tool_name: str
+    pub action: str
+    pub resource: str
+    pub max_arg_bytes: u64
+    pub requires_fs_scope: bool
+    pub fs_write: bool
+    pub requires_net_scope: bool
+    pub compensatable: bool
+    pub estimated_cost_units: u64
+}
+
+/// Constructs a validated `ToolSpec`, checking `tool_name`, `heme.immune` `action`/`resource`
+/// syntax, and `1 <= max_arg_bytes <= MAX_TOOL_ARG_BYTES`.
+pub fn ToolSpec.new(
+    tool_name: str,
+    action: str,
+    resource: str,
+    max_arg_bytes: u64,
+    caps: ToolCapabilities,
+    estimated_cost_units: u64,
+) -> ToolSpec fails { AgentError } {
+    validate_tool_name(tool_name)?
+    if max_arg_bytes == 0u64 || max_arg_bytes > MAX_TOOL_ARG_BYTES {
+        fail AgentError.InvalidConfig
+    }
+    let valid_auth_fields = try {
+        heme.immune.validate_action(action)?
+        heme.immune.validate_resource(resource)?
+        true
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+    }
+    if !valid_auth_fields {
+        fail AgentError.InvalidConfig
+    }
+    ToolSpec {
+        tool_name: tool_name.clone(),
+        action: action.clone(),
+        resource: resource.clone(),
+        max_arg_bytes,
+        requires_fs_scope: caps.requires_fs_scope || caps.fs_write,
+        fs_write: caps.fs_write,
+        requires_net_scope: caps.requires_net_scope,
+        compensatable: caps.compensatable,
+        estimated_cost_units,
+    }
+}
+
+/// Returns a copy of `spec` configured for read-write filesystem capability checks (`FsScope.resolve_write`).
+/// Automatically sets `requires_fs_scope = true` whenever `fs_write == true` (fail-closed defense).
+pub fn ToolSpec.with_fs_write(spec: ToolSpec, fs_write: bool) -> ToolSpec {
+    let next = spec.clone()
+    next.fs_write = fs_write
+    if fs_write {
+        next.requires_fs_scope = true
+    }
+    next
+}
+
+/// HashDoS-safe, cardinality-bounded registry of declared agent tools backed by `std.SecureMap`.
+pub struct ToolRegistry {
+    priv entries: std.SecureMap<str, ToolSpec>
+    priv max_tools: u64
+}
+
+/// Constructs a `ToolRegistry` keyed by `key` with ceiling `1 <= max_tools <= MAX_TOOLS`.
+pub fn ToolRegistry.new(key: std.crypto.SipKey, max_tools: u64) -> ToolRegistry fails { AgentError } {
+    if max_tools == 0u64 || max_tools > MAX_TOOLS {
+        fail AgentError.InvalidConfig
+    }
+    ToolRegistry {
+        entries: heme.core.secure_map_with_key<str, ToolSpec>(key),
+        max_tools,
+    }
+}
+
+/// Constructs a `ToolRegistry` with default `MAX_TOOLS` (`256`) ceiling.
+pub fn ToolRegistry.with_defaults(key: std.crypto.SipKey) -> ToolRegistry {
+    ToolRegistry {
+        entries: heme.core.secure_map_with_key<str, ToolSpec>(key),
+        max_tools: MAX_TOOLS,
+    }
+}
+
+pub fn ToolRegistry.len(reg: ToolRegistry) -> u64 { reg.entries.len() }
+pub fn ToolRegistry.is_empty(reg: ToolRegistry) -> bool { reg.entries.is_empty() }
+pub fn ToolRegistry.max_tools(reg: ToolRegistry) -> u64 { reg.max_tools }
+
+pub fn ToolRegistry.contains(reg: ToolRegistry, tool_name: str) -> bool {
+    reg.entries.contains_str(tool_name)
+}
+
+/// Borrows the declared `ToolSpec` for `tool_name` in O(1) without allocating.
+pub fn ToolRegistry.get_view(reg: ToolRegistry, tool_name: str) -> Option<view ToolSpec> from { reg } {
+    reg.entries.get_view_str(tool_name)
+}
+
+/// Registers a validated `ToolSpec`, rejecting duplicates or capacity overflow fail-closed.
+pub fn ToolRegistry.register(mut reg: ToolRegistry, move spec: ToolSpec) fails { AgentError } {
+    validate_tool_name(spec.tool_name)?
+    if spec.max_arg_bytes == 0u64 || spec.max_arg_bytes > MAX_TOOL_ARG_BYTES {
+        fail AgentError.InvalidConfig
+    }
+    if reg.entries.contains_str(spec.tool_name) {
+        fail AgentError.InvalidConfig
+    }
+    if reg.entries.len() >= reg.max_tools {
+        fail AgentError.InvalidConfig
+    }
+    let key_name = spec.tool_name.clone()
+    reg.entries.insert(move key_name, move spec)
+}
+
+/// Removes and returns the `ToolSpec` named `tool_name`, or `.None` if absent.
+pub fn ToolRegistry.deregister(mut reg: ToolRegistry, tool_name: str) -> Option<ToolSpec> {
+    reg.entries.remove(tool_name.clone())
+}

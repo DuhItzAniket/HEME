@@ -1,0 +1,332 @@
+/// Bounded, HashDoS-safe resource reclamation pool (`ReclamationPool`) with TTL expiration,
+/// quarantine tagging, and round-robin bounded batch sweeping (`namespace heme.macrophage`).
+namespace heme.macrophage
+
+/// Metadata tracked for each registered handle inside `ReclamationPool`.
+@derive(Eq, Show)
+pub struct ResourceRecord {
+    pub state: ResourceState
+    pub created_at_ns: u64
+    pub last_heartbeat_ns: u64
+    pub expires_at_ns: u64
+    pub quarantined_at_ns: u64
+    pub quarantine_reason: str
+}
+
+/// Summary emitted by one bounded `ReclamationPool.sweep_expired` pass.
+@derive(Copy, Eq, Show)
+pub struct SweepReport {
+    pub scanned: u64
+    pub reclaimed: u64
+    pub quarantined_reclaimed: u64
+    pub remaining: u64
+}
+
+/// Conservation telemetry for `ReclamationPool` (`total_registered == active + quarantined + total_reclaimed`).
+@derive(Copy, Eq, Show)
+pub struct PoolStats {
+    pub max_resources: u64
+    pub active: u64
+    pub quarantined: u64
+    pub total_registered: u64
+    pub total_reclaimed: u64
+    pub total_quarantined_reclaimed: u64
+    pub total_sweeps: u64
+}
+
+/// HashDoS-safe, cardinality-bounded resource reclamation pool backed by `std.SecureMap`.
+///
+/// Tracks active and quarantined handles with saturating monotonic TTL expiry and reclaims
+/// expired entries in bounded round-robin batches (`sweep_expired(now_ns, max_batch)`),
+/// preventing unbounded sweep pauses while enforcing `total_registered == active + quarantined + total_reclaimed`.
+pub struct ReclamationPool {
+    priv entries: std.SecureMap<str, ResourceRecord>
+    priv max_resources: u64
+    priv sweep_cursor: u64
+    priv active_count: u64
+    priv quarantined_count: u64
+    priv total_registered: u64
+    priv total_reclaimed: u64
+    priv total_quarantined_reclaimed: u64
+    priv total_sweeps: u64
+}
+
+/// Constructs an empty `ReclamationPool` keyed by `sip_key` with strict capacity
+/// `1 <= max_resources <= MAX_TRACKED_RESOURCES`.
+pub fn ReclamationPool.new(
+    sip_key: std.crypto.SipKey,
+    max_resources: u64,
+) -> ReclamationPool fails { MacrophageError } {
+    if max_resources == 0u64 || max_resources > MAX_TRACKED_RESOURCES {
+        fail MacrophageError.InvalidConfig
+    }
+    ReclamationPool {
+        entries: heme.core.secure_map_with_key<str, ResourceRecord>(sip_key),
+        max_resources,
+        sweep_cursor: 0u64,
+        active_count: 0u64,
+        quarantined_count: 0u64,
+        total_registered: 0u64,
+        total_reclaimed: 0u64,
+        total_quarantined_reclaimed: 0u64,
+        total_sweeps: 0u64,
+    }
+}
+
+/// Constructs an empty `ReclamationPool` with default capacity `DEFAULT_MAX_TRACKED_RESOURCES`.
+pub fn ReclamationPool.with_defaults(sip_key: std.crypto.SipKey) -> ReclamationPool {
+    ReclamationPool {
+        entries: heme.core.secure_map_with_key<str, ResourceRecord>(sip_key),
+        max_resources: DEFAULT_MAX_TRACKED_RESOURCES,
+        sweep_cursor: 0u64,
+        active_count: 0u64,
+        quarantined_count: 0u64,
+        total_registered: 0u64,
+        total_reclaimed: 0u64,
+        total_quarantined_reclaimed: 0u64,
+        total_sweeps: 0u64,
+    }
+}
+
+pub fn ReclamationPool.len(pool: ReclamationPool) -> u64 { pool.entries.len() }
+pub fn ReclamationPool.is_empty(pool: ReclamationPool) -> bool { pool.entries.is_empty() }
+pub fn ReclamationPool.max_resources(pool: ReclamationPool) -> u64 { pool.max_resources }
+pub fn ReclamationPool.contains(pool: ReclamationPool, id: str) -> bool { pool.entries.contains_str(id) }
+
+/// Returns conservation statistics for `pool` with zero heap allocations.
+pub fn ReclamationPool.stats(pool: ReclamationPool) -> PoolStats {
+    PoolStats {
+        max_resources: pool.max_resources,
+        active: pool.active_count,
+        quarantined: pool.quarantined_count,
+        total_registered: pool.total_registered,
+        total_reclaimed: pool.total_reclaimed,
+        total_quarantined_reclaimed: pool.total_quarantined_reclaimed,
+        total_sweeps: pool.total_sweeps,
+    }
+}
+
+/// Returns the current `ResourceState` of `id`, or `.None` if unknown or already reclaimed.
+pub fn ReclamationPool.state_of(pool: ReclamationPool, id: str) -> Option<ResourceState> {
+    match pool.entries.get_view_str(id) {
+        .Some(rec) => .Some(rec.state)
+        .None => .None
+    }
+}
+
+/// Borrows the tracked `ResourceRecord` for `id` without allocating.
+pub fn ReclamationPool.get_view(
+    pool: ReclamationPool,
+    id: str,
+) -> Option<view ResourceRecord> from { pool } {
+    pool.entries.get_view_str(id)
+}
+
+/// Registers a new handle `id` as `ResourceState.Active` with expiry `saturating_add_u64(now_ns, ttl_ns)`.
+/// Fails closed on invalid key, `ttl_ns == 0`, duplicate `id`, or `PoolFull`.
+pub fn ReclamationPool.register(
+    mut pool: ReclamationPool,
+    id: str,
+    ttl_ns: u64,
+    now_ns: u64,
+) fails { MacrophageError } {
+    validate_key(id)?
+    if ttl_ns == 0u64 {
+        fail MacrophageError.InvalidTtl
+    }
+    if pool.entries.contains_str(id) {
+        fail MacrophageError.DuplicateResource
+    }
+    if pool.entries.len() >= pool.max_resources {
+        fail MacrophageError.PoolFull { max: pool.max_resources }
+    }
+    let rec = ResourceRecord {
+        state: .Active,
+        created_at_ns: now_ns,
+        last_heartbeat_ns: now_ns,
+        expires_at_ns: saturating_add_u64(now_ns, ttl_ns),
+        quarantined_at_ns: 0u64,
+        quarantine_reason: "",
+    }
+    pool.entries.insert(id.clone(), move rec)
+    pool.active_count = pool.active_count + 1u64
+    pool.total_registered = pool.total_registered + 1u64
+}
+
+/// Refreshes the TTL of an `Active`, non-expired handle `id` in place with zero heap allocations.
+/// Fails closed if `id` is missing, already `Quarantined`, or already expired (`now_ns >= expires_at_ns`).
+pub fn ReclamationPool.touch(
+    mut pool: ReclamationPool,
+    id: str,
+    ttl_ns: u64,
+    now_ns: u64,
+) fails { MacrophageError } {
+    validate_key(id)?
+    if ttl_ns == 0u64 {
+        fail MacrophageError.InvalidTtl
+    }
+    match pool.entries.index_of_str_opt(id) {
+        .None => fail MacrophageError.ResourceNotFound
+        .Some(idx) => {
+            let vals = pool.entries.values_view_mut()
+            if vals[idx].state == .Quarantined {
+                fail MacrophageError.ResourceQuarantined
+            }
+            if now_ns >= vals[idx].expires_at_ns {
+                fail MacrophageError.ResourceExpired
+            }
+            vals[idx].last_heartbeat_ns = now_ns
+            vals[idx].expires_at_ns = saturating_add_u64(now_ns, ttl_ns)
+        }
+    }
+}
+
+/// Marks tracked handle `id` as `ResourceState.Quarantined` with `reason_code` at `now_ns`.
+/// Quarantined handles refuse `touch()` heartbeats and are reclaimed once expired or released.
+pub fn ReclamationPool.quarantine(
+    mut pool: ReclamationPool,
+    id: str,
+    reason_code: str,
+    now_ns: u64,
+) fails { MacrophageError } {
+    validate_key(id)?
+    validate_reason(reason_code)?
+    match pool.entries.index_of_str_opt(id) {
+        .None => fail MacrophageError.ResourceNotFound
+        .Some(idx) => {
+            let vals = pool.entries.values_view_mut()
+            let was_active = vals[idx].state == .Active
+            vals[idx].state = .Quarantined
+            vals[idx].quarantined_at_ns = now_ns
+            vals[idx].quarantine_reason = reason_code.clone()
+            if was_active {
+                pool.active_count = pool.active_count - 1u64
+                pool.quarantined_count = pool.quarantined_count + 1u64
+            }
+        }
+    }
+}
+
+/// Marks tracked handle `id` as `ResourceState.Quarantined` and shortens its expiry to at most
+/// `saturating_add_u64(now_ns, grace_ttl_ns)` so debris drains promptly on the next sweep.
+pub fn ReclamationPool.quarantine_with_ttl(
+    mut pool: ReclamationPool,
+    id: str,
+    reason_code: str,
+    grace_ttl_ns: u64,
+    now_ns: u64,
+) fails { MacrophageError } {
+    validate_key(id)?
+    validate_reason(reason_code)?
+    match pool.entries.index_of_str_opt(id) {
+        .None => fail MacrophageError.ResourceNotFound
+        .Some(idx) => {
+            let vals = pool.entries.values_view_mut()
+            let was_active = vals[idx].state == .Active
+            vals[idx].state = .Quarantined
+            vals[idx].quarantined_at_ns = now_ns
+            vals[idx].quarantine_reason = reason_code.clone()
+            let new_exp = saturating_add_u64(now_ns, grace_ttl_ns)
+            if new_exp < vals[idx].expires_at_ns {
+                vals[idx].expires_at_ns = new_exp
+            }
+            if was_active {
+                pool.active_count = pool.active_count - 1u64
+                pool.quarantined_count = pool.quarantined_count + 1u64
+            }
+        }
+    }
+}
+
+/// Immediately reclaims and removes handle `id`, returning its prior `ResourceState` if present.
+pub fn ReclamationPool.release(mut pool: ReclamationPool, id: str) -> Option<ResourceState> {
+    match pool.entries.remove(id.clone()) {
+        .None => .None
+        .Some(rec) => {
+            if rec.state == .Active {
+                pool.active_count = pool.active_count - 1u64
+            } else if rec.state == .Quarantined {
+                pool.quarantined_count = pool.quarantined_count - 1u64
+                pool.total_quarantined_reclaimed = pool.total_quarantined_reclaimed + 1u64
+            }
+            pool.total_reclaimed = pool.total_reclaimed + 1u64
+            if pool.entries.is_empty() {
+                pool.sweep_cursor = 0u64
+            }
+            .Some(rec.state)
+        }
+    }
+}
+
+/// Scans at most `max_batch` entries starting from the internal round-robin cursor, reclaiming
+/// every scanned handle whose `now_ns >= expires_at_ns`.
+///
+/// Bounding each pass to `max_batch` prevents GC-style stop-the-world pauses while ensuring
+/// every tracked resource is visited within `ceil(len / max_batch)` consecutive sweeps.
+pub fn ReclamationPool.sweep_expired(
+    mut pool: ReclamationPool,
+    now_ns: u64,
+    max_batch: u64,
+) -> SweepReport {
+    let n = pool.entries.len()
+    pool.total_sweeps = pool.total_sweeps + 1u64
+    if n == 0u64 || max_batch == 0u64 {
+        return SweepReport {
+            scanned: 0u64,
+            reclaimed: 0u64,
+            quarantined_reclaimed: 0u64,
+            remaining: n,
+        }
+    }
+
+    let to_scan = if max_batch < n { max_batch } else { n }
+    let start = pool.sweep_cursor % n
+    let expired_keys: Vec<str> = Vec.new()
+
+    let keys = pool.entries.keys_view()
+    let vals = pool.entries.values_view()
+    for step in 0u64..to_scan {
+        let idx = (start + step) % n
+        if now_ns >= vals[idx].expires_at_ns {
+            expired_keys.push(keys[idx].clone())
+        }
+    }
+
+    let reclaimed = 0u64
+    let quarantined_reclaimed = 0u64
+    for i in 0u64..expired_keys.len() {
+        match pool.entries.remove(expired_keys[i].clone()) {
+            .Some(rec) => {
+                reclaimed = reclaimed + 1u64
+                if rec.state == .Active {
+                    pool.active_count = pool.active_count - 1u64
+                } else if rec.state == .Quarantined {
+                    pool.quarantined_count = pool.quarantined_count - 1u64
+                    quarantined_reclaimed = quarantined_reclaimed + 1u64
+                }
+            }
+            .None => ()
+        }
+    }
+
+    pool.total_reclaimed = pool.total_reclaimed + reclaimed
+    pool.total_quarantined_reclaimed = pool.total_quarantined_reclaimed + quarantined_reclaimed
+
+    let remaining = pool.entries.len()
+    if remaining == 0u64 {
+        pool.sweep_cursor = 0u64
+    } else if reclaimed == 0u64 {
+        pool.sweep_cursor = (start + to_scan) % remaining
+    } else {
+        // `SecureMap.remove` swaps tail elements into deleted slots; keep cursor at `start`
+        // (clamped into `0..remaining`) so swapped-in tail entries are never skipped.
+        pool.sweep_cursor = start % remaining
+    }
+
+    SweepReport {
+        scanned: to_scan,
+        reclaimed,
+        quarantined_reclaimed,
+        remaining,
+    }
+}

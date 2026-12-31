@@ -1,0 +1,343 @@
+/// HashDoS-safe, cardinality-bounded subject quarantine table (`QuarantineTable`) with strike
+/// thresholds, saturating exponential escalation, and zero-alloc hot-path lookup
+/// (`namespace heme.macrophage`).
+namespace heme.macrophage
+
+/// Validated escalation and capacity policy for `QuarantineTable`.
+@derive(Copy, Eq, Show)
+pub struct QuarantineConfig {
+    pub max_subjects: u64 = DEFAULT_MAX_QUARANTINE_SUBJECTS
+    pub strike_threshold: u64 = DEFAULT_STRIKE_THRESHOLD
+    pub base_duration_ns: u64 = DEFAULT_BASE_QUARANTINE_NS
+    pub max_duration_ns: u64 = DEFAULT_MAX_QUARANTINE_NS
+    pub backoff_factor: u64 = 2u64
+}
+
+/// Validates `cfg`, rejecting zero/out-of-bounds limits, zero durations, or inverted bounds.
+pub fn QuarantineConfig.validate(cfg: QuarantineConfig) fails { MacrophageError } {
+    if cfg.max_subjects == 0u64 || cfg.max_subjects > MAX_QUARANTINE_SUBJECTS {
+        fail MacrophageError.InvalidConfig
+    }
+    if cfg.strike_threshold == 0u64 {
+        fail MacrophageError.InvalidConfig
+    }
+    if cfg.base_duration_ns == 0u64 || cfg.max_duration_ns < cfg.base_duration_ns {
+        fail MacrophageError.InvalidConfig
+    }
+    if cfg.backoff_factor == 0u64 || cfg.backoff_factor > MAX_BACKOFF_FACTOR {
+        fail MacrophageError.InvalidConfig
+    }
+}
+
+/// Current quarantine state of a subject evaluated at monotonic timestamp `now_ns`.
+@derive(Copy, Eq, Show)
+pub enum QuarantineStatus {
+    Clear { strikes: u64 }
+    Quarantined { strikes: u64, quarantine_count: u64, expires_at_ns: u64 }
+}
+
+/// Returns `true` iff `s` is `QuarantineStatus.Quarantined`.
+pub fn QuarantineStatus.is_quarantined(s: QuarantineStatus) -> bool {
+    match s {
+        .Clear { .. } => false
+        .Quarantined { .. } => true
+    }
+}
+
+/// Stored audit state for a tracked offending subject inside `QuarantineTable`.
+@derive(Eq, Show)
+pub struct QuarantineRecord {
+    pub strikes: u64
+    pub quarantine_count: u64
+    pub quarantined_until_ns: u64
+    pub last_violation_ns: u64
+    pub last_reason: str
+}
+
+/// Overflow-free escalating quarantine duration: `min(max_ns, base_ns * factor^(count - 1))`.
+priv fn compute_escalated_duration(cfg: QuarantineConfig, quarantine_count: u64) -> u64 {
+    let dur = cfg.base_duration_ns
+    if quarantine_count <= 1u64 || cfg.backoff_factor == 1u64 {
+        return dur
+    }
+    let steps = quarantine_count - 1u64
+    for _ in 0u64..steps {
+        if dur >= cfg.max_duration_ns {
+            return cfg.max_duration_ns
+        }
+        dur = saturating_mul_u64(dur, cfg.backoff_factor)
+    }
+    if dur > cfg.max_duration_ns {
+        cfg.max_duration_ns
+    } else {
+        dur
+    }
+}
+
+/// HashDoS-safe, cardinality-bounded quarantine table backed by keyed `std.SecureMap`.
+///
+/// Tracks strike counts per offending subject, escalates repeat offenders into saturating
+/// exponentially longer quarantine windows, answers `is_quarantined(subject, now_ns)` with
+/// **zero heap allocations**, and reclaims cooled-down entries via `sweep_expired(now_ns)`.
+pub struct QuarantineTable {
+    priv entries: std.SecureMap<str, QuarantineRecord>
+    priv cfg: QuarantineConfig
+    priv total_violations: u64
+    priv total_quarantines: u64
+}
+
+/// Constructs an empty `QuarantineTable` keyed by `sip_key` after validating `cfg`.
+pub fn QuarantineTable.new(
+    sip_key: std.crypto.SipKey,
+    cfg: QuarantineConfig,
+) -> QuarantineTable fails { MacrophageError } {
+    cfg.validate()?
+    QuarantineTable {
+        entries: heme.core.secure_map_with_key<str, QuarantineRecord>(sip_key),
+        cfg,
+        total_violations: 0u64,
+        total_quarantines: 0u64,
+    }
+}
+
+/// Constructs an empty `QuarantineTable` using default thresholds and ceilings.
+pub fn QuarantineTable.with_defaults(sip_key: std.crypto.SipKey) -> QuarantineTable {
+    QuarantineTable {
+        entries: heme.core.secure_map_with_key<str, QuarantineRecord>(sip_key),
+        cfg: QuarantineConfig {},
+        total_violations: 0u64,
+        total_quarantines: 0u64,
+    }
+}
+
+pub fn QuarantineTable.config(table: QuarantineTable) -> QuarantineConfig { table.cfg }
+pub fn QuarantineTable.len(table: QuarantineTable) -> u64 { table.entries.len() }
+pub fn QuarantineTable.is_empty(table: QuarantineTable) -> bool { table.entries.is_empty() }
+pub fn QuarantineTable.total_violations(table: QuarantineTable) -> u64 { table.total_violations }
+pub fn QuarantineTable.total_quarantines(table: QuarantineTable) -> u64 { table.total_quarantines }
+
+/// Hot-path check returning `true` iff `subject` is actively quarantined at `now_ns`.
+/// Strictly **zero heap allocations** (verified by `@budget(max_heap_allocs: 0)`).
+pub fn QuarantineTable.is_quarantined(
+    table: QuarantineTable,
+    subject: str,
+    now_ns: u64,
+) -> bool {
+    match table.entries.get_view_str(subject) {
+        .None => false
+        .Some(rec) => rec.quarantined_until_ns > now_ns
+    }
+}
+
+/// Returns the detailed `QuarantineStatus` of `subject` at `now_ns` with zero heap allocations.
+pub fn QuarantineTable.status_of(
+    table: QuarantineTable,
+    subject: str,
+    now_ns: u64,
+) -> QuarantineStatus {
+    match table.entries.get_view_str(subject) {
+        .None => .Clear { strikes: 0u64 }
+        .Some(rec) => {
+            if rec.quarantined_until_ns > now_ns {
+                .Quarantined {
+                    strikes: rec.strikes,
+                    quarantine_count: rec.quarantine_count,
+                    expires_at_ns: rec.quarantined_until_ns,
+                }
+            } else {
+                .Clear { strikes: rec.strikes }
+            }
+        }
+    }
+}
+
+/// Borrows the raw `QuarantineRecord` for `subject` without allocating.
+pub fn QuarantineTable.get_view(
+    table: QuarantineTable,
+    subject: str,
+) -> Option<view QuarantineRecord> from { table } {
+    table.entries.get_view_str(subject)
+}
+
+/// Counts subjects currently actively quarantined (`quarantined_until_ns > now_ns`).
+pub fn QuarantineTable.active_quarantined_count(table: QuarantineTable, now_ns: u64) -> u64 {
+    let vals = table.entries.values_view()
+    let active = 0u64
+    for i in 0u64..vals.len() {
+        if vals[i].quarantined_until_ns > now_ns {
+            active = active + 1u64
+        }
+    }
+    active
+}
+
+/// Records one security violation for `subject` at `now_ns` and returns the updated `QuarantineStatus`.
+///
+/// Once a subject's cumulative strike count reaches `cfg.strike_threshold`, it transitions to
+/// `Quarantined` for `base_duration_ns`; each subsequent violation escalates the quarantine
+/// window by `cfg.backoff_factor` up to `cfg.max_duration_ns` using saturating arithmetic.
+/// Fails closed with `QuarantineTableFull` when adding a new subject past `cfg.max_subjects`.
+pub fn QuarantineTable.record_violation(
+    mut table: QuarantineTable,
+    subject: str,
+    reason_code: str,
+    now_ns: u64,
+) -> QuarantineStatus fails { MacrophageError } {
+    validate_key(subject)?
+    validate_reason(reason_code)?
+
+    match table.entries.index_of_str_opt(subject) {
+        .Some(idx) => {
+            let vals = table.entries.values_view_mut()
+            let new_strikes = saturating_add_u64(vals[idx].strikes, 1u64)
+            vals[idx].strikes = new_strikes
+            vals[idx].last_violation_ns = now_ns
+            vals[idx].last_reason = reason_code.clone()
+            table.total_violations = saturating_add_u64(table.total_violations, 1u64)
+
+            if new_strikes >= table.cfg.strike_threshold {
+                let next_q = saturating_add_u64(vals[idx].quarantine_count, 1u64)
+                let dur = compute_escalated_duration(table.cfg, next_q)
+                let candidate_until = saturating_add_u64(now_ns, dur)
+                let until = if candidate_until > vals[idx].quarantined_until_ns {
+                    candidate_until
+                } else {
+                    vals[idx].quarantined_until_ns
+                }
+                vals[idx].quarantine_count = next_q
+                vals[idx].quarantined_until_ns = until
+                table.total_quarantines = saturating_add_u64(table.total_quarantines, 1u64)
+                .Quarantined {
+                    strikes: new_strikes,
+                    quarantine_count: next_q,
+                    expires_at_ns: until,
+                }
+            } else {
+                .Clear { strikes: new_strikes }
+            }
+        }
+        .None => {
+            if table.entries.len() >= table.cfg.max_subjects {
+                fail MacrophageError.QuarantineTableFull { max: table.cfg.max_subjects }
+            }
+            let triggered = 1u64 >= table.cfg.strike_threshold
+            let q_count = if triggered { 1u64 } else { 0u64 }
+            let until = if triggered {
+                saturating_add_u64(now_ns, table.cfg.base_duration_ns)
+            } else {
+                0u64
+            }
+            let rec = QuarantineRecord {
+                strikes: 1u64,
+                quarantine_count: q_count,
+                quarantined_until_ns: until,
+                last_violation_ns: now_ns,
+                last_reason: reason_code.clone(),
+            }
+            table.entries.insert(subject.clone(), move rec)
+            table.total_violations = saturating_add_u64(table.total_violations, 1u64)
+            if triggered {
+                table.total_quarantines = saturating_add_u64(table.total_quarantines, 1u64)
+                .Quarantined {
+                    strikes: 1u64,
+                    quarantine_count: 1u64,
+                    expires_at_ns: until,
+                }
+            } else {
+                .Clear { strikes: 1u64 }
+            }
+        }
+    }
+}
+
+/// Immediately quarantines `subject` for `min(duration_ns, cfg.max_duration_ns)` starting at `now_ns`
+/// (bypassing `strike_threshold` for high-severity incidents).
+pub fn QuarantineTable.quarantine_immediately(
+    mut table: QuarantineTable,
+    subject: str,
+    reason_code: str,
+    duration_ns: u64,
+    now_ns: u64,
+) -> QuarantineStatus fails { MacrophageError } {
+    validate_key(subject)?
+    validate_reason(reason_code)?
+    if duration_ns == 0u64 {
+        fail MacrophageError.InvalidTtl
+    }
+    let clamped = if duration_ns > table.cfg.max_duration_ns {
+        table.cfg.max_duration_ns
+    } else {
+        duration_ns
+    }
+    let candidate_until = saturating_add_u64(now_ns, clamped)
+
+    match table.entries.index_of_str_opt(subject) {
+        .Some(idx) => {
+            let vals = table.entries.values_view_mut()
+            let new_strikes = saturating_add_u64(vals[idx].strikes, 1u64)
+            let next_q = saturating_add_u64(vals[idx].quarantine_count, 1u64)
+            let until = if candidate_until > vals[idx].quarantined_until_ns {
+                candidate_until
+            } else {
+                vals[idx].quarantined_until_ns
+            }
+            vals[idx].strikes = new_strikes
+            vals[idx].quarantine_count = next_q
+            vals[idx].quarantined_until_ns = until
+            vals[idx].last_violation_ns = now_ns
+            vals[idx].last_reason = reason_code.clone()
+            table.total_violations = saturating_add_u64(table.total_violations, 1u64)
+            table.total_quarantines = saturating_add_u64(table.total_quarantines, 1u64)
+            .Quarantined {
+                strikes: new_strikes,
+                quarantine_count: next_q,
+                expires_at_ns: until,
+            }
+        }
+        .None => {
+            if table.entries.len() >= table.cfg.max_subjects {
+                fail MacrophageError.QuarantineTableFull { max: table.cfg.max_subjects }
+            }
+            let rec = QuarantineRecord {
+                strikes: 1u64,
+                quarantine_count: 1u64,
+                quarantined_until_ns: candidate_until,
+                last_violation_ns: now_ns,
+                last_reason: reason_code.clone(),
+            }
+            table.entries.insert(subject.clone(), move rec)
+            table.total_violations = saturating_add_u64(table.total_violations, 1u64)
+            table.total_quarantines = saturating_add_u64(table.total_quarantines, 1u64)
+            .Quarantined {
+                strikes: 1u64,
+                quarantine_count: 1u64,
+                expires_at_ns: candidate_until,
+            }
+        }
+    }
+}
+
+/// Administratively releases and removes `subject` from the quarantine table, returning `true`
+/// iff an entry existed.
+pub fn QuarantineTable.release(mut table: QuarantineTable, subject: str) -> bool {
+    match table.entries.remove(subject.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Reclaims every previously quarantined subject whose cooldown has elapsed
+/// (`quarantined_until_ns > 0 && now_ns >= quarantined_until_ns`), returning the count removed.
+/// Sub-threshold warning records (`quarantined_until_ns == 0`) are preserved until escalated or cleared.
+pub fn QuarantineTable.sweep_expired(mut table: QuarantineTable, now_ns: u64) -> u64 {
+    let before = table.entries.len()
+    table.entries.retain(|_, rec| {
+        rec.quarantined_until_ns == 0u64 || rec.quarantined_until_ns > now_ns
+    })
+    before - table.entries.len()
+}
+
+/// Clears all tracked subjects while retaining `SipKey` and table allocation capacity.
+pub fn QuarantineTable.clear(mut table: QuarantineTable) {
+    table.entries.clear()
+}

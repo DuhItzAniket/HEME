@@ -1,0 +1,154 @@
+/// Bounded resource reclamation and escalating subject quarantine for Project HEME
+/// (`namespace heme.macrophage`).
+///
+/// Plain-English engineering summary: provides two deterministic, HashDoS-safe (`std.SecureMap`),
+/// zero-capability (`caps: []`) cleanup primitives:
+/// 1. `ReclamationPool` — tracks leased or ephemeral handles with overflow-free TTL expiry,
+///    quarantine tagging, and bounded round-robin batch sweeps (`sweep_expired(now_ns, max_batch)`)
+///    so resource reclamation never induces unbounded pause spikes.
+/// 2. `QuarantineTable` — tracks offending clients or subjects with strike thresholds, saturating
+///    exponential quarantine escalation, zero-allocation hot-path checks (`is_quarantined`), and
+///    deterministic cooldown expiry.
+///
+/// Biological basis (`NAMING_RATIONALE.md` `#06`): macrophages perform phagocytic clearance of
+/// dead cells, expired debris, and quarantined targets. Metaphor boundary: all state transitions,
+/// TTL expiries, and batch sweep sizes are strictly deterministic and bounded with explicit integer
+/// ceilings and zero background threads or implicit GC pauses.
+namespace heme.macrophage
+
+/// Hard ceiling on tracked handles inside a single `ReclamationPool`.
+pub const MAX_TRACKED_RESOURCES: u64 = 16_384u64
+
+/// Default ceiling on tracked handles inside a `ReclamationPool`.
+pub const DEFAULT_MAX_TRACKED_RESOURCES: u64 = 4_096u64
+
+/// Hard ceiling on tracked subjects inside a single `QuarantineTable`.
+pub const MAX_QUARANTINE_SUBJECTS: u64 = 16_384u64
+
+/// Default ceiling on tracked subjects inside a `QuarantineTable`.
+pub const DEFAULT_MAX_QUARANTINE_SUBJECTS: u64 = 4_096u64
+
+/// Maximum byte length of a resource ID or subject key (`1..=128` safe ASCII bytes).
+pub const MAX_KEY_BYTES: u64 = 128u64
+
+/// Maximum byte length of a quarantine reason code (`1..=64` safe ASCII bytes).
+pub const MAX_REASON_BYTES: u64 = 64u64
+
+/// Default strike threshold before a subject transitions from `Clear` to `Quarantined`.
+pub const DEFAULT_STRIKE_THRESHOLD: u64 = 3u64
+
+/// Default initial quarantine duration (`30 s` in nanoseconds).
+pub const DEFAULT_BASE_QUARANTINE_NS: u64 = 30_000_000_000u64
+
+/// Default maximum escalated quarantine duration (`1 h` in nanoseconds).
+pub const DEFAULT_MAX_QUARANTINE_NS: u64 = 3_600_000_000_000u64
+
+/// Maximum permitted exponential backoff multiplier for `QuarantineConfig.backoff_factor`.
+pub const MAX_BACKOFF_FACTOR: u64 = 16u64
+
+/// Lifecycle state of a tracked handle inside `ReclamationPool`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ResourceState {
+    Active
+    Quarantined
+    Reclaimed
+}
+
+/// Typed, copyable, secret-free failure taxonomy for `heme.macrophage`.
+@derive(Copy, Eq, Show)
+pub enum MacrophageError {
+    InvalidConfig
+    InvalidKey
+    InvalidReason
+    InvalidTtl
+    DuplicateResource
+    ResourceNotFound
+    ResourceQuarantined
+    ResourceExpired
+    PoolFull { max: u64 }
+    QuarantineTableFull { max: u64 }
+}
+
+impl heme.core.ClassifyError for MacrophageError {
+    fn error_class(e: MacrophageError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidKey | .InvalidReason | .InvalidTtl => .InvalidInput
+            .DuplicateResource => .Conflict
+            .ResourceNotFound => .NotFound
+            .ResourceQuarantined => .Forbidden
+            .ResourceExpired => .Timeout
+            .PoolFull { .. } | .QuarantineTableFull { .. } => .Overloaded
+        }
+    }
+}
+
+/// Stable machine-readable error code for `MacrophageError`.
+pub fn MacrophageError.code(e: MacrophageError) -> str {
+    match e {
+        .InvalidConfig => "MACROPHAGE_INVALID_CONFIG"
+        .InvalidKey => "MACROPHAGE_INVALID_KEY"
+        .InvalidReason => "MACROPHAGE_INVALID_REASON"
+        .InvalidTtl => "MACROPHAGE_INVALID_TTL"
+        .DuplicateResource => "MACROPHAGE_DUPLICATE_RESOURCE"
+        .ResourceNotFound => "MACROPHAGE_RESOURCE_NOT_FOUND"
+        .ResourceQuarantined => "MACROPHAGE_RESOURCE_QUARANTINED"
+        .ResourceExpired => "MACROPHAGE_RESOURCE_EXPIRED"
+        .PoolFull { .. } => "MACROPHAGE_POOL_FULL"
+        .QuarantineTableFull { .. } => "MACROPHAGE_QUARANTINE_TABLE_FULL"
+    }
+}
+
+/// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
+pub fn MacrophageError.to_heme_error(e: MacrophageError, move detail: str) -> heme.core.HemeError {
+    let cls = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.new(cls, MacrophageError.code(e), move detail)
+}
+
+/// Overflow-free saturating `u64` addition.
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Overflow-free saturating `u64` multiplication.
+pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// Validates a non-empty printable ASCII key (`1..=MAX_KEY_BYTES`, no control chars or whitespace).
+pub fn validate_key(raw: str) fails { MacrophageError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_KEY_BYTES {
+        fail MacrophageError.InvalidKey
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 {
+            fail MacrophageError.InvalidKey
+        }
+    }
+}
+
+/// Validates a non-empty quarantine reason code (`1..=MAX_REASON_BYTES`, printable ASCII, no controls).
+pub fn validate_reason(raw: str) fails { MacrophageError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_REASON_BYTES {
+        fail MacrophageError.InvalidReason
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b > 0x7eu8 {
+            fail MacrophageError.InvalidReason
+        }
+    }
+}

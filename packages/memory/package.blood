@@ -1,0 +1,17 @@
+/// Bounded, tenant-isolated, token-budgeted working and episodic memory store for AI agents
+/// and long-lived services (`namespace heme.memory`).
+/// Pure, zero-capability (`caps: []`), zero FFI, zero `std.Unsafe`, deterministic execution
+/// with keyed `std.SecureMap` tenant partitioning, `std.Redacted<str>` secret isolation,
+/// deterministic FIFO/LRU/LowestImportance eviction, TTL expiry, and context-window assembly.
+Package {
+    name: "heme.memory"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+    ]
+    test_deps: []
+}

@@ -1,0 +1,363 @@
+/// Exhaustive unit, boundary, HashDoS-ceiling, overflow-safety, zero-allocation `@budget`,
+/// and VM `std.Tape` property tests for `heme.macrophage` (100% pure, zero `sleep()`).
+namespace heme.macrophage
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x49u8, 0x4au8, 0x4bu8, 0x4cu8, 0x4du8, 0x4eu8, 0x4fu8, 0x50u8,
+    ])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_paths(
+    table: QuarantineTable,
+    pool: ReclamationPool,
+    subject_quarantined: str,
+    subject_missing: str,
+    now_ns: u64,
+) -> bool {
+    let q_hit = table.is_quarantined(subject_quarantined, now_ns)
+    let q_miss = !table.is_quarantined(subject_missing, now_ns)
+    let st_hit = table.status_of(subject_quarantined, now_ns).is_quarantined()
+    let st_miss = !table.status_of(subject_missing, now_ns).is_quarantined()
+    let p_stats = pool.stats()
+    let p_conserved = p_stats.total_registered == p_stats.active + p_stats.quarantined + p_stats.total_reclaimed
+    q_hit && q_miss && st_hit && st_miss && p_conserved
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ClassifyError & saturating arithmetic boundaries
+// ---------------------------------------------------------------------------
+
+test "macrophage_error classifies via heme.core.ClassifyError and handles u64.MAX saturation" {
+    assert heme.core.ClassifyError.error_class(MacrophageError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(MacrophageError.InvalidKey) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(MacrophageError.InvalidReason) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(MacrophageError.InvalidTtl) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(MacrophageError.DuplicateResource) == .Conflict
+    assert heme.core.ClassifyError.error_class(MacrophageError.ResourceNotFound) == .NotFound
+    assert heme.core.ClassifyError.error_class(MacrophageError.ResourceQuarantined) == .Forbidden
+    assert heme.core.ClassifyError.error_class(MacrophageError.ResourceExpired) == .Timeout
+    assert heme.core.ClassifyError.error_class(MacrophageError.PoolFull { max: 8u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(MacrophageError.QuarantineTableFull { max: 8u64 }) == .Overloaded
+
+    assert heme.core.is_error_retryable(MacrophageError.PoolFull { max: 4u64 })
+    assert heme.core.is_error_retryable(MacrophageError.ResourceExpired)
+    assert !heme.core.is_error_retryable(MacrophageError.ResourceQuarantined)
+    assert !heme.core.is_error_retryable(MacrophageError.InvalidKey)
+
+    let herr = MacrophageError.PoolFull { max: 16u64 }.to_heme_error("pool saturated")
+    assert herr.code == "MACROPHAGE_POOL_FULL"
+    assert herr.http_status() == 429u16
+
+    // Overflow-free saturating boundaries at u64.MAX
+    assert saturating_add_u64(std.u64.MAX, 1u64) == std.u64.MAX
+    assert saturating_add_u64(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+    assert saturating_add_u64(10u64, 20u64) == 30u64
+    assert saturating_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX
+    assert saturating_mul_u64(std.u64.MAX, 0u64) == 0u64
+    assert saturating_mul_u64(7u64, 6u64) == 42u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. ReclamationPool lifecycle: register, touch, quarantine, TTL & bounded sweep
+// ---------------------------------------------------------------------------
+
+test "reclamation_pool tracks TTL heartbeats, quarantine blocking, and bounded round-robin sweeps" {
+    let pool = ReclamationPool.new(test_sip_key(), 8u64)?
+    assert pool.is_empty() && pool.max_resources() == 8u64
+
+    // Register 5 handles with staggered TTLs at t = 1_000
+    pool.register("h-1", 100u64, 1_000u64)?
+    pool.register("h-2", 200u64, 1_000u64)?
+    pool.register("h-3", 100u64, 1_000u64)?
+    pool.register("h-4", 500u64, 1_000u64)?
+    pool.register("h-5", 100u64, 1_000u64)?
+    assert pool.len() == 5u64
+    assert pool.state_of("h-1") == .Some(.Active)
+
+    // Duplicate registration fails closed
+    let dup_err = try {
+        pool.register("h-1", 100u64, 1_050u64)?
+        false
+    } catch {
+        MacrophageError.DuplicateResource => true
+        _ => ?
+    }
+    assert dup_err
+
+    // Touch refreshes h-1 to expire at 1_050 + 300 = 1_350
+    pool.touch("h-1", 300u64, 1_050u64)?
+    match pool.get_view("h-1") {
+        .Some(rec) => assert rec.expires_at_ns == 1_350u64 && rec.last_heartbeat_ns == 1_050u64
+        .None => assert false
+    }
+
+    // Quarantine h-3 -> subsequent touch MUST fail closed with ResourceQuarantined
+    pool.quarantine("h-3", "CORRUPT_HANDLE", 1_060u64)?
+    assert pool.state_of("h-3") == .Some(.Quarantined)
+    let touch_q_denied = try {
+        pool.touch("h-3", 100u64, 1_070u64)?
+        false
+    } catch {
+        MacrophageError.ResourceQuarantined => true
+        _ => ?
+    }
+    assert touch_q_denied
+
+    // Expired handle h-5 (expires at 1_100) cannot be touched at t = 1_100
+    let touch_exp_denied = try {
+        pool.touch("h-5", 100u64, 1_100u64)?
+        false
+    } catch {
+        MacrophageError.ResourceExpired => true
+        _ => ?
+    }
+    assert touch_exp_denied
+
+    // Bounded batch sweeps at t = 1_150: max_batch = 2 never scans > 2 items per call!
+    let rep1 = pool.sweep_expired(1_150u64, 2u64)
+    assert rep1.scanned == 2u64
+    let rep2 = pool.sweep_expired(1_150u64, 2u64)
+    assert rep2.scanned <= 2u64
+    let rep3 = pool.sweep_expired(1_150u64, 2u64)
+    assert rep3.scanned <= 2u64
+
+    // Both expired entries (h-3 quarantined & h-5 active) must now be reclaimed
+    assert !pool.contains("h-3") && !pool.contains("h-5")
+    assert pool.contains("h-1") && pool.contains("h-2") && pool.contains("h-4")
+    let st = pool.stats()
+    assert st.total_registered == 5u64
+    assert st.active == 3u64
+    assert st.quarantined == 0u64
+    assert st.total_reclaimed == 2u64
+    assert st.total_quarantined_reclaimed == 1u64
+    assert st.total_registered == st.active + st.quarantined + st.total_reclaimed
+
+    // Manual release + quarantine_with_ttl shortening
+    assert pool.release("h-2") == .Some(.Active)
+    assert pool.release("missing") is .None
+    pool.quarantine_with_ttl("h-4", "LEAK_SUSPECT", 10u64, 1_160u64)?
+    let rep4 = pool.sweep_expired(1_170u64, 8u64)
+    assert rep4.reclaimed == 1u64 && rep4.quarantined_reclaimed == 1u64 && rep4.remaining == 1u64
+
+    let final_st = pool.stats()
+    assert final_st.total_registered == 5u64
+    assert final_st.active == 1u64
+    assert final_st.quarantined == 0u64
+    assert final_st.total_reclaimed == 4u64
+    assert final_st.total_quarantined_reclaimed == 2u64
+}
+
+test "reclamation_pool enforces HashDoS capacity cap and validates malformed inputs" {
+    // Invalid configs fail closed
+    let bad_zero = try { let _ = ReclamationPool.new(test_sip_key(), 0u64)?; false } catch { MacrophageError.InvalidConfig => true, _ => ? }
+    let bad_huge = try { let _ = ReclamationPool.new(test_sip_key(), MAX_TRACKED_RESOURCES + 1u64)?; false } catch { MacrophageError.InvalidConfig => true, _ => ? }
+    assert bad_zero && bad_huge
+
+    let pool = ReclamationPool.new(test_sip_key(), 2u64)?
+    // Empty key, control char key, zero TTL fail closed
+    let bad_k1 = try { pool.register("", 10u64, 1u64)?; false } catch { MacrophageError.InvalidKey => true, _ => ? }
+    let bad_k2 = try { pool.register("bad key", 10u64, 1u64)?; false } catch { MacrophageError.InvalidKey => true, _ => ? }
+    let bad_ttl = try { pool.register("ok-1", 0u64, 1u64)?; false } catch { MacrophageError.InvalidTtl => true, _ => ? }
+    assert bad_k1 && bad_k2 && bad_ttl
+
+    // Fill to cap = 2, 3rd fails closed with PoolFull
+    pool.register("ok-1", 50u64, 100u64)?
+    pool.register("ok-2", 50u64, 100u64)?
+    let full_err = try {
+        pool.register("ok-3", 50u64, 100u64)?
+        false
+    } catch {
+        MacrophageError.PoolFull { max } => max == 2u64
+        _ => ?
+    }
+    assert full_err && pool.len() == 2u64
+
+    // After sweeping expired entries, slot opens cleanly again
+    let swept = pool.sweep_expired(200u64, 4u64)
+    assert swept.reclaimed == 2u64 && pool.is_empty()
+    pool.register("ok-3", 50u64, 200u64)?
+    assert pool.len() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. QuarantineTable: strike escalation, cooldown release, HashDoS cap, 0-alloc
+// ---------------------------------------------------------------------------
+
+test "quarantine_table escalates exponentially, respects max_duration_ns, and expires cleanly" {
+    let cfg = QuarantineConfig {
+        max_subjects: 4u64,
+        strike_threshold: 3u64,
+        base_duration_ns: 1_000u64,
+        max_duration_ns: 3_500u64,
+        backoff_factor: 2u64,
+    }
+    let qt = QuarantineTable.new(test_sip_key(), cfg)?
+    assert qt.is_empty() && !qt.is_quarantined("attacker-1", 100u64)
+
+    // Strikes 1 and 2 remain Clear
+    let s1 = qt.record_violation("attacker-1", "CRLF_HEADER", 100u64)?
+    assert s1 == .Clear { strikes: 1u64 } && !qt.is_quarantined("attacker-1", 100u64)
+    let s2 = qt.record_violation("attacker-1", "JSON_BOMB", 110u64)?
+    assert s2 == .Clear { strikes: 2u64 } && !qt.is_quarantined("attacker-1", 110u64)
+
+    // Strike 3 triggers 1st quarantine: base = 1_000 -> until 1_120
+    let s3 = qt.record_violation("attacker-1", "TENANT_BYPASS", 120u64)?
+    assert s3 == .Quarantined { strikes: 3u64, quarantine_count: 1u64, expires_at_ns: 1_120u64 }
+    assert qt.is_quarantined("attacker-1", 120u64)
+    assert qt.is_quarantined("attacker-1", 1_119u64)
+    assert !qt.is_quarantined("attacker-1", 1_120u64)
+    assert qt.active_quarantined_count(500u64) == 1u64
+
+    // Strike 4 after cooldown triggers 2nd quarantine: 1_000 * 2 = 2_000 -> until 3_200
+    let s4 = qt.record_violation("attacker-1", "REPEAT_OFFENSE", 1_200u64)?
+    assert s4 == .Quarantined { strikes: 4u64, quarantine_count: 2u64, expires_at_ns: 3_200u64 }
+
+    // Strike 5 triggers 3rd quarantine: min(3_500, 1_000 * 4) = 3_500 -> until 6_800
+    let s5 = qt.record_violation("attacker-1", "PERSISTENT", 3_300u64)?
+    assert s5 == .Quarantined { strikes: 5u64, quarantine_count: 3u64, expires_at_ns: 6_800u64 }
+
+    // Administrative release clears subject immediately
+    assert qt.release("attacker-1")
+    assert !qt.release("attacker-1")
+    assert !qt.is_quarantined("attacker-1", 4_000u64)
+
+    // Immediate quarantine + sweep_expired reclaims cooled-down subjects while keeping warnings
+    let _ = qt.record_violation("warn-only", "MINOR", 5_000u64)?
+    let imm = qt.quarantine_immediately("severe-1", "RCE_PROBE", 9_999u64, 5_000u64)?
+    assert imm == .Quarantined { strikes: 1u64, quarantine_count: 1u64, expires_at_ns: 8_500u64 }
+    assert qt.sweep_expired(8_499u64) == 0u64
+    assert qt.sweep_expired(8_500u64) == 1u64
+    assert !qt.is_quarantined("severe-1", 8_500u64)
+    assert qt.len() == 1u64
+}
+
+test "quarantine_table enforces max_subjects HashDoS cap, u64.MAX saturation, and 0-alloc lookup" {
+    let cfg = QuarantineConfig {
+        max_subjects: 2u64,
+        strike_threshold: 1u64,
+        base_duration_ns: 1_000u64,
+        max_duration_ns: 10_000u64,
+        backoff_factor: 2u64,
+    }
+    let qt = QuarantineTable.new(test_sip_key(), cfg)?
+    let _ = qt.record_violation("sub-a", "ABUSE", std.u64.MAX - 100u64)?
+    assert qt.status_of("sub-a", std.u64.MAX - 50u64) == .Quarantined {
+        strikes: 1u64,
+        quarantine_count: 1u64,
+        expires_at_ns: std.u64.MAX,
+    }
+    let _ = qt.record_violation("sub-b", "ABUSE", 100u64)?
+
+    let cap_err = try {
+        let _ = qt.record_violation("sub-c", "ABUSE", 100u64)?
+        false
+    } catch {
+        MacrophageError.QuarantineTableFull { max } => max == 2u64
+        _ => ?
+    }
+    assert cap_err
+
+    // Zero-allocation @budget verification on is_quarantined, status_of, and pool.stats()
+    let pool = ReclamationPool.with_defaults(test_sip_key())
+    pool.register("res-1", 500u64, 100u64)?
+    assert check_zero_alloc_hot_paths(qt, pool, "sub-b", "sub-unknown", 500u64)
+}
+
+// ---------------------------------------------------------------------------
+// 4. VM std.Tape property tests: conservation & quarantine monotonicity
+// ---------------------------------------------------------------------------
+
+test "prop: ReclamationPool preserves total_registered == active + quarantined + total_reclaimed" (seed: u64, mut t: std.Tape) {
+    let pool = ReclamationPool.new(test_sip_key(), 16u64)?
+    let names: [str; 8] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"]
+    let now_ns = 1_000u64 + (seed % 500u64)
+    let steps = 10u64 + t.pick(24u64)
+
+    for _ in 0u64..steps {
+        let op = t.pick(5u64)
+        let idx = t.pick(8u64)
+        let key = names[idx]
+        now_ns = now_ns + t.pick(40u64)
+
+        if op == 0u64 {
+            let ttl = 20u64 + t.pick(120u64)
+            let _ = try {
+                pool.register(key, ttl, now_ns)?
+                true
+            } catch {
+                MacrophageError.DuplicateResource | MacrophageError.PoolFull { .. } => false
+                _ => ?
+            }
+        } else if op == 1u64 {
+            let ttl = 20u64 + t.pick(100u64)
+            let _ = try {
+                pool.touch(key, ttl, now_ns)?
+                true
+            } catch {
+                MacrophageError.ResourceNotFound | MacrophageError.ResourceQuarantined | MacrophageError.ResourceExpired => false
+                _ => ?
+            }
+        } else if op == 2u64 {
+            let _ = try {
+                pool.quarantine(key, "PROP_Q", now_ns)?
+                true
+            } catch {
+                MacrophageError.ResourceNotFound => false
+                _ => ?
+            }
+        } else if op == 3u64 {
+            let _ = pool.release(key)
+        } else {
+            let batch = 1u64 + t.pick(4u64)
+            let rep = pool.sweep_expired(now_ns, batch)
+            assert rep.scanned <= batch
+        }
+
+        let st = pool.stats()
+        assert st.total_registered == st.active + st.quarantined + st.total_reclaimed
+        assert pool.len() == st.active + st.quarantined
+        assert pool.len() <= pool.max_resources()
+    }
+}
+
+test "prop: QuarantineTable strike counts and expiry deadlines are monotonic until release" (seed: u64, mut t: std.Tape) {
+    let thresh = 1u64 + t.pick(4u64)
+    let base = 50u64 + t.pick(200u64)
+    let max_d = base + t.pick(1_000u64)
+    let cfg = QuarantineConfig {
+        max_subjects: 8u64,
+        strike_threshold: thresh,
+        base_duration_ns: base,
+        max_duration_ns: max_d,
+        backoff_factor: 2u64,
+    }
+    let qt = QuarantineTable.new(test_sip_key(), cfg)?
+    let now_ns = 100u64 + (seed % 100u64)
+    let prev_strikes = 0u64
+    let prev_until = 0u64
+    let n = 4u64 + t.pick(12u64)
+
+    for _ in 0u64..n {
+        now_ns = now_ns + t.pick(80u64)
+        let st = qt.record_violation("target-x", "PROBE", now_ns)?
+        match st {
+            .Clear { strikes } => {
+                assert strikes == prev_strikes + 1u64
+                assert strikes < thresh
+                prev_strikes = strikes
+            }
+            .Quarantined { strikes, expires_at_ns, .. } => {
+                assert strikes == prev_strikes + 1u64
+                assert strikes >= thresh
+                assert expires_at_ns >= prev_until
+                assert expires_at_ns <= saturating_add_u64(now_ns, max_d) || expires_at_ns == prev_until
+                assert qt.is_quarantined("target-x", now_ns)
+                prev_strikes = strikes
+                prev_until = expires_at_ns
+            }
+        }
+    }
+}

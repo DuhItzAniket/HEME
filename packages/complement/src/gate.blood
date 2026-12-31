@@ -1,0 +1,574 @@
+/// Fail-closed five-stage `SecurityGate` composing `heme.macrophage.QuarantineTable`,
+/// `heme.neutrophil` header/JSON/rate guards, `heme.immune.PolicyEngine`, and `heme.plasma`
+/// correlation propagation (`namespace heme.complement`).
+namespace heme.complement
+
+/// Validated HTTP/RPC header key-value pair evaluated at `SecurityStage.IngressSanitize`.
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// Configuration controlling bounds and strike-escalation policy for `SecurityGate`.
+@derive(Copy, Eq, Show)
+pub struct GateConfig {
+    pub max_headers: u64 = DEFAULT_MAX_GATE_HEADERS
+    pub max_header_value_bytes: u64 = DEFAULT_MAX_HEADER_VALUE_BYTES
+    pub json_guard: heme.neutrophil.JsonGuardConfig = heme.neutrophil.JsonGuardConfig {}
+    pub escalate_on_ingress_violation: bool = true
+    pub escalate_on_rate_limit: bool = false
+    pub escalate_on_authz_denial: bool = true
+}
+
+/// Validates `cfg`, rejecting out-of-range header bounds or invalid `JsonGuardConfig`.
+pub fn GateConfig.validate(cfg: GateConfig) fails { ComplementError } {
+    if cfg.max_headers == 0u64 || cfg.max_headers > MAX_GATE_HEADERS {
+        fail ComplementError.InvalidConfig { reason: "max_headers must be in 1..=MAX_GATE_HEADERS" }
+    }
+    if cfg.max_header_value_bytes == 0u64 || cfg.max_header_value_bytes > MAX_HEADER_VALUE_BYTES {
+        fail ComplementError.InvalidConfig { reason: "max_header_value_bytes must be in 1..=MAX_HEADER_VALUE_BYTES" }
+    }
+    try {
+        cfg.json_guard.validate()?
+    } catch {
+        e => {
+            let code = heme.neutrophil.NeutrophilError.code(e)
+            fail ComplementError.InvalidConfig { reason: code }
+        }
+    }
+}
+
+/// Complete request descriptor evaluated by `SecurityGate`.
+@derive(Eq, Show)
+pub struct GateRequest {
+    pub client_key: str
+    pub principal: heme.plasma.PrincipalRef
+    pub roles: Vec<str>
+    pub action: str
+    pub resource: str
+    pub target_tenant: Option<str>
+    pub headers: Vec<HeaderPair>
+    pub body_json: Option<str>
+    pub correlation_id: Option<heme.core.CorrelationId>
+}
+
+/// Appends one `HeaderPair` to `req` and returns the updated request.
+pub fn GateRequest.with_header(move req: GateRequest, name: str, value: str) -> GateRequest {
+    req.headers.push(HeaderPair { name: name.clone(), value: value.clone() })
+    req
+}
+
+/// Attaches a JSON payload body to `req` for `heme.neutrophil.validate_json_complexity`.
+pub fn GateRequest.with_json_body(move req: GateRequest, body_json: str) -> GateRequest {
+    GateRequest {
+        client_key: req.client_key,
+        principal: req.principal,
+        roles: req.roles,
+        action: req.action,
+        resource: req.resource,
+        target_tenant: req.target_tenant,
+        headers: req.headers,
+        body_json: .Some(body_json.clone()),
+        correlation_id: req.correlation_id,
+    }
+}
+
+/// Attaches an explicit `heme.core.CorrelationId` to `req`.
+pub fn GateRequest.with_correlation(
+    move req: GateRequest,
+    move cid: heme.core.CorrelationId,
+) -> GateRequest {
+    GateRequest {
+        client_key: req.client_key,
+        principal: req.principal,
+        roles: req.roles,
+        action: req.action,
+        resource: req.resource,
+        target_tenant: req.target_tenant,
+        headers: req.headers,
+        body_json: req.body_json,
+        correlation_id: .Some(move cid),
+    }
+}
+
+/// Secret-free structured security audit trace returned by every `SecurityGate` evaluation.
+@derive(Eq, Show)
+pub struct SecurityTrace {
+    pub verdict: SecurityVerdict
+    pub stopped_at: SecurityStage
+    pub stages_passed: u64
+    pub escalated_to_quarantine: bool
+    pub strike_count: u64
+    pub reason_code: str
+    pub matched_rule_id: Option<str>
+    pub correlation_id: Option<heme.core.CorrelationId>
+}
+
+/// Conservation telemetry for `SecurityGate`
+/// (`total_evaluated == total_allowed + blocked_quarantined + blocked_ingress + blocked_rate_limit + blocked_authz`).
+@derive(Copy, Eq, Show)
+pub struct GateStats {
+    pub total_evaluated: u64
+    pub total_allowed: u64
+    pub blocked_quarantined: u64
+    pub blocked_ingress: u64
+    pub blocked_rate_limit: u64
+    pub blocked_authz: u64
+    pub escalations_triggered: u64
+}
+
+/// Fail-closed multi-stage security orchestrator uniting `QuarantineTable` (`heme.macrophage`),
+/// `JsonGuardConfig` + `BoundaryRateGuard` (`heme.neutrophil`), and `PolicyEngine` (`heme.immune`).
+pub struct SecurityGate {
+    priv cfg: GateConfig
+    priv quarantine: heme.macrophage.QuarantineTable
+    priv rate_guard: heme.neutrophil.BoundaryRateGuard
+    priv policy: heme.immune.PolicyEngine
+    priv stats: GateStats
+}
+
+/// Constructs a `SecurityGate` after validating `cfg`.
+pub fn SecurityGate.new(
+    cfg: GateConfig,
+    move quarantine: heme.macrophage.QuarantineTable,
+    move rate_guard: heme.neutrophil.BoundaryRateGuard,
+    move policy: heme.immune.PolicyEngine,
+) -> SecurityGate fails { ComplementError } {
+    cfg.validate()?
+    SecurityGate {
+        cfg,
+        quarantine: move quarantine,
+        rate_guard: move rate_guard,
+        policy: move policy,
+        stats: GateStats {
+            total_evaluated: 0u64,
+            total_allowed: 0u64,
+            blocked_quarantined: 0u64,
+            blocked_ingress: 0u64,
+            blocked_rate_limit: 0u64,
+            blocked_authz: 0u64,
+            escalations_triggered: 0u64,
+        },
+    }
+}
+
+pub fn SecurityGate.config(gate: SecurityGate) -> GateConfig { gate.cfg }
+pub fn SecurityGate.stats(gate: SecurityGate) -> GateStats { gate.stats }
+
+/// Hot-path check returning `true` iff `subject` is actively quarantined at `now_ns`
+/// (strictly zero heap allocations).
+pub fn SecurityGate.is_quarantined(gate: SecurityGate, subject: str, now_ns: u64) -> bool {
+    gate.quarantine.is_quarantined(subject, now_ns)
+}
+
+/// Returns the detailed `QuarantineStatus` of `subject` at `now_ns` with zero heap allocations.
+pub fn SecurityGate.quarantine_status(
+    gate: SecurityGate,
+    subject: str,
+    now_ns: u64,
+) -> heme.macrophage.QuarantineStatus {
+    gate.quarantine.status_of(subject, now_ns)
+}
+
+/// Administratively releases `subject` from the underlying `QuarantineTable`.
+pub fn SecurityGate.release_quarantine(mut gate: SecurityGate, subject: str) -> bool {
+    gate.quarantine.release(subject)
+}
+
+/// Reclaims expired quarantine entries and idle rate-limit client buckets, returning
+/// `(quarantines_reclaimed, rate_clients_reclaimed)`.
+pub fn SecurityGate.sweep_expired(
+    mut gate: SecurityGate,
+    now_ns: u64,
+    idle_rate_ttl_ns: u64,
+) -> (u64, u64) {
+    let q_swept = gate.quarantine.sweep_expired(now_ns)
+    let r_swept = gate.rate_guard.evict_idle(now_ns, idle_rate_ttl_ns)
+    (q_swept, r_swept)
+}
+
+@derive(Copy)
+priv struct StrikeOutcome {
+    escalated: bool
+    strikes: u64
+    table_full: bool
+}
+
+priv fn record_strike_if_enabled(
+    mut gate: SecurityGate,
+    enabled: bool,
+    subject: str,
+    reason_code: str,
+    now_ns: u64,
+) -> StrikeOutcome {
+    if !enabled {
+        let strikes = match gate.quarantine.status_of(subject, now_ns) {
+            .Clear { strikes } => strikes
+            .Quarantined { strikes, .. } => strikes
+        }
+        return StrikeOutcome { escalated: false, strikes, table_full: false }
+    }
+    try {
+        match gate.quarantine.record_violation(subject, reason_code, now_ns)? {
+            .Clear { strikes } => StrikeOutcome { escalated: false, strikes, table_full: false }
+            .Quarantined { strikes, .. } => {
+                gate.stats.escalations_triggered = gate.stats.escalations_triggered + 1u64
+                StrikeOutcome { escalated: true, strikes, table_full: false }
+            }
+        }
+    } catch {
+        heme.macrophage.MacrophageError.QuarantineTableFull { .. } => StrikeOutcome {
+            escalated: false,
+            strikes: 0u64,
+            table_full: true,
+        }
+        heme.macrophage.MacrophageError.InvalidConfig | heme.macrophage.MacrophageError.InvalidKey | heme.macrophage.MacrophageError.InvalidReason | heme.macrophage.MacrophageError.InvalidTtl | heme.macrophage.MacrophageError.DuplicateResource | heme.macrophage.MacrophageError.ResourceNotFound | heme.macrophage.MacrophageError.ResourceQuarantined | heme.macrophage.MacrophageError.ResourceExpired | heme.macrophage.MacrophageError.PoolFull { .. } => StrikeOutcome {
+            escalated: false,
+            strikes: 0u64,
+            table_full: false,
+        }
+    }
+}
+
+priv struct IngressFailure {
+    code: str
+    class: heme.core.ErrorClass
+}
+
+priv fn validate_ingress_stage(cfg: GateConfig, req: GateRequest) -> Option<IngressFailure> {
+    if req.headers.len() > cfg.max_headers {
+        return .Some(IngressFailure {
+            code: "COMPLEMENT_TOO_MANY_HEADERS",
+            class: .InvalidInput,
+        })
+    }
+    for i in 0u64..req.headers.len() {
+        let h_err = try {
+            heme.neutrophil.validate_header_name(req.headers[i].name)?
+            heme.neutrophil.validate_header_value(req.headers[i].value, cfg.max_header_value_bytes)?
+            Option<IngressFailure>.None
+        } catch {
+            e => .Some(IngressFailure {
+                code: heme.neutrophil.NeutrophilError.code(e),
+                class: heme.core.ClassifyError.error_class(e),
+            })
+        }
+        if h_err is .Some(_) {
+            return h_err
+        }
+    }
+    match req.body_json {
+        .None => .None
+        .Some(body) => {
+            try {
+                let _ = heme.neutrophil.validate_json_complexity(body, cfg.json_guard)?
+                Option<IngressFailure>.None
+            } catch {
+                e => .Some(IngressFailure {
+                    code: heme.neutrophil.NeutrophilError.code(e),
+                    class: heme.core.ClassifyError.error_class(e),
+                })
+            }
+        }
+    }
+}
+
+priv struct EvalWithClass {
+    trace: SecurityTrace
+    err_class: heme.core.ErrorClass
+}
+
+priv fn evaluate_core(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    move cid_opt: Option<heme.core.CorrelationId>,
+    now_ns: u64,
+) -> EvalWithClass {
+    gate.stats.total_evaluated = gate.stats.total_evaluated + 1u64
+
+    // Stage 1: QuarantineCheck — zero downstream work for quarantined subjects!
+    match gate.quarantine.status_of(req.client_key, now_ns) {
+        .Quarantined { strikes, expires_at_ns, .. } => {
+            gate.stats.blocked_quarantined = gate.stats.blocked_quarantined + 1u64
+            return EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .DeniedQuarantined { expires_at_ns, strikes },
+                    stopped_at: .QuarantineCheck,
+                    stages_passed: 0u64,
+                    escalated_to_quarantine: false,
+                    strike_count: strikes,
+                    reason_code: "COMPLEMENT_SUBJECT_QUARANTINED",
+                    matched_rule_id: .None,
+                    correlation_id: move cid_opt,
+                },
+                err_class: .Forbidden,
+            }
+        }
+        .Clear { .. } => ()
+    }
+
+    // Stage 2: IngressSanitize — headers & JSON complexity bomb guard (`heme.neutrophil`)
+    match validate_ingress_stage(gate.cfg, req) {
+        .Some(fail_info) => {
+            gate.stats.blocked_ingress = gate.stats.blocked_ingress + 1u64
+            let strike = record_strike_if_enabled(
+                mut gate,
+                gate.cfg.escalate_on_ingress_violation,
+                req.client_key,
+                fail_info.code,
+                now_ns,
+            )
+            let stopped = if strike.escalated {
+                SecurityStage.QuarantineEscalation
+            } else {
+                SecurityStage.IngressSanitize
+            }
+            return EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .DeniedIngress,
+                    stopped_at: stopped,
+                    stages_passed: 1u64,
+                    escalated_to_quarantine: strike.escalated,
+                    strike_count: strike.strikes,
+                    reason_code: fail_info.code,
+                    matched_rule_id: .None,
+                    correlation_id: move cid_opt,
+                },
+                err_class: fail_info.class,
+            }
+        }
+        .None => ()
+    }
+
+    // Stage 3: RateLimit — HashDoS-safe per-client token bucket (`heme.neutrophil`)
+    let rl_check = try {
+        let dec = gate.rate_guard.check_client(req.client_key, now_ns)?
+        Result<heme.neutrophil.RateDecision, heme.neutrophil.NeutrophilError>.Ok(dec)
+    } catch {
+        e => Result<heme.neutrophil.RateDecision, heme.neutrophil.NeutrophilError>.Err(e)
+    }
+    match rl_check {
+        .Ok(.Allowed) => ()
+        .Ok(.Limited { retry_after_ns }) => {
+            gate.stats.blocked_rate_limit = gate.stats.blocked_rate_limit + 1u64
+            let strike = record_strike_if_enabled(
+                mut gate,
+                gate.cfg.escalate_on_rate_limit,
+                req.client_key,
+                "NEUTROPHIL_RATE_LIMITED",
+                now_ns,
+            )
+            let stopped = if strike.escalated {
+                SecurityStage.QuarantineEscalation
+            } else {
+                SecurityStage.RateLimit
+            }
+            return EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .DeniedRateLimited { retry_after_ns },
+                    stopped_at: stopped,
+                    stages_passed: 2u64,
+                    escalated_to_quarantine: strike.escalated,
+                    strike_count: strike.strikes,
+                    reason_code: "NEUTROPHIL_RATE_LIMITED",
+                    matched_rule_id: .None,
+                    correlation_id: move cid_opt,
+                },
+                err_class: .Overloaded,
+            }
+        }
+        .Err(rl_err) => {
+            let rl_code = heme.neutrophil.NeutrophilError.code(rl_err)
+            let rl_cls = heme.core.ClassifyError.error_class(rl_err)
+            gate.stats.blocked_rate_limit = gate.stats.blocked_rate_limit + 1u64
+            return EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .DeniedRateLimited { retry_after_ns: 0u64 },
+                    stopped_at: .RateLimit,
+                    stages_passed: 2u64,
+                    escalated_to_quarantine: false,
+                    strike_count: 0u64,
+                    reason_code: rl_code,
+                    matched_rule_id: .None,
+                    correlation_id: move cid_opt,
+                },
+                err_class: rl_cls,
+            }
+        }
+    }
+
+    // Stage 4: Authorization — default-deny, explicit-deny-wins tenant AuthZ (`heme.immune`)
+    let auth_res = try {
+        let auth_req = heme.immune.AuthzRequest.new(
+            req.principal.clone(),
+            req.roles.clone(),
+            req.action,
+            req.resource,
+            req.target_tenant.clone(),
+        )?
+        let audit = gate.policy.authorize_with_correlation(auth_req, cid_opt.clone())?
+        let matched = match audit.matched_rule_id() {
+            .Some(rid) => Option<str>.Some(rid.to_owned())
+            .None => Option<str>.None
+        }
+        Result<Option<str>, heme.immune.ImmuneError>.Ok(move matched)
+    } catch {
+        e => Result<Option<str>, heme.immune.ImmuneError>.Err(e)
+    }
+
+    match auth_res {
+        .Ok(matched_rule) => {
+            gate.stats.total_allowed = gate.stats.total_allowed + 1u64
+            let strikes_now = match gate.quarantine.status_of(req.client_key, now_ns) {
+                .Clear { strikes } => strikes
+                .Quarantined { strikes, .. } => strikes
+            }
+            EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .Allowed,
+                    stopped_at: .Authorization,
+                    stages_passed: 4u64,
+                    escalated_to_quarantine: false,
+                    strike_count: strikes_now,
+                    reason_code: "COMPLEMENT_ALLOWED",
+                    matched_rule_id: move matched_rule,
+                    correlation_id: move cid_opt,
+                },
+                err_class: .Internal,
+            }
+        }
+        .Err(imm_err) => {
+            let imm_code = heme.immune.ImmuneError.code(imm_err)
+            let imm_cls = heme.core.ClassifyError.error_class(imm_err)
+            gate.stats.blocked_authz = gate.stats.blocked_authz + 1u64
+            let strike = record_strike_if_enabled(
+                mut gate,
+                gate.cfg.escalate_on_authz_denial,
+                req.client_key,
+                imm_code,
+                now_ns,
+            )
+            let stopped = if strike.escalated {
+                SecurityStage.QuarantineEscalation
+            } else {
+                SecurityStage.Authorization
+            }
+            EvalWithClass {
+                trace: SecurityTrace {
+                    verdict: .DeniedAuthz,
+                    stopped_at: stopped,
+                    stages_passed: 3u64,
+                    escalated_to_quarantine: strike.escalated,
+                    strike_count: strike.strikes,
+                    reason_code: imm_code,
+                    matched_rule_id: .None,
+                    correlation_id: move cid_opt,
+                },
+                err_class: imm_cls,
+            }
+        }
+    }
+}
+
+priv fn enforce_from_eval(move res: EvalWithClass) -> SecurityTrace fails { ComplementError } {
+    match res.trace.verdict {
+        .Allowed => res.trace
+        .DeniedQuarantined { expires_at_ns, strikes } => fail ComplementError.SubjectQuarantined {
+            expires_at_ns,
+            strikes,
+        }
+        .DeniedIngress => fail ComplementError.IngressRejected {
+            code: res.trace.reason_code,
+            class: res.err_class,
+        }
+        .DeniedRateLimited { retry_after_ns } => fail ComplementError.RateLimited { retry_after_ns }
+        .DeniedAuthz => fail ComplementError.AuthzDenied {
+            code: res.trace.reason_code,
+            class: res.err_class,
+        }
+    }
+}
+
+/// Evaluates `req` across all fail-closed security stages at `now_ns`, returning a complete
+/// secret-free `SecurityTrace` (never fails; inspect `trace.verdict.is_allowed()`).
+pub fn SecurityGate.evaluate(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    now_ns: u64,
+) -> SecurityTrace {
+    let cid = req.correlation_id.clone()
+    evaluate_core(mut gate, req, move cid, now_ns).trace
+}
+
+/// Evaluates `req` and fails closed with a typed `ComplementError` whenever the verdict is not
+/// `SecurityVerdict.Allowed`.
+pub fn SecurityGate.enforce(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    now_ns: u64,
+) -> SecurityTrace fails { ComplementError } {
+    let cid = req.correlation_id.clone()
+    let eval = evaluate_core(mut gate, req, move cid, now_ns)
+    enforce_from_eval(move eval)?
+}
+
+/// Evaluates `req` while propagating `ctx.correlation_id` from an explicit `heme.plasma.RequestContext`
+/// whenever `req.correlation_id` is `.None` (100% pure value, Blood VM compatible).
+pub fn SecurityGate.evaluate_with_ctx(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    ctx: heme.plasma.RequestContext,
+    now_ns: u64,
+) -> SecurityTrace {
+    let cid = match req.correlation_id {
+        .Some(c) => Option<heme.core.CorrelationId>.Some(c.clone())
+        .None => Option<heme.core.CorrelationId>.Some(ctx.correlation_id.clone())
+    }
+    evaluate_core(mut gate, req, move cid, now_ns).trace
+}
+
+/// Enforces `req` while propagating `ctx.correlation_id` from an explicit `heme.plasma.RequestContext`
+/// (100% pure value, Blood VM compatible).
+pub fn SecurityGate.enforce_with_ctx(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    ctx: heme.plasma.RequestContext,
+    now_ns: u64,
+) -> SecurityTrace fails { ComplementError } {
+    let cid = match req.correlation_id {
+        .Some(c) => Option<heme.core.CorrelationId>.Some(c.clone())
+        .None => Option<heme.core.CorrelationId>.Some(ctx.correlation_id.clone())
+    }
+    let eval = evaluate_core(mut gate, req, move cid, now_ns)
+    enforce_from_eval(move eval)?
+}
+
+/// Evaluates `req` while propagating ambient `heme.plasma.Ctx.correlation_id()` whenever
+/// `req.correlation_id` is `.None`.
+pub fn SecurityGate.evaluate_in_ctx(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    now_ns: u64,
+) -> SecurityTrace needs { heme.plasma.Ctx } {
+    let cid = match req.correlation_id {
+        .Some(c) => Option<heme.core.CorrelationId>.Some(c.clone())
+        .None => Option<heme.core.CorrelationId>.Some(heme.plasma.Ctx.correlation_id().clone())
+    }
+    evaluate_core(mut gate, req, move cid, now_ns).trace
+}
+
+/// Enforces `req` while propagating ambient `heme.plasma.Ctx.correlation_id()`, failing closed
+/// with `ComplementError` if any security stage rejects the request.
+pub fn SecurityGate.enforce_in_ctx(
+    mut gate: SecurityGate,
+    req: GateRequest,
+    now_ns: u64,
+) -> SecurityTrace needs { heme.plasma.Ctx } fails { ComplementError } {
+    let cid = match req.correlation_id {
+        .Some(c) => Option<heme.core.CorrelationId>.Some(c.clone())
+        .None => Option<heme.core.CorrelationId>.Some(heme.plasma.Ctx.correlation_id().clone())
+    }
+    let eval = evaluate_core(mut gate, req, move cid, now_ns)
+    enforce_from_eval(move eval)?
+}

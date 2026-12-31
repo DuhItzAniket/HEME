@@ -1,0 +1,660 @@
+/// Comprehensive unit, adversarial security, zero-allocation `@budget`, and VM `std.Tape`
+/// property tests for `heme.memory` (100% pure, zero `sleep()`, VM + native + guard).
+namespace heme.memory
+
+priv fn mem_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8, 0x00u8, 0x01u8,
+        0x68u8, 0x65u8, 0x6du8, 0x65u8, 0x20u8, 0x26u8, 0x00u8, 0x02u8,
+    ])
+}
+
+priv fn alt_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0xcau8, 0xfeu8, 0xbau8, 0xbeu8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+    ])
+}
+
+priv fn seed_sip_key(seed: u64) -> std.crypto.SipKey {
+    let b0 = (seed & 0xFFu64).to_u8()
+    let b1 = ((seed >> 8u64) & 0xFFu64).to_u8()
+    let b2 = ((seed >> 16u64) & 0xFFu64).to_u8()
+    let b3 = ((seed >> 24u64) & 0xFFu64).to_u8()
+    let b4 = ((seed >> 32u64) & 0xFFu64).to_u8()
+    let b5 = ((seed >> 40u64) & 0xFFu64).to_u8()
+    let b6 = ((seed >> 48u64) & 0xFFu64).to_u8()
+    let b7 = ((seed >> 56u64) & 0xFFu64).to_u8()
+    std.crypto.SipKey.from_bytes([
+        b0, b1, b2, b3, b4, b5, b6, b7,
+        0x51u8, 0x7cu8, 0xc1u8, 0xb7u8, 0x27u8, 0x22u8, 0x0au8, 0x95u8,
+    ])
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_lookup_and_stats(store: MemoryStore, tenant_id: str, key: str, now_ns: u64) -> u64 {
+    let stats_ok = match store.tenant_stats(tenant_id) {
+        .Some(st) => st.entry_count + st.total_tokens + st.total_bytes
+        .None => 0u64
+    }
+    let store_tot = store.store_stats().total_entries
+    let view_ok = try {
+        let entry = store.get_view(tenant_id, key, now_ns)?
+        entry.token_estimate + entry.byte_footprint()
+    } catch {
+        MemoryError.InvalidConfig | MemoryError.InvalidTenant | MemoryError.InvalidKey | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } | MemoryError.TenantLimitExceeded { .. } | MemoryError.NamespaceFull { .. } | MemoryError.NotFound | MemoryError.Expired { .. } | MemoryError.CrossTenantDenied => 0u64
+    }
+    stats_ok + store_tot + view_ok
+}
+
+// ---------------------------------------------------------------------------
+// 1. Config Validation, Identifier Hygiene & Error Classification
+// ---------------------------------------------------------------------------
+
+test "config validation, identifier rejection, and error classification" {
+    // Valid defaults construct cleanly
+    let s_def = MemoryStore.with_defaults(mem_sip_key())
+    assert s_def.config().max_tenants == DEFAULT_MAX_TENANTS
+    assert s_def.store_stats().tenant_count == 0u64
+
+    // Reject zero / oversized / inverted configs
+    let bad_zero_t = try {
+        let _ = MemoryConfig.new(0u64, 8u64, 1_024u64, 512u64, 256u64, .Lru)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero_t
+
+    let bad_over_t = try {
+        let _ = MemoryConfig.new(MAX_TENANTS + 1u64, 8u64, 1_024u64, 512u64, 256u64, .Lru)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_over_t
+
+    let bad_entry_gt_tenant = try {
+        let _ = MemoryConfig.new(4u64, 8u64, 128u64, 512u64, 256u64, .Fifo)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_entry_gt_tenant
+
+    // Reject bad tenant IDs and bad memory keys (empty, spaces, CRLF, slashes, over-length)
+    let bad_tenant = try {
+        validate_tenant_id("tenant a\r\n")?
+        false
+    } catch {
+        MemoryError.InvalidTenant => true
+        _ => ?
+    }
+    assert bad_tenant
+
+    let bad_key = try {
+        validate_memory_key("../escape")?
+        false
+    } catch {
+        MemoryError.InvalidKey => true
+        _ => ?
+    }
+    assert bad_key
+
+    // Error classification & HemeError conversion
+    assert heme.core.ClassifyError.error_class(MemoryError.CrossTenantDenied) == .Forbidden
+    assert heme.core.ClassifyError.error_class(MemoryError.TenantLimitExceeded { max_tenants: 4u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(MemoryError.Expired { expired_at_ns: 10u64, now_ns: 20u64 }) == .NotFound
+    assert MemoryError.CrossTenantDenied.code() == "MEMORY_CROSS_TENANT_DENIED"
+    let he = MemoryError.TenantLimitExceeded { max_tenants: 4u64 }.to_heme_error("cap hit")
+    assert he.class == .BudgetExceeded && he.code == "MEMORY_TENANT_LIMIT_EXCEEDED"
+
+    // Overflow-safe token estimation including u64.MAX edge
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("a") == 1u64
+    assert estimate_tokens("abcd") == 1u64
+    assert estimate_tokens("abcde") == 2u64
+    assert estimate_tokens_bytes(std.u64.MAX) > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Strict Tenant Isolation & RequestContext Cross-Tenant Enforcement
+// ---------------------------------------------------------------------------
+
+test "strict tenant isolation: identical keys never collide and cross-tenant ctx access is denied" {
+    let key = mem_sip_key()
+    let store = MemoryStore.with_defaults(key)
+
+    // Identical key "goal" stored in tenant-a and tenant-b with distinct values
+    store.put("tenant-a", "goal", "tenant-a private plan", PutOptions.new(.Working, 9_000u64)?, 100u64)?
+    store.put("tenant-b", "goal", "tenant-b confidential roadmap", PutOptions.new(.Working, 9_000u64)?, 100u64)?
+
+    let ea = store.get("tenant-a", "goal", 110u64)?
+    let eb = store.get("tenant-b", "goal", 110u64)?
+    assert ea.tenant_id == "tenant-a"
+    assert eb.tenant_id == "tenant-b"
+    assert ea.value.as_plain_view() == .Some("tenant-a private plan")
+    assert eb.value.as_plain_view() == .Some("tenant-b confidential roadmap")
+
+    // Context window for tenant-a contains ONLY tenant-a entries (zero cross-tenant bleed)
+    let wa = assemble_context_window(store, "tenant-a", 1_000u64, 120u64)?
+    assert wa.len() == 1u64
+    assert wa.tenant_id == "tenant-a"
+    assert wa.items[0u64].content == "tenant-a private plan"
+    assert !str_contains(wa.items[0u64].content, "tenant-b")
+
+    // Clearing tenant-a leaves tenant-b completely intact
+    let cleared = store.clear_tenant("tenant-a")?
+    assert cleared == 1u64
+    assert !store.has_tenant("tenant-a")
+    assert store.get("tenant-b", "goal", 130u64)?.value.as_plain_view() == .Some("tenant-b confidential roadmap")
+
+    // RequestContext bound to tenant-b writes with correlation ID & rejects cross-tenant tenant-a access!
+    let cid = heme.core.CorrelationId.parse("corr-mem-iso-1")?
+    let principal = heme.plasma.PrincipalRef.new("agent-b", .Some("tenant-b"), "jwt")?
+    let ctx_b = heme.plasma.RequestContext.new(move cid, key).with_principal(move principal)
+
+    store.put_from_ctx(ctx_b, .Some("tenant-b"), "ctx-note", "authorized note", PutOptions.working()?, 200u64)?
+    let note = store.get_from_ctx(ctx_b, "tenant-b", "ctx-note", 210u64)?
+    assert note.correlation_id == .Some(heme.core.CorrelationId.parse("corr-mem-iso-1")?)
+
+    let cross_put = try {
+        store.put_from_ctx(ctx_b, .Some("tenant-a"), "evil", "injected", PutOptions.working()?, 220u64)?
+        false
+    } catch {
+        MemoryError.CrossTenantDenied => true
+        _ => ?
+    }
+    assert cross_put
+
+    let cross_get = try {
+        let _ = store.get_from_ctx(ctx_b, "tenant-a", "goal", 220u64)?
+        false
+    } catch {
+        MemoryError.CrossTenantDenied => true
+        _ => ?
+    }
+    assert cross_get
+
+    let cross_win = try {
+        let _ = assemble_context_window_from_ctx(store, ctx_b, "tenant-a", 1_000u64, 220u64)?
+        false
+    } catch {
+        MemoryError.CrossTenantDenied => true
+        _ => ?
+    }
+    assert cross_win
+}
+
+// ---------------------------------------------------------------------------
+// 3. Secret Redaction Guarantee (Show + Context-Window Exclusion)
+// ---------------------------------------------------------------------------
+
+test "redacted secrets mask in Show, stay hidden from plain views, and never enter context windows" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+    let raw_secret = "SUPER_SECRET_API_CREDENTIAL_998877"
+
+    store.put(
+        "tenant-sec",
+        "public-summary",
+        "User asked for invoice status",
+        PutOptions.new(.Summary, 6_000u64)?.with_tokens(12u64),
+        100u64,
+    )?
+    store.put_redacted(
+        "tenant-sec",
+        "oauth-token",
+        std.Redacted.new(raw_secret.clone()),
+        PutOptions.new(.Summary, 10_000u64)?.with_tokens(10u64),
+        100u64,
+    )?
+
+    // Even with maximum importance (10_000 bps), redacted entry MUST be excluded from prompt window!
+    let entry = store.get("tenant-sec", "oauth-token", 110u64)?
+    assert entry.is_redacted()
+    assert entry.value.as_plain_view() is .None
+    let rendered = ""
+    std.Show.show(entry, mut rendered)
+    assert str_contains(rendered, "<REDACTED>")
+    assert !str_contains(rendered, raw_secret)
+
+    // Explicit authorized access via as_redacted_view still works when intentional
+    match entry.value.as_redacted_view() {
+        .Some(r) => assert r.expose() == raw_secret
+        .None => assert false
+    }
+
+    let win = assemble_context_window(store, "tenant-sec", 10_000u64, 120u64)?
+    assert win.len() == 1u64
+    assert win.skipped_redacted == 1u64
+    assert win.used_tokens == 12u64
+    assert win.items[0u64].key == "public-summary"
+    let win_str = ""
+    std.Show.show(win, mut win_str)
+    assert !str_contains(win_str, raw_secret)
+
+    match store.tenant_stats("tenant-sec") {
+        .Some(st) => assert st.entry_count == 2u64 && st.redacted_count == 1u64
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Eviction Policies: FIFO, LRU, and LowestImportance
+// ---------------------------------------------------------------------------
+
+test "deterministic FIFO eviction drops oldest inserted key even after reads" {
+    let cfg = MemoryConfig.new(4u64, 2u64, 4_096u64, 4_096u64, 1_024u64, .Fifo)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+
+    store.put("t1", "k1", "first", PutOptions.working()?, 10u64)?
+    store.put("t1", "k2", "second", PutOptions.working()?, 20u64)?
+    // Touch k1 at t=30 -> FIFO MUST still evict k1 (created earliest at t=10)
+    let _ = store.get("t1", "k1", 30u64)?
+    store.put("t1", "k3", "third", PutOptions.working()?, 40u64)?
+
+    let k1_gone = try {
+        let _ = store.get_view("t1", "k1", 50u64)?
+        false
+    } catch {
+        MemoryError.NotFound => true
+        _ => ?
+    }
+    assert k1_gone
+    assert store.get_view("t1", "k2", 50u64)?.key == "k2"
+    assert store.get_view("t1", "k3", 50u64)?.key == "k3"
+    assert store.store_stats().total_evictions == 1u64
+}
+
+test "deterministic LRU eviction preserves recently accessed keys and evicts coldest key" {
+    let cfg = MemoryConfig.new(4u64, 2u64, 4_096u64, 4_096u64, 1_024u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+
+    store.put("t1", "k1", "first", PutOptions.working()?, 10u64)?
+    store.put("t1", "k2", "second", PutOptions.working()?, 20u64)?
+    // Access k1 at t=30 -> k2 is now least recently used (t=20)
+    let _ = store.get("t1", "k1", 30u64)?
+    store.put("t1", "k3", "third", PutOptions.working()?, 40u64)?
+
+    let k2_gone = try {
+        let _ = store.get_view("t1", "k2", 50u64)?
+        false
+    } catch {
+        MemoryError.NotFound => true
+        _ => ?
+    }
+    assert k2_gone
+    assert store.get_view("t1", "k1", 50u64)?.key == "k1"
+    assert store.get_view("t1", "k3", 50u64)?.key == "k3"
+}
+
+test "deterministic LowestImportance eviction retains high-importance summaries under byte and token pressure" {
+    let cfg = MemoryConfig.new(4u64, 10u64, 4_096u64, 30u64, 1_024u64, .LowestImportance)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+
+    store.put("t1", "critical-sum", "core summary", PutOptions.new(.Summary, 9_500u64)?.with_tokens(15u64), 10u64)?
+    store.put("t1", "low-chatter", "ephemeral", PutOptions.new(.Episodic, 1_000u64)?.with_tokens(15u64), 20u64)?
+    // Adding 15-token entry pushes total to 45 > 30 -> MUST evict low-chatter (1_000 bps), NOT critical-sum!
+    store.put("t1", "mid-work", "active task", PutOptions.new(.Working, 5_000u64)?.with_tokens(15u64), 30u64)?
+
+    assert store.get_view("t1", "critical-sum", 40u64)?.key == "critical-sum"
+    assert store.get_view("t1", "mid-work", 40u64)?.key == "mid-work"
+    let low_gone = try {
+        let _ = store.get_view("t1", "low-chatter", 40u64)?
+        false
+    } catch {
+        MemoryError.NotFound => true
+        _ => ?
+    }
+    assert low_gone
+    match store.tenant_stats("t1") {
+        .Some(st) => assert st.total_tokens == 30u64 && st.total_evictions == 1u64
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. TTL Expiry, Eager Read Reclamation & Global sweep_expired
+// ---------------------------------------------------------------------------
+
+test "TTL expiry blocks get_view/get/window and sweep_expired reclaims exact budgets" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+    store.put("t1", "ephemeral", "temp-fact", PutOptions.working()?.with_ttl(100u64, 50u64)?.with_tokens(10u64), 100u64)?
+    store.put("t1", "durable", "long-fact", PutOptions.working()?.with_tokens(10u64), 100u64)?
+    store.put("t2", "ephemeral-2", "temp-2", PutOptions.working()?.with_ttl(100u64, 25u64)?.with_tokens(8u64), 100u64)?
+
+    // At t=149, t1/ephemeral is still live (expires at 150)
+    assert store.get_view("t1", "ephemeral", 149u64)?.key == "ephemeral"
+
+    // At t=150, get_view fails Expired without mutating; window excludes it cleanly
+    let view_exp = try {
+        let _ = store.get_view("t1", "ephemeral", 150u64)?
+        false
+    } catch {
+        MemoryError.Expired { expired_at_ns, now_ns } => expired_at_ns == 150u64 && now_ns == 150u64
+        _ => ?
+    }
+    assert view_exp
+
+    let win = assemble_context_window(store, "t1", 100u64, 150u64)?
+    assert win.len() == 1u64 && win.skipped_expired == 1u64 && win.items[0u64].key == "durable"
+
+    // Global sweep_expired removes both expired entries across t1 & t2 and reclaims budgets!
+    let swept = store.sweep_expired(150u64)
+    assert swept == 2u64
+    assert store.store_stats().total_expirations == 2u64
+    assert store.store_stats().total_entries == 1u64
+
+    // Reject writing an already-expired entry fail-closed
+    let dead_put = try {
+        store.put("t1", "already-dead", "nope", PutOptions.working()?.with_expires_at(100u64), 100u64)?
+        false
+    } catch {
+        MemoryError.Expired { .. } => true
+        _ => ?
+    }
+    assert dead_put
+}
+
+// ---------------------------------------------------------------------------
+// 6. HashDoS / OOM Defense (TenantLimitExceeded, EntryTooLarge, NamespaceFull)
+// ---------------------------------------------------------------------------
+
+test "HashDoS and OOM caps enforce TenantLimitExceeded, EntryTooLarge, TokenBudgetExceeded, and NamespaceFull" {
+    let cfg = MemoryConfig.new(2u64, 2u64, 64u64, 20u64, 32u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+
+    // EntryTooLarge (> 32 bytes key + value) rejected with zero mutation
+    let too_big = try {
+        store.put("t1", "k", "012345678901234567890123456789012", PutOptions.working()?, 10u64)?
+        false
+    } catch {
+        MemoryError.EntryTooLarge { max, actual } => max == 32u64 && actual == 34u64
+        _ => ?
+    }
+    assert too_big && store.tenant_count() == 0u64
+
+    // TokenBudgetExceeded (> 20 tokens) rejected with zero mutation
+    let too_many_toks = try {
+        store.put("t1", "k", "ok", PutOptions.working()?.with_tokens(21u64), 10u64)?
+        false
+    } catch {
+        MemoryError.TokenBudgetExceeded { max, actual } => max == 20u64 && actual == 21u64
+        _ => ?
+    }
+    assert too_many_toks && store.tenant_count() == 0u64
+
+    // Fill max_tenants = 2, then 3rd distinct tenant fails TenantLimitExceeded!
+    store.put("t1", "a", "1", PutOptions.working()?.with_tokens(5u64), 10u64)?
+    store.put("t2", "b", "2", PutOptions.working()?.with_tokens(5u64), 10u64)?
+    let flood_blocked = try {
+        store.put("t3-flood", "c", "3", PutOptions.working()?.with_tokens(5u64), 10u64)?
+        false
+    } catch {
+        MemoryError.TenantLimitExceeded { max_tenants } => max_tenants == 2u64
+        _ => ?
+    }
+    assert flood_blocked && store.tenant_count() == 2u64
+
+    // Strict put without eviction hits NamespaceFull at max_entries_per_tenant = 2
+    store.put_strict("t1", "a2", "2", PutOptions.working()?.with_tokens(5u64), 11u64)?
+    let ns_full = try {
+        store.put_strict("t1", "a3", "3", PutOptions.working()?.with_tokens(5u64), 12u64)?
+        false
+    } catch {
+        MemoryError.NamespaceFull { max_entries } => max_entries == 2u64
+        _ => ?
+    }
+    assert ns_full
+    assert store.delete("t1", "a2")?
+    assert !store.delete("t1", "missing")?
+}
+
+// ---------------------------------------------------------------------------
+// 7. SipKey-Independent Deterministic Context-Window Priority Assembly
+// ---------------------------------------------------------------------------
+
+test "assemble_context_window is deterministic across distinct SipKeys and obeys strict priority & token budget" {
+    let s1 = MemoryStore.with_defaults(mem_sip_key())
+    let s2 = MemoryStore.with_defaults(alt_sip_key())
+
+    // Populate identical entries under two completely different SipKeys
+    s1.put("acme", "ep-low", "episodic low", PutOptions.new(.Episodic, 2_000u64)?.with_tokens(8u64), 10u64)?
+    s1.put("acme", "sum-hi", "summary high", PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 10u64)?
+    s1.put("acme", "work-hi", "working high", PutOptions.new(.Working, 9_000u64)?.with_tokens(10u64), 10u64)?
+    s1.put("acme", "huge-mid", "too big for tail", PutOptions.new(.Working, 7_000u64)?.with_tokens(50u64), 10u64)?
+    s1.put("acme", "fit-tail", "fits remaining 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
+
+    s2.put("acme", "ep-low", "episodic low", PutOptions.new(.Episodic, 2_000u64)?.with_tokens(8u64), 10u64)?
+    s2.put("acme", "sum-hi", "summary high", PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 10u64)?
+    s2.put("acme", "work-hi", "working high", PutOptions.new(.Working, 9_000u64)?.with_tokens(10u64), 10u64)?
+    s2.put("acme", "huge-mid", "too big for tail", PutOptions.new(.Working, 7_000u64)?.with_tokens(50u64), 10u64)?
+    s2.put("acme", "fit-tail", "fits remaining 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
+
+    let w1 = assemble_context_window(s1, "acme", 25u64, 20u64)?
+    let w2 = assemble_context_window(s2, "acme", 25u64, 20u64)?
+
+    // Exact cross-SipKey equality + priority order: Summary(9000) -> Working(9000) -> Working(4000), skipping huge-mid(50) & ep-low(8)
+    assert w1 == w2
+    assert w1.used_tokens == 25u64 && w1.remaining_tokens() == 0u64
+    assert w1.skipped_budget == 2u64
+    assert w1.len() == 3u64
+    assert w1.items[0u64].key == "sum-hi"
+    assert w1.items[1u64].key == "work-hi"
+    assert w1.items[2u64].key == "fit-tail"
+
+    // Non-existent tenant returns empty window cleanly
+    let w_empty = assemble_context_window(s1, "unknown-tenant", 100u64, 20u64)?
+    assert w_empty.is_empty() && w_empty.used_tokens == 0u64
+}
+
+test "overwrite accounting, redacted-to-plain transitions, put_redacted_from_ctx, and option edge errors" {
+    let key = mem_sip_key()
+    let cfg = MemoryConfig.new(4u64, 2u64, 256u64, 40u64, 128u64, .Lru)?
+    let store = MemoryStore.new(key, cfg)?
+
+    // Reject zero TTL and out-of-range importance (> 10_000 bps)
+    let bad_ttl = try {
+        let _ = PutOptions.working()?.with_ttl(100u64, 0u64)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_ttl
+
+    let bad_imp = try {
+        let _ = PutOptions.new(.Working, 10_001u64)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_imp
+
+    // Reject RequestContext missing principal or missing tenant
+    let cid_no_p = heme.core.CorrelationId.parse("corr-no-principal")?
+    let ctx_no_p = heme.plasma.RequestContext.new(move cid_no_p, key)
+    let no_p_rejected = try {
+        store.put_from_ctx(ctx_no_p, .None, "k", "v", PutOptions.working()?, 10u64)?
+        false
+    } catch {
+        MemoryError.InvalidTenant => true
+        _ => ?
+    }
+    assert no_p_rejected
+
+    // put_redacted_from_ctx attaches correlation_id, then overwriting with plain decrements redacted_count cleanly!
+    let cid = heme.core.CorrelationId.parse("corr-red-ctx-1")?
+    let principal = heme.plasma.PrincipalRef.new("svc-agent", .Some("tenant-ov"), "mtls")?
+    let ctx = heme.plasma.RequestContext.new(move cid, key).with_principal(move principal)
+
+    store.put_redacted_from_ctx(
+        ctx,
+        .Some("tenant-ov"),
+        "slot-1",
+        std.Redacted.new("TOP_SECRET_CRED"),
+        PutOptions.new(.Working, 8_000u64)?.with_tokens(20u64),
+        100u64,
+    )?
+    store.put("tenant-ov", "slot-2", "neighbor", PutOptions.working()?.with_tokens(20u64), 110u64)?
+    match store.tenant_stats("tenant-ov") {
+        .Some(st) => assert st.entry_count == 2u64 && st.redacted_count == 1u64 && st.total_tokens == 40u64
+        .None => assert false
+    }
+
+    // Overwrite slot-1 in place (20 -> 15 tokens, redacted -> plain) MUST NOT evict slot-2!
+    store.put("tenant-ov", "slot-1", "plain-replacement", PutOptions.working()?.with_tokens(15u64), 120u64)?
+    match store.tenant_stats("tenant-ov") {
+        .Some(st) => {
+            assert st.entry_count == 2u64
+            assert st.redacted_count == 0u64
+            assert st.total_tokens == 35u64
+            assert st.total_evictions == 0u64
+        }
+        .None => assert false
+    }
+    let w = assemble_context_window_from_ctx(store, ctx, "tenant-ov", 40u64, 130u64)?
+    assert w.len() == 2u64 && w.skipped_redacted == 0u64 && w.used_tokens == 35u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. Zero-Allocation Hot-Path Verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot path for tenant_stats, store_stats, and get_view (@budget)" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+    store.put("hot-tenant", "k-hot", "payload-value", PutOptions.working()?.with_tokens(4u64), 100u64)?
+    let acc = hot_lookup_and_stats(store, "hot-tenant", "k-hot", 150u64)
+    assert acc > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 9. VM `std.Tape` Property-Based Invariant Tests
+// ---------------------------------------------------------------------------
+
+test "property: arbitrary multi-tenant ops preserve byte/token/entry/window bounds and zero cross-tenant or secret bleed" (seed: u64, mut tape: std.Tape) {
+    let policy = match tape.pick(3u64) {
+        0u64 => EvictionPolicy.Fifo
+        1u64 => EvictionPolicy.Lru
+        _ => EvictionPolicy.LowestImportance
+    }
+    let max_entries = tape.pick(6u64) + 1u64
+    let max_bytes = tape.pick(113u64) + 48u64
+    let max_tokens = tape.pick(41u64) + 10u64
+    let cfg = MemoryConfig.new(3u64, max_entries, max_bytes, max_tokens, 32u64, policy)?
+    let store = MemoryStore.new(seed_sip_key(seed), cfg)?
+
+    let steps = tape.pick(26u64) + 5u64
+    let now_ns = 100u64
+
+    for _ in 0u64..steps {
+        now_ns = now_ns + tape.pick(15u64) + 1u64
+        let tid = match tape.pick(4u64) {
+            0u64 => "t-alpha"
+            1u64 => "t-beta"
+            2u64 => "t-gamma"
+            _ => "t-delta"
+        }
+        let k = match tape.pick(6u64) {
+            0u64 => "k0"
+            1u64 => "k1"
+            2u64 => "k2"
+            3u64 => "k3"
+            4u64 => "k4"
+            _ => "k5"
+        }
+        let op = tape.pick(5u64)
+        if op == 0u64 || op == 1u64 {
+            let imp = tape.pick(10_001u64)
+            let toks = tape.pick(max_tokens) + 1u64
+            let kind = match tape.pick(3u64) {
+                0u64 => MemoryKind.Working
+                1u64 => MemoryKind.Episodic
+                _ => MemoryKind.Summary
+            }
+            let opts = PutOptions.new(kind, imp)?.with_tokens(toks)
+            let use_ttl = tape.pick(2u64) == 1u64
+            let final_opts = if use_ttl { opts.with_ttl(now_ns, tape.pick(36u64) + 5u64)? } else { opts }
+
+            if op == 0u64 {
+                // Tag every plaintext value with its owning tenant prefix to prove zero cross-tenant bleed!
+                let val = "$tid:val"
+                let _ = try {
+                    store.put(tid, k, val, move final_opts, now_ns)?
+                    true
+                } catch {
+                    MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    _ => ?
+                }
+            } else {
+                let sec = "SECRET_MARKER_$tid"
+                let _ = try {
+                    store.put_redacted(tid, k, std.Redacted.new(sec), move final_opts, now_ns)?
+                    true
+                } catch {
+                    MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    _ => ?
+                }
+            }
+        } else if op == 2u64 {
+            let _ = try {
+                let e = store.get(tid, k, now_ns)?
+                assert e.tenant_id == tid
+                true
+            } catch {
+                MemoryError.NotFound | MemoryError.Expired { .. } => false
+                _ => ?
+            }
+        } else if op == 3u64 {
+            let _ = store.delete(tid, k)?
+        } else {
+            let _ = store.sweep_expired(now_ns)
+        }
+
+        // Assert global and per-tenant invariants after EVERY single step!
+        assert store.tenant_count() <= 3u64
+        let tlist = ["t-alpha", "t-beta", "t-gamma"]
+        for ti in 0u64..3u64 {
+            let check_t = tlist[ti]
+            match store.tenant_stats(check_t) {
+                .Some(st) => {
+                    assert st.entry_count <= max_entries
+                    assert st.total_bytes <= max_bytes
+                    assert st.total_tokens <= max_tokens
+                    assert st.redacted_count <= st.entry_count
+                }
+                .None => ()
+            }
+            let budget = tape.pick(max_tokens + 1u64)
+            let win = assemble_context_window(store, check_t, budget, now_ns)?
+            assert win.used_tokens <= budget
+            assert win.tenant_id == check_t
+            for wi in 0u64..win.items.len() {
+                // Must belong strictly to `check_t` and NEVER contain any secret marker!
+                assert str_contains(win.items[wi].content, check_t)
+                assert !str_contains(win.items[wi].content, "SECRET_MARKER_")
+            }
+        }
+    }
+}

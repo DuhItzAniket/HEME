@@ -1,9 +1,9 @@
 # Getting Started with Project HEME
 
 > **Verified Toolchain:** `anomalyco/blood` `v0.0.28` (`blood 0.0.28`)  
-> **Project Status:** Phases 0–4 (Waves 4A–4C) are merged on `main` (`d3d3ec1`, 13 pure-Blood library packages + 27/27 clean-Clang Linux benchmarks published); Phase 5 adds the 13-package `examples/event_pipeline`, official `pkg/http` `examples/http_service`, `tests/phase5_e2e` chaos suite, and 31 total benchmarks across **21 workspace packages** (**204/204** tests, `0` lint findings).
+> **Project Status:** Phases 0–5 are merged on `main` (`cfc1f8c`, 31/31 clean-Clang Linux benchmarks published); Phase 6 adds `heme.macrophage`, `heme.complement`, `heme.memory`, `heme.agent`, and `examples/sandboxed_agent` — **17 pure-Blood library packages, 5 runnable examples, 26 workspace packages, `236/236` tests, `0` lint findings**.
 
-This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running all four included Blood applications (`hello_heme`, `resilient_worker`, `event_pipeline`, and `http_service`).
+This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running all five included Blood applications (`hello_heme`, `resilient_worker`, `event_pipeline`, `http_service`, and `sandboxed_agent`).
 
 ---
 
@@ -58,15 +58,15 @@ Run the complete local verification suite:
   ```
 
 Expected output summary:
-- `verify_workspace (strict-security): toolchain=0.0.28 packages=21 ... ok: workspace verification passed`
+- `verify_workspace (strict-security): toolchain=0.0.28 packages=26 ... ok: workspace verification passed`
 - `ok: check`
 - `ok: 0 lint findings`
-- `blood test`, `blood test --engine native`, and `blood test --guard`: `204/204` passed (`0 failed, 0 skipped, 0 refused`)
+- `blood test`, `blood test --engine native`, and `blood test --guard`: `236/236` passed (`0 failed, 0 skipped, 0 refused`)
 - `ALL CHECKS PASSED.`
 
 ---
 
-## 4. Build & Run All Four Examples
+## 4. Build & Run All Five Examples
 
 Always direct compiled binaries into `target/` (gitignored) so the workspace stays clean.
 
@@ -115,11 +115,24 @@ blood build --dev heme.http_service.main -o target/http_service
 
 See [integrations/README.md](../../integrations/README.md) for how HEME integrates official Blood `pkg/*` packages with zero FFI.
 
-### 4.5 Inspect Live Package Docs Offline
+### 4.5 Sandboxed AI Agent Demo (`examples/sandboxed_agent` — `caps: [.Stdio]`)
+
+Exercises `heme.agent` (`@inline run_agent_loop`) across 4 scripted safety & durability scenarios (happy multi-tool execution, prompt-injected IMDS SSRF / path-traversal / cross-tenant blocking with `0` side effects, infinite tool-loop guard, and crash-resume replay + LIFO tool rollback):
+
+```sh
+blood test examples/sandboxed_agent
+blood build --dev heme.sandboxed_agent.main -o target/sandboxed_agent
+./target/sandboxed_agent
+```
+
+See [docs/packages/agent.md](../packages/agent.md) and [docs/security/THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) for the full agent safety model.
+
+### 4.6 Inspect Live Package Docs Offline
 
 ```sh
 blood map packages/platelets
-blood map --docs packages/immune
+blood map --docs packages/agent
+blood show --docs heme.complement.SecurityGate
 blood show --docs heme.workflow.WorkflowRun
 blood test tests/phase5_e2e
 ```
@@ -128,8 +141,8 @@ blood test tests/phase5_e2e
 
 ## 5. Where to Read Next
 
-- [docs/packages/README.md](../packages/README.md) — API guides & threat models for all 13 implemented HEME libraries.
+- [docs/packages/README.md](../packages/README.md) — API guides & threat models for all 17 implemented HEME libraries.
 - [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md) — Step-by-step 13-package architecture walkthrough.
-- [docs/performance/RESULTS.md](../performance/RESULTS.md) — Authoritative clean-Clang Linux benchmark report (`27/27` measured benchmarks).
+- [docs/performance/RESULTS.md](../performance/RESULTS.md) — Authoritative clean-Clang Linux benchmark report (`31/31` measured benchmarks).
 - [VISION.md](../../VISION.md) & [ARCHITECTURE.md](../../ARCHITECTURE.md) — System design & Blood `v0.0.28` rules (`R1`–`R10`).
 - [docs/contributing/WORKFLOW.md](../contributing/WORKFLOW.md) — Day-to-day branch, lint, test, and package creation workflow.
