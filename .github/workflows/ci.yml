@@ -130,7 +130,7 @@ jobs:
           blood test
           blood test --engine native
           blood test --guard
-          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory examples/hello_heme
+          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory packages/antibody examples/hello_heme
           blood map
 
       - name: Build and run examples (dev, clean-Clang release, and wasm32-wasip1)
@@ -284,7 +284,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test --guard
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory examples/hello_heme
+          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory packages/antibody examples/hello_heme
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood map
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
