@@ -1,0 +1,15 @@
+/// Pure adaptive concurrency control, backpressure, and multi-tenant quota governance
+/// (`namespace heme.t_reg`): AIMD & Vegas adaptive limiters, compiler-enforced non-leakable
+/// linear admission leases, and HashDoS-safe multi-tenant concurrency/cost governance.
+/// Zero host capabilities (`caps: []`), zero FFI, zero external dependencies.
+Package {
+    name: "heme.t_reg"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+    ]
+    test_deps: []
+}
