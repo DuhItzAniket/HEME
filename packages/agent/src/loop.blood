@@ -1,0 +1,796 @@
+/// Pure, zero-capability, sans-I/O AI Agent Execution Loop (`run_agent_loop`) and closed-ADT
+/// model directives (`ModelDirective`, `TranscriptEntry`, `AgentStepResult`) for `heme.agent`.
+///
+/// Enforces on every turn without stored closures or `dyn Trait`:
+/// 1. Turn ceiling (`max_turns`) & repeated-call loop detector (`LoopDetected`).
+/// 2. Monotonic deadline (`heme.plasma` -> `DeadlineExceeded`).
+/// 3. Token consumption (`heme.core.TokenBudget` -> `TokenBudgetExceeded`).
+/// 4. Tool input safety (`heme.neutrophil.validate_json_complexity` + `max_arg_bytes` -> `ToolInputUnsafe`).
+/// 5. Default-deny tenant-isolated authorization (`heme.immune.PolicyEngine` -> `ToolAuthDenied`).
+/// 6. Capability attenuation (`FsScope`, `NetScope` SSRF guard, `ToolBudget` `linear CapabilityLease` -> `ToolCapabilityDenied`).
+/// 7. Event-sourced replay & LIFO rollback (`heme.workflow.WorkflowRun` + `compensate_lifo`).
+namespace heme.agent
+
+/// Closed ADT emitted by the model callback (`next_directive`) on each turn.
+@derive(Eq, Show)
+pub enum ModelDirective {
+    FinalAnswer {
+        text: str
+        tokens_used: u64
+    }
+    InvokeTool {
+        call_id: str
+        tool_name: str
+        args_json: str
+        target_path: Option<str>
+        target_url: Option<str>
+        tokens_used: u64
+    }
+}
+
+/// Append-only structured transcript entry passed into subsequent model turns.
+@derive(Eq, Show)
+pub enum TranscriptEntry {
+    ToolObserved {
+        turn: u64
+        call_id: str
+        tool_name: str
+        output: str
+        replayed: bool
+    }
+    FinalResponse {
+        turn: u64
+        text: str
+    }
+}
+
+/// Validated safety, loop-detection, and budget configuration for `run_agent_loop`.
+@derive(Eq, Show)
+pub struct AgentConfig {
+    pub max_turns: u64 = DEFAULT_MAX_TURNS
+    pub max_identical_calls: u64 = DEFAULT_MAX_IDENTICAL_CALLS
+    pub token_budget_capacity: u64 = 16_384u64
+    pub json_guard: heme.neutrophil.JsonGuardConfig = heme.neutrophil.JsonGuardConfig {}
+    pub compensate_on_fatal: bool = true
+}
+
+/// Validates `cfg`, rejecting zero/oversized turn/loop/token limits or invalid `json_guard`.
+pub fn AgentConfig.validate(cfg: AgentConfig) fails { AgentError } {
+    if cfg.max_turns == 0u64
+        || cfg.max_turns > MAX_TURNS_CEILING
+        || cfg.max_identical_calls == 0u64
+        || cfg.max_identical_calls > MAX_IDENTICAL_CALLS_CEILING
+        || cfg.token_budget_capacity == 0u64
+    {
+        fail AgentError.InvalidConfig
+    }
+    let jg_ok = try {
+        cfg.json_guard.validate()?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !jg_ok {
+        fail AgentError.InvalidConfig
+    }
+}
+
+/// Per-run execution sandbox binding authenticated principal, tenant scope, monotonic deadline,
+/// attenuated `FsScope`/`NetScope`, and `ToolBudget` (`linear CapabilityLease` minting).
+pub struct AgentSandbox {
+    pub principal: heme.plasma.PrincipalRef
+    pub roles: Vec<str>
+    pub target_tenant: Option<str>
+    pub deadline_ns: Option<u64>
+    pub fs_scope: Option<heme.capabilities.FsScope>
+    pub net_scope: Option<heme.capabilities.NetScope>
+    pub tool_budget: heme.capabilities.ToolBudget
+    pub sip_key: std.crypto.SipKey
+}
+
+/// Constructs an `AgentSandbox` inheriting validated `PrincipalRef` and monotonic `deadline_ns`
+/// directly from a `heme.plasma.RequestContext`.
+pub fn AgentSandbox.from_request_ctx(
+    ctx: heme.plasma.RequestContext,
+    move roles: Vec<str>,
+    move target_tenant: Option<str>,
+    move fs_scope: Option<heme.capabilities.FsScope>,
+    move net_scope: Option<heme.capabilities.NetScope>,
+    move tool_budget: heme.capabilities.ToolBudget,
+    sip_key: std.crypto.SipKey,
+) -> AgentSandbox fails { AgentError } {
+    let principal = match ctx.principal {
+        .Some(p) => p.clone()
+        .None => fail AgentError.ToolAuthDenied
+    }
+    AgentSandbox {
+        principal,
+        roles,
+        target_tenant,
+        deadline_ns: ctx.deadline_ns,
+        fs_scope,
+        net_scope,
+        tool_budget,
+        sip_key,
+    }
+}
+
+/// Structured terminal outcome returned when `run_agent_loop` finishes with a `FinalAnswer`.
+@derive(Eq, Show)
+pub struct AgentStepResult {
+    pub final_answer: str
+    pub turns_executed: u64
+    pub tool_calls_executed: u64
+    pub tool_calls_replayed: u64
+    pub tokens_spent: u64
+    pub tokens_remaining: u64
+    pub transcript: Vec<TranscriptEntry>
+    pub workflow_status: heme.workflow.WorkflowStatus
+}
+
+/// Starts a workflow run for an agent session gated by `heme.t_reg.AimdLimiter` concurrency admission,
+/// returning both the started `WorkflowRun` and its compiler-enforced `linear ConcurrencyLease`.
+pub fn start_agent_workflow_aimd(
+    runner: heme.workflow.SagaRunner,
+    mut limiter: heme.t_reg.AimdLimiter,
+    workflow_id: str,
+    started_at_ns: u64,
+) -> (heme.workflow.WorkflowRun, heme.t_reg.ConcurrencyLease) fails { AgentError } {
+    try {
+        runner.start_with_aimd(mut limiter, workflow_id, started_at_ns)?
+    } catch {
+        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.InvalidConfig
+        | heme.workflow.WorkflowError.InvalidWorkflowId
+        | heme.workflow.WorkflowError.InvalidStepName
+        | heme.workflow.WorkflowError.DuplicateStepName
+        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+        | heme.workflow.WorkflowError.DeadlineExceeded
+        | heme.workflow.WorkflowError.NonDeterminismDetected
+        | heme.workflow.WorkflowError.StepFailed
+        | heme.workflow.WorkflowError.CompensationFailed
+        | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
+    }
+}
+
+/// Starts a workflow run for an agent session gated by `heme.t_reg.QuotaGovernor` multi-tenant admission,
+/// returning both the started `WorkflowRun` and its compiler-enforced `linear TenantLease`.
+pub fn start_agent_workflow_quota(
+    runner: heme.workflow.SagaRunner,
+    mut governor: heme.t_reg.QuotaGovernor,
+    tenant_id: str,
+    cost: u64,
+    workflow_id: str,
+    started_at_ns: u64,
+) -> (heme.workflow.WorkflowRun, heme.t_reg.TenantLease) fails { AgentError } {
+    try {
+        runner.start_with_quota(mut governor, tenant_id, cost, workflow_id, started_at_ns)?
+    } catch {
+        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.InvalidConfig
+        | heme.workflow.WorkflowError.InvalidWorkflowId
+        | heme.workflow.WorkflowError.InvalidStepName
+        | heme.workflow.WorkflowError.DuplicateStepName
+        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+        | heme.workflow.WorkflowError.DeadlineExceeded
+        | heme.workflow.WorkflowError.NonDeterminismDetected
+        | heme.workflow.WorkflowError.StepFailed
+        | heme.workflow.WorkflowError.CompensationFailed
+        | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
+    }
+}
+
+priv fn is_step_compensatable(tools: ToolRegistry, step_name: str) -> bool {
+    let sep = try {
+        std.text.find(step_name, ":")?
+    } catch {
+        std.NotFound => return false
+    }
+    let tname = step_name[0u64..sep]
+    match tools.get_view(tname) {
+        .Some(spec) => spec.compensatable
+        .None => false
+    }
+}
+
+priv fn make_step_name(call_id: str, tool_name: str) -> str fails { AgentError } {
+    if call_id.len() == 0u64 {
+        fail AgentError.ToolInputUnsafe
+    }
+    let raw = std.text.concat(tool_name, std.text.concat(":", call_id))
+    let valid = try {
+        heme.workflow.validate_step_name(raw)?
+        true
+    } catch {
+        heme.workflow.WorkflowError.InvalidStepName
+        | heme.workflow.WorkflowError.InvalidConfig
+        | heme.workflow.WorkflowError.InvalidWorkflowId
+        | heme.workflow.WorkflowError.DuplicateStepName
+        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+        | heme.workflow.WorkflowError.DeadlineExceeded
+        | heme.workflow.WorkflowError.NonDeterminismDetected
+        | heme.workflow.WorkflowError.StepFailed
+        | heme.workflow.WorkflowError.CompensationFailed
+        | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
+        | heme.workflow.WorkflowError.AdmissionRejected => false
+    }
+    if !valid {
+        fail AgentError.ToolInputUnsafe
+    }
+    raw
+}
+
+priv fn make_call_signature(tool_name: str, args_json: str) -> str {
+    std.text.concat(tool_name, std.text.concat("\x1F", args_json))
+}
+
+priv fn check_deadline(deadline_ns: Option<u64>, now_ns: u64) fails { AgentError } {
+    match deadline_ns {
+        .Some(dl) => {
+            if heme.core.is_expired(now_ns, dl) {
+                fail AgentError.DeadlineExceeded
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn spend_tokens(mut budget: heme.core.TokenBudget, tokens_used: u64) fails { AgentError } {
+    let rem = budget.remaining()
+    if !budget.try_spend(tokens_used) {
+        fail AgentError.TokenBudgetExceeded { requested: tokens_used, remaining: rem }
+    }
+}
+
+/// Validates a tool invocation's arguments, authorization policy, and attenuated filesystem/network
+/// scopes fail-closed before minting a `CapabilityLease` or running `exec_tool`.
+pub fn check_tool_preconditions(
+    spec: ToolSpec,
+    args_json: str,
+    target_path: Option<str>,
+    target_url: Option<str>,
+    json_guard: heme.neutrophil.JsonGuardConfig,
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+) fails { AgentError } {
+    // 1. Input size + zero-alloc streaming JSON complexity bomb check (`heme.neutrophil`)
+    if args_json.len() > spec.max_arg_bytes {
+        fail AgentError.ToolInputUnsafe
+    }
+    let json_ok = try {
+        let _ = heme.neutrophil.validate_json_complexity(args_json, json_guard)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !json_ok {
+        fail AgentError.ToolInputUnsafe
+    }
+
+    // 2. Default-deny tenant-isolated authorization (`heme.immune`)
+    let authz_ok = try {
+        let req = heme.immune.AuthzRequest.new(
+            sandbox.principal.clone(),
+            sandbox.roles.clone(),
+            spec.action,
+            spec.resource,
+            sandbox.target_tenant.clone(),
+        )?
+        let _ = policy.authorize(req)?
+        true
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+    }
+    if !authz_ok {
+        fail AgentError.ToolAuthDenied
+    }
+
+    // 3. Attenuated filesystem scope check (`heme.capabilities.FsScope`)
+    if spec.requires_fs_scope || spec.fs_write || (target_path is .Some(_)) {
+        let rel_path = match target_path {
+            .Some(p) => p
+            .None => fail AgentError.ToolCapabilityDenied
+        }
+        let fs = match sandbox.fs_scope {
+            .Some(s) => s
+            .None => fail AgentError.ToolCapabilityDenied
+        }
+        let fs_ok = try {
+            heme.neutrophil.reject_control_chars(rel_path, false)?
+            if spec.fs_write {
+                let _ = fs.resolve_write(rel_path)?
+            } else {
+                let _ = fs.resolve_read(rel_path)?
+            }
+            true
+        } catch {
+            heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+            | heme.neutrophil.NeutrophilError.InvalidConfig
+            | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+            | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+            | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+            | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+            | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+            | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+            | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+            | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+            | heme.neutrophil.NeutrophilError.RateLimited { .. }
+            | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+            heme.capabilities.CapError.PathTraversal { .. }
+            | heme.capabilities.CapError.InvalidPath { .. }
+            | heme.capabilities.CapError.ReadOnlyViolation
+            | heme.capabilities.CapError.HostDenied { .. }
+            | heme.capabilities.CapError.PrivateIpBlocked { .. }
+            | heme.capabilities.CapError.SchemeDenied { .. }
+            | heme.capabilities.CapError.PortDenied { .. }
+            | heme.capabilities.CapError.InvalidUrl { .. }
+            | heme.capabilities.CapError.BudgetExhausted { .. }
+            | heme.capabilities.CapError.LeaseExpired
+            | heme.capabilities.CapError.AttenuationWidening
+            | heme.capabilities.CapError.InvalidConfig { .. } => false
+        }
+        if !fs_ok {
+            fail AgentError.ToolCapabilityDenied
+        }
+    }
+
+    // 4. Attenuated SSRF-safe network scope check (`heme.capabilities.NetScope`)
+    if spec.requires_net_scope || (target_url is .Some(_)) {
+        let raw_url = match target_url {
+            .Some(u) => u
+            .None => fail AgentError.ToolCapabilityDenied
+        }
+        let net = match sandbox.net_scope {
+            .Some(s) => s
+            .None => fail AgentError.ToolCapabilityDenied
+        }
+        let net_ok = try {
+            heme.neutrophil.reject_control_chars(raw_url, false)?
+            let _ = net.check_url(raw_url)?
+            true
+        } catch {
+            heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+            | heme.neutrophil.NeutrophilError.InvalidConfig
+            | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+            | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+            | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+            | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+            | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+            | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+            | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+            | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+            | heme.neutrophil.NeutrophilError.RateLimited { .. }
+            | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+            heme.capabilities.CapError.PathTraversal { .. }
+            | heme.capabilities.CapError.InvalidPath { .. }
+            | heme.capabilities.CapError.ReadOnlyViolation
+            | heme.capabilities.CapError.HostDenied { .. }
+            | heme.capabilities.CapError.PrivateIpBlocked { .. }
+            | heme.capabilities.CapError.SchemeDenied { .. }
+            | heme.capabilities.CapError.PortDenied { .. }
+            | heme.capabilities.CapError.InvalidUrl { .. }
+            | heme.capabilities.CapError.BudgetExhausted { .. }
+            | heme.capabilities.CapError.LeaseExpired
+            | heme.capabilities.CapError.AttenuationWidening
+            | heme.capabilities.CapError.InvalidConfig { .. } => false
+        }
+        if !net_ok {
+            fail AgentError.ToolCapabilityDenied
+        }
+    }
+}
+
+/// Pure, zero-capability, sans-I/O capability-sandboxed AI agent execution loop.
+///
+/// Uses `@inline` callbacks (`next_directive`, `exec_tool`, `compensate_tool` — zero stored
+/// closures, zero `dyn Trait`) so the exact same loop executes deterministically in VM tests
+/// and wraps real LLM/MCP clients at application roots.
+///
+/// If a fatal tool or model error occurs after one or more steps have been journaled in
+/// `workflow_run` and `cfg.compensate_on_fatal` is `true`, runs strict LIFO saga compensation
+/// via `heme.workflow.compensate_lifo` and returns `.Err(AgentError.CompensatedAfterFailure { .. })`.
+@inline
+pub fn run_agent_loop<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
+    cfg: AgentConfig,
+    tools: ToolRegistry,
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    mut workflow_run: heme.workflow.WorkflowRun,
+    now_ns: u64,
+    next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>,
+    exec_tool: (str, str) -> Result<str, TE>,
+    compensate_tool: (str, str) -> Result<(), TE>,
+) -> Result<AgentStepResult, AgentError> {
+    let cfg_ok = try {
+        cfg.validate()?
+        true
+    } catch {
+        AgentError.InvalidConfig
+        | AgentError.MaxTurnsExceeded { .. }
+        | AgentError.TokenBudgetExceeded { .. }
+        | AgentError.DeadlineExceeded
+        | AgentError.ToolNotRegistered
+        | AgentError.ToolAuthDenied
+        | AgentError.ToolInputUnsafe
+        | AgentError.ToolCapabilityDenied
+        | AgentError.ToolExecutionFailed
+        | AgentError.ModelFailed
+        | AgentError.CompensatedAfterFailure { .. }
+        | AgentError.LoopDetected { .. } => false
+    }
+    if !cfg_ok {
+        return .Err(.InvalidConfig)
+    }
+
+    let token_budget = try {
+        heme.core.TokenBudget.new(cfg.token_budget_capacity)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => return .Err(.InvalidConfig)
+    }
+
+    let call_counts: std.SecureMap<str, u64> = heme.core.secure_map_with_key<str, u64>(sandbox.sip_key)
+    let transcript: Vec<TranscriptEntry> = Vec.new()
+    let tool_calls_executed = 0u64
+    let tool_calls_replayed = 0u64
+    let turns_executed = 0u64
+    let fatal_err: Option<AgentError> = .None
+    let final_answer_opt: Option<str> = .None
+
+    for turn in 0u64..cfg.max_turns {
+        let dl_ok = try {
+            check_deadline(sandbox.deadline_ns, now_ns)?
+            true
+        } catch {
+            AgentError.DeadlineExceeded => false
+            AgentError.InvalidConfig
+            | AgentError.MaxTurnsExceeded { .. }
+            | AgentError.TokenBudgetExceeded { .. }
+            | AgentError.ToolNotRegistered
+            | AgentError.ToolAuthDenied
+            | AgentError.ToolInputUnsafe
+            | AgentError.ToolCapabilityDenied
+            | AgentError.ToolExecutionFailed
+            | AgentError.ModelFailed
+            | AgentError.CompensatedAfterFailure { .. }
+            | AgentError.LoopDetected { .. } => false
+        }
+        if !dl_ok {
+            fatal_err = .Some(.DeadlineExceeded)
+            break
+        }
+
+        turns_executed = turn + 1u64
+        let directive = match next_directive(turn, transcript.view_of()) {
+            .Ok(d) => d
+            .Err(_) => {
+                fatal_err = .Some(.ModelFailed)
+                break
+            }
+        }
+
+        match directive {
+            .FinalAnswer { text, tokens_used } => {
+                let tok_res: Result<(), AgentError> = try {
+                    spend_tokens(mut token_budget, tokens_used)?
+                    .Ok(())
+                } catch {
+                    AgentError.TokenBudgetExceeded { requested, remaining } => {
+                        .Err(.TokenBudgetExceeded { requested, remaining })
+                    }
+                    AgentError.InvalidConfig
+                    | AgentError.MaxTurnsExceeded { .. }
+                    | AgentError.DeadlineExceeded
+                    | AgentError.ToolNotRegistered
+                    | AgentError.ToolAuthDenied
+                    | AgentError.ToolInputUnsafe
+                    | AgentError.ToolCapabilityDenied
+                    | AgentError.ToolExecutionFailed
+                    | AgentError.ModelFailed
+                    | AgentError.CompensatedAfterFailure { .. }
+                    | AgentError.LoopDetected { .. } => .Err(.InvalidConfig)
+                }
+                match tok_res {
+                    .Err(e) => {
+                        fatal_err = .Some(e)
+                        break
+                    }
+                    .Ok(_) => ()
+                }
+                transcript.push(.FinalResponse { turn, text: text.clone() })
+                let _ = try {
+                    workflow_run.complete(now_ns)?
+                    true
+                } catch {
+                    heme.workflow.WorkflowError.WorkflowAlreadyTerminal
+                    | heme.workflow.WorkflowError.InvalidConfig
+                    | heme.workflow.WorkflowError.InvalidWorkflowId
+                    | heme.workflow.WorkflowError.InvalidStepName
+                    | heme.workflow.WorkflowError.DuplicateStepName
+                    | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+                    | heme.workflow.WorkflowError.DeadlineExceeded
+                    | heme.workflow.WorkflowError.NonDeterminismDetected
+                    | heme.workflow.WorkflowError.StepFailed
+                    | heme.workflow.WorkflowError.CompensationFailed
+                    | heme.workflow.WorkflowError.JournalCorrupt
+                    | heme.workflow.WorkflowError.AdmissionRejected => false
+                }
+                final_answer_opt = .Some(text)
+                break
+            }
+
+            .InvokeTool { call_id, tool_name, args_json, target_path, target_url, tokens_used } => {
+                let tok_res: Result<(), AgentError> = try {
+                    spend_tokens(mut token_budget, tokens_used)?
+                    .Ok(())
+                } catch {
+                    AgentError.TokenBudgetExceeded { requested, remaining } => {
+                        .Err(.TokenBudgetExceeded { requested, remaining })
+                    }
+                    AgentError.InvalidConfig
+                    | AgentError.MaxTurnsExceeded { .. }
+                    | AgentError.DeadlineExceeded
+                    | AgentError.ToolNotRegistered
+                    | AgentError.ToolAuthDenied
+                    | AgentError.ToolInputUnsafe
+                    | AgentError.ToolCapabilityDenied
+                    | AgentError.ToolExecutionFailed
+                    | AgentError.ModelFailed
+                    | AgentError.CompensatedAfterFailure { .. }
+                    | AgentError.LoopDetected { .. } => .Err(.InvalidConfig)
+                }
+                match tok_res {
+                    .Err(e) => {
+                        fatal_err = .Some(e)
+                        break
+                    }
+                    .Ok(_) => ()
+                }
+
+                // Loop detection over identical `(tool_name, args_json)` invocations
+                let sig = make_call_signature(tool_name, args_json)
+                let seen_before = match call_counts.get_view_str(sig) {
+                    .Some(c) => c
+                    .None => 0u64
+                }
+                if seen_before >= cfg.max_identical_calls {
+                    fatal_err = .Some(.LoopDetected { repeated_count: seen_before + 1u64 })
+                    break
+                }
+                call_counts.insert(move sig, seen_before + 1u64)
+
+                // Tool registry lookup (fail closed on unregistered tool)
+                let spec = match tools.get_view(tool_name) {
+                    .Some(v) => v.clone()
+                    .None => {
+                        fatal_err = .Some(.ToolNotRegistered)
+                        break
+                    }
+                }
+
+                let step_name_res: Result<str, AgentError> = try {
+                    .Ok(make_step_name(call_id, tool_name)?)
+                } catch {
+                    AgentError.ToolInputUnsafe => .Err(.ToolInputUnsafe)
+                    AgentError.InvalidConfig
+                    | AgentError.MaxTurnsExceeded { .. }
+                    | AgentError.TokenBudgetExceeded { .. }
+                    | AgentError.DeadlineExceeded
+                    | AgentError.ToolNotRegistered
+                    | AgentError.ToolAuthDenied
+                    | AgentError.ToolCapabilityDenied
+                    | AgentError.ToolExecutionFailed
+                    | AgentError.ModelFailed
+                    | AgentError.CompensatedAfterFailure { .. }
+                    | AgentError.LoopDetected { .. } => .Err(.ToolInputUnsafe)
+                }
+                let step_name = match step_name_res {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        fatal_err = .Some(e)
+                        break
+                    }
+                }
+
+                // Validate JSON complexity, policy AuthZ, FsScope, and NetScope BEFORE executing or leasing!
+                let pre_res: Result<(), AgentError> = try {
+                    check_tool_preconditions(
+                        spec.clone(),
+                        args_json,
+                        target_path,
+                        target_url,
+                        cfg.json_guard,
+                        policy,
+                        sandbox,
+                    )?
+                    .Ok(())
+                } catch {
+                    AgentError.ToolInputUnsafe => .Err(.ToolInputUnsafe)
+                    AgentError.ToolAuthDenied => .Err(.ToolAuthDenied)
+                    AgentError.ToolCapabilityDenied => .Err(.ToolCapabilityDenied)
+                    AgentError.InvalidConfig
+                    | AgentError.MaxTurnsExceeded { .. }
+                    | AgentError.TokenBudgetExceeded { .. }
+                    | AgentError.DeadlineExceeded
+                    | AgentError.ToolNotRegistered
+                    | AgentError.ToolExecutionFailed
+                    | AgentError.ModelFailed
+                    | AgentError.CompensatedAfterFailure { .. }
+                    | AgentError.LoopDetected { .. } => .Err(.ToolCapabilityDenied)
+                }
+                match pre_res {
+                    .Err(e) => {
+                        fatal_err = .Some(e)
+                        break
+                    }
+                    .Ok(_) => ()
+                }
+
+                // Check whether this step is already committed in the workflow journal (crash-resume replay)
+                let was_replayed = workflow_run.output_of(step_name) is .Some(_)
+
+                // Acquire `linear CapabilityLease` ONLY on fresh execution (zero duplicate debits on replay!)
+                let lease_opt: Option<heme.capabilities.CapabilityLease> = if was_replayed {
+                    .None
+                } else {
+                    let acq: Result<heme.capabilities.CapabilityLease, AgentError> = try {
+                        .Ok(sandbox.tool_budget.acquire_lease(turn, spec.estimated_cost_units, now_ns.to_i64())?)
+                    } catch {
+                        heme.capabilities.CapError.BudgetExhausted { .. }
+                        | heme.capabilities.CapError.LeaseExpired
+                        | heme.capabilities.CapError.PathTraversal { .. }
+                        | heme.capabilities.CapError.InvalidPath { .. }
+                        | heme.capabilities.CapError.ReadOnlyViolation
+                        | heme.capabilities.CapError.HostDenied { .. }
+                        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+                        | heme.capabilities.CapError.SchemeDenied { .. }
+                        | heme.capabilities.CapError.PortDenied { .. }
+                        | heme.capabilities.CapError.InvalidUrl { .. }
+                        | heme.capabilities.CapError.AttenuationWidening
+                        | heme.capabilities.CapError.InvalidConfig { .. } => .Err(.ToolCapabilityDenied)
+                    }
+                    match acq {
+                        .Ok(l) => .Some(move l)
+                        .Err(e) => {
+                            fatal_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+
+                // Single call site for `exec_tool` inside `heme.workflow.execute_step`
+                let step_out = heme.workflow.execute_step(
+                    mut workflow_run,
+                    step_name,
+                    now_ns,
+                    || exec_tool(tool_name, args_json),
+                )
+
+                match step_out {
+                    .Ok(output) => {
+                        match lease_opt {
+                            .Some(lease) => {
+                                let _ = heme.capabilities.CapabilityLease.commit_and_refund(
+                                    move lease,
+                                    sandbox.tool_budget,
+                                    output.len(),
+                                )
+                            }
+                            .None => ()
+                        }
+                        if was_replayed {
+                            tool_calls_replayed = tool_calls_replayed + 1u64
+                        } else {
+                            tool_calls_executed = tool_calls_executed + 1u64
+                        }
+                        transcript.push(.ToolObserved {
+                            turn,
+                            call_id,
+                            tool_name,
+                            output,
+                            replayed: was_replayed,
+                        })
+                    }
+                    .Err(wf_err) => {
+                        // Refund unused lease atomically on every tool failure (zero leaked leases!)
+                        match lease_opt {
+                            .Some(lease) => heme.capabilities.CapabilityLease.release(move lease, sandbox.tool_budget)
+                            .None => ()
+                        }
+                        fatal_err = match wf_err {
+                            .DeadlineExceeded => .Some(.DeadlineExceeded)
+                            _ => .Some(.ToolExecutionFailed)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    match final_answer_opt {
+        .Some(ans) => .Ok(AgentStepResult {
+            final_answer: ans,
+            turns_executed,
+            tool_calls_executed,
+            tool_calls_replayed,
+            tokens_spent: token_budget.spent(),
+            tokens_remaining: token_budget.remaining(),
+            transcript,
+            workflow_status: workflow_run.status(),
+        })
+        .None => {
+            let err_to_return: AgentError = match fatal_err {
+                .Some(e) => e
+                .None => AgentError.MaxTurnsExceeded { max_turns: cfg.max_turns }
+            }
+            // Single call site for `compensate_tool` via strict LIFO `heme.workflow.compensate_lifo`,
+            // invoking rollback strictly for declared `compensatable: true` tools.
+            if cfg.compensate_on_fatal && workflow_run.completed_count() > 0u64 {
+                let comp_invoked = 0u64
+                match heme.workflow.compensate_lifo(
+                    mut workflow_run,
+                    now_ns,
+                    |step_name, output| {
+                        if is_step_compensatable(tools, step_name) {
+                            comp_invoked = comp_invoked + 1u64
+                            compensate_tool(step_name, output)
+                        } else {
+                            Result<(), TE>.Ok(())
+                        }
+                    },
+                ) {
+                    .Ok(_) => {
+                        if comp_invoked > 0u64 {
+                            .Err(.CompensatedAfterFailure { compensated_steps: comp_invoked })
+                        } else {
+                            .Err(err_to_return)
+                        }
+                    }
+                    .Err(_) => .Err(err_to_return)
+                }
+            } else {
+                .Err(err_to_return)
+            }
+        }
+    }
+}

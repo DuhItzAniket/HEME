@@ -1,0 +1,34 @@
+/// Deterministic tests verifying all 4 sandboxed AI agent scenarios in `examples/sandboxed_agent`
+/// (strictly `test_caps: []`, zero `sleep()`, zero network/filesystem I/O).
+namespace heme.sandboxed_agent
+
+test "sandboxed_agent demo passes all 4 scenarios with 0 injection side effects, 0 replay duplicates, and strict LIFO rollback" {
+    let r = run_sandboxed_agent_demo()?
+
+    // 1. Happy multi-tool run
+    assert r.happy_answer == "kit-7 in stock ($49)"
+    assert r.happy_turns == 3u64
+    assert r.happy_tools_executed == 2u64
+    assert r.happy_tokens_spent == 220u64
+    assert r.happy_budget_rem_calls == 3u64
+
+    // 2. Prompt-injection gauntlet blocked fail-closed with 0 side effects
+    assert r.ssrf_blocked
+    assert r.traversal_blocked
+    assert r.cross_tenant_blocked
+    assert r.injection_side_effects == 0u64
+
+    // 3. Runaway identical tool-call loop caught deterministically
+    assert r.loop_detected_count == 3u64
+
+    // 4. Crash-resume replay (0 duplicates) + strict LIFO rollback
+    assert r.replay_replayed_calls == 1u64
+    assert r.replay_duplicate_side_effects == 0u64
+    assert r.rollback_compensated_steps == 2u64
+    assert r.rollback_lifo_first == "reserve_shipping:s2"
+    assert r.rollback_lifo_second == "reserve_inventory:s1"
+
+    let out = format_agent_report(r)
+    assert std.text.contains(out, "injection.blocked ssrf=true traversal=true cross_tenant=true side_effects=0")
+    assert std.text.contains(out, "order=[reserve_shipping:s2 -> reserve_inventory:s1]")
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "heme.sandboxed_agent"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.sandboxed_agent.main"
+    caps: [.Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.agent", source: .Path { path: "../../packages/agent" } }
+    ]
+    test_deps: []
+}

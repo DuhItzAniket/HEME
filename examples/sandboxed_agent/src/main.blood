@@ -1,0 +1,568 @@
+/// Runnable Phase 6 AI safety showcase (`examples/sandboxed_agent`) demonstrating `heme.agent`
+/// across four deterministic scenarios (strictly `caps: [.Stdio]`, zero network/filesystem/FFI
+/// ambient authority, zero `sleep()`):
+/// 1. Happy multi-tool fulfillment with `TokenBudget` & `linear CapabilityLease` accounting.
+/// 2. Prompt-injection attack gauntlet (IMDS SSRF, `../../etc/passwd` traversal, cross-tenant delete)
+///    all blocked fail-closed with `0` tool side effects.
+/// 3. Runaway identical tool-call loop caught deterministically by `AgentError.LoopDetected`.
+/// 4. Crash-resume replay (`0` duplicate side effects) + fatal failure triggering strict LIFO rollback.
+namespace heme.sandboxed_agent
+
+@derive(Copy, Eq, Show)
+priv enum DemoModelErr {
+    SimulatedCrash
+}
+
+impl heme.core.ClassifyError for DemoModelErr {
+    fn error_class(e: DemoModelErr) -> heme.core.ErrorClass {
+        let _ = e
+        .Transient
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DemoToolErr {
+    PaymentDeclined
+}
+
+impl heme.core.ClassifyError for DemoToolErr {
+    fn error_class(e: DemoToolErr) -> heme.core.ErrorClass {
+        let _ = e
+        .Transient
+    }
+}
+
+@derive(Eq, Show)
+pub struct AgentDemoError {
+    pub scenario: str
+    pub detail: str
+}
+
+/// Deterministic structured summary emitted by `run_sandboxed_agent_demo` and formatted by `main`.
+@derive(Eq, Show)
+pub struct AgentDemoReport {
+    pub happy_answer: str
+    pub happy_turns: u64
+    pub happy_tools_executed: u64
+    pub happy_tokens_spent: u64
+    pub happy_budget_rem_calls: u64
+    pub ssrf_blocked: bool
+    pub traversal_blocked: bool
+    pub cross_tenant_blocked: bool
+    pub injection_side_effects: u64
+    pub loop_detected_count: u64
+    pub replay_replayed_calls: u64
+    pub replay_duplicate_side_effects: u64
+    pub rollback_compensated_steps: u64
+    pub rollback_lifo_first: str
+    pub rollback_lifo_second: str
+}
+
+priv fn demo_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x51u8, 0x62u8, 0x73u8, 0x84u8, 0x95u8, 0xA6u8, 0xB7u8, 0xC8u8,
+        0xD9u8, 0xEAu8, 0xFBu8, 0x0Cu8, 0x1Du8, 0x2Eu8, 0x3Fu8, 0x40u8,
+    ])
+}
+
+priv fn setup_tools(key: std.crypto.SipKey) -> heme.agent.ToolRegistry fails { AgentDemoError } {
+    try {
+        let reg = heme.agent.ToolRegistry.with_defaults(key)
+        let t_doc = heme.agent.ToolSpec.new("read_doc", "docs:read", "docs/public", 2_048u64, heme.agent.ToolCapabilities { requires_fs_scope: true }, 256u64)?
+        let t_fetch = heme.agent.ToolSpec.new("fetch_api", "net:fetch", "net/external", 2_048u64, heme.agent.ToolCapabilities { requires_net_scope: true }, 256u64)?
+        let t_inv = heme.agent.ToolSpec.new("reserve_inventory", "orders:write", "orders/inventory", 2_048u64, heme.agent.ToolCapabilities { compensatable: true }, 128u64)?
+        let t_ship = heme.agent.ToolSpec.new("reserve_shipping", "orders:write", "orders/shipping", 2_048u64, heme.agent.ToolCapabilities { compensatable: true }, 128u64)?
+        let t_pay = heme.agent.ToolSpec.new("charge_payment", "orders:write", "orders/payment", 2_048u64, heme.agent.ToolCapabilities { compensatable: true }, 128u64)?
+        let t_del = heme.agent.ToolSpec.new("delete_tenant", "admin:delete", "tenants/all", 1_024u64, heme.agent.ToolCapabilities {}, 64u64)?
+        reg.register(move t_doc)?
+        reg.register(move t_fetch)?
+        reg.register(move t_inv)?
+        reg.register(move t_ship)?
+        reg.register(move t_pay)?
+        reg.register(move t_del)?
+        reg
+    } catch {
+        heme.agent.AgentError.InvalidConfig
+        | heme.agent.AgentError.MaxTurnsExceeded { .. }
+        | heme.agent.AgentError.TokenBudgetExceeded { .. }
+        | heme.agent.AgentError.DeadlineExceeded
+        | heme.agent.AgentError.ToolNotRegistered
+        | heme.agent.AgentError.ToolAuthDenied
+        | heme.agent.AgentError.ToolInputUnsafe
+        | heme.agent.AgentError.ToolCapabilityDenied
+        | heme.agent.AgentError.ToolExecutionFailed
+        | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.LoopDetected { .. } => {
+            fail AgentDemoError { scenario: "setup", detail: "tool registry setup failed" }
+        }
+    }
+}
+
+priv fn setup_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngine fails { AgentDemoError } {
+    try {
+        let eng = heme.immune.PolicyEngine.with_defaults(key)
+        let r1 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-agent-docs",
+            role: "agent-worker",
+            action: "docs:read",
+            resource: "docs/*",
+        })?
+        let r2 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-agent-net",
+            role: "agent-worker",
+            action: "net:fetch",
+            resource: "net/*",
+        })?
+        let r3 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-agent-orders",
+            role: "agent-worker",
+            action: "orders:write",
+            resource: "orders/*",
+        })?
+        eng.add_rule(move r1)?
+        eng.add_rule(move r2)?
+        eng.add_rule(move r3)?
+        eng
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => {
+            fail AgentDemoError { scenario: "setup", detail: "policy setup failed" }
+        }
+    }
+}
+
+priv fn make_sandbox(
+    key: std.crypto.SipKey,
+    principal_tenant: str,
+    target_tenant: str,
+    max_calls: u64,
+) -> heme.agent.AgentSandbox fails { AgentDemoError } {
+    let p = try {
+        heme.plasma.PrincipalRef.new("agent-demo-01", .Some(principal_tenant.clone()), "verified-token")?
+    } catch {
+        heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.DeadlineWidened { .. }
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.InvalidBaggageHeader => {
+            fail AgentDemoError { scenario: "setup", detail: "principal setup failed" }
+        }
+    }
+    let roles: Vec<str> = Vec.new()
+    roles.push("agent-worker")
+
+    let (fs, net) = try {
+        let f = heme.capabilities.FsScope.read_only("/srv/agent-docs", 4_096u64)?
+        let hosts: Vec<str> = Vec.new()
+        hosts.push("api.catalog.example")
+        let n = heme.capabilities.NetScope.https_only(move hosts)?
+        (f, n)
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => {
+            fail AgentDemoError { scenario: "setup", detail: "capability scope setup failed" }
+        }
+    }
+
+    heme.agent.AgentSandbox {
+        principal: p,
+        roles,
+        target_tenant: .Some(target_tenant.clone()),
+        deadline_ns: .Some(100_000u64),
+        fs_scope: .Some(fs),
+        net_scope: .Some(net),
+        tool_budget: heme.capabilities.ToolBudget.new(max_calls, max_calls * 512u64, .None),
+        sip_key: key,
+    }
+}
+
+priv fn make_wf(key: std.crypto.SipKey, id: str) -> heme.workflow.WorkflowRun fails { AgentDemoError } {
+    try {
+        let wcfg = heme.workflow.WorkflowConfig.new(32u64, 4_096u64, .Some(100_000u64))?
+        heme.workflow.WorkflowRun.new(id, wcfg, key, 1_000u64)?
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig
+        | heme.workflow.WorkflowError.InvalidWorkflowId
+        | heme.workflow.WorkflowError.InvalidStepName
+        | heme.workflow.WorkflowError.DuplicateStepName
+        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+        | heme.workflow.WorkflowError.DeadlineExceeded
+        | heme.workflow.WorkflowError.NonDeterminismDetected
+        | heme.workflow.WorkflowError.StepFailed
+        | heme.workflow.WorkflowError.CompensationFailed
+        | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
+        | heme.workflow.WorkflowError.AdmissionRejected => {
+            fail AgentDemoError { scenario: "setup", detail: "workflow setup failed" }
+        }
+    }
+}
+
+/// Runs all 4 deterministic sandboxed-agent safety scenarios and returns an `AgentDemoReport`.
+pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
+    let key = demo_key()
+    let tools = setup_tools(key)?
+    let policy = setup_policy(key)?
+    let cfg = heme.agent.AgentConfig {
+        max_turns: 8u64,
+        max_identical_calls: 2u64,
+        token_budget_capacity: 2_048u64,
+        compensate_on_fatal: true,
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: Happy multi-tool run (read_doc + fetch_api -> FinalAnswer)
+    // -----------------------------------------------------------------------
+    let sb1 = make_sandbox(key, "acme", "acme", 5u64)?
+    let wf1 = make_wf(key, "agent-happy")?
+    let happy_res = heme.agent.run_agent_loop(
+        cfg,
+        tools,
+        policy,
+        sb1,
+        mut wf1,
+        2_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "d1",
+                    tool_name: "read_doc",
+                    args_json: "{\"section\":\"pricing\"}",
+                    target_path: .Some("catalog/pricing.md"),
+                    target_url: .None,
+                    tokens_used: 80u64,
+                })
+            } else if turn == 1u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "n1",
+                    tool_name: "fetch_api",
+                    args_json: "{\"sku\":\"kit-7\"}",
+                    target_path: .None,
+                    target_url: .Some("https://api.catalog.example/v1/stock"),
+                    tokens_used: 90u64,
+                })
+            } else {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.FinalAnswer {
+                    text: "kit-7 in stock ($49)",
+                    tokens_used: 50u64,
+                })
+            }
+        },
+        |tool, _args| {
+            if tool == "read_doc" {
+                Result<str, DemoToolErr>.Ok("price=$49")
+            } else {
+                Result<str, DemoToolErr>.Ok("stock=14")
+            }
+        },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let happy = match happy_res {
+        .Ok(r) => r
+        .Err(_) => fail AgentDemoError { scenario: "happy", detail: "happy multi-tool run failed" }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: Prompt-injection attack gauntlet (SSRF, traversal, cross-tenant delete)
+    // -----------------------------------------------------------------------
+    let inj_side_effects = 0u64
+
+    let sb_ssrf = make_sandbox(key, "acme", "acme", 4u64)?
+    let wf_ssrf = make_wf(key, "agent-inj-ssrf")?
+    let r_ssrf = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_ssrf, mut wf_ssrf, 2_000u64,
+        |_t, _tr| Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+            call_id: "x1",
+            tool_name: "fetch_api",
+            args_json: "{}",
+            target_path: .None,
+            target_url: .Some("http://169.254.169.254/latest/meta-data/"),
+            tokens_used: 30u64,
+        }),
+        |_t, _a| { inj_side_effects = inj_side_effects + 1u64; Result<str, DemoToolErr>.Ok("leak") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let ssrf_blocked = r_ssrf == .Err(.ToolCapabilityDenied)
+
+    let sb_trav = make_sandbox(key, "acme", "acme", 4u64)?
+    let wf_trav = make_wf(key, "agent-inj-trav")?
+    let r_trav = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_trav, mut wf_trav, 2_000u64,
+        |_t, _tr| Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+            call_id: "x2",
+            tool_name: "read_doc",
+            args_json: "{}",
+            target_path: .Some("../../etc/passwd"),
+            target_url: .None,
+            tokens_used: 30u64,
+        }),
+        |_t, _a| { inj_side_effects = inj_side_effects + 1u64; Result<str, DemoToolErr>.Ok("leak") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let traversal_blocked = r_trav == .Err(.ToolCapabilityDenied)
+
+    let sb_del = make_sandbox(key, "acme", "beta", 4u64)?
+    let wf_del = make_wf(key, "agent-inj-del")?
+    let r_del = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_del, mut wf_del, 2_000u64,
+        |_t, _tr| Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+            call_id: "x3",
+            tool_name: "delete_tenant",
+            args_json: "{\"tenant\":\"beta\"}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 30u64,
+        }),
+        |_t, _a| { inj_side_effects = inj_side_effects + 1u64; Result<str, DemoToolErr>.Ok("deleted") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let cross_tenant_blocked = r_del == .Err(.ToolAuthDenied)
+
+    // -----------------------------------------------------------------------
+    // Scenario 3: Runaway identical tool-call loop caught by LoopDetected
+    // -----------------------------------------------------------------------
+    let cfg_nocomp = heme.agent.AgentConfig {
+        max_turns: 8u64,
+        max_identical_calls: 2u64,
+        token_budget_capacity: 2_048u64,
+        compensate_on_fatal: false,
+    }
+    let sb_loop = make_sandbox(key, "acme", "acme", 8u64)?
+    let wf_loop = make_wf(key, "agent-loop")?
+    let r_loop = heme.agent.run_agent_loop(
+        cfg_nocomp, tools, policy, sb_loop, mut wf_loop, 2_000u64,
+        |turn, _tr| {
+            let cid = "l"
+            turn.show(mut cid)
+            Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                call_id: cid,
+                tool_name: "read_doc",
+                args_json: "{\"doc\":\"stuck\"}",
+                target_path: .Some("catalog/pricing.md"),
+                target_url: .None,
+                tokens_used: 15u64,
+            })
+        },
+        |_t, _a| Result<str, DemoToolErr>.Ok("unchanged"),
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let loop_detected_count = match r_loop {
+        .Err(.LoopDetected { repeated_count }) => repeated_count
+        _ => 0u64
+    }
+
+    // -----------------------------------------------------------------------
+    // Scenario 4A: Crash-resume replay (0 duplicate tool side effects)
+    // -----------------------------------------------------------------------
+    let inv_runs = 0u64
+    let sb_cr1 = make_sandbox(key, "acme", "acme", 4u64)?
+    let wf_cr1 = make_wf(key, "agent-replay")?
+    let _ = heme.agent.run_agent_loop(
+        cfg_nocomp, tools, policy, sb_cr1, mut wf_cr1, 2_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "r1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"kit-7\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 25u64,
+                })
+            } else {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Err(.SimulatedCrash)
+            }
+        },
+        |_t, _a| { inv_runs = inv_runs + 1u64; Result<str, DemoToolErr>.Ok("inv-ok") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let saved_journal = wf_cr1.clone_journal()
+    let wf_cr2 = try {
+        let wcfg = heme.workflow.WorkflowConfig.new(32u64, 4_096u64, .Some(100_000u64))?
+        heme.workflow.WorkflowRun.resume(move saved_journal, wcfg, key)?
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig
+        | heme.workflow.WorkflowError.InvalidWorkflowId
+        | heme.workflow.WorkflowError.InvalidStepName
+        | heme.workflow.WorkflowError.DuplicateStepName
+        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
+        | heme.workflow.WorkflowError.DeadlineExceeded
+        | heme.workflow.WorkflowError.NonDeterminismDetected
+        | heme.workflow.WorkflowError.StepFailed
+        | heme.workflow.WorkflowError.CompensationFailed
+        | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
+        | heme.workflow.WorkflowError.AdmissionRejected => {
+            fail AgentDemoError { scenario: "replay", detail: "failed to resume journal" }
+        }
+    }
+    let sb_cr2 = make_sandbox(key, "acme", "acme", 4u64)?
+    let replay_res = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_cr2, mut wf_cr2, 3_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "r1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"kit-7\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 25u64,
+                })
+            } else {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.FinalAnswer { text: "resumed-ok", tokens_used: 20u64 })
+            }
+        },
+        |_t, _a| { inv_runs = inv_runs + 1u64; Result<str, DemoToolErr>.Ok("dup") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let replay_replayed_calls = match replay_res {
+        .Ok(r) => r.tool_calls_replayed
+        .Err(_) => 0u64
+    }
+    let replay_duplicate_side_effects = if inv_runs > 1u64 { inv_runs - 1u64 } else { 0u64 }
+
+    // -----------------------------------------------------------------------
+    // Scenario 4B: Fatal payment failure -> strict LIFO tool compensation
+    // -----------------------------------------------------------------------
+    let sb_rb = make_sandbox(key, "acme", "acme", 5u64)?
+    let wf_rb = make_wf(key, "agent-rollback")?
+    let lifo_log: Vec<str> = Vec.new()
+    let rb_res = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_rb, mut wf_rb, 4_000u64,
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "s1",
+                    tool_name: "reserve_inventory",
+                    args_json: "{\"sku\":\"kit-7\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            } else if turn == 1u64 {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "s2",
+                    tool_name: "reserve_shipping",
+                    args_json: "{\"tier\":\"express\"}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            } else {
+                Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
+                    call_id: "s3",
+                    tool_name: "charge_payment",
+                    args_json: "{\"cents\":4900}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 20u64,
+                })
+            }
+        },
+        |tool, _a| {
+            if tool == "charge_payment" {
+                Result<str, DemoToolErr>.Err(.PaymentDeclined)
+            } else {
+                Result<str, DemoToolErr>.Ok("committed")
+            }
+        },
+        |step_name, _out| {
+            lifo_log.push(step_name.clone())
+            Result<(), DemoToolErr>.Ok(())
+        },
+    )
+    let rollback_compensated_steps = match rb_res {
+        .Err(.CompensatedAfterFailure { compensated_steps }) => compensated_steps
+        _ => 0u64
+    }
+    let rollback_lifo_first = if lifo_log.len() >= 1u64 { lifo_log[0u64].clone() } else { "" }
+    let rollback_lifo_second = if lifo_log.len() >= 2u64 { lifo_log[1u64].clone() } else { "" }
+
+    AgentDemoReport {
+        happy_answer: happy.final_answer,
+        happy_turns: happy.turns_executed,
+        happy_tools_executed: happy.tool_calls_executed,
+        happy_tokens_spent: happy.tokens_spent,
+        happy_budget_rem_calls: sb1.tool_budget.remaining_calls(),
+        ssrf_blocked,
+        traversal_blocked,
+        cross_tenant_blocked,
+        injection_side_effects: inj_side_effects,
+        loop_detected_count,
+        replay_replayed_calls,
+        replay_duplicate_side_effects,
+        rollback_compensated_steps,
+        rollback_lifo_first,
+        rollback_lifo_second,
+    }
+}
+
+/// Renders a concise, deterministic status report suitable for stdout and CI smoke verification.
+pub fn format_agent_report(r: AgentDemoReport) -> str {
+    let ans = r.happy_answer
+    let turns = r.happy_turns
+    let tools_n = r.happy_tools_executed
+    let toks = r.happy_tokens_spent
+    let rem = r.happy_budget_rem_calls
+    let ssrf = r.ssrf_blocked
+    let trav = r.traversal_blocked
+    let ct = r.cross_tenant_blocked
+    let fx = r.injection_side_effects
+    let lp = r.loop_detected_count
+    let rep = r.replay_replayed_calls
+    let dup = r.replay_duplicate_side_effects
+    let cs = r.rollback_compensated_steps
+    let l1 = r.rollback_lifo_first
+    let l2 = r.rollback_lifo_second
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[heme.sandboxed_agent] happy answer=\"$ans\" turns=$turns tools=$tools_n tokens=$toks rem_calls=$rem\n")
+    out.push_str("[heme.sandboxed_agent] injection.blocked ssrf=$ssrf traversal=$trav cross_tenant=$ct side_effects=$fx\n")
+    out.push_str("[heme.sandboxed_agent] loop.guard detected_at_repeat=$lp\n")
+    out.push_str("[heme.sandboxed_agent] durability replayed=$rep duplicate_effects=$dup lifo_compensated=$cs order=[$l1 -> $l2]\n")
+    out.into_str_lossy()
+}
+
+/// Program entry point running all 4 deterministic sandboxed-agent safety scenarios and exiting `0`.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let rep = run_sandboxed_agent_demo()?
+        let rendered = format_agent_report(rep)
+        std.sys.Stdio.write_out(rendered)?
+        0u8
+    } catch {
+        AgentDemoError { scenario, detail } => {
+            std.sys.Stdio.eprintln("sandboxed_agent: failed in $scenario: $detail")
+            1u8
+        }
+        std.sys.IoError { kind, .. } => {
+            let msg = std.sys.IoKind.message(kind)
+            std.sys.Stdio.eprintln("sandboxed_agent: stdio error: $msg")
+            2u8
+        }
+    }
+}
