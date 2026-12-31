@@ -1,0 +1,344 @@
+/// Hardened `pkg/mcp` limit presets, closed `McpToolPolicy` declarations, HashDoS-safe
+/// `McpToolRegistry`, and safe `mcp.Catalog` / `mcp.Session.Config` / `mcp.LineFramer`
+/// constructors for `heme.mcp`.
+///
+/// Plain-English engineering summary: wraps official `mcp.InputLimits`, `mcp.Session.Config`,
+/// `mcp.LineFramer`, `mcp.Tool`, and `mcp.Catalog` with strict security ceilings and a closed
+/// keyed `std.SecureMap` tool policy allowlist so undeclared or unguarded tools can never be
+/// advertised or invoked (`INV-MCP-01`, `INV-MCP-02`).
+namespace heme.mcp
+
+priv fn is_tool_name_start(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_tool_name_body(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_visible_ascii(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+/// Validates an MCP tool name (`1..=64` lowercase ASCII `[a-z][a-z0-9._-]*`). Zero allocations.
+pub fn validate_mcp_tool_name(name: str) fails { McpError } {
+    let n = name.len()
+    if n == 0u64 || n > MAX_MCP_TOOL_NAME_BYTES {
+        fail McpError.InvalidConfig
+    }
+    if !is_tool_name_start(name.byte(0u64)) {
+        fail McpError.InvalidConfig
+    }
+    for i in 1u64..n {
+        if !is_tool_name_body(name.byte(i)) {
+            fail McpError.InvalidConfig
+        }
+    }
+}
+
+/// Validates an MCP tool call correlation identifier (`1..=128` visible ASCII, no control bytes).
+pub fn validate_call_id(call_id: str) fails { McpError } {
+    let n = call_id.len()
+    if n == 0u64 || n > MAX_MCP_CALL_ID_BYTES {
+        fail McpError.InputUnsafe
+    }
+    for i in 0u64..n {
+        if !is_visible_ascii(call_id.byte(i)) {
+            fail McpError.InputUnsafe
+        }
+    }
+}
+
+/// Returns hardened official `mcp.InputLimits` strictly tighter than `pkg/mcp` defaults
+/// (`16` requests, `256` B keys, `8 KiB` request state, `2 KiB` elicitation URLs).
+pub fn strict_input_limits() -> mcp.InputLimits {
+    mcp.InputLimits {
+        max_requests: 16u64,
+        max_key_bytes: 256u64,
+        max_request_state_bytes: 8_192u64,
+        max_url_bytes: 2_048u64,
+    }
+}
+
+/// Returns hardened `heme.neutrophil.JsonGuardConfig` protecting MCP argument parsing from
+/// nesting bombs (`depth <= 32`), token floods (`<= 4,096`), and oversized strings (`<= 16 KiB`).
+pub fn strict_json_guard_config() -> heme.neutrophil.JsonGuardConfig {
+    heme.neutrophil.JsonGuardConfig {
+        max_bytes: MAX_MCP_ARG_BYTES,
+        max_depth: DEFAULT_MCP_MAX_JSON_DEPTH,
+        max_tokens: DEFAULT_MCP_MAX_JSON_TOKENS,
+        max_string_bytes: DEFAULT_MCP_MAX_STRING_BYTES,
+        max_object_keys: DEFAULT_MCP_MAX_OBJECT_KEYS,
+    }
+}
+
+/// Builds a hardened official `mcp.Session.Config` with strict inbound message/in-flight/ID
+/// limits and `unhandled_requests: .Reject`.
+pub fn strict_session_config(
+    move server_name: str,
+    move server_version: str,
+    max_message_bytes: u64,
+) -> mcp.Session.Config fails { McpError } {
+    if server_name.is_empty()
+        || server_version.is_empty()
+        || max_message_bytes == 0u64
+        || max_message_bytes > MAX_MCP_MESSAGE_BYTES
+    {
+        fail McpError.InvalidConfig
+    }
+    let cfg = mcp.Session.Config.new(move server_name, move server_version)
+    cfg.max_message_bytes = max_message_bytes
+    cfg.max_in_flight = 32u64
+    cfg.max_outbound_messages = 128u64
+    cfg.max_outbound_bytes = 1_048_576u64
+    cfg.max_id_bytes = 256u64
+    cfg.max_progress_token_bytes = 256u64
+    cfg.max_cursor_bytes = 4_096u64
+    cfg.unhandled_requests = .Reject
+    cfg
+}
+
+/// Constructs an official `mcp.LineFramer` bounded to `1 <= max_line_bytes <= MAX_MCP_MESSAGE_BYTES`.
+pub fn strict_line_framer(max_line_bytes: u64) -> mcp.LineFramer fails { McpError } {
+    if max_line_bytes == 0u64 || max_line_bytes > MAX_MCP_MESSAGE_BYTES {
+        fail McpError.InvalidConfig
+    }
+    try {
+        mcp.LineFramer.new(max_line_bytes)?
+    } catch {
+        mcp.Error { .. } => fail McpError.ProtocolError
+    }
+}
+
+/// Named capability flags for an `McpToolPolicy` (prevents boolean-parameter transposition).
+@derive(Copy, Eq, Show)
+pub struct McpToolCapabilities {
+    pub requires_fs_scope: bool = false
+    pub fs_write: bool = false
+    pub requires_net_scope: bool = false
+    pub requires_tenant_quota: bool = false
+}
+
+/// Static authorization, input-size, capability-scope, and resource-cost policy for one MCP tool.
+@derive(Eq, Show)
+pub struct McpToolPolicy {
+    pub tool_name: str
+    pub action: str
+    pub resource: str
+    pub max_arg_bytes: u64
+    pub requires_fs_scope: bool
+    pub fs_write: bool
+    pub requires_net_scope: bool
+    pub requires_tenant_quota: bool
+    pub estimated_cost_units: u64
+}
+
+/// Constructs a validated `McpToolPolicy`, checking `tool_name`, `heme.immune` `action`/`resource`
+/// syntax, and `1 <= max_arg_bytes <= MAX_MCP_ARG_BYTES`. Automatically forces
+/// `requires_fs_scope = true` whenever `caps.fs_write == true` (fail-closed defense).
+pub fn McpToolPolicy.new(
+    tool_name: str,
+    action: str,
+    resource: str,
+    max_arg_bytes: u64,
+    caps: McpToolCapabilities,
+    estimated_cost_units: u64,
+) -> McpToolPolicy fails { McpError } {
+    validate_mcp_tool_name(tool_name)?
+    if max_arg_bytes == 0u64 || max_arg_bytes > MAX_MCP_ARG_BYTES {
+        fail McpError.InvalidConfig
+    }
+    let valid_auth = try {
+        heme.immune.validate_action(action)?
+        heme.immune.validate_resource(resource)?
+        true
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+    }
+    if !valid_auth {
+        fail McpError.InvalidConfig
+    }
+    McpToolPolicy {
+        tool_name: tool_name.clone(),
+        action: action.clone(),
+        resource: resource.clone(),
+        max_arg_bytes,
+        requires_fs_scope: caps.requires_fs_scope || caps.fs_write,
+        fs_write: caps.fs_write,
+        requires_net_scope: caps.requires_net_scope,
+        requires_tenant_quota: caps.requires_tenant_quota,
+        estimated_cost_units,
+    }
+}
+
+/// Returns a copy of `policy` with `fs_write` updated; enforces `requires_fs_scope = true`
+/// whenever `fs_write == true` so direct mutations cannot bypass `FsScope.resolve_write`.
+pub fn McpToolPolicy.with_fs_write(policy: McpToolPolicy, fs_write: bool) -> McpToolPolicy {
+    let next = policy.clone()
+    next.fs_write = fs_write
+    if fs_write {
+        next.requires_fs_scope = true
+    }
+    next
+}
+
+/// Builds an official `mcp.Tool` advertisement whose MCP annotations accurately reflect the
+/// capability contract declared in `policy`.
+pub fn McpToolPolicy.to_mcp_tool(
+    policy: McpToolPolicy,
+    move description: str,
+    move input_schema: mcp.Schema,
+) -> mcp.Tool {
+    let base = mcp.Tool.new(policy.tool_name.clone(), move description, move input_schema)
+    let ann = mcp.Tool.Annotations {
+        title: .None,
+        read_only_hint: .Some(!policy.fs_write && !policy.requires_net_scope),
+        destructive_hint: .Some(policy.fs_write),
+        idempotent_hint: .None,
+        open_world_hint: .Some(policy.requires_net_scope),
+    }
+    base.with_annotations(move ann)
+}
+
+/// HashDoS-safe, cardinality-bounded closed allowlist of MCP tool policies (`std.SecureMap`).
+pub struct McpToolRegistry {
+    priv entries: std.SecureMap<str, McpToolPolicy>
+    priv max_tools: u64
+}
+
+/// Constructs an empty `McpToolRegistry` keyed by `sip_key` with ceiling `1 <= max_tools <= MAX_MCP_TOOLS`.
+pub fn McpToolRegistry.new(
+    sip_key: std.crypto.SipKey,
+    max_tools: u64,
+) -> McpToolRegistry fails { McpError } {
+    if max_tools == 0u64 || max_tools > MAX_MCP_TOOLS {
+        fail McpError.InvalidConfig
+    }
+    McpToolRegistry {
+        entries: heme.core.secure_map_with_key<str, McpToolPolicy>(sip_key),
+        max_tools,
+    }
+}
+
+/// Constructs an empty `McpToolRegistry` with the default `MAX_MCP_TOOLS` (`256`) ceiling.
+pub fn McpToolRegistry.with_defaults(sip_key: std.crypto.SipKey) -> McpToolRegistry {
+    McpToolRegistry {
+        entries: heme.core.secure_map_with_key<str, McpToolPolicy>(sip_key),
+        max_tools: MAX_MCP_TOOLS,
+    }
+}
+
+pub fn McpToolRegistry.len(reg: McpToolRegistry) -> u64 { reg.entries.len() }
+pub fn McpToolRegistry.is_empty(reg: McpToolRegistry) -> bool { reg.entries.is_empty() }
+pub fn McpToolRegistry.max_tools(reg: McpToolRegistry) -> u64 { reg.max_tools }
+
+/// Returns `true` iff `tool_name` is declared in `reg`. Zero heap allocations.
+pub fn McpToolRegistry.contains(reg: McpToolRegistry, tool_name: str) -> bool {
+    reg.entries.contains_str(tool_name)
+}
+
+/// Borrows the declared `McpToolPolicy` for `tool_name` in O(1) without allocating.
+pub fn McpToolRegistry.get_view(
+    reg: McpToolRegistry,
+    tool_name: str,
+) -> Option<view McpToolPolicy> from { reg } {
+    reg.entries.get_view_str(tool_name)
+}
+
+/// Registers a validated `McpToolPolicy`, rejecting duplicates or capacity overflow fail-closed.
+pub fn McpToolRegistry.register(
+    mut reg: McpToolRegistry,
+    move policy: McpToolPolicy,
+) fails { McpError } {
+    validate_mcp_tool_name(policy.tool_name)?
+    if policy.max_arg_bytes == 0u64 || policy.max_arg_bytes > MAX_MCP_ARG_BYTES {
+        fail McpError.InvalidConfig
+    }
+    if reg.entries.contains_str(policy.tool_name) {
+        fail McpError.InvalidConfig
+    }
+    if reg.entries.len() >= reg.max_tools {
+        fail McpError.InvalidConfig
+    }
+    let key_name = policy.tool_name.clone()
+    reg.entries.insert(move key_name, move policy)
+}
+
+/// Removes and returns the `McpToolPolicy` for `tool_name`, or `.None` if absent.
+pub fn McpToolRegistry.deregister(mut reg: McpToolRegistry, tool_name: str) -> Option<McpToolPolicy> {
+    reg.entries.remove(tool_name.clone())
+}
+
+/// Builds an official `mcp.Catalog` from `tools` ONLY after verifying that every advertised tool
+/// has a matching security policy registered in `reg` (prevents advertising unguarded tools).
+pub fn McpToolRegistry.build_catalog(
+    reg: McpToolRegistry,
+    move tools: Vec<mcp.Tool>,
+) -> mcp.Catalog fails { McpError } {
+    for i in 0u64..tools.len() {
+        if !reg.entries.contains_str(tools[i].name) {
+            fail McpError.ToolNotRegistered
+        }
+    }
+    try {
+        mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+    } catch {
+        mcp.Error { .. } => fail McpError.ProtocolError
+    }
+}
+
+/// Validated top-level security limits for `McpGuard`.
+@derive(Eq, Show)
+pub struct McpGuardConfig {
+    pub json_guard: heme.neutrophil.JsonGuardConfig = strict_json_guard_config()
+    pub input_limits: mcp.InputLimits = strict_input_limits()
+    pub max_message_bytes: u64 = MAX_MCP_MESSAGE_BYTES
+    pub require_principal: bool = true
+}
+
+/// Validates every limit in `cfg`, delegating to `JsonGuardConfig.validate` and `mcp.InputLimits.validate`.
+pub fn McpGuardConfig.validate(cfg: McpGuardConfig) fails { McpError } {
+    if cfg.max_message_bytes == 0u64 || cfg.max_message_bytes > MAX_MCP_MESSAGE_BYTES {
+        fail McpError.InvalidConfig
+    }
+    let jg_ok = try {
+        cfg.json_guard.validate()?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !jg_ok {
+        fail McpError.InvalidConfig
+    }
+    let lim_ok = try {
+        cfg.input_limits.validate()?
+        true
+    } catch {
+        mcp.Error { .. } => false
+    }
+    if !lim_ok {
+        fail McpError.InvalidConfig
+    }
+}

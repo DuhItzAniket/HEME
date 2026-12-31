@@ -1,0 +1,638 @@
+/// Comprehensive unit, official `pkg/mcp` `Session`/`Catalog`/`LineFramer` integration,
+/// adversarial (`ADV-MCP-01`..`06`), and `std.Tape` property tests for `heme.mcp`.
+/// Strictly pure (`caps: []`, `test_caps: []`, zero wall-clock `sleep()`).
+namespace heme.mcp
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x4Du8, 0x43u8, 0x50u8, 0x5Fu8, 0x48u8, 0x45u8, 0x4Du8, 0x45u8,
+        0x20u8, 0x26u8, 0x57u8, 0x05u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+    ])
+}
+
+priv fn make_roles(role: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(role.clone())
+    v
+}
+
+priv fn build_standard_registry(key: std.crypto.SipKey) -> McpToolRegistry fails { McpError } {
+    let reg = McpToolRegistry.with_defaults(key)
+    reg.register(McpToolPolicy.new(
+        "fs.read",
+        "tool.read",
+        "workspace/docs",
+        4_096u64,
+        McpToolCapabilities { requires_fs_scope: true, fs_write: false, requires_net_scope: false, requires_tenant_quota: true },
+        10u64,
+    )?)?
+    reg.register(McpToolPolicy.new(
+        "fs.write",
+        "tool.write",
+        "workspace/out",
+        4_096u64,
+        McpToolCapabilities { requires_fs_scope: false, fs_write: true, requires_net_scope: false, requires_tenant_quota: true },
+        20u64,
+    )?)?
+    reg.register(McpToolPolicy.new(
+        "net.fetch",
+        "tool.fetch",
+        "external/api",
+        4_096u64,
+        McpToolCapabilities { requires_fs_scope: false, fs_write: false, requires_net_scope: true, requires_tenant_quota: true },
+        15u64,
+    )?)?
+    reg.register(McpToolPolicy.new(
+        "math.sum",
+        "tool.compute",
+        "compute/math",
+        2_048u64,
+        McpToolCapabilities {},
+        5u64,
+    )?)?
+    reg
+}
+
+priv fn build_standard_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngine fails { heme.immune.ImmuneError } {
+    let eng = heme.immune.PolicyEngine.with_defaults(key)
+    eng.add_rule(heme.immune.PolicyRule.new(
+        "allow-mcp-operator",
+        .Allow,
+        heme.immune.SubjectMatcher.role("mcp.operator")?,
+        "*",
+        "*",
+        true,
+    )?)?
+    eng
+}
+
+priv fn build_guard(
+    key: std.crypto.SipKey,
+    burst: u64,
+    max_clients: u64,
+) -> McpGuard fails { McpError, heme.immune.ImmuneError, heme.neutrophil.NeutrophilError } {
+    let reg = build_standard_registry(key)?
+    let rate = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, burst, max_clients)?
+    let pol = build_standard_policy(key)?
+    McpGuard.new(McpGuardConfig {}, move reg, move rate, move pol)?
+}
+
+priv fn build_call_ctx(
+    key: std.crypto.SipKey,
+    client_key: str,
+    principal_tenant: str,
+    target_tenant: str,
+    write_allowed: bool,
+) -> McpCallContext fails { heme.core.CoreError, heme.plasma.PlasmaError, heme.capabilities.CapError } {
+    let cid = heme.core.CorrelationId.parse("corr-mcp-test-01")?
+    let p = heme.plasma.PrincipalRef.new("agent-01", .Some(principal_tenant.clone()), "bearer-jwt")?
+    let ctx = heme.plasma.RequestContext.new(move cid, key).with_principal(move p)
+    let fs = if write_allowed {
+        heme.capabilities.FsScope.read_write("/srv/tenant-sandbox", 1_048_576u64)?
+    } else {
+        heme.capabilities.FsScope.read_only("/srv/tenant-sandbox", 1_048_576u64)?
+    }
+    let hosts: Vec<str> = ["api.example.com"]
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+    McpCallContext.from_request_ctx(
+        ctx,
+        client_key,
+        make_roles("mcp.operator"),
+        .Some(target_tenant.clone()),
+        .Some(move fs),
+        .Some(move net),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, official pkg/mcp Session + Catalog + LineFramer integration
+// ---------------------------------------------------------------------------
+
+test "mcp_error classifies via heme.core.ClassifyError and maps cleanly to jsonrpc.RpcError" {
+    assert heme.core.ClassifyError.error_class(McpError.InputUnsafe) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(McpError.PrincipalMissing) == .Unauthorized
+    assert heme.core.ClassifyError.error_class(McpError.CapabilityDenied) == .Forbidden
+    assert heme.core.ClassifyError.error_class(McpError.ToolNotRegistered) == .NotFound
+    assert heme.core.ClassifyError.error_class(McpError.DeadlineExceeded) == .Timeout
+    assert heme.core.ClassifyError.error_class(McpError.RateLimited { retry_after_ns: 100u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(McpError.QuotaExceeded) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(McpError.ToolExecutionFailed) == .Internal
+
+    assert McpError.code(.CapabilityDenied) == "MCP_CAPABILITY_DENIED"
+    assert McpError.to_rpc_error(.ToolNotRegistered).code == -32601i32
+    assert McpError.to_rpc_error(.CapabilityDenied).code == -32003i32
+    assert McpError.to_rpc_error(.BudgetExhausted).code == -32029i32
+    let he = McpError.to_heme_error(.InputUnsafe, "json depth exceeded")
+    assert he.class == .InvalidInput
+    assert he.code == "MCP_INPUT_UNSAFE"
+}
+
+test "official pkg/mcp Catalog, LineFramer, and Session integrate end-to-end with McpGuard" {
+    let key = test_sip_key()
+    let reg = build_standard_registry(key)?
+
+    // Reject advertising an unguarded tool in Catalog
+    let rogue_tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("shell.exec", "unguarded tool", mcp.Schema.empty_object()),
+    ]
+    let rogue_rejected = match try reg.build_catalog(move rogue_tools) {
+        .Ok(_) => false
+        .Err(e) => e == .ToolNotRegistered
+    }
+    assert rogue_rejected
+
+    // Build valid Catalog from registered McpToolPolicy entries
+    let p_sum = match reg.get_view("math.sum") {
+        .Some(p) => p.clone()
+        .None => fail McpError.ToolNotRegistered
+    }
+    let tools: Vec<mcp.Tool> = [
+        p_sum.to_mcp_tool("Adds two integers", mcp.Schema.empty_object()),
+    ]
+    let catalog = reg.build_catalog(move tools)?
+    let scfg = strict_session_config("heme-mcp-server", "0.1.0", 32_768u64)?
+    let session = mcp.Session.new(move scfg, move catalog)?
+
+    // LineFramer frames an initialize request and rejects oversized lines
+    let framer = strict_line_framer(4_096u64)?
+    let line_buf = std.bytes.Bytes.new()
+    let init_wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli\",\"version\":\"1.0\"}}}\n"
+    let step = framer.feed(init_wire, mut line_buf)
+    assert step is .Line { .. }
+    let _ = session.feed(line_buf.view_of())
+    let _ = session.take_outbound()
+
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let ev_init = session.feed(notif)
+    assert ev_init is .Some(.Initialized { .. })
+
+    // Feed an official `tools/call` and dispatch it through McpGuard + ToolBudget
+    let call_wire = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"math.sum\",\"arguments\":{\"a\":2,\"b\":3}}}"
+    let ev_call = session.feed(call_wire)
+    let guard = build_guard(key, 10u64, 16u64)?
+    let call_ctx = build_call_ctx(key, "client-1", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(4u64, 4_096u64, .None)
+
+    match move ev_call {
+        .Some(.CallTool { call }) => {
+            let cid = call.id
+            let req = McpDispatchRequest.from_mcp_call(call, "call-sum-2", .None, .None)
+            let res = try guard.dispatch_tool(call_ctx, req, budget, 1_000_000u64, |_w| {
+                Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("5"))
+            })
+            assert res.is_ok()
+            let st = reply_to_session(mut session, cid, move res)
+            assert st == .Queued
+            let out = session.take_outbound()
+            assert out.len() == 1u64
+        }
+        _ => assert false
+    }
+    assert budget.remaining_calls() == 3u64
+    assert guard.total_allowed() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. ADV-MCP-01: Prompt-injected SSRF (IMDS 169.254.169.254 & ::ffff:127.0.0.1)
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-01 blocks SSRF targets (IMDS and IPv4-mapped IPv6 loopback) with 0 handler runs" {
+    let key = test_sip_key()
+    let guard = build_guard(key, 10u64, 16u64)?
+    let call_ctx = build_call_ctx(key, "client-ssrf", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(5u64, 8_192u64, .None)
+    let runs = 0u64
+
+    let imds_req = McpDispatchRequest {
+        call_id: "ssrf-1",
+        tool_name: "net.fetch",
+        arguments_json: "{\"url\":\"http://169.254.169.254/latest/meta-data/\"}",
+        target_path: .None,
+        target_url: .Some("http://169.254.169.254/latest/meta-data/"),
+    }
+    let r1 = try guard.dispatch_tool(call_ctx, imds_req, budget, 1_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("leaked"))
+    })
+    assert match r1 {
+        .Ok(_) => false
+        .Err(e) => e == .CapabilityDenied
+    }
+
+    let ipv6_loop_req = McpDispatchRequest {
+        call_id: "ssrf-2",
+        tool_name: "net.fetch",
+        arguments_json: "{\"url\":\"https://[::ffff:127.0.0.1]/admin\"}",
+        target_path: .None,
+        target_url: .Some("https://[::ffff:127.0.0.1]/admin"),
+    }
+    let r2 = try guard.dispatch_tool(call_ctx, ipv6_loop_req, budget, 2_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("leaked"))
+    })
+    assert match r2 {
+        .Ok(_) => false
+        .Err(e) => e == .CapabilityDenied
+    }
+
+    // Valid allowlisted HTTPS target passes cleanly
+    let ok_req = McpDispatchRequest {
+        call_id: "ssrf-3",
+        tool_name: "net.fetch",
+        arguments_json: "{\"url\":\"https://api.example.com/v1/status\"}",
+        target_path: .None,
+        target_url: .Some("https://api.example.com/v1/status"),
+    }
+    let r3 = guard.dispatch_tool(call_ctx, ok_req, budget, 3_000u64, |w| {
+        assert w.safe_target is .Some(_)
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok"))
+    })?
+    assert !r3.result.is_error()
+    assert runs == 1u64
+    assert budget.remaining_calls() == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. ADV-MCP-02: Path traversal, Windows ADS, and fs_write: true with target_path: .None
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-02 blocks path traversal, Windows ADS, read-only write, and fs_write with None path" {
+    let key = test_sip_key()
+    let guard = build_guard(key, 10u64, 16u64)?
+    let ro_ctx = build_call_ctx(key, "client-fs", "acme", "acme", false)?
+    let rw_ctx = build_call_ctx(key, "client-fs", "acme", "acme", true)?
+    let budget = heme.capabilities.ToolBudget.new(10u64, 16_384u64, .None)
+    let runs = 0u64
+
+    // (a) POSIX traversal `../../etc/passwd`
+    let trav = McpDispatchRequest {
+        call_id: "fs-1",
+        tool_name: "fs.read",
+        arguments_json: "{\"path\":\"../../etc/passwd\"}",
+        target_path: .Some("../../etc/passwd"),
+        target_url: .None,
+    }
+    let r_trav = try guard.dispatch_tool(ro_ctx, trav, budget, 1_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("pwn"))
+    })
+    assert match r_trav { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
+
+    // (b) Windows Alternate Data Stream `notes.txt:secret`
+    let ads = McpDispatchRequest {
+        call_id: "fs-2",
+        tool_name: "fs.read",
+        arguments_json: "{\"path\":\"notes.txt:secret\"}",
+        target_path: .Some("notes.txt:secret"),
+        target_url: .None,
+    }
+    let r_ads = try guard.dispatch_tool(ro_ctx, ads, budget, 2_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("pwn"))
+    })
+    assert match r_ads { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
+
+    // (c) `fs_write: true` tool called with `target_path: .None` (defense-in-depth!)
+    let none_write = McpDispatchRequest {
+        call_id: "fs-3",
+        tool_name: "fs.write",
+        arguments_json: "{\"content\":\"x\"}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_none = try guard.dispatch_tool(rw_ctx, none_write, budget, 3_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("pwn"))
+    })
+    assert match r_none { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
+
+    // (d) `fs.write` against a read-only `FsScope` MUST fail CapabilityDenied
+    let ro_write = McpDispatchRequest {
+        call_id: "fs-4",
+        tool_name: "fs.write",
+        arguments_json: "{\"content\":\"x\"}",
+        target_path: .Some("reports/out.txt"),
+        target_url: .None,
+    }
+    let r_ro = try guard.dispatch_tool(ro_ctx, ro_write, budget, 4_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("pwn"))
+    })
+    assert match r_ro { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
+
+    // (e) `fs.write` against read-write `FsScope` with clean relative path succeeds
+    let ok_write = guard.dispatch_tool(rw_ctx, ro_write, budget, 5_000u64, |w| {
+        assert w.safe_path is .Some(_)
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("written"))
+    })?
+    assert !ok_write.result.is_error()
+    assert runs == 1u64
+    assert budget.remaining_calls() == 9u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. ADV-MCP-03: 2,048-deep JSON nesting bomb & oversized payload blocked at neutrophil shield
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-03 blocks 2048-deep JSON nesting bomb and oversized args before AuthZ or tool run" {
+    let key = test_sip_key()
+    let guard = build_guard(key, 10u64, 16u64)?
+    let call_ctx = build_call_ctx(key, "client-bomb", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(5u64, 8_192u64, .None)
+
+    // Build 2,048-deep nested JSON bomb `[[[...0...]]]`
+    let bomb = std.bytes.Bytes.with_capacity(4_100u64)
+    for _ in 0u64..2_048u64 {
+        bomb.push_byte('[')
+    }
+    bomb.push_byte('0')
+    for _ in 0u64..2_048u64 {
+        bomb.push_byte(']')
+    }
+    let bomb_str = bomb.into_str_lossy()
+
+    let bomb_req = McpDispatchRequest {
+        call_id: "bomb-1",
+        tool_name: "math.sum",
+        arguments_json: bomb_str,
+        target_path: .None,
+        target_url: .None,
+    }
+    let runs = 0u64
+    let r_bomb = try guard.dispatch_tool(call_ctx, bomb_req, budget, 1_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("boom"))
+    })
+    assert match r_bomb { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
+    assert runs == 0u64
+    // Rate limiter & ToolBudget were NOT consumed because JSON shield fired first!
+    assert budget.remaining_calls() == 5u64
+    assert !guard.rate_guard().contains_client("client-bomb")
+
+    // Empty call_id rejected fail-closed
+    let empty_id = McpDispatchRequest {
+        call_id: "",
+        tool_name: "math.sum",
+        arguments_json: "{}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_id = try guard.authorize_and_validate(call_ctx, empty_id, 2_000u64)
+    assert match r_id { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ADV-MCP-04: Cross-tenant escalation, missing principal, and undeclared tool
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-04 rejects cross-tenant invocation, missing principal, and undeclared tool" {
+    let key = test_sip_key()
+    let guard = build_guard(key, 10u64, 16u64)?
+    let budget = heme.capabilities.ToolBudget.new(5u64, 8_192u64, .None)
+
+    // Cross-tenant: principal belongs to tenant-a, targets tenant-b
+    let cross_ctx = build_call_ctx(key, "client-ct", "tenant-a", "tenant-b", false)?
+    let req_ok_tool = McpDispatchRequest {
+        call_id: "ct-1",
+        tool_name: "math.sum",
+        arguments_json: "{\"a\":1}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_ct = try guard.dispatch_tool(cross_ctx, req_ok_tool, budget, 1_000u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("leaked"))
+    })
+    assert match r_ct { .Ok(_) => false, .Err(e) => e == .TenantMismatch }
+
+    // Missing principal -> PrincipalMissing
+    let cid = heme.core.CorrelationId.parse("corr-anon")?
+    let anon_ctx = McpCallContext {
+        correlation_id: cid,
+        client_key: "client-anon",
+        principal: .None,
+        roles: make_roles("mcp.operator"),
+        target_tenant: .Some("acme"),
+        deadline_ns: .None,
+        fs_scope: .None,
+        net_scope: .None,
+    }
+    let r_anon = try guard.authorize_and_validate(anon_ctx, req_ok_tool, 2_000u64)
+    assert match r_anon { .Ok(_) => false, .Err(e) => e == .PrincipalMissing }
+
+    // Undeclared tool -> ToolNotRegistered
+    let same_ctx = build_call_ctx(key, "client-ok", "acme", "acme", false)?
+    let unknown_req = McpDispatchRequest {
+        call_id: "unk-1",
+        tool_name: "shell.exec",
+        arguments_json: "{}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_unk = try guard.authorize_and_validate(same_ctx, unknown_req, 3_000u64)
+    assert match r_unk { .Ok(_) => false, .Err(e) => e == .ToolNotRegistered }
+    assert budget.remaining_calls() == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. ADV-MCP-05: Rate-limit flood, QuotaGovernor exhaustion, and failed-handler lease refund
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-05 enforces rate limits, QuotaGovernor, and refunds linear leases on handler error" {
+    let key = test_sip_key()
+    // Tight burst = 2, max_clients = 2
+    let guard = build_guard(key, 2u64, 2u64)?
+    let call_ctx = build_call_ctx(key, "c1", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(2u64, 1_024u64, .None)
+
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 25u64)?)?
+
+    let req = McpDispatchRequest {
+        call_id: "gov-1",
+        tool_name: "fs.read",
+        arguments_json: "{\"p\":\"a.txt\"}",
+        target_path: .Some("a.txt"),
+        target_url: .None,
+    }
+
+    // (a) Handler fails -> BOTH CapabilityLease AND TenantLease MUST refund completely!
+    let r_fail = try guard.dispatch_tool_governed(call_ctx, req, budget, mut gov, 100u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Err(McpError.ToolExecutionFailed)
+    })
+    assert match r_fail { .Ok(_) => false, .Err(e) => e == .ToolExecutionFailed }
+    assert budget.remaining_calls() == 2u64
+    assert budget.remaining_bytes() == 1_024u64
+    assert gov.global_in_flight() == 0u64
+    let stats_after_refund = match gov.tenant_stats("acme") {
+        .Some(s) => s
+        .None => fail McpError.InvalidConfig
+    }
+    assert stats_after_refund.budget_remaining == 25u64
+    assert stats_after_refund.total_cancelled == 1u64
+
+    // (b) Second call succeeds (burst=2 now exhausted at t=100ns); spends 10 quota units & 1 call
+    let ok = guard.dispatch_tool_governed(call_ctx, req, budget, mut gov, 100u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("data"))
+    })?
+    assert ok.quota_charged == 10u64
+    assert budget.remaining_calls() == 1u64
+    assert gov.global_in_flight() == 0u64
+
+    // (c) Immediate 3rd call at t=100ns exceeds rate limit burst=2 -> RateLimited
+    let r_rl = try guard.dispatch_tool_governed(call_ctx, req, budget, mut gov, 100u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("never"))
+    })
+    assert match r_rl { .Ok(_) => false, .Err(e) => e is .RateLimited { .. } }
+
+    // (d) At t=2s, token refills, run 2nd success (20/25 quota spent), then 3rd fails QuotaExceeded
+    // (only 5 quota left < 10 cost) AND refunds ToolBudget CapabilityLease!
+    let budget2 = heme.capabilities.ToolBudget.new(4u64, 4_096u64, .None)
+    let _ = guard.dispatch_tool_governed(call_ctx, req, budget2, mut gov, 2_000_000_000u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok2"))
+    })?
+    assert budget2.remaining_calls() == 3u64
+    let r_quota = try guard.dispatch_tool_governed(call_ctx, req, budget2, mut gov, 3_000_000_000u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("never"))
+    })
+    assert match r_quota { .Ok(_) => false, .Err(e) => e == .QuotaExceeded }
+    // CapabilityLease was refunded when QuotaGovernor rejected!
+    assert budget2.remaining_calls() == 3u64
+    assert gov.global_in_flight() == 0u64
+}
+
+test "enforces ClientRegistryFull HashDoS cap, DeadlineExceeded, and strict_input_limits validation" {
+    let key = test_sip_key()
+    // Cap tracked clients strictly at 2
+    let guard = build_guard(key, 5u64, 2u64)?
+    strict_input_limits().validate()?
+    let req = McpDispatchRequest {
+        call_id: "cap-1",
+        tool_name: "math.sum",
+        arguments_json: "{\"x\":1}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let c1 = build_call_ctx(key, "client-a", "acme", "acme", false)?
+    let c2 = build_call_ctx(key, "client-b", "acme", "acme", false)?
+    let c3 = build_call_ctx(key, "client-c", "acme", "acme", false)?
+    let _ = guard.authorize_and_validate(c1, req, 1_000u64)?
+    let _ = guard.authorize_and_validate(c2, req, 1_000u64)?
+
+    // 3rd unseen client fails closed with ClientRegistryFull { max_clients: 2 }
+    let r_full = try guard.authorize_and_validate(c3, req, 1_000u64)
+    assert match r_full {
+        .Ok(_) => false
+        .Err(e) => e == .ClientRegistryFull { max_clients: 2u64 }
+    }
+
+    // Evicting idle clients reclaims slots cleanly
+    assert guard.evict_idle_clients(5_000u64, 1_000u64) == 2u64
+    let _ = guard.authorize_and_validate(c3, req, 5_000u64)?
+
+    // Expired monotonic deadline fails DeadlineExceeded
+    let expired_ctx = build_call_ctx(key, "client-c", "acme", "acme", false)?
+    expired_ctx.deadline_ns = .Some(4_000u64)
+    let r_dl = try guard.authorize_and_validate(expired_ctx, req, 5_000u64)
+    assert match r_dl {
+        .Ok(_) => false
+        .Err(e) => e == .DeadlineExceeded
+    }
+
+    // with_fs_write(true) automatically enforces requires_fs_scope = true
+    let base_pol = McpToolPolicy.new("doc.edit", "tool.write", "workspace/docs", 1_024u64, McpToolCapabilities {}, 1u64)?
+    assert !base_pol.requires_fs_scope
+    let write_pol = base_pol.with_fs_write(true)
+    assert write_pol.fs_write
+    assert write_pol.requires_fs_scope
+}
+
+// ---------------------------------------------------------------------------
+// 7. ADV-MCP-06: Deterministic std.Tape property test over dispatch & lease conservation
+// ---------------------------------------------------------------------------
+
+test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and tenant isolation" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let key = test_sip_key()
+    let max_calls = 2u64 + tape.pick(6u64)
+    let quota_cap = 20u64 + tape.pick(80u64)
+    let guard = build_guard(key, 32u64, 16u64)?
+    let budget = heme.capabilities.ToolBudget.new(max_calls, max_calls * 512u64, .None)
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, quota_cap)?)?
+
+    let ok_ctx = build_call_ctx(key, "tape-client", "acme", "acme", false)?
+    let bad_ctx = build_call_ctx(key, "tape-client", "acme", "evil", false)?
+
+    let succeeded = 0u64
+    let now_ns = 1_000_000_000u64
+    for i in 0u64..12u64 {
+        let mode = tape.pick(4u64)
+        let num = ""
+        i.show(mut num)
+        let cid = std.text.concat("tape-", num)
+        now_ns = now_ns + 500_000_000u64
+
+        if mode == 0u64 {
+            // Valid fs.read that succeeds
+            let req = McpDispatchRequest {
+                call_id: cid,
+                tool_name: "fs.read",
+                arguments_json: "{\"p\":\"doc.txt\"}",
+                target_path: .Some("doc.txt"),
+                target_url: .None,
+            }
+            let r = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+                Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok"))
+            })
+            if r.is_ok() {
+                succeeded = succeeded + 1u64
+            }
+        } else if mode == 1u64 {
+            // Valid fs.read whose handler fails -> must refund BOTH leases
+            let req = McpDispatchRequest {
+                call_id: cid,
+                tool_name: "fs.read",
+                arguments_json: "{\"p\":\"doc.txt\"}",
+                target_path: .Some("doc.txt"),
+                target_url: .None,
+            }
+            let _ = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+                Result<mcp.Tool.Result, McpError>.Err(McpError.ToolExecutionFailed)
+            })
+        } else if mode == 2u64 {
+            // Cross-tenant attempt -> must ALWAYS fail
+            let req = McpDispatchRequest {
+                call_id: cid,
+                tool_name: "fs.read",
+                arguments_json: "{\"p\":\"doc.txt\"}",
+                target_path: .Some("doc.txt"),
+                target_url: .None,
+            }
+            let r = try guard.dispatch_tool_governed(bad_ctx, req, budget, mut gov, now_ns, |_w| {
+                Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("breach"))
+            })
+            assert r.is_err()
+        } else {
+            // SSRF attempt -> must ALWAYS fail
+            let req = McpDispatchRequest {
+                call_id: cid,
+                tool_name: "net.fetch",
+                arguments_json: "{\"u\":\"http://127.0.0.1\"}",
+                target_path: .None,
+                target_url: .Some("http://127.0.0.1/secret"),
+            }
+            let r = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+                Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("breach"))
+            })
+            assert r.is_err()
+        }
+
+        // Strict conservation invariants after EVERY step
+        assert gov.global_in_flight() == 0u64
+        assert budget.remaining_calls() == max_calls - succeeded
+    }
+    assert succeeded <= max_calls
+    assert succeeded * 10u64 <= quota_cap
+}

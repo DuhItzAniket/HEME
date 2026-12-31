@@ -1,6 +1,6 @@
 # Project HEME — Security Engineering & Threat Modeling
 
-> **Status:** Phase 6 Security Architecture Baseline (`2026-12-31`)  
+> **Status:** Wave 5 Security Architecture Baseline (`2026-12-31`)  
 > **Governing Policies:** [SECURITY.md](../../SECURITY.md) · [ADR-0003 (Capability Attenuation & Security Model)](../decisions/ADR-0003-capability-attenuation-and-security-model.md) · [ADR-0006 (Cryptography, TLS & FFI Provenance)](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md) · [DEPENDENCY_AUDIT.md](../research/DEPENDENCY_AUDIT.md)
 
 ---
@@ -48,7 +48,7 @@ Every threat identified in a package's threat model MUST map to:
 | **`heme.platelets`** | [THREAT_MODEL_PLATELETS.md](./THREAT_MODEL_PLATELETS.md) | `CircuitBreaker` (`linear BreakerTicket`), `Channel`-backed `linear Bulkhead`, `execute_hedged`, `execute_resilient`, amplification DoS, overflow & HashDoS | **Phase 3 — Wave 3C** |
 | **`heme.immune` & `heme.neutrophil`** | [THREAT_MODEL_IMMUNE.md](./THREAT_MODEL_IMMUNE.md) | Default-deny / explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, CRLF/bidi/SQL-ident sanitizers, O(n) zero-alloc JSON-bomb guard, `std.SecureMap` boundary rate limiter (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`) | **Phase 4 — Wave 4B** |
 | **`heme.agent`, `heme.memory`, `heme.macrophage` & `heme.complement`** | [THREAT_MODEL_AGENT.md](./THREAT_MODEL_AGENT.md) | Prompt-injection tool containment (`FsScope`/`NetScope`/JSON-bomb/AuthZ/loop/token/lease/LIFO rollback), strict multi-tenant memory isolation & secret redaction (`MemoryValue.Redacted`), bounded reclamation/quarantine & fail-closed multi-stage security gate (`INV-AGT-01..08`, `INV-MEM-01..06`, `INV-MAC-01..05`, `INV-CMP-01..05`) | **Phase 6** |
-| **`heme.antibody` / `heme.mcp` (Future Extensions)** | *(Planned for Wave 4D+)* | Strict JWT/JWKS/Ed25519 verification (`crypto.awslc`), OAuth 2.1 token binding & hardened MCP transport wrappers over Blood's `pkg/mcp*` | **Future** |
+| **`heme.antibody` & `heme.mcp`** | [THREAT_MODEL_AUTH_MCP.md](./THREAT_MODEL_AUTH_MCP.md) | Strict JWT verification (`alg: none`/confusion ban, bounded `KeyRing`, `jti` `ReplayCache`, `CryptoProvenance` over `service crypto.Crypto`) & capability-sandboxed MCP tool dispatch (`INV-AB-01..06`, `INV-MCP-01..06`, `ADV-AB-01..06`, `ADV-MCP-01..06`) | **Wave 5** |
 
 ---
 

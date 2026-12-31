@@ -1,0 +1,29 @@
+/// Capability-sandboxed Model Context Protocol (MCP) server and tool security guard
+/// layered on Blood's official sans-I/O `pkg/mcp` (`namespace heme.mcp`).
+///
+/// Plain-English engineering summary: wraps `mcp.Catalog`, `mcp.Session`, `mcp.Tool.Call`,
+/// `mcp.InputLimits`, and `mcp.LineFramer` with defense-in-depth admission controls before
+/// any tool executes: JSON nesting/size bomb defense (`heme.neutrophil`), per-client token
+/// bucket rate limiting (`heme.neutrophil`), correlation/deadline validation (`heme.plasma`),
+/// default-deny tenant authorization (`heme.immune`), strict filesystem jail and SSRF network
+/// scope enforcement plus linear `CapabilityLease` accounting (`heme.capabilities`), and
+/// tenant quota governance (`heme.t_reg`). Pure zero-capability library (`caps: []`,
+/// `test_caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.mcp"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+        Dep { name: "heme.immune", source: .Path { path: "../immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

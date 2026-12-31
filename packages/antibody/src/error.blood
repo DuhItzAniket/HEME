@@ -1,0 +1,124 @@
+/// Strict JWT/JWS token verification, HashDoS-safe key ring rotation, and bounded `jti`
+/// replay protection layered on Blood's official `pkg/jwt` and `service crypto.Crypto`
+/// (`namespace heme.antibody`).
+///
+/// Plain-English engineering summary: defines the secret-free `AntibodyError` taxonomy mapped
+/// onto `heme.core.ClassifyError` and hard security ceilings (`MAX_KEYS`, `MAX_JTI_ENTRIES`,
+/// `MAX_TOKEN_BYTES`, `MAX_CLOCK_SKEW_SECS`, `MAX_ROLES_PER_TOKEN`) defending against token
+/// forgery, algorithm confusion, `kid` HashDoS, `jti` replay exhaustion, and unaudited
+/// production cryptography (`ADR-0006`).
+///
+/// Biological basis (`ADR-0005` / `NAMING_RATIONALE.md` #31): an antibody binds exact antigen
+/// signatures to separate verified "self" credentials from forged tokens before authorization.
+namespace heme.antibody
+
+/// Maximum number of verifying keys retained in a single `KeyRing` (HashDoS / OOM ceiling).
+pub const MAX_KEYS: u64 = 256u64
+
+/// Maximum number of active `jti` entries retained in a single `ReplayCache` (HashDoS / OOM ceiling).
+pub const MAX_JTI_ENTRIES: u64 = 16_384u64
+
+/// Maximum UTF-8 byte length permitted for a JWT `kid` header identifier.
+pub const MAX_KID_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length permitted for a JWT `jti` replay identifier.
+pub const MAX_JTI_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length permitted for a compact JWS bearer token (`16 KiB`).
+pub const MAX_TOKEN_BYTES: u64 = 16_384u64
+
+/// Maximum permitted clock-skew tolerance in seconds (`5 minutes`).
+pub const MAX_CLOCK_SKEW_SECS: u64 = 300u64
+
+/// Maximum number of role strings extracted from a verified token's `"roles"` claim.
+pub const MAX_ROLES_PER_TOKEN: u64 = 64u64
+
+/// Maximum byte length permitted for `iss`, `aud`, `sub`, or `tenant` claim strings.
+pub const MAX_CLAIM_BYTES: u64 = 128u64
+
+/// Secret-free, `Copy` error taxonomy returned by `heme.antibody` key rings, replay caches,
+/// and JWT verification pipelines. Never embeds raw bearer token bytes or key material.
+@derive(Copy, Eq, Show)
+pub enum AntibodyError {
+    /// Policy, key-ring, or replay-cache configuration was invalid (empty allowlist, zero cap,
+    /// missing required `iss`/`aud`, excessive clock skew, or wiped key).
+    InvalidConfig
+    /// Token failed compact 3-segment framing, strict base64url, UTF-8, or RFC 8259 JSON rules.
+    MalformedToken
+    /// Compact token or decoded segment exceeded configured byte/field ceilings.
+    TokenTooLarge { max: u64, actual: u64 }
+    /// Header `alg` was `"none"`, unsupported, not in `TokenPolicy.allowed_algorithms`, or
+    /// mismatched the algorithm pinned to the resolved `VerifyingKey` (algorithm confusion).
+    AlgorithmRejected
+    /// Header `kid` was invalid, absent with no `default_kid`, or not registered in `KeyRing`.
+    UnknownKey
+    /// Resolved `kid` has been revoked or zeroized in `KeyRing`.
+    KeyRevoked
+    /// Inserting a new `kid` would exceed `KeyRing.max_keys`.
+    KeyRingFull { max_keys: u64 }
+    /// Cryptographic signature or MAC verification failed.
+    SignatureInvalid
+    /// Token `exp` timestamp was at or before `now - clock_skew_secs`.
+    TokenExpired
+    /// Token `nbf` timestamp was strictly after `now + clock_skew_secs`.
+    TokenNotYetValid
+    /// Token failed `iss`, `aud`, `sub`, `typ`, `iat`, `tenant`, `roles`, or `PrincipalRef` checks.
+    InvalidClaims
+    /// Token `jti` was already recorded as active in `ReplayCache`.
+    TokenReplayed
+    /// Recording a new active `jti` would exceed `ReplayCache.max_entries` (fail closed).
+    ReplayCacheFull { max_entries: u64 }
+    /// `TokenPolicy` attempted to run with `CryptoProvenance.UnauditedTestOnly` under production
+    /// enforcement (`heme.immune.require_audited_crypto`, `ADR-0006`).
+    UnauditedCryptoRejected
+    /// Active `service crypto.Crypto` backend reported a cryptographic failure or `Unsupported`.
+    CryptoBackendFailed
+}
+
+impl heme.core.ClassifyError for AntibodyError {
+    fn error_class(e: AntibodyError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig => .InvalidInput
+            .MalformedToken
+            | .TokenTooLarge { .. }
+            | .AlgorithmRejected
+            | .UnknownKey
+            | .KeyRevoked
+            | .SignatureInvalid
+            | .TokenExpired
+            | .TokenNotYetValid
+            | .InvalidClaims
+            | .TokenReplayed => .Unauthorized
+            .UnauditedCryptoRejected => .Forbidden
+            .KeyRingFull { .. } | .ReplayCacheFull { .. } => .BudgetExceeded
+            .CryptoBackendFailed => .Internal
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn AntibodyError.code(e: AntibodyError) -> str {
+    match e {
+        .InvalidConfig => "AB_INVALID_CONFIG"
+        .MalformedToken => "AB_MALFORMED_TOKEN"
+        .TokenTooLarge { .. } => "AB_TOKEN_TOO_LARGE"
+        .AlgorithmRejected => "AB_ALGORITHM_REJECTED"
+        .UnknownKey => "AB_UNKNOWN_KEY"
+        .KeyRevoked => "AB_KEY_REVOKED"
+        .KeyRingFull { .. } => "AB_KEY_RING_FULL"
+        .SignatureInvalid => "AB_SIGNATURE_INVALID"
+        .TokenExpired => "AB_TOKEN_EXPIRED"
+        .TokenNotYetValid => "AB_TOKEN_NOT_YET_VALID"
+        .InvalidClaims => "AB_INVALID_CLAIMS"
+        .TokenReplayed => "AB_TOKEN_REPLAYED"
+        .ReplayCacheFull { .. } => "AB_REPLAY_CACHE_FULL"
+        .UnauditedCryptoRejected => "AB_UNAUDITED_CRYPTO_REJECTED"
+        .CryptoBackendFailed => "AB_CRYPTO_BACKEND_FAILED"
+    }
+}
+
+/// Converts `e` into a secret-free cross-module `heme.core.HemeError`.
+pub fn AntibodyError.to_heme_error(e: AntibodyError, move detail: str) -> heme.core.HemeError {
+    let code = AntibodyError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}

@@ -1,0 +1,29 @@
+/// Strict JWT/JWS token verification, HashDoS-safe key ring rotation, and bounded `jti`
+/// replay protection layered on Blood's official `pkg/jwt` and `service crypto.Crypto`
+/// (`namespace heme.antibody`).
+///
+/// Plain-English engineering summary: authenticates inbound bearer tokens against a strict
+/// algorithm allowlist (rejecting `alg: none` and algorithm confusion), verifies signatures
+/// via the swappable `crypto.Crypto` service (with zero `crypto.Unaudited` usage in library
+/// production code; application roots wire `pkg/crypto/awslc` per `ADR-0006`), manages
+/// bounded `kid` key rotation (`std.SecureMap`), blocks token replay via a bounded `jti`
+/// replay cache, and emits validated `heme.plasma.PrincipalRef` identities. Pure
+/// zero-capability library (`caps: []`, `test_caps: []`), zero FFI, zero `std.Unsafe`.
+///
+/// Naming rationale (`ADR-0005` / `NAMING_RATIONALE.md` #31): an antibody binds specific
+/// antigen signatures to distinguish authenticated "self" credentials from forged tokens.
+Package {
+    name: "heme.antibody"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.immune", source: .Path { path: "../immune" } }
+        Dep { name: "jwt", source: .Blood, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

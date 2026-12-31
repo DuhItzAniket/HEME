@@ -1,0 +1,363 @@
+/// Pre-wired RED, resilience, security, and AI-agent Prometheus/OpenMetrics metric bundle
+/// (`HemeMetrics`) wrapping Blood's official pure-Blood `pkg/metrics` (`caps: []`, zero FFI).
+namespace heme.observability
+
+/// Validated configuration for `HemeMetrics` (`<prefix>_*` metric names + `service` & `env`
+/// constant labels attached to every exported Prometheus/OpenMetrics series).
+@derive(Eq, Show)
+pub struct MetricsConfig {
+    pub prefix: str = "heme"
+    pub service_name: str = "heme_service"
+    pub environment: str = "prod"
+}
+
+/// Validates `cfg` against Prometheus metric-name and HEME label-value rules.
+pub fn MetricsConfig.validate(cfg: MetricsConfig) fails { ObsError } {
+    if cfg.prefix.len() == 0u64 || cfg.prefix.len() > MAX_METRIC_PREFIX_BYTES {
+        fail ObsError.InvalidConfig
+    }
+    if !metrics.is_valid_metric_name(cfg.prefix) {
+        fail ObsError.InvalidMetricName
+    }
+    validate_label_value(cfg.service_name)?
+    validate_label_value(cfg.environment)?
+}
+
+/// Constructs a validated `MetricsConfig`.
+pub fn MetricsConfig.new(
+    prefix: str,
+    service_name: str,
+    environment: str,
+) -> MetricsConfig fails { ObsError } {
+    let cfg = MetricsConfig {
+        prefix: prefix.clone(),
+        service_name: service_name.clone(),
+        environment: environment.clone(),
+    }
+    MetricsConfig.validate(cfg)?
+    cfg
+}
+
+/// Zero-allocation point-in-time snapshot of all core `HemeMetrics` counters, gauges, and
+/// histogram observation counts (64 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct MetricsSnapshot {
+    pub requests_total: u64
+    pub errors_total: u64
+    pub latency_count: u64
+    pub breaker_trips_total: u64
+    pub bulkhead_active: i64
+    pub security_denials_total: u64
+    pub agent_turns_total: u64
+    pub agent_tokens_total: u64
+}
+
+/// Pre-wired RED + resilience + security + AI-agent metric bundle backed by official
+/// `metrics.Registry` (`pkg/metrics`).
+///
+/// Ownership discipline: call `HemeMetrics.close(move m)` (typically via `defer`) when done to
+/// release all underlying reference-counted `metrics` handles cleanly.
+pub struct HemeMetrics {
+    priv registry: metrics.Registry
+    priv requests_total: metrics.Counter
+    priv errors_total: metrics.Counter
+    priv request_duration_seconds: metrics.Histogram
+    priv circuit_breaker_trips_total: metrics.Counter
+    priv bulkhead_active: metrics.Gauge
+    priv security_denials_total: metrics.Counter
+    priv security_denials_by_stage: metrics.CounterVec
+    priv agent_turns_total: metrics.Counter
+    priv agent_tokens_total: metrics.Counter
+}
+
+/// Constructs a `HemeMetrics` bundle backed by an isolated `metrics.Registry` configured with
+/// `cfg.prefix` and constant labels `service` + `env`.
+pub fn HemeMetrics.new(cfg: MetricsConfig) -> HemeMetrics fails { ObsError } {
+    MetricsConfig.validate(cfg)?
+    let const_labels: Vec<metrics.Label> = Vec.with_capacity(2u64)
+    const_labels.push(metrics.Label { name: "service", value: cfg.service_name.clone() })
+    const_labels.push(metrics.Label { name: "env", value: cfg.environment.clone() })
+
+    let reg = try {
+        metrics.Registry.with_config(cfg.prefix, const_labels.view_of())?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer reg.close()
+
+    let requests_total = try {
+        reg.counter("requests_total", "Total requests handled by the service")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer requests_total.close()
+
+    let errors_total = try {
+        reg.counter("errors_total", "Total failed requests returning an error")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer errors_total.close()
+
+    let buckets = metrics.default_buckets()
+    let request_duration_seconds = try {
+        reg.histogram(
+            "request_duration_seconds",
+            "Request handling latency distribution in seconds",
+            buckets.view_of(),
+        )?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer request_duration_seconds.close()
+
+    let circuit_breaker_trips_total = try {
+        reg.counter("circuit_breaker_trips_total", "Total circuit breaker transitions into Open state")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer circuit_breaker_trips_total.close()
+
+    let bulkhead_active = try {
+        reg.gauge("bulkhead_active", "Current active in-flight bulkhead permits")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer bulkhead_active.close()
+
+    let security_denials_total = try {
+        reg.counter("security_denials_total", "Total requests denied by security, AuthZ, or quarantine guards")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer security_denials_total.close()
+
+    let security_denials_by_stage = try {
+        reg.counter_vec(
+            "security_denials_by_stage_total",
+            "Total security denials partitioned by enforcement stage",
+            ["stage"],
+        )?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer security_denials_by_stage.close()
+
+    let agent_turns_total = try {
+        reg.counter("agent_turns_total", "Total AI agent loop turns executed")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    errdefer agent_turns_total.close()
+
+    let agent_tokens_total = try {
+        reg.counter("agent_tokens_total", "Total AI agent tokens accounted across turns")?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+
+    HemeMetrics {
+        registry: move reg,
+        requests_total: move requests_total,
+        errors_total: move errors_total,
+        request_duration_seconds: move request_duration_seconds,
+        circuit_breaker_trips_total: move circuit_breaker_trips_total,
+        bulkhead_active: move bulkhead_active,
+        security_denials_total: move security_denials_total,
+        security_denials_by_stage: move security_denials_by_stage,
+        agent_turns_total: move agent_turns_total,
+        agent_tokens_total: move agent_tokens_total,
+    }
+}
+
+/// Constructs a `HemeMetrics` bundle with default `MetricsConfig` (`prefix="heme"`,
+/// `service="heme_service"`, `env="prod"`).
+pub fn HemeMetrics.with_defaults() -> HemeMetrics fails { ObsError } {
+    HemeMetrics.new(MetricsConfig {})?
+}
+
+/// Releases all underlying `pkg/metrics` handles and the `Registry`.
+pub fn HemeMetrics.close(move m: HemeMetrics) {
+    let HemeMetrics {
+        registry,
+        requests_total,
+        errors_total,
+        request_duration_seconds,
+        circuit_breaker_trips_total,
+        bulkhead_active,
+        security_denials_total,
+        security_denials_by_stage,
+        agent_turns_total,
+        agent_tokens_total,
+    } = move m
+    requests_total.close()
+    errors_total.close()
+    request_duration_seconds.close()
+    circuit_breaker_trips_total.close()
+    bulkhead_active.close()
+    security_denials_total.close()
+    security_denials_by_stage.close()
+    agent_turns_total.close()
+    agent_tokens_total.close()
+    registry.close()
+}
+
+/// Increments the total request counter by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_requests(m: HemeMetrics) {
+    m.requests_total.inc()
+}
+
+/// Adds `delta` to the total request counter (zero heap allocations).
+@inline
+pub fn HemeMetrics.add_requests(m: HemeMetrics, delta: u64) {
+    m.requests_total.add(delta)
+}
+
+/// Increments the total error counter by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_errors(m: HemeMetrics) {
+    m.errors_total.inc()
+}
+
+/// Observes a latency duration in nanoseconds (`duration_ns / 1e9` seconds) in the RED histogram
+/// (zero heap allocations).
+@inline
+pub fn HemeMetrics.observe_latency_ns(m: HemeMetrics, duration_ns: u64) {
+    let secs = duration_ns.to_f64() / 1_000_000_000.0
+    m.request_duration_seconds.observe(secs)
+}
+
+/// Observes a latency duration in seconds in the RED histogram (zero heap allocations).
+@inline
+pub fn HemeMetrics.observe_latency_seconds(m: HemeMetrics, seconds: f64) {
+    m.request_duration_seconds.observe(seconds)
+}
+
+/// Records a complete RED request observation (request counter + optional error counter +
+/// latency histogram, zero heap allocations).
+@inline
+pub fn HemeMetrics.record_request(m: HemeMetrics, duration_ns: u64, is_error: bool) {
+    m.requests_total.inc()
+    if is_error {
+        m.errors_total.inc()
+    }
+    m.observe_latency_ns(duration_ns)
+}
+
+/// Records one circuit breaker trip into `Open` state (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_breaker_trip(m: HemeMetrics) {
+    m.circuit_breaker_trips_total.inc()
+}
+
+/// Increments the active bulkhead permits gauge by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_bulkhead_active(m: HemeMetrics) {
+    m.bulkhead_active.inc()
+}
+
+/// Decrements the active bulkhead permits gauge by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.dec_bulkhead_active(m: HemeMetrics) {
+    m.bulkhead_active.dec()
+}
+
+/// Sets the active bulkhead permits gauge to `count` (zero heap allocations).
+@inline
+pub fn HemeMetrics.set_bulkhead_active(m: HemeMetrics, count: i64) {
+    m.bulkhead_active.set(count)
+}
+
+/// Increments the aggregate security denial counter by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_security_denial(m: HemeMetrics) {
+    m.security_denials_total.inc()
+}
+
+/// Records a security denial both in `security_denials_total` and in
+/// `security_denials_by_stage_total{stage=...}` after validating `stage` against label-value rules.
+pub fn HemeMetrics.record_security_denial(m: HemeMetrics, stage: str) fails { ObsError } {
+    validate_label_value(stage)?
+    m.security_denials_total.inc()
+    try {
+        m.security_denials_by_stage.inc([stage.clone()])?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+}
+
+/// Records one AI agent turn and `tokens` consumed (zero heap allocations).
+@inline
+pub fn HemeMetrics.record_agent_turn(m: HemeMetrics, tokens: u64) {
+    m.agent_turns_total.inc()
+    m.agent_tokens_total.add(tokens)
+}
+
+/// Increments the AI agent turn counter by `1` (zero heap allocations).
+@inline
+pub fn HemeMetrics.inc_agent_turns(m: HemeMetrics) {
+    m.agent_turns_total.inc()
+}
+
+/// Adds `tokens` to the AI agent token counter (zero heap allocations).
+@inline
+pub fn HemeMetrics.add_agent_tokens(m: HemeMetrics, tokens: u64) {
+    m.agent_tokens_total.add(tokens)
+}
+
+/// Returns the number of metric families registered in the underlying `metrics.Registry`.
+pub fn HemeMetrics.family_count(m: HemeMetrics) -> u64 {
+    m.registry.len()
+}
+
+/// Captures a zero-allocation `MetricsSnapshot` across all core counters, gauge, and histogram count.
+pub fn HemeMetrics.snapshot(m: HemeMetrics) -> MetricsSnapshot {
+    MetricsSnapshot {
+        requests_total: m.requests_total.get(),
+        errors_total: m.errors_total.get(),
+        latency_count: m.request_duration_seconds.count(),
+        breaker_trips_total: m.circuit_breaker_trips_total.get(),
+        bulkhead_active: m.bulkhead_active.get(),
+        security_denials_total: m.security_denials_total.get(),
+        agent_turns_total: m.agent_turns_total.get(),
+        agent_tokens_total: m.agent_tokens_total.get(),
+    }
+}
+
+/// Renders all registered metrics in Prometheus text exposition format `0.0.4`.
+pub fn HemeMetrics.render_prometheus(m: HemeMetrics) -> str {
+    m.registry.export_prometheus()
+}
+
+/// Appends Prometheus text exposition format `0.0.4` directly into `out`.
+pub fn HemeMetrics.render_prometheus_into(m: HemeMetrics, mut out: std.text.Builder) {
+    m.registry.export_prometheus_into(mut out)
+}
+
+/// Renders all registered metrics in OpenMetrics text exposition format `1.0.0` (ending with `# EOF`).
+pub fn HemeMetrics.render_openmetrics(m: HemeMetrics) -> str {
+    m.registry.export_openmetrics()
+}

@@ -37,7 +37,7 @@ test "HTTP 404, 413 payload ceiling, missing principal 403, IPv6-mapped SSRF 403
         std.sys.Clock.Test.reset()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
         let core_state = build_core_state(1u64, std.sys.Clock.now())?
-        let store = std.sync.Shared.new_mutex<HttpCoreState>(move core_state)
+        let store = std.sync.Shared.new_mutex<heme.capillary.CapillaryGate>(move core_state)
         defer std.sync.Shared.release_mutex(move store)
 
         let drain_raw = heme.lifecycle.DrainCoordinator.new()
@@ -143,7 +143,7 @@ test "coagulation priority shedding returns 503 for BestEffort while admitting C
         std.sys.Clock.Test.reset()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         let core_state = build_core_state(10u64, std.sys.Clock.now())?
-        let store = std.sync.Shared.new_mutex<HttpCoreState>(move core_state)
+        let store = std.sync.Shared.new_mutex<heme.capillary.CapillaryGate>(move core_state)
         defer std.sync.Shared.release_mutex(move store)
 
         let drain_raw = heme.lifecycle.DrainCoordinator.new()
@@ -159,7 +159,7 @@ test "coagulation priority shedding returns 503 for BestEffort while admitting C
 
         // Escalate coagulation coordinator to Shedding (50% pressure -> sheds Normal & BestEffort, admits Critical & High)
         let sig = heme.coagulation.CascadeSignal.from_metrics(5_000u64, 0u64, 0u64, 0u64)?
-        std.sync.Shared.with_mutex<HttpCoreState, ()>(store, |mut st: HttpCoreState| {
+        std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, ()>(store, |mut st: heme.capillary.CapillaryGate| {
             let _ = st.cascade.evaluate(sig, std.sys.Clock.now())
         })
 

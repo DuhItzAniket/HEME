@@ -47,16 +47,20 @@ jobs:
           for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
             if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
           done
-          if [ -z "$CHOSEN" ]; then
+          if [ -z "$CHOSEN" ] || ! command -v wasm-ld >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq clang lld
-            for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
-              if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
-            done
+            if [ -z "$CHOSEN" ]; then
+              for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+                if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+              done
+            fi
           fi
           [ -n "$CHOSEN" ] || { echo "::error::Clean Clang required for benchmarks (BLK-001 / ADR-0008)"; exit 1; }
+          command -v wasm-ld >/dev/null 2>&1 || { echo "::error::wasm-ld required for wasm32-wasip1 size check"; exit 1; }
           echo "BLOOD_CC=$CHOSEN" >> "$GITHUB_ENV"
           "$CHOSEN" --version | head -n 1
+          wasm-ld --version | head -n 1
 
       - name: Download, SHA-256 verify, and install Blood v${{ env.BLOOD_VERSION }}
         shell: bash
@@ -139,6 +143,39 @@ jobs:
           blood bench "${ARGS[@]}" 2>&1 | tee -a "$OUT_FILE"
           blood bench --json "${ARGS[@]}" > target/bench/benchmark-results.json
 
+      - name: Measure clean-Clang release ELF and wasm32-wasip1 binary sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/bench/bins
+          SIZE_FILE="target/bench/binary-sizes.txt"
+          {
+            echo "=== HEME Release Binary & Wasm32 Sizes (Clean-Clang Linux) ==="
+            echo "Date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Blood: $(blood --version)"
+            echo "Clang: $("$BLOOD_CC" --version | head -n 1)"
+            echo ""
+            printf "%-30s %-18s %12s\n" "target" "profile" "bytes"
+            printf "%-30s %-18s %12s\n" "------------------------------" "------------------" "------------"
+          } > "$SIZE_FILE"
+
+          for entry in heme.hello_heme.main heme.resilient_worker.main heme.event_pipeline.main heme.http_service.main heme.sandboxed_agent.main; do
+            name="${entry#heme.}"
+            name="${name%.main}"
+            out="target/bench/bins/${name}-rel"
+            blood build --release "$entry" -o "$out"
+            sz="$(stat -c%s "$out")"
+            printf "%-30s %-18s %12s\n" "$name" "linux-x64-release" "$sz" >> "$SIZE_FILE"
+          done
+
+          wasm_out="target/bench/bins/hello_heme.wasm"
+          blood build --target wasm32-wasip1 heme.hello_heme.main -o "$wasm_out"
+          wsz="$(stat -c%s "$wasm_out")"
+          printf "%-30s %-18s %12s\n" "hello_heme" "wasm32-wasip1" "$wsz" >> "$SIZE_FILE"
+
+          rm -rf target/bench/bins
+          cat "$SIZE_FILE"
+
       - name: Upload benchmark report artifact
         uses: actions/upload-artifact@v4
         with:
@@ -159,4 +196,11 @@ jobs:
             echo '```text'
             cat target/bench/benchmark-results.txt
             echo '```'
+            if [ -f target/bench/binary-sizes.txt ]; then
+              echo ""
+              echo "### Binary Sizes"
+              echo '```text'
+              cat target/bench/binary-sizes.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

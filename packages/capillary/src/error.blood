@@ -1,0 +1,148 @@
+/// Reusable HTTP perimeter defense, W3C request-context extraction, default-deny authorization,
+/// SSRF protection, priority load-shedding, adaptive concurrency, upstream routing, circuit-breaker
+/// protection, and Kubernetes-compatible `/healthz` / `/readyz` probes over Blood's official
+/// `pkg/http` (`namespace heme.capillary`).
+///
+/// Plain-English engineering summary: factors the full HEME HTTP middleware stack into one
+/// composable, zero-FFI library (`CapillaryGate`, `CapillaryConfig`, `CapillaryError`,
+/// `extract_request_context`, `attach_context_headers`, `healthz_response`, `readyz_response`,
+/// `error_to_http_response`) testable deterministically with zero listening sockets via
+/// `http.call_req` and `http.call_raw`.
+///
+/// Biological basis (`NAMING_RATIONALE.md` `#36`): capillaries form the thin, selectively
+/// permeable exchange boundary between systemic circulation and external tissues. `heme.capillary`
+/// serves as the HTTP exchange boundary connecting Blood's `pkg/http` server to HEME's internal
+/// security, transport, resilience, and lifecycle primitives.
+namespace heme.capillary
+
+/// Default maximum byte length allowed for any inspected HTTP header value (`1 KiB`).
+pub const DEFAULT_MAX_HEADER_VALUE_BYTES: u64 = 1_024u64
+
+/// Hard ceiling on `CapillaryConfig.max_header_value_bytes` (`64 KiB`).
+pub const MAX_HEADER_VALUE_BYTES: u64 = 65_536u64
+
+/// Default per-request monotonic deadline budget (`2 s` in nanoseconds).
+pub const DEFAULT_REQUEST_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+/// Fallback `CorrelationId` used when an inbound HTTP request omits `X-Correlation-Id`.
+pub const DEFAULT_CORRELATION_ID: str = "req-default-0001"
+
+/// Typed HTTP middleware error taxonomy surfaced by `heme.capillary` and mapped onto canonical
+/// JSON error responses by `error_to_http_response`.
+@derive(Eq, Show)
+pub enum CapillaryError {
+    InvalidConfig { detail: str }
+    HeaderRejected { code: str, detail: str }
+    PayloadTooLarge { code: str, detail: str }
+    JsonRejected { code: str, detail: str }
+    InvalidContext { code: str, detail: str }
+    RateLimited { code: str, detail: str, retry_after_ns: u64 }
+    AuthzDenied { code: str, detail: str }
+    EgressDenied { code: str, detail: str }
+    ServiceUnavailable { code: str, detail: str }
+}
+
+impl heme.core.ClassifyError for CapillaryError {
+    fn error_class(e: CapillaryError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig { .. }
+            | .HeaderRejected { .. }
+            | .PayloadTooLarge { .. }
+            | .JsonRejected { .. }
+            | .InvalidContext { .. } => .InvalidInput
+            .RateLimited { .. } | .ServiceUnavailable { .. } => .Overloaded
+            .AuthzDenied { .. } | .EgressDenied { .. } => .Forbidden
+        }
+    }
+}
+
+/// Returns the stable machine-readable error code carried by `e`.
+pub fn CapillaryError.code(e: CapillaryError) -> str {
+    match e {
+        .InvalidConfig { .. } => "CAPILLARY_INVALID_CONFIG"
+        .HeaderRejected { code, .. } => code.clone()
+        .PayloadTooLarge { code, .. } => code.clone()
+        .JsonRejected { code, .. } => code.clone()
+        .InvalidContext { code, .. } => code.clone()
+        .RateLimited { code, .. } => code.clone()
+        .AuthzDenied { code, .. } => code.clone()
+        .EgressDenied { code, .. } => code.clone()
+        .ServiceUnavailable { code, .. } => code.clone()
+    }
+}
+
+/// Returns the canonical HTTP status code for `e` (`400`, `403`, `413`, `429`, or `503`).
+pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
+    match e {
+        .InvalidConfig { .. }
+        | .HeaderRejected { .. }
+        | .JsonRejected { .. }
+        | .InvalidContext { .. } => 400u16
+        .PayloadTooLarge { .. } => 413u16
+        .RateLimited { .. } => 429u16
+        .AuthzDenied { .. } | .EgressDenied { .. } => 403u16
+        .ServiceUnavailable { .. } => 503u16
+    }
+}
+
+/// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
+pub fn CapillaryError.to_heme_error(e: CapillaryError, move detail: str) -> heme.core.HemeError {
+    let cls = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.new(cls, CapillaryError.code(e), move detail)
+}
+
+/// Rounds `wait_ns` upward into whole RFC 9110 `Retry-After` seconds (`>= 1`).
+pub fn retry_after_seconds(wait_ns: u64) -> u64 {
+    let clamped = heme.core.saturating_add_u64(wait_ns, 999_999_999u64)
+    let secs = clamped / 1_000_000_000u64
+    if secs == 0u64 { 1u64 } else { secs }
+}
+
+priv fn u64_to_decimal(n: u64) -> str {
+    let out = ""
+    n.show(mut out)
+    out
+}
+
+/// Converts any `CapillaryError` into a consistent JSON `http.Response` (attaching an RFC 9110
+/// `Retry-After` header automatically on `429 RateLimited`).
+pub fn error_to_http_response(err: CapillaryError) -> http.Response {
+    match err {
+        .InvalidConfig { detail } => http.Response.error_json(400u16, "CAPILLARY_INVALID_CONFIG", detail)
+        .HeaderRejected { code, detail } => http.Response.error_json(400u16, code, detail)
+        .PayloadTooLarge { code, detail } => http.Response.error_json(413u16, code, detail)
+        .JsonRejected { code, detail } => http.Response.error_json(400u16, code, detail)
+        .InvalidContext { code, detail } => http.Response.error_json(400u16, code, detail)
+        .RateLimited { code, detail, retry_after_ns } => {
+            let secs = retry_after_seconds(retry_after_ns)
+            http.Response.error_json(429u16, code, detail)
+                .with_header("Retry-After", u64_to_decimal(secs))
+        }
+        .AuthzDenied { code, detail } => http.Response.error_json(403u16, code, detail)
+        .EgressDenied { code, detail } => http.Response.error_json(403u16, code, detail)
+        .ServiceUnavailable { code, detail } => http.Response.error_json(503u16, code, detail)
+    }
+}
+
+/// Deterministic display label for `heme.lifecycle.LifecyclePhase`.
+pub fn phase_label(p: heme.lifecycle.LifecyclePhase) -> str {
+    match p {
+        .Created => "Created"
+        .Starting => "Starting"
+        .Ready => "Ready"
+        .Draining => "Draining"
+        .Stopped => "Stopped"
+        .Failed => "Failed"
+    }
+}
+
+/// Deterministic display label for `heme.coagulation.ContainmentStage`.
+pub fn stage_label(s: heme.coagulation.ContainmentStage) -> str {
+    match s {
+        .Normal => "Normal"
+        .Recovering => "Recovering"
+        .Degraded => "Degraded"
+        .Shedding => "Shedding"
+        .Isolated => "Isolated"
+    }
+}

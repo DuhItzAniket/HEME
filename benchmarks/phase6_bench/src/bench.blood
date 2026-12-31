@@ -1,0 +1,855 @@
+/// Reproducible Phase 6 & Wave 5 microbenchmark suite (`namespace heme.phase6_bench`) for
+/// Project HEME, following `docs/performance/BENCHMARK_METHODOLOGY.md` and `ADR-0008`.
+///
+/// Covers hot paths across:
+/// - `heme.macrophage`: `QuarantineTable.is_quarantined` (`0` allocs) and bounded `ReclamationPool.sweep_expired`
+/// - `heme.complement`: `SecurityGate.evaluate` (full 5-stage allow vs stage-1 quarantined fast-block)
+/// - `heme.memory`: `MemoryStore.get_view` (`0` allocs) and `assemble_context_window`
+/// - `heme.agent`: `check_tool_preconditions` (allow vs cloud IMDS SSRF fail-closed block)
+/// - `heme.observability`: `HemeMetrics.inc_requests` (`0` allocs) and `render_prometheus` (`0.0.4`)
+/// - `heme.mcp`: `McpGuard.authorize_and_validate` (full JSON + rate + allowlist + AuthZ + scope gate)
+/// - `heme.antibody`: `ReplayCache.is_replayed` (`0` allocs keyed SipHash-1-3 `jti` replay probe)
+///
+/// Authoritative `--release` runs MUST execute on clean-Clang Linux CI (`.github/workflows/benchmarks.yml`)
+/// per `BLK-001`.
+namespace heme.phase6_bench
+
+priv fn bench_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x66u8, 0x06u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8,
+        0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 1. `heme.macrophage`: QuarantineTable.is_quarantined (0 allocs) & ReclamationPool.sweep_expired
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_quarantine_table() -> Option<heme.macrophage.QuarantineTable> {
+    try {
+        let cfg = heme.macrophage.QuarantineConfig {
+            max_subjects: 64u64,
+            strike_threshold: 2u64,
+            base_duration_ns: 60_000_000_000u64,
+            max_duration_ns: 600_000_000_000u64,
+            backoff_factor: 2u64,
+        }
+        let qt = heme.macrophage.QuarantineTable.new(bench_sip_key(), cfg)?
+        let _ = qt.record_violation("attacker-1", "JSON_BOMB", 1_000u64)?
+        let _ = qt.record_violation("attacker-1", "JSON_BOMB", 2_000u64)?
+        let _ = qt.record_violation("suspect-2", "AUTHZ_DENY", 3_000u64)?
+        .Some(qt)
+    } catch {
+        heme.macrophage.MacrophageError.InvalidConfig
+        | heme.macrophage.MacrophageError.InvalidKey
+        | heme.macrophage.MacrophageError.InvalidReason
+        | heme.macrophage.MacrophageError.InvalidTtl
+        | heme.macrophage.MacrophageError.DuplicateResource
+        | heme.macrophage.MacrophageError.ResourceNotFound
+        | heme.macrophage.MacrophageError.ResourceQuarantined
+        | heme.macrophage.MacrophageError.ResourceExpired
+        | heme.macrophage.MacrophageError.PoolFull { .. }
+        | heme.macrophage.MacrophageError.QuarantineTableFull { .. } => .None
+    }
+}
+
+priv fn step_macrophage_quarantine_check(
+    qt: heme.macrophage.QuarantineTable,
+    idx: u64,
+    now_ns: u64,
+) -> u64 {
+    let subj = match idx & 3u64 {
+        0u64 => "attacker-1"
+        1u64 => "suspect-2"
+        2u64 => "legit-client-a"
+        _ => "legit-client-b"
+    }
+    if qt.is_quarantined(subj, now_ns) { 1u64 } else { 0u64 }
+}
+
+priv fn build_bench_reclamation_pool() -> Option<heme.macrophage.ReclamationPool> {
+    try {
+        let pool = heme.macrophage.ReclamationPool.new(bench_sip_key(), 64u64)?
+        for i in 0u64..32u64 {
+            pool.register("handle-$i", 1_000_000_000_000u64, 1_000u64)?
+        }
+        .Some(pool)
+    } catch {
+        heme.macrophage.MacrophageError.InvalidConfig
+        | heme.macrophage.MacrophageError.InvalidKey
+        | heme.macrophage.MacrophageError.InvalidReason
+        | heme.macrophage.MacrophageError.InvalidTtl
+        | heme.macrophage.MacrophageError.DuplicateResource
+        | heme.macrophage.MacrophageError.ResourceNotFound
+        | heme.macrophage.MacrophageError.ResourceQuarantined
+        | heme.macrophage.MacrophageError.ResourceExpired
+        | heme.macrophage.MacrophageError.PoolFull { .. }
+        | heme.macrophage.MacrophageError.QuarantineTableFull { .. } => .None
+    }
+}
+
+priv fn step_macrophage_sweep_batch(mut pool: heme.macrophage.ReclamationPool, now_ns: u64) -> u64 {
+    let rep = pool.sweep_expired(now_ns, 8u64)
+    rep.scanned + rep.remaining
+}
+
+/// Benchmarks zero-allocation `heme.macrophage.QuarantineTable.is_quarantined` hot lookup.
+pub fn bench_macrophage_quarantine_check(mut b: std.perf.Bencher) -> u64 {
+    let .Some(qt) = build_bench_quarantine_table() else { return 0u64 }
+    let acc = 0u64
+    let i = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_macrophage_quarantine_check(qt, i.black_box(), 10_000u64).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Benchmarks bounded round-robin `heme.macrophage.ReclamationPool.sweep_expired` (batch = 8 of 32).
+pub fn bench_macrophage_sweep_batch(mut b: std.perf.Bencher) -> u64 {
+    let .Some(pool) = build_bench_reclamation_pool() else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_macrophage_sweep_batch(mut pool, 5_000u64).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 2. `heme.complement`: SecurityGate.evaluate (full 5-stage allow vs stage-1 quarantined)
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_security_gate() -> Option<heme.complement.SecurityGate> {
+    let key = bench_sip_key()
+    let qt: Option<heme.macrophage.QuarantineTable> = try {
+        let qcfg = heme.macrophage.QuarantineConfig {
+            max_subjects: 64u64,
+            strike_threshold: 2u64,
+            base_duration_ns: 60_000_000_000u64,
+            max_duration_ns: 600_000_000_000u64,
+            backoff_factor: 2u64,
+        }
+        let t = heme.macrophage.QuarantineTable.new(key, qcfg)?
+        let _ = t.record_violation("quarantined-bot", "JSON_BOMB", 100u64)?
+        let _ = t.record_violation("quarantined-bot", "JSON_BOMB", 200u64)?
+        .Some(t)
+    } catch {
+        heme.macrophage.MacrophageError.InvalidConfig
+        | heme.macrophage.MacrophageError.InvalidKey
+        | heme.macrophage.MacrophageError.InvalidReason
+        | heme.macrophage.MacrophageError.InvalidTtl
+        | heme.macrophage.MacrophageError.DuplicateResource
+        | heme.macrophage.MacrophageError.ResourceNotFound
+        | heme.macrophage.MacrophageError.ResourceQuarantined
+        | heme.macrophage.MacrophageError.ResourceExpired
+        | heme.macrophage.MacrophageError.PoolFull { .. }
+        | heme.macrophage.MacrophageError.QuarantineTableFull { .. } => .None
+    }
+    let .Some(qtable) = qt else { return .None }
+
+    let rl: Option<heme.neutrophil.BoundaryRateGuard> = try {
+        .Some(heme.neutrophil.BoundaryRateGuard.per_second(key, 1_000_000_000u64, 1_000_000_000u64, 64u64)?)
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => .None
+    }
+    let .Some(rate_guard) = rl else { return .None }
+
+    let pol: Option<heme.immune.PolicyEngine> = try {
+        let eng = heme.immune.PolicyEngine.with_defaults(key)
+        let r = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-orders",
+            role: "writer",
+            action: "orders:write",
+            resource: "orders/*",
+        })?
+        eng.add_rule(move r)?
+        .Some(eng)
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => .None
+    }
+    let .Some(policy) = pol else { return .None }
+
+    try {
+        .Some(heme.complement.SecurityGate.new(
+            heme.complement.GateConfig {},
+            move qtable,
+            move rate_guard,
+            move policy,
+        )?)
+    } catch {
+        heme.complement.ComplementError.InvalidConfig { .. }
+        | heme.complement.ComplementError.SubjectQuarantined { .. }
+        | heme.complement.ComplementError.IngressRejected { .. }
+        | heme.complement.ComplementError.RateLimited { .. }
+        | heme.complement.ComplementError.AuthzDenied { .. }
+        | heme.complement.ComplementError.QuarantineTableFull { .. } => .None
+    }
+}
+
+priv fn build_bench_gate_request(client_key: str) -> Option<heme.complement.GateRequest> {
+    try {
+        let p = heme.plasma.PrincipalRef.new(client_key, .Some("tenant-a"), "mtls")?
+        let roles: Vec<str> = Vec.new()
+        roles.push("writer")
+        let headers: Vec<heme.complement.HeaderPair> = Vec.new()
+        headers.push(heme.complement.HeaderPair { name: "Content-Type", value: "application/json" })
+        .Some(heme.complement.GateRequest {
+            client_key: client_key.clone(),
+            principal: move p,
+            roles: move roles,
+            action: "orders:write",
+            resource: "orders/42",
+            target_tenant: .Some("tenant-a"),
+            headers: move headers,
+            body_json: .Some("{\"sku\":\"kit-7\",\"qty\":2}"),
+            correlation_id: .None,
+        })
+    } catch {
+        heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.InvalidBaggageHeader
+        | heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.DeadlineWidened { .. } => .None
+    }
+}
+
+priv fn step_complement_gate(
+    mut gate: heme.complement.SecurityGate,
+    req: heme.complement.GateRequest,
+    now_ns: u64,
+) -> u64 {
+    let tr = gate.evaluate(req, now_ns)
+    if tr.verdict.is_allowed() { tr.stages_passed } else { 10u64 + tr.stages_passed }
+}
+
+/// Benchmarks full 5-stage `heme.complement.SecurityGate.evaluate` on a clean allowed request.
+pub fn bench_complement_security_gate_allow(mut b: std.perf.Bencher) -> u64 {
+    let .Some(gate) = build_bench_security_gate() else { return 0u64 }
+    let .Some(req) = build_bench_gate_request("legit-client") else { return 0u64 }
+    let acc = 0u64
+    let now_ns = 1_000_000_000u64
+    while b.step() {
+        acc = acc.wrapping_add(step_complement_gate(mut gate, req, now_ns.black_box()).black_box())
+        now_ns = now_ns.wrapping_add(1_000_000u64)
+    }
+    acc
+}
+
+/// Benchmarks stage-1 quarantined fast-rejection inside `heme.complement.SecurityGate.evaluate`.
+pub fn bench_complement_security_gate_quarantined(mut b: std.perf.Bencher) -> u64 {
+    let .Some(gate) = build_bench_security_gate() else { return 0u64 }
+    let .Some(req) = build_bench_gate_request("quarantined-bot") else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_complement_gate(mut gate, req, 1_000u64).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 3. `heme.memory`: MemoryStore.get_view (0 allocs) & assemble_context_window
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_memory_store() -> Option<heme.memory.MemoryStore> {
+    try {
+        let store = heme.memory.MemoryStore.with_defaults(bench_sip_key())
+        store.put("tenant-a", "sum-goal", "Primary customer goal summary", heme.memory.PutOptions.new(.Summary, 9_500u64)?.with_tokens(12u64), 100u64)?
+        store.put("tenant-a", "work-step-1", "Checked inventory availability", heme.memory.PutOptions.new(.Working, 8_000u64)?.with_tokens(10u64), 110u64)?
+        store.put("tenant-a", "work-step-2", "Calculated shipping quote", heme.memory.PutOptions.new(.Working, 7_500u64)?.with_tokens(10u64), 120u64)?
+        store.put("tenant-a", "ep-hist-1", "Prior order reference #901", heme.memory.PutOptions.new(.Episodic, 5_000u64)?.with_tokens(8u64), 130u64)?
+        store.put("tenant-a", "ep-hist-2", "Customer prefers express", heme.memory.PutOptions.new(.Episodic, 4_000u64)?.with_tokens(8u64), 140u64)?
+        store.put("tenant-a", "ep-old", "Expired short-lived hint", heme.memory.PutOptions.new(.Episodic, 3_000u64)?.with_tokens(6u64).with_ttl(100u64, 50u64)?, 100u64)?
+        store.put_redacted("tenant-a", "oauth-cred", std.Redacted.new("tok_secret_value"), heme.memory.PutOptions.new(.Summary, 10_000u64)?.with_tokens(10u64), 100u64)?
+        store.put("tenant-b", "sum-goal", "Isolated tenant-b memory", heme.memory.PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 100u64)?
+        .Some(store)
+    } catch {
+        heme.memory.MemoryError.InvalidConfig
+        | heme.memory.MemoryError.InvalidTenant
+        | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.EntryTooLarge { .. }
+        | heme.memory.MemoryError.TokenBudgetExceeded { .. }
+        | heme.memory.MemoryError.TenantLimitExceeded { .. }
+        | heme.memory.MemoryError.NamespaceFull { .. }
+        | heme.memory.MemoryError.NotFound
+        | heme.memory.MemoryError.Expired { .. }
+        | heme.memory.MemoryError.CrossTenantDenied => .None
+    }
+}
+
+priv fn step_memory_get_view(store: heme.memory.MemoryStore, now_ns: u64) -> u64 {
+    try {
+        let entry = store.get_view("tenant-a", "sum-goal", now_ns)?
+        entry.token_estimate + entry.byte_footprint()
+    } catch {
+        heme.memory.MemoryError.InvalidConfig
+        | heme.memory.MemoryError.InvalidTenant
+        | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.EntryTooLarge { .. }
+        | heme.memory.MemoryError.TokenBudgetExceeded { .. }
+        | heme.memory.MemoryError.TenantLimitExceeded { .. }
+        | heme.memory.MemoryError.NamespaceFull { .. }
+        | heme.memory.MemoryError.NotFound
+        | heme.memory.MemoryError.Expired { .. }
+        | heme.memory.MemoryError.CrossTenantDenied => 0u64
+    }
+}
+
+priv fn step_memory_assemble_window(store: heme.memory.MemoryStore, max_tokens: u64, now_ns: u64) -> u64 {
+    try {
+        let win = heme.memory.assemble_context_window(store, "tenant-a", max_tokens, now_ns)?
+        win.used_tokens + win.len() + win.skipped_redacted
+    } catch {
+        heme.memory.MemoryError.InvalidConfig
+        | heme.memory.MemoryError.InvalidTenant
+        | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.EntryTooLarge { .. }
+        | heme.memory.MemoryError.TokenBudgetExceeded { .. }
+        | heme.memory.MemoryError.TenantLimitExceeded { .. }
+        | heme.memory.MemoryError.NamespaceFull { .. }
+        | heme.memory.MemoryError.NotFound
+        | heme.memory.MemoryError.Expired { .. }
+        | heme.memory.MemoryError.CrossTenantDenied => 0u64
+    }
+}
+
+/// Benchmarks zero-allocation `heme.memory.MemoryStore.get_view` across keyed tenant partitions.
+pub fn bench_memory_store_get_view(mut b: std.perf.Bencher) -> u64 {
+    let .Some(store) = build_bench_memory_store() else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_memory_get_view(store, 200u64).black_box())
+    }
+    acc
+}
+
+/// Benchmarks deterministic `heme.memory.assemble_context_window` sorting, redaction filtering, and packing.
+pub fn bench_memory_assemble_window(mut b: std.perf.Bencher) -> u64 {
+    let .Some(store) = build_bench_memory_store() else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_memory_assemble_window(store, 36u64, 200u64).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 4. `heme.agent`: check_tool_preconditions (allow vs IMDS SSRF fail-closed block)
+// ---------------------------------------------------------------------------
+
+priv struct AgentBenchEnv {
+    spec: heme.agent.ToolSpec
+    policy: heme.immune.PolicyEngine
+    sandbox: heme.agent.AgentSandbox
+    json_guard: heme.neutrophil.JsonGuardConfig
+}
+
+priv fn build_bench_agent_env() -> Option<AgentBenchEnv> {
+    let key = bench_sip_key()
+    let spec_opt: Option<heme.agent.ToolSpec> = try {
+        .Some(heme.agent.ToolSpec.new(
+            "fetch_api",
+            "net:fetch",
+            "net/external",
+            2_048u64,
+            heme.agent.ToolCapabilities { requires_net_scope: true },
+            128u64,
+        )?)
+    } catch {
+        heme.agent.AgentError.InvalidConfig
+        | heme.agent.AgentError.MaxTurnsExceeded { .. }
+        | heme.agent.AgentError.TokenBudgetExceeded { .. }
+        | heme.agent.AgentError.DeadlineExceeded
+        | heme.agent.AgentError.ToolNotRegistered
+        | heme.agent.AgentError.ToolAuthDenied
+        | heme.agent.AgentError.ToolInputUnsafe
+        | heme.agent.AgentError.ToolCapabilityDenied
+        | heme.agent.AgentError.ToolExecutionFailed
+        | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.LoopDetected { .. } => .None
+    }
+    let .Some(spec) = spec_opt else { return .None }
+
+    let pol_opt: Option<heme.immune.PolicyEngine> = try {
+        let eng = heme.immune.PolicyEngine.with_defaults(key)
+        let r = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-agent-net",
+            role: "agent-worker",
+            action: "net:fetch",
+            resource: "net/*",
+        })?
+        eng.add_rule(move r)?
+        .Some(eng)
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => .None
+    }
+    let .Some(policy) = pol_opt else { return .None }
+
+    let p_opt: Option<heme.plasma.PrincipalRef> = try {
+        .Some(heme.plasma.PrincipalRef.new("agent-01", .Some("tenant-a"), "verified-token")?)
+    } catch {
+        heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.InvalidBaggageHeader
+        | heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.DeadlineWidened { .. } => .None
+    }
+    let .Some(principal) = p_opt else { return .None }
+
+    let net_opt: Option<heme.capabilities.NetScope> = try {
+        let hosts: Vec<str> = Vec.new()
+        hosts.push("api.trusted.example")
+        .Some(heme.capabilities.NetScope.https_only(move hosts)?)
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => .None
+    }
+    let .Some(net) = net_opt else { return .None }
+
+    let roles: Vec<str> = Vec.new()
+    roles.push("agent-worker")
+    let sandbox = heme.agent.AgentSandbox {
+        principal: move principal,
+        roles: move roles,
+        target_tenant: .Some("tenant-a"),
+        deadline_ns: .None,
+        fs_scope: .None,
+        net_scope: .Some(move net),
+        tool_budget: heme.capabilities.ToolBudget.new(100u64, 65_536u64, .None),
+        sip_key: key,
+    }
+
+    .Some(AgentBenchEnv {
+        spec: move spec,
+        policy: move policy,
+        sandbox: move sandbox,
+        json_guard: heme.neutrophil.JsonGuardConfig {},
+    })
+}
+
+priv fn step_agent_preconditions(env: AgentBenchEnv, url: str) -> u64 {
+    try {
+        heme.agent.check_tool_preconditions(
+            env.spec,
+            "{\"endpoint\":\"/v1/status\"}",
+            .None,
+            .Some(url.clone()),
+            env.json_guard,
+            env.policy,
+            env.sandbox,
+        )?
+        1u64
+    } catch {
+        heme.agent.AgentError.ToolCapabilityDenied => 2u64
+        heme.agent.AgentError.InvalidConfig
+        | heme.agent.AgentError.MaxTurnsExceeded { .. }
+        | heme.agent.AgentError.TokenBudgetExceeded { .. }
+        | heme.agent.AgentError.DeadlineExceeded
+        | heme.agent.AgentError.ToolNotRegistered
+        | heme.agent.AgentError.ToolAuthDenied
+        | heme.agent.AgentError.ToolInputUnsafe
+        | heme.agent.AgentError.ToolExecutionFailed
+        | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.LoopDetected { .. } => 0u64
+    }
+}
+
+/// Benchmarks full `heme.agent.check_tool_preconditions` allow path (JSON + AuthZ + NetScope).
+pub fn bench_agent_tool_preconditions_allow(mut b: std.perf.Bencher) -> u64 {
+    let .Some(env) = build_bench_agent_env() else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_agent_preconditions(env, "https://api.trusted.example/v1/status").black_box())
+    }
+    acc
+}
+
+/// Benchmarks fail-closed `heme.agent.check_tool_preconditions` blocking cloud IMDS SSRF (`169.254.169.254`).
+pub fn bench_agent_tool_preconditions_ssrf_block(mut b: std.perf.Bencher) -> u64 {
+    let .Some(env) = build_bench_agent_env() else { return 0u64 }
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_agent_preconditions(env, "https://169.254.169.254/latest/meta-data/").black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 5. `heme.observability`: HemeMetrics.inc_requests (0 allocs) & render_prometheus
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_metrics() -> Option<heme.observability.HemeMetrics> {
+    try {
+        let m = heme.observability.HemeMetrics.with_defaults()?
+        errdefer m.close()
+        m.record_request(15_000_000u64, false)
+        m.record_security_denial("authz")?
+        m.record_agent_turn(64u64)
+        .Some(move m)
+    } catch {
+        heme.observability.ObsError.InvalidConfig
+        | heme.observability.ObsError.InvalidMetricName
+        | heme.observability.ObsError.InvalidLabelName
+        | heme.observability.ObsError.InvalidLabelValue
+        | heme.observability.ObsError.InvalidFieldKey
+        | heme.observability.ObsError.FieldValueTooLong { .. }
+        | heme.observability.ObsError.FieldLimitExceeded { .. }
+        | heme.observability.ObsError.MetricsBackendError => .None
+    }
+}
+
+priv fn step_observability_counter_inc(m: heme.observability.HemeMetrics) -> u64 {
+    m.inc_requests()
+    1u64
+}
+
+priv fn step_observability_prometheus_render(m: heme.observability.HemeMetrics) -> u64 {
+    m.render_prometheus().len()
+}
+
+/// Benchmarks zero-allocation lock-free `heme.observability.HemeMetrics.inc_requests` (32-stripe atomic).
+pub fn bench_observability_counter_inc(mut b: std.perf.Bencher) -> u64 {
+    let .Some(m) = build_bench_metrics() else { return 0u64 }
+    defer m.close()
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_observability_counter_inc(m).black_box())
+    }
+    acc
+}
+
+/// Benchmarks Prometheus `0.0.4` text exposition rendering across all 9 pre-wired `HemeMetrics` families.
+pub fn bench_observability_prometheus_render(mut b: std.perf.Bencher) -> u64 {
+    let .Some(m) = build_bench_metrics() else { return 0u64 }
+    defer m.close()
+    let acc = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_observability_prometheus_render(m).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 6. `heme.mcp`: McpGuard.authorize_and_validate (full perimeter + AuthZ + NetScope)
+// ---------------------------------------------------------------------------
+
+priv struct McpBenchEnv {
+    guard: heme.mcp.McpGuard
+    call_ctx: heme.mcp.McpCallContext
+    req: heme.mcp.McpDispatchRequest
+}
+
+priv fn build_bench_mcp_env() -> Option<McpBenchEnv> {
+    let key = bench_sip_key()
+
+    let reg_opt: Option<heme.mcp.McpToolRegistry> = try {
+        let reg = heme.mcp.McpToolRegistry.with_defaults(key)
+        let tp = heme.mcp.McpToolPolicy.new(
+            "fetch_status",
+            "mcp:fetch",
+            "mcp/status",
+            4_096u64,
+            heme.mcp.McpToolCapabilities { requires_net_scope: true },
+            10u64,
+        )?
+        reg.register(move tp)?
+        .Some(reg)
+    } catch {
+        heme.mcp.McpError.InvalidConfig
+        | heme.mcp.McpError.ProtocolError
+        | heme.mcp.McpError.ToolNotRegistered
+        | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.RateLimited { .. }
+        | heme.mcp.McpError.ClientRegistryFull { .. }
+        | heme.mcp.McpError.DeadlineExceeded
+        | heme.mcp.McpError.PrincipalMissing
+        | heme.mcp.McpError.AccessDenied
+        | heme.mcp.McpError.TenantMismatch
+        | heme.mcp.McpError.CapabilityDenied
+        | heme.mcp.McpError.BudgetExhausted
+        | heme.mcp.McpError.QuotaExceeded
+        | heme.mcp.McpError.ToolExecutionFailed => .None
+    }
+    let .Some(registry) = reg_opt else { return .None }
+
+    let rl_opt: Option<heme.neutrophil.BoundaryRateGuard> = try {
+        .Some(heme.neutrophil.BoundaryRateGuard.per_second(key, 1_000_000_000u64, 1_000_000_000u64, 64u64)?)
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => .None
+    }
+    let .Some(rate_guard) = rl_opt else { return .None }
+
+    let pol_opt: Option<heme.immune.PolicyEngine> = try {
+        let eng = heme.immune.PolicyEngine.with_defaults(key)
+        let r = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-mcp-fetch",
+            role: "mcp-agent",
+            action: "mcp:fetch",
+            resource: "mcp/*",
+        })?
+        eng.add_rule(move r)?
+        .Some(eng)
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => .None
+    }
+    let .Some(policy_engine) = pol_opt else { return .None }
+
+    let guard_opt: Option<heme.mcp.McpGuard> = try {
+        .Some(heme.mcp.McpGuard.new(
+            heme.mcp.McpGuardConfig {},
+            move registry,
+            move rate_guard,
+            move policy_engine,
+        )?)
+    } catch {
+        heme.mcp.McpError.InvalidConfig
+        | heme.mcp.McpError.ProtocolError
+        | heme.mcp.McpError.ToolNotRegistered
+        | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.RateLimited { .. }
+        | heme.mcp.McpError.ClientRegistryFull { .. }
+        | heme.mcp.McpError.DeadlineExceeded
+        | heme.mcp.McpError.PrincipalMissing
+        | heme.mcp.McpError.AccessDenied
+        | heme.mcp.McpError.TenantMismatch
+        | heme.mcp.McpError.CapabilityDenied
+        | heme.mcp.McpError.BudgetExhausted
+        | heme.mcp.McpError.QuotaExceeded
+        | heme.mcp.McpError.ToolExecutionFailed => .None
+    }
+    let .Some(guard) = guard_opt else { return .None }
+
+    let cid_opt: Option<heme.core.CorrelationId> = try {
+        .Some(heme.core.CorrelationId.parse("corr-mcp-bench")?)
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => .None
+    }
+    let .Some(cid) = cid_opt else { return .None }
+
+    let p_opt: Option<heme.plasma.PrincipalRef> = try {
+        .Some(heme.plasma.PrincipalRef.new("mcp-worker", .Some("tenant-a"), "verified-jwt")?)
+    } catch {
+        heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.InvalidBaggageHeader
+        | heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.DeadlineWidened { .. } => .None
+    }
+    let .Some(principal) = p_opt else { return .None }
+
+    let net_opt: Option<heme.capabilities.NetScope> = try {
+        let hosts: Vec<str> = Vec.new()
+        hosts.push("api.trusted.example")
+        .Some(heme.capabilities.NetScope.https_only(move hosts)?)
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => .None
+    }
+    let .Some(net_scope) = net_opt else { return .None }
+
+    let roles: Vec<str> = Vec.new()
+    roles.push("mcp-agent")
+    let call_ctx = heme.mcp.McpCallContext {
+        correlation_id: move cid,
+        client_key: "mcp-client-1",
+        principal: .Some(move principal),
+        roles: move roles,
+        target_tenant: .Some("tenant-a"),
+        deadline_ns: .None,
+        fs_scope: .None,
+        net_scope: .Some(move net_scope),
+    }
+    let req = heme.mcp.McpDispatchRequest {
+        call_id: "call-001",
+        tool_name: "fetch_status",
+        arguments_json: "{\"service\":\"billing\"}",
+        target_path: .None,
+        target_url: .Some("https://api.trusted.example/status"),
+    }
+
+    .Some(McpBenchEnv {
+        guard: move guard,
+        call_ctx: move call_ctx,
+        req: move req,
+    })
+}
+
+priv fn step_mcp_guard_allow(mut env: McpBenchEnv, now_ns: u64) -> u64 {
+    try {
+        let w = env.guard.authorize_and_validate(env.call_ctx, env.req, now_ns)?
+        w.json_stats.tokens_seen
+    } catch {
+        heme.mcp.McpError.InvalidConfig
+        | heme.mcp.McpError.ProtocolError
+        | heme.mcp.McpError.ToolNotRegistered
+        | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.RateLimited { .. }
+        | heme.mcp.McpError.ClientRegistryFull { .. }
+        | heme.mcp.McpError.DeadlineExceeded
+        | heme.mcp.McpError.PrincipalMissing
+        | heme.mcp.McpError.AccessDenied
+        | heme.mcp.McpError.TenantMismatch
+        | heme.mcp.McpError.CapabilityDenied
+        | heme.mcp.McpError.BudgetExhausted
+        | heme.mcp.McpError.QuotaExceeded
+        | heme.mcp.McpError.ToolExecutionFailed => 0u64
+    }
+}
+
+/// Benchmarks `heme.mcp.McpGuard.authorize_and_validate` (JSON bomb + rate + allowlist + AuthZ + NetScope).
+pub fn bench_mcp_guard_allow(mut b: std.perf.Bencher) -> u64 {
+    let .Some(env) = build_bench_mcp_env() else { return 0u64 }
+    let acc = 0u64
+    let now_ns = 1_000_000_000u64
+    while b.step() {
+        acc = acc.wrapping_add(step_mcp_guard_allow(mut env, now_ns.black_box()).black_box())
+        now_ns = now_ns.wrapping_add(1_000_000u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 7. `heme.antibody`: ReplayCache.is_replayed (0 allocs keyed SipHash-1-3 probe)
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_replay_cache() -> Option<heme.antibody.ReplayCache> {
+    try {
+        let cache = heme.antibody.ReplayCache.new(bench_sip_key(), 256u64)?
+        cache.check_and_record("jti-seen-01", 10_000_000_000u64, 1_000u64)?
+        cache.check_and_record("jti-seen-02", 10_000_000_000u64, 1_000u64)?
+        cache.check_and_record("jti-expired-03", 500u64, 100u64)?
+        .Some(cache)
+    } catch {
+        heme.antibody.AntibodyError.InvalidConfig
+        | heme.antibody.AntibodyError.MalformedToken
+        | heme.antibody.AntibodyError.TokenTooLarge { .. }
+        | heme.antibody.AntibodyError.AlgorithmRejected
+        | heme.antibody.AntibodyError.UnknownKey
+        | heme.antibody.AntibodyError.KeyRevoked
+        | heme.antibody.AntibodyError.KeyRingFull { .. }
+        | heme.antibody.AntibodyError.SignatureInvalid
+        | heme.antibody.AntibodyError.TokenExpired
+        | heme.antibody.AntibodyError.TokenNotYetValid
+        | heme.antibody.AntibodyError.InvalidClaims
+        | heme.antibody.AntibodyError.TokenReplayed
+        | heme.antibody.AntibodyError.ReplayCacheFull { .. }
+        | heme.antibody.AntibodyError.UnauditedCryptoRejected
+        | heme.antibody.AntibodyError.CryptoBackendFailed => .None
+    }
+}
+
+priv fn step_antibody_replay_check(
+    cache: heme.antibody.ReplayCache,
+    idx: u64,
+    now_ns: u64,
+) -> u64 {
+    let jti = match idx & 3u64 {
+        0u64 => "jti-seen-01"
+        1u64 => "jti-fresh-99"
+        2u64 => "jti-seen-02"
+        _ => "jti-expired-03"
+    }
+    if cache.is_replayed(jti, now_ns) { 1u64 } else { 0u64 }
+}
+
+/// Benchmarks zero-allocation `heme.antibody.ReplayCache.is_replayed` keyed `jti` lookup.
+pub fn bench_antibody_replay_check(mut b: std.perf.Bencher) -> u64 {
+    let .Some(cache) = build_bench_replay_cache() else { return 0u64 }
+    let acc = 0u64
+    let i = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_antibody_replay_check(cache, i.black_box(), 2_000u64).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}

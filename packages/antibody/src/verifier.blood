@@ -1,0 +1,605 @@
+/// Strict JWT/JWS verification pipeline (`TokenPolicy`, `VerifiedIdentity`, `verify_token`,
+/// and `TokenVerifier`) parameterized strictly over Blood's `service crypto.Crypto`
+/// (`namespace heme.antibody`).
+///
+/// Plain-English engineering summary: validates compact bearer JWTs via `pkg/jwt` against an
+/// explicit `jwt.AlgorithmSet` (unconditionally banning `alg: none` and key-algorithm confusion),
+/// enforces `ADR-0006` audited cryptographic provenance (`heme.immune.require_audited_crypto`),
+/// selects active keys from a bounded `KeyRing`, blocks token replay via `ReplayCache`, and
+/// outputs a strictly validated `heme.plasma.PrincipalRef` plus bounded `roles`. Zero
+/// `crypto.Unaudited` references exist anywhere in library production code; application roots
+/// wire `pkg/crypto/awslc` at startup.
+namespace heme.antibody
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const MAX_SECS_BEFORE_NS_SAT: u64 = 18_446_744_073u64
+priv const MAX_I64_AS_U64: u64 = 9_223_372_036_854_775_807u64
+
+priv fn secs_to_ns_sat(secs: u64) -> u64 {
+    if secs >= MAX_SECS_BEFORE_NS_SAT {
+        std.u64.MAX
+    } else {
+        secs * NS_PER_SEC
+    }
+}
+
+priv fn is_claim_ascii(b: u8) -> bool {
+    b >= 0x20u8 && b <= 0x7Eu8
+}
+
+priv fn validate_policy_claim(s: str) fails { AntibodyError } {
+    let n = s.len()
+    if n == 0u64 || n > MAX_CLAIM_BYTES {
+        fail AntibodyError.InvalidConfig
+    }
+    for i in 0u64..n {
+        if !is_claim_ascii(s.byte(i)) {
+            fail AntibodyError.InvalidConfig
+        }
+    }
+}
+
+priv fn map_jwt_error(err: jwt.Error) -> AntibodyError {
+    match err {
+        .MalformedToken
+        | .InvalidBase64 { .. }
+        | .InvalidJson { .. }
+        | .DuplicateKey { .. }
+        | .InvalidHeader
+        | .UnsupportedHeaderParam
+        | .PayloadNotObject => .MalformedToken
+        .TokenTooLarge { max, actual } => .TokenTooLarge { max, actual }
+        .UnsupportedAlgorithm
+        | .EmptyAlgorithmPolicy
+        | .AlgorithmNotAllowed { .. }
+        | .KeyAlgorithmMismatch { .. } => .AlgorithmRejected
+        .InvalidKeyLength { .. } | .KeyWiped => .KeyRevoked
+        .InvalidSignature => .SignatureInvalid
+        .Expired { .. } => .TokenExpired
+        .NotYetValid { .. } => .TokenNotYetValid
+        .InvalidType
+        | .InvalidClaimType { .. }
+        | .MissingClaim { .. }
+        | .IssuedInFuture { .. }
+        | .InvalidIssuer
+        | .InvalidAudience
+        | .InvalidSubject => .InvalidClaims
+        .Crypto(_) => .CryptoBackendFailed
+    }
+}
+
+/// Fail-closed JWT verification policy governing algorithm allowlists, issuer/audience pinning,
+/// temporal skew, replay enforcement, and `ADR-0006` cryptographic provenance checks.
+@derive(Eq, Show)
+pub struct TokenPolicy {
+    pub allowed_algorithms: jwt.AlgorithmSet
+    pub issuer: str
+    pub audience: str
+    pub required_typ: Option<str> = .Some("JWT")
+    pub default_kid: Option<str> = .None
+    pub clock_skew_secs: u64 = 30u64
+    pub max_token_bytes: u64 = MAX_TOKEN_BYTES
+    pub require_jti: bool = true
+    pub require_tenant: bool = false
+    pub require_nbf: bool = false
+    pub reject_future_iat: bool = false
+    pub provenance: heme.immune.CryptoProvenance = .AuditedProduction
+    pub enforce_audited_crypto: bool = true
+}
+
+/// Constructs a fail-closed production `TokenPolicy` with explicit non-empty `allowed_algorithms`,
+/// mandatory `issuer`, and mandatory `audience`. Enforces `require_jti: true`, `required_typ: "JWT"`,
+/// `clock_skew_secs: 30`, `provenance: .AuditedProduction`, and `enforce_audited_crypto: true`.
+pub fn TokenPolicy.new(
+    allowed_algorithms: jwt.AlgorithmSet,
+    issuer: str,
+    audience: str,
+) -> TokenPolicy fails { AntibodyError } {
+    if allowed_algorithms.is_empty() {
+        fail AntibodyError.InvalidConfig
+    }
+    validate_policy_claim(issuer)?
+    validate_policy_claim(audience)?
+    TokenPolicy {
+        allowed_algorithms,
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+    }
+}
+
+/// Returns a copy of `p` with `clock_skew_secs` set (`<= MAX_CLOCK_SKEW_SECS`).
+pub fn TokenPolicy.with_clock_skew(p: TokenPolicy, skew_secs: u64) -> TokenPolicy fails { AntibodyError } {
+    if skew_secs > MAX_CLOCK_SKEW_SECS {
+        fail AntibodyError.InvalidConfig
+    }
+    let next = p.clone()
+    next.clock_skew_secs = skew_secs
+    next
+}
+
+/// Returns a copy of `p` with fallback `default_kid` used ONLY when a token omits the `kid` header.
+pub fn TokenPolicy.with_default_kid(p: TokenPolicy, kid: str) -> TokenPolicy fails { AntibodyError } {
+    let valid_kid = try {
+        validate_kid(kid)?
+        true
+    } catch {
+        AntibodyError.UnknownKey => false
+        _ => ?
+    }
+    if !valid_kid {
+        fail AntibodyError.InvalidConfig
+    }
+    let next = p.clone()
+    next.default_kid = .Some(kid.clone())
+    next
+}
+
+/// Returns a copy of `p` with explicit `required_typ` (for example `.Some("at+jwt")` or `.None`).
+pub fn TokenPolicy.with_required_typ(p: TokenPolicy, typ: Option<str>) -> TokenPolicy {
+    let next = p.clone()
+    next.required_typ = typ.clone()
+    next
+}
+
+/// Returns a copy of `p` configuring whether a `jti` replay claim is mandatory.
+pub fn TokenPolicy.with_require_jti(p: TokenPolicy, require_jti: bool) -> TokenPolicy {
+    let next = p.clone()
+    next.require_jti = require_jti
+    next
+}
+
+/// Returns a copy of `p` configuring whether a validated `"tenant"` claim is mandatory.
+pub fn TokenPolicy.with_require_tenant(p: TokenPolicy, require_tenant: bool) -> TokenPolicy {
+    let next = p.clone()
+    next.require_tenant = require_tenant
+    next
+}
+
+/// Returns a copy of `p` configuring whether `nbf` is mandatory.
+pub fn TokenPolicy.with_require_nbf(p: TokenPolicy, require_nbf: bool) -> TokenPolicy {
+    let next = p.clone()
+    next.require_nbf = require_nbf
+    next
+}
+
+/// Returns a copy of `p` configuring whether future `iat` claims beyond skew are rejected.
+pub fn TokenPolicy.with_reject_future_iat(p: TokenPolicy, reject_future_iat: bool) -> TokenPolicy {
+    let next = p.clone()
+    next.reject_future_iat = reject_future_iat
+    next
+}
+
+/// Returns a copy of `p` with `max_token_bytes` capped in `1..=MAX_TOKEN_BYTES`.
+pub fn TokenPolicy.with_max_token_bytes(p: TokenPolicy, max_bytes: u64) -> TokenPolicy fails { AntibodyError } {
+    if max_bytes == 0u64 || max_bytes > MAX_TOKEN_BYTES {
+        fail AntibodyError.InvalidConfig
+    }
+    let next = p.clone()
+    next.max_token_bytes = max_bytes
+    next
+}
+
+/// Returns a copy of `p` declaring the active cryptographic backend provenance (`ADR-0006`).
+/// Note: passing `.UnauditedTestOnly` while `enforce_audited_crypto == true` fails closed with
+/// `AntibodyError.UnauditedCryptoRejected` during validation and verification.
+pub fn TokenPolicy.with_provenance(
+    p: TokenPolicy,
+    provenance: heme.immune.CryptoProvenance,
+) -> TokenPolicy {
+    let next = p.clone()
+    next.provenance = provenance
+    next
+}
+
+/// Explicit opt-out for unit tests and local sandboxes running an unaudited pure-Blood `Crypto`
+/// layer. NEVER call this in production binaries (`ADR-0006`).
+pub fn TokenPolicy.for_testing_unaudited(p: TokenPolicy) -> TokenPolicy {
+    let next = p.clone()
+    next.provenance = .UnauditedTestOnly
+    next.enforce_audited_crypto = false
+    next
+}
+
+/// Validates every policy invariant and enforces `heme.immune.require_audited_crypto` whenever
+/// `p.enforce_audited_crypto` is `true` (`INV-AB-05`).
+pub fn TokenPolicy.validate(p: TokenPolicy) fails { AntibodyError } {
+    if p.allowed_algorithms.is_empty() {
+        fail AntibodyError.InvalidConfig
+    }
+    validate_policy_claim(p.issuer)?
+    validate_policy_claim(p.audience)?
+    if p.clock_skew_secs > MAX_CLOCK_SKEW_SECS {
+        fail AntibodyError.InvalidConfig
+    }
+    if p.max_token_bytes == 0u64 || p.max_token_bytes > MAX_TOKEN_BYTES {
+        fail AntibodyError.InvalidConfig
+    }
+    match p.default_kid {
+        .Some(dk) => {
+            let ok = try {
+                validate_kid(dk)?
+                true
+            } catch {
+                AntibodyError.UnknownKey => false
+                _ => ?
+            }
+            if !ok {
+                fail AntibodyError.InvalidConfig
+            }
+        }
+        .None => ()
+    }
+    if p.enforce_audited_crypto {
+        let audited_ok = try {
+            heme.immune.require_audited_crypto(p.provenance)?
+            true
+        } catch {
+            heme.immune.ImmuneError.InvalidPolicy { .. }
+            | heme.immune.ImmuneError.InvalidConfig { .. }
+            | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+            | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+            | heme.immune.ImmuneError.AccessDenied { .. }
+            | heme.immune.ImmuneError.TenantMismatch { .. }
+            | heme.immune.ImmuneError.PrincipalMissing
+            | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+        }
+        if !audited_ok {
+            fail AntibodyError.UnauditedCryptoRejected
+        }
+    }
+}
+
+/// Authenticated, validated identity produced exclusively after cryptographic signature,
+/// policy, key-ring, and replay checks succeed (`INV-AB-06`). Never carries raw JWT bytes.
+@derive(Eq, Show)
+pub struct VerifiedIdentity {
+    pub principal: heme.plasma.PrincipalRef
+    pub roles: Vec<str>
+    pub issuer: str
+    pub audience: str
+    pub jti: Option<str>
+    pub kid: str
+    pub algorithm: jwt.Algorithm
+    pub expires_at_secs: u64
+    pub issued_at_secs: Option<u64>
+}
+
+/// Attaches `id.principal` onto a `heme.plasma.RequestContext` for downstream authorization
+/// and context propagation (`heme.immune` / `heme.mcp`).
+pub fn VerifiedIdentity.attach_to_ctx(
+    id: VerifiedIdentity,
+    ctx: heme.plasma.RequestContext,
+) -> heme.plasma.RequestContext {
+    ctx.with_principal(id.principal.clone())
+}
+
+priv fn extract_custom_claims_inner(
+    raw: [u8],
+) -> (Option<str>, Vec<str>) fails { AntibodyError, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let tenant: Option<str> = .None
+    let roles: Vec<str> = Vec.new<str>()
+
+    while true {
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        let is_tenant = if raw_key.find_byte_opt('\\') is .Some(_) {
+            let decoded = std.json.key_str(raw_key)?
+            decoded == "tenant"
+        } else {
+            raw_key.len() == 6u64
+                && raw_key[0] == 't'
+                && raw_key[1] == 'e'
+                && raw_key[2] == 'n'
+                && raw_key[3] == 'a'
+                && raw_key[4] == 'n'
+                && raw_key[5] == 't'
+        }
+        let is_roles = if is_tenant {
+            false
+        } else if raw_key.find_byte_opt('\\') is .Some(_) {
+            let decoded = std.json.key_str(raw_key)?
+            decoded == "roles"
+        } else {
+            raw_key.len() == 5u64
+                && raw_key[0] == 'r'
+                && raw_key[1] == 'o'
+                && raw_key[2] == 'l'
+                && raw_key[3] == 'e'
+                && raw_key[4] == 's'
+        }
+
+        if is_tenant {
+            if !(p.peek_kind()? is .Str) {
+                fail AntibodyError.InvalidClaims
+            }
+            let val = p.read_str()?
+            if val.len() == 0u64 || val.len() > MAX_CLAIM_BYTES {
+                fail AntibodyError.InvalidClaims
+            }
+            tenant = .Some(move val)
+        } else if is_roles {
+            if !(p.peek_kind()? is .Array) {
+                fail AntibodyError.InvalidClaims
+            }
+            p.enter_array()?
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if !(ek is .Str) {
+                    fail AntibodyError.InvalidClaims
+                }
+                if roles.len() >= MAX_ROLES_PER_TOKEN {
+                    fail AntibodyError.InvalidClaims
+                }
+                let role = p.read_str()?
+                let role_ok = try {
+                    heme.immune.validate_identifier(role)?
+                    true
+                } catch {
+                    heme.immune.ImmuneError.InvalidPolicy { .. }
+                    | heme.immune.ImmuneError.InvalidConfig { .. }
+                    | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+                    | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+                    | heme.immune.ImmuneError.AccessDenied { .. }
+                    | heme.immune.ImmuneError.TenantMismatch { .. }
+                    | heme.immune.ImmuneError.PrincipalMissing
+                    | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+                }
+                if !role_ok {
+                    fail AntibodyError.InvalidClaims
+                }
+                roles.push(move role)
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    (tenant, roles)
+}
+
+priv fn extract_custom_claims(payload_json: str) -> (Option<str>, Vec<str>) fails { AntibodyError } {
+    let raw: [u8] = payload_json
+    try {
+        extract_custom_claims_inner(raw)?
+    } catch {
+        std.json.Bad { .. } => fail AntibodyError.InvalidClaims
+        _ => ?
+    }
+}
+
+priv fn build_principal(sub: str, tenant: Option<str>) -> heme.plasma.PrincipalRef fails { AntibodyError } {
+    try {
+        heme.plasma.PrincipalRef.new(sub, tenant, "bearer-jwt")?
+    } catch {
+        heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.DeadlineWidened { .. }
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.InvalidBaggageHeader => fail AntibodyError.InvalidClaims
+    }
+}
+
+/// Verifies a compact bearer JWT against `policy`, `keyring`, and `replay_cache` at explicit
+/// Unix timestamp `now_secs` using the ambient `service crypto.Crypto` backend.
+///
+/// Enforces fail-closed in strict order:
+/// 1. `TokenPolicy.validate(policy)` (incl. `ADR-0006` `require_audited_crypto`).
+/// 2. Non-empty & `<= policy.max_token_bytes` raw token bounds.
+/// 3. Unverified header peek (`pkg/jwt` rejects `alg: none`, `crit`/`b64`/`zip`/`enc`,
+///    malformed framing, duplicate keys) + explicit `allowed_algorithms` membership check.
+/// 4. Validated `kid` resolution in `KeyRing` (rejecting unknown or revoked keys) + strict
+///    key-algorithm match (`key.algorithm() == unverified.alg`, blocking algorithm confusion).
+/// 5. Cryptographic signature verification via `jwt.verify` (`needs { crypto.Crypto }`) BEFORE
+///    decoding payload claims, followed by `exp`/`nbf`/`iat`/`iss`/`aud`/`sub`/`typ` checks.
+/// 6. Strict `"tenant"` & `"roles"` extraction + validated `heme.plasma.PrincipalRef` construction.
+/// 7. Bounded `ReplayCache.check_and_record` when `jti` is present (or mandatory via `require_jti`).
+pub fn verify_token(
+    policy: TokenPolicy,
+    keyring: KeyRing,
+    mut replay_cache: ReplayCache,
+    raw_token: str,
+    now_secs: u64,
+) -> VerifiedIdentity needs { crypto.Crypto } fails { AntibodyError } {
+    TokenPolicy.validate(policy)?
+    if now_secs > MAX_I64_AS_U64 {
+        fail AntibodyError.InvalidConfig
+    }
+    let raw_len = raw_token.len()
+    if raw_len == 0u64 {
+        fail AntibodyError.MalformedToken
+    }
+    if raw_len > policy.max_token_bytes {
+        fail AntibodyError.TokenTooLarge { max: policy.max_token_bytes, actual: raw_len }
+    }
+
+    let limits = jwt.Limits {
+        max_token_bytes: policy.max_token_bytes,
+        max_header_bytes: 4_096u64,
+        max_payload_bytes: policy.max_token_bytes,
+        max_header_fields: 32u64,
+        max_payload_fields: 128u64,
+        max_audience_entries: 32u64,
+    }
+
+    let unverified = match try jwt.peek_header_with(raw_token, limits) {
+        .Ok(h) => h
+        .Err(err) => fail map_jwt_error(err)
+    }
+    if !policy.allowed_algorithms.contains(unverified.alg) {
+        fail AntibodyError.AlgorithmRejected
+    }
+
+    let resolved_kid: str = match unverified.kid {
+        .Some(k) => {
+            validate_kid(k)?
+            k
+        }
+        .None => match policy.default_kid {
+            .Some(dk) => dk.clone()
+            .None => fail AntibodyError.UnknownKey
+        }
+    }
+
+    let key = keyring.get_key(resolved_kid)?
+    if key.algorithm() != unverified.alg {
+        fail AntibodyError.AlgorithmRejected
+    }
+
+    let validation = jwt.Validation {
+        allowed_algorithms: policy.allowed_algorithms,
+        now: now_secs.to_i64(),
+        leeway: policy.clock_skew_secs,
+        require_exp: true,
+        require_nbf: policy.require_nbf,
+        require_iat: false,
+        require_iss: true,
+        require_aud: true,
+        require_sub: true,
+        require_jti: policy.require_jti,
+        reject_future_iat: policy.reject_future_iat,
+        issuer: .Some(policy.issuer.clone()),
+        audience: .Some(policy.audience.clone()),
+        subject: .None,
+        required_typ: policy.required_typ.clone(),
+        limits,
+    }
+
+    let verified = match try jwt.verify(raw_token, key, validation) {
+        .Ok(tok) => tok
+        .Err(err) => fail map_jwt_error(err)
+    }
+
+    let sub = match verified.claims.sub {
+        .Some(s) => s
+        .None => fail AntibodyError.InvalidClaims
+    }
+    let exp_i64 = match verified.claims.exp {
+        .Some(e) => e
+        .None => fail AntibodyError.InvalidClaims
+    }
+    if exp_i64 < 0i64 {
+        fail AntibodyError.TokenExpired
+    }
+    let exp_secs = exp_i64.to_u64()
+
+    let iat_secs: Option<u64> = match verified.claims.iat {
+        .Some(v) => {
+            if v < 0i64 {
+                fail AntibodyError.InvalidClaims
+            }
+            .Some(v.to_u64())
+        }
+        .None => .None
+    }
+
+    let (tenant, roles) = extract_custom_claims(verified.payload_json)?
+    if policy.require_tenant && tenant is .None {
+        fail AntibodyError.InvalidClaims
+    }
+    let principal = build_principal(sub, tenant)?
+
+    let jti_out: Option<str> = match verified.claims.jti {
+        .Some(j) => {
+            let exp_with_skew = heme.core.saturating_add_u64(exp_secs, policy.clock_skew_secs)
+            let exp_ns = secs_to_ns_sat(exp_with_skew)
+            let now_ns = secs_to_ns_sat(now_secs)
+            replay_cache.check_and_record(j, exp_ns, now_ns)?
+            .Some(j)
+        }
+        .None => {
+            if policy.require_jti {
+                fail AntibodyError.InvalidClaims
+            }
+            .None
+        }
+    }
+
+    VerifiedIdentity {
+        principal,
+        roles,
+        issuer: policy.issuer.clone(),
+        audience: policy.audience.clone(),
+        jti: jti_out,
+        kid: resolved_kid,
+        algorithm: verified.header.alg,
+        expires_at_secs: exp_secs,
+        issued_at_secs: iat_secs,
+    }
+}
+
+/// Stateful credential verifier bundling a validated `TokenPolicy`, `KeyRing`, and `ReplayCache`.
+pub struct TokenVerifier {
+    priv policy: TokenPolicy
+    priv keyring: KeyRing
+    priv replay_cache: ReplayCache
+}
+
+/// Constructs a `TokenVerifier`, validating `policy` immediately (rejecting unaudited provenance
+/// when `enforce_audited_crypto == true`).
+pub fn TokenVerifier.new(
+    move policy: TokenPolicy,
+    move keyring: KeyRing,
+    move replay_cache: ReplayCache,
+) -> TokenVerifier fails { AntibodyError } {
+    TokenPolicy.validate(policy)?
+    TokenVerifier { policy, keyring, replay_cache }
+}
+
+pub fn TokenVerifier.policy(v: TokenVerifier) -> view TokenPolicy from { v } { v.policy }
+pub fn TokenVerifier.keyring(v: TokenVerifier) -> view KeyRing from { v } { v.keyring }
+pub fn TokenVerifier.replay_cache(v: TokenVerifier) -> view ReplayCache from { v } { v.replay_cache }
+
+/// Registers an active verifying key under `kid` inside `v.keyring`.
+pub fn TokenVerifier.add_key(
+    mut v: TokenVerifier,
+    kid: str,
+    move key: jwt.VerifyingKey,
+) fails { AntibodyError } {
+    v.keyring.add_key(kid, move key)?
+}
+
+/// Rotates `kid` to `new_key`, wiping any prior key material in place.
+pub fn TokenVerifier.rotate_key(
+    mut v: TokenVerifier,
+    kid: str,
+    move new_key: jwt.VerifyingKey,
+) fails { AntibodyError } {
+    v.keyring.rotate_key(kid, move new_key)?
+}
+
+/// Revokes and wipes `kid` inside `v.keyring`.
+pub fn TokenVerifier.revoke_key(mut v: TokenVerifier, kid: str) -> bool {
+    v.keyring.revoke_key(kid)
+}
+
+/// Reclaims expired `jti` entries from `v.replay_cache` at Unix timestamp `now_secs`.
+pub fn TokenVerifier.sweep_expired(mut v: TokenVerifier, now_secs: u64) -> u64 {
+    v.replay_cache.sweep_expired(secs_to_ns_sat(now_secs))
+}
+
+/// Verifies `raw_token` at Unix timestamp `now_secs` over the ambient `service crypto.Crypto`.
+pub fn TokenVerifier.verify(
+    mut v: TokenVerifier,
+    raw_token: str,
+    now_secs: u64,
+) -> VerifiedIdentity needs { crypto.Crypto } fails { AntibodyError } {
+    verify_token(v.policy, v.keyring, mut v.replay_cache, raw_token, now_secs)?
+}
+
+/// Verifies `raw_token` and attaches the validated `heme.plasma.PrincipalRef` to `ctx`.
+pub fn TokenVerifier.verify_and_attach_ctx(
+    mut v: TokenVerifier,
+    raw_token: str,
+    now_secs: u64,
+    ctx: heme.plasma.RequestContext,
+) -> (VerifiedIdentity, heme.plasma.RequestContext) needs { crypto.Crypto } fails { AntibodyError } {
+    let id = verify_token(v.policy, v.keyring, mut v.replay_cache, raw_token, now_secs)?
+    let next_ctx = id.attach_to_ctx(ctx)
+    (id, next_ctx)
+}

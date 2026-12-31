@@ -1,3 +1,8 @@
+/// Real HTTP API showcase built atop `heme.capillary` and Blood's official `pkg/http`,
+/// exercising liveness/readiness probes, RFC 9110 + bidi header defense, JSON-bomb screening,
+/// HashDoS-safe rate limiting, W3C `traceparent` + `heme.plasma` context propagation, default-deny
+/// tenant AuthZ, SSRF egress blocking, priority shedding, AIMD concurrency, P2C routing, and
+/// circuit-breaker / bulkhead resilience — pure Blood, zero FFI, zero `std.Unsafe`.
 Package {
     name: "heme.http_service"
     version: "0.1.0"
@@ -16,6 +21,7 @@ Package {
         Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
         Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
         Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.capillary", source: .Path { path: "../../packages/capillary" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }

@@ -1,0 +1,29 @@
+/// Reproducible Phase 6 & Wave 5 `blood bench` microbenchmark suite for Project HEME
+/// (`namespace heme.phase6_bench`): hot-path benchmarks for `heme.macrophage`,
+/// `heme.complement`, `heme.memory`, `heme.agent`, `heme.observability`, `heme.mcp`, and
+/// `heme.antibody`.
+/// Pure zero-capability (`caps: []`, `test_caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.phase6_bench"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.macrophage", source: .Path { path: "../../packages/macrophage" } }
+        Dep { name: "heme.complement", source: .Path { path: "../../packages/complement" } }
+        Dep { name: "heme.memory", source: .Path { path: "../../packages/memory" } }
+        Dep { name: "heme.agent", source: .Path { path: "../../packages/agent" } }
+        Dep { name: "heme.observability", source: .Path { path: "../../packages/observability" } }
+        Dep { name: "heme.mcp", source: .Path { path: "../../packages/mcp" } }
+        Dep { name: "heme.antibody", source: .Path { path: "../../packages/antibody" } }
+    ]
+    test_deps: []
+}
