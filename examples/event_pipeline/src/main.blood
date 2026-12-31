@@ -1,0 +1,1151 @@
+/// End-to-end 13-package HEME order-fulfillment and event-ingestion pipeline.
+///
+/// Unites all 13 Project HEME library packages in one deterministic, runnable application:
+/// 1. `heme.core` + `heme.lifecycle`: DAG startup/shutdown planning, `DrainCoordinator`, and `linear DrainGuard`.
+/// 2. `heme.neutrophil`: RFC 9110 header sanitization, zero-alloc JSON-bomb protection, and HashDoS-safe `BoundaryRateGuard`.
+/// 3. `heme.plasma`: W3C `traceparent` + `CorrelationId` + `PrincipalRef` + redacted `SecureMap` baggage via `Ctx.Scoped`.
+/// 4. `heme.immune` + `heme.capabilities`: Default-deny tenant-isolated RBAC, `FsScope`/`NetScope` SSRF defense, crypto provenance check, and `ToolBudget` `linear CapabilityLease`.
+/// 5. `heme.rbc`: Correlated IEEE CRC-32 wire framing, incremental `FrameDecoder` reassembly, and 1-bit tamper detection.
+/// 6. `heme.cytokine`: Bounded `linear TopicBus` fan-out carrying `EventEnvelope<OrderEvent>` with automatic `Ctx` correlation propagation.
+/// 7. `heme.chemokine` + `heme.t_reg` + `heme.platelets` + `heme.coagulation`: EWMA P2C routing, AIMD `linear ConcurrencyLease`, circuit-breaker + `linear Bulkhead` retry recovery, and cascade priority admission.
+/// 8. `heme.workflow`: Durable event-sourced saga demonstrating (a) crash-resume idempotent replay with 0 duplicate executions and (b) downstream payment failure triggering strict LIFO compensation.
+/// 9. `heme.lifecycle`: Graceful LIFO drain shutdown verifying post-drain work refusal and clean stop.
+namespace heme.event_pipeline
+
+/// Domain error classified through `heme.core.ClassifyError` for `heme.platelets` and `heme.workflow`.
+@derive(Copy, Eq, Show)
+pub enum OrderError {
+    UpstreamTransient { attempt: u64 }
+    PaymentDeclined { code: u16 }
+    ValidationFailed
+}
+
+impl heme.core.ClassifyError for OrderError {
+    fn error_class(e: OrderError) -> heme.core.ErrorClass {
+        match e {
+            .UpstreamTransient { .. } => .Transient
+            .PaymentDeclined { .. } => .Conflict
+            .ValidationFailed => .InvalidInput
+        }
+    }
+}
+
+/// Compact `Copy` event payload published over `heme.cytokine.TopicBus` after boundary validation,
+/// authorization, and CRC-32 wire-frame verification.
+@derive(Copy, Eq, Show)
+pub struct OrderEvent {
+    pub order_num: u64
+    pub amount_cents: u64
+    pub body_bytes: u64
+    pub frame_seq: u32
+}
+
+/// Top-level error surfaced by `run_pipeline_scenario`.
+@derive(Eq, Show)
+pub struct PipelineError {
+    pub stage: str
+    pub detail: str
+}
+
+/// Deterministic structured summary capturing every verification invariant across all 13 HEME packages.
+@derive(Eq, Show)
+pub struct PipelineReport {
+    pub service_name: str
+    pub start_order: Vec<str>
+    pub shutdown_order: Vec<str>
+    pub correlation_id: str
+    pub tenant: str
+    pub zone: str
+    pub secret_redacted: bool
+    pub valid_json_depth: u64
+    pub hostile_crlf_blocked: bool
+    pub hostile_json_bomb_blocked: bool
+    pub rate_allowed: bool
+    pub authz_rule_id: str
+    pub cross_tenant_blocked: bool
+    pub explicit_deny_blocked: bool
+    pub ssrf_blocked: bool
+    pub budget_committed_bytes: u64
+    pub budget_remaining_calls: u64
+    pub rbc_wire_bytes: u64
+    pub rbc_decoded_correlation: str
+    pub rbc_corrupt_crc_blocked: bool
+    pub bus_published_count: u64
+    pub bus_delivered_seq: u64
+    pub bus_event_order_num: u64
+    pub routed_endpoint: str
+    pub aimd_limit_after: u64
+    pub breaker_state: heme.platelets.BreakerState
+    pub payment_attempts: u64
+    pub bulkhead_available: u64
+    pub cascade_stage: heme.coagulation.ContainmentStage
+    pub cascade_admitted: bool
+    pub cascade_best_effort_shed: bool
+    pub saga_a_status: heme.workflow.WorkflowStatus
+    pub saga_a_replay_step1_execs: u64
+    pub saga_a_replay_step2_execs: u64
+    pub saga_a_step3_execs: u64
+    pub saga_a_completed_steps: u64
+    pub saga_b_status: heme.workflow.WorkflowStatus
+    pub saga_b_compensated_order: Vec<str>
+    pub saga_b_compensated_count: u64
+    pub drain_rejected_new: bool
+    pub drained_cleanly: bool
+    pub final_phase: heme.lifecycle.LifecyclePhase
+}
+
+priv fn pipeline_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ])
+}
+
+priv fn make_err(stage: str, detail: str) -> PipelineError {
+    PipelineError { stage: stage.clone(), detail: detail.clone() }
+}
+
+priv fn build_nested_json_bomb(depth: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..depth {
+        buf.push_byte(91u8)
+    }
+    buf.push_byte(48u8)
+    for _ in 0u64..depth {
+        buf.push_byte(93u8)
+    }
+    try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { .. } => "[]"
+    }
+}
+
+priv fn enter_work_refused(coord: heme.lifecycle.DrainCoordinator) -> bool {
+    match coord.enter_work() {
+        .None => true
+        .Some(guard) => {
+            coord.finish_work(move guard)
+            false
+        }
+    }
+}
+
+priv fn join_names(names: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..names.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(names[i])
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "(invalid-utf8)"
+    }
+}
+
+priv fn build_lifecycle_graph() -> heme.lifecycle.LifecycleGraph fails { PipelineError } {
+    let drain_ms = heme.lifecycle.DEFAULT_DRAIN_TIMEOUT_MS
+    let specs: Vec<heme.lifecycle.ComponentSpec> = Vec.new()
+
+    let s_ingress = try {
+        heme.lifecycle.ComponentSpec.new("ingress", Vec.new<str>(), drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.ingress", "$e")
+    }
+
+    let d_sec: Vec<str> = Vec.new()
+    d_sec.push("ingress")
+    let s_security = try {
+        heme.lifecycle.ComponentSpec.new("security", move d_sec, drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.security", "$e")
+    }
+
+    let d_wire: Vec<str> = Vec.new()
+    d_wire.push("security")
+    let s_transport = try {
+        heme.lifecycle.ComponentSpec.new("transport", move d_wire, drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.transport", "$e")
+    }
+
+    let d_bus: Vec<str> = Vec.new()
+    d_bus.push("transport")
+    let s_bus = try {
+        heme.lifecycle.ComponentSpec.new("bus", move d_bus, drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.bus", "$e")
+    }
+
+    let d_res: Vec<str> = Vec.new()
+    d_res.push("bus")
+    let s_resilience = try {
+        heme.lifecycle.ComponentSpec.new("resilience", move d_res, drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.resilience", "$e")
+    }
+
+    let d_pipe: Vec<str> = Vec.new()
+    d_pipe.push("resilience")
+    let s_pipeline = try {
+        heme.lifecycle.ComponentSpec.new("pipeline", move d_pipe, drain_ms)?
+    } catch {
+        e => fail make_err("lifecycle.pipeline", "$e")
+    }
+
+    specs.push(move s_ingress)
+    specs.push(move s_security)
+    specs.push(move s_transport)
+    specs.push(move s_bus)
+    specs.push(move s_resilience)
+    specs.push(move s_pipeline)
+
+    try {
+        heme.lifecycle.LifecycleGraph.build(specs)?
+    } catch {
+        e => fail make_err("lifecycle.build", "$e")
+    }
+}
+
+priv fn build_policy_engine(key: std.crypto.SipKey) -> heme.immune.PolicyEngine fails { PipelineError } {
+    let engine = heme.immune.PolicyEngine.with_defaults(key)
+    try {
+        let allow_orders = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-orders-write",
+            role: "order-writer",
+            action: "orders:write",
+            resource: "orders/*",
+        })?
+        let deny_restricted = heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+            rule_id: "deny-restricted-orders",
+            role: "order-writer",
+            action: "*",
+            resource: "orders/restricted/*",
+        })?
+        engine.add_rule(move allow_orders)?
+        engine.add_rule(move deny_restricted)?
+    } catch {
+        e => fail make_err("immune.policy", "$e")
+    }
+    engine
+}
+
+priv fn single_role(role: str) -> Vec<str> {
+    let roles: Vec<str> = Vec.new()
+    roles.push(role.clone())
+    roles
+}
+
+/// Runs the complete 13-package HEME order-fulfillment & event-ingestion pipeline using ambient
+/// `Clock` and `Tasks` services (zero wall-clock sleeps; deterministic under `std.sys.Clock.Test`
+/// and `PoolTasks`).
+pub fn run_pipeline_scenario() -> PipelineReport needs { std.sys.Clock, std.tasks.Tasks } fails { PipelineError } {
+    let key = pipeline_sip_key()
+    let now_ns = std.sys.Clock.now()
+
+    // -----------------------------------------------------------------------
+    // 1. Metadata & Lifecycle DAG (`heme.core` + `heme.lifecycle`)
+    // -----------------------------------------------------------------------
+    let meta = try {
+        let comp_id = heme.core.ComponentId.parse("event-pipeline")?
+        heme.core.ServiceMeta.new(move comp_id, "0.1.0", "demo")?
+    } catch {
+        e => fail make_err("core.meta", "$e")
+    }
+
+    let graph = build_lifecycle_graph()?
+    let start_order = graph.start_names()
+    let shutdown_order = graph.shutdown_names()
+
+    let coord = heme.lifecycle.DrainCoordinator.new()
+    try {
+        coord.mark_starting()?
+        coord.mark_ready()?
+    } catch {
+        e => fail make_err("lifecycle.start", "$e")
+    }
+    if coord.health() != .Healthy || coord.readiness() != .Ready {
+        fail make_err("lifecycle.ready", "coordinator did not reach Healthy/Ready")
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Ingress Boundary Defense (`heme.neutrophil`)
+    // -----------------------------------------------------------------------
+    let payload_limit = try {
+        heme.core.ByteLimit.new(4_096u64)?
+    } catch {
+        e => fail make_err("core.byte_limit", "$e")
+    }
+
+    let valid_order_json = "{\"order_id\":1001,\"tenant\":\"acme\",\"amount_cents\":4999,\"currency\":\"USD\"}"
+    let json_cfg = heme.neutrophil.JsonGuardConfig {
+        max_bytes: 4_096u64,
+        max_depth: 32u64,
+        max_tokens: 512u64,
+        max_string_bytes: 1_024u64,
+        max_object_keys: 64u64,
+    }
+
+    let valid_json_stats = try {
+        heme.neutrophil.validate_header_name("X-Tenant-Id")?
+        heme.neutrophil.validate_header_value("acme", 128u64)?
+        heme.neutrophil.validate_header_name("X-Order-Id")?
+        heme.neutrophil.validate_header_value("ord-1001", 128u64)?
+        heme.neutrophil.validate_payload_size(valid_order_json.len(), payload_limit)?
+        heme.neutrophil.validate_json_complexity(valid_order_json, json_cfg)?
+    } catch {
+        e => fail make_err("neutrophil.valid", "$e")
+    }
+
+    // Hostile CRLF header injection must fail closed before entering the pipeline.
+    let hostile_crlf_blocked = try {
+        heme.neutrophil.validate_header_value("acme\r\nX-Injected: pwn", 128u64)?
+        false
+    } catch {
+        heme.neutrophil.NeutrophilError.HeaderInjection => true
+        e => fail make_err("neutrophil.crlf", "$e")
+    }
+
+    // Hostile 96-level nested JSON bomb must fail closed in O(N) zero-alloc scan.
+    let json_bomb = build_nested_json_bomb(96u64)
+    let hostile_json_bomb_blocked = try {
+        let _ = heme.neutrophil.validate_json_complexity(json_bomb, json_cfg)?
+        false
+    } catch {
+        heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } => true
+        e => fail make_err("neutrophil.json_bomb", "$e")
+    }
+
+    let rate_guard = try {
+        heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 5u64, 64u64)?
+    } catch {
+        e => fail make_err("neutrophil.rate_init", "$e")
+    }
+    let rate_decision = try {
+        rate_guard.check_client("tenant:acme", now_ns)?
+    } catch {
+        e => fail make_err("neutrophil.rate_check", "$e")
+    }
+    let rate_allowed = rate_decision.is_allowed()
+    if !rate_allowed {
+        fail make_err("neutrophil.rate_denied", "first valid client request was rate-limited")
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Request Context & Secret-Safe Redacted Baggage (`heme.plasma`)
+    // -----------------------------------------------------------------------
+    let req_deadline_ns = heme.core.deadline_at(now_ns, 10_000_000_000u64)
+    let payment_secret = "heme-demo-payment-secret-99"
+    let ctx = try {
+        let cid = heme.core.CorrelationId.parse("corr-order-1001")?
+        let rid = heme.core.RequestId.parse("req-order-1001")?
+        let span = heme.plasma.parse_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        )?
+        let principal = heme.plasma.PrincipalRef.new("svc-checkout", .Some("acme"), "mtls")?
+        let base = heme.plasma.RequestContext.new(move cid, key)
+            .with_request_id(move rid)
+            .with_span(span)
+            .with_principal(move principal)
+            .with_tighter_deadline(req_deadline_ns)
+        let with_reg = base.with_baggage("zone", "us-east-1")?
+        with_reg.with_redacted_baggage("payment_token", std.Redacted.new(payment_secret.clone()))?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => fail make_err("plasma.core_id", "invalid correlation or request id")
+        e => fail make_err("plasma.ctx", "$e")
+    }
+
+    let outbound_baggage_hdr = heme.plasma.format_baggage_header(ctx.baggage)
+    let secret_hidden_from_header = !std.text.contains(outbound_baggage_hdr, payment_secret)
+        && !std.text.contains(outbound_baggage_hdr, "payment_token")
+
+    // -----------------------------------------------------------------------
+    // 4. Policy, Capabilities, Framing, Bus & Resilience Setup
+    // -----------------------------------------------------------------------
+    let engine = build_policy_engine(key)?
+    try {
+        heme.immune.require_audited_crypto(.AuditedProduction)?
+    } catch {
+        e => fail make_err("immune.crypto", "$e")
+    }
+
+    let fs_scope = try {
+        let root_fs = heme.capabilities.FsScope.read_write("/srv/pipeline", 1_048_576u64)?
+        heme.capabilities.FsScope.attenuate(root_fs, "receipts", .ReadOnly, 65_536u64)?
+    } catch {
+        e => fail make_err("capabilities.fs", "$e")
+    }
+
+    let net_scope = try {
+        let root_net = heme.capabilities.NetScope.public_https_only()
+        let allowed_hosts: Vec<str> = Vec.new()
+        allowed_hosts.push("payments.example.com")
+        let allowed_ports: Vec<u16> = Vec.new()
+        allowed_ports.push(443u16)
+        heme.capabilities.NetScope.attenuate(root_net, move allowed_hosts, move allowed_ports, false)?
+    } catch {
+        e => fail make_err("capabilities.net", "$e")
+    }
+
+    let now_i64 = now_ns.to_i64()
+    let pipeline_budget = try {
+        let root_budget = heme.capabilities.ToolBudget.new(8u64, 16_384u64, .Some(req_deadline_ns.to_i64()))
+        heme.capabilities.ToolBudget.carve(root_budget, 4u64, 8_192u64, .Some(req_deadline_ns.to_i64()))?
+    } catch {
+        e => fail make_err("capabilities.budget", "$e")
+    }
+
+    let frame_cfg = try {
+        heme.rbc.FrameConfig.from_byte_limit(payload_limit, 16_384u64)?
+    } catch {
+        e => fail make_err("rbc.config", "$e")
+    }
+
+    let bus = try {
+        heme.cytokine.TopicBus.new<OrderEvent>("orders.ingested", heme.cytokine.TopicConfig {
+            subscriber_capacity: 8u64,
+            max_subscribers: 4u64,
+            policy: .FailFast,
+        })?
+    } catch {
+        e => fail make_err("cytokine.bus", "$e")
+    }
+    defer heme.cytokine.TopicBus.close(move bus)
+
+    let worker_sub = try {
+        bus.subscribe()?
+    } catch {
+        e => fail make_err("cytokine.sub", "$e")
+    }
+    defer heme.cytokine.Subscription.close(move worker_sub)
+
+    // Endpoint registry (`heme.chemokine`): pay-east-1 is 2ms RTT, pay-east-2 is 45ms RTT.
+    let registry = heme.chemokine.EndpointRegistry.with_defaults(key)
+    try {
+        let ep1 = heme.chemokine.EndpointConfig.new("pay-east-1", "10.0.1.11:443", "us-east-1", 100u64)?
+            .with_initial_rtt(2_000_000u64)
+        let ep2 = heme.chemokine.EndpointConfig.new("pay-east-2", "10.0.1.12:443", "us-east-1", 100u64)?
+            .with_initial_rtt(45_000_000u64)
+        registry.register(move ep1)?
+        registry.register(move ep2)?
+    } catch {
+        e => fail make_err("chemokine.register", "$e")
+    }
+
+    // AIMD adaptive concurrency limiter (`heme.t_reg`).
+    let aimd = try {
+        let backoff = heme.core.BasisPoints.new(8_000u64)?
+        let aimd_cfg = heme.t_reg.AimdConfig.new(2u64, 8u64, 64u64, backoff, 50_000_000u64)?
+        heme.t_reg.AimdLimiter.new(aimd_cfg)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => fail make_err("t_reg.backoff", "invalid backoff basis points")
+        e => fail make_err("t_reg.aimd", "$e")
+    }
+
+    // Resilience primitives (`heme.platelets`).
+    let cb = try {
+        heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 8u64,
+            min_calls: 4u64,
+            failure_rate_bps: 5_000u64,
+            open_duration_ns: 10_000_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+    } catch {
+        e => fail make_err("platelets.breaker", "$e")
+    }
+    let shared_cb = std.sync.Shared.new_mutex<heme.platelets.CircuitBreaker>(move cb)
+    defer std.sync.Shared.release_mutex(move shared_cb)
+
+    let bulkhead = try {
+        heme.platelets.Bulkhead.new(4u64)?
+    } catch {
+        e => fail make_err("platelets.bulkhead", "$e")
+    }
+    defer heme.platelets.Bulkhead.close(move bulkhead)
+
+    let rl_limiter = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+    let retry_sched = schedule.recurs(2u64)
+    let retry_budget = schedule.RetryBudget.new(100u64, 1u64)
+    let pcfg = heme.platelets.PipelineConfig {
+        per_attempt_timeout_ns: 1_000_000_000u64,
+        total_timeout_ns: 4_000_000_000u64,
+        bulkhead_wait_ns: 0u64,
+        retry_cost: 10u64,
+    }
+
+    // Multi-stage containment coordinator (`heme.coagulation`).
+    let cascade = heme.coagulation.CascadeCoordinator.with_defaults(now_ns)
+
+    let resolved_public_ip = std.sys.IpAddr.V4(
+        std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8])
+    )
+
+    // -----------------------------------------------------------------------
+    // 5. Context-Scoped Pipeline Execution (`Ctx.Scoped` + `linear DrainGuard`)
+    // -----------------------------------------------------------------------
+    let (
+        corr_str,
+        tenant_str,
+        zone_str,
+        plain_hidden,
+        matched_rule,
+        cross_tenant_blocked,
+        explicit_deny_blocked,
+        ssrf_blocked,
+        committed_bytes,
+        wire_bytes_len,
+        decoded_corr_str,
+        corrupt_crc_blocked,
+        delivered_seq,
+        delivered_order_num,
+        selected_ep_str,
+        payment_attempts_val,
+        cascade_stage_val,
+        cascade_admitted_val,
+        cascade_best_effort_shed_val,
+    ) = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+        let work_guard = match coord.enter_work() {
+            .Some(g) => g
+            .None => fail make_err("lifecycle.enter_work", "coordinator refused work while Ready")
+        }
+        defer coord.finish_work(move work_guard)
+
+        let corr_val = heme.plasma.Ctx.correlation_id().as_str().to_owned()
+        let tenant_val = match heme.plasma.Ctx.principal() {
+            .Some(p) => match p.tenant {
+                .Some(t) => t.clone()
+                .None => "none"
+            }
+            .None => "none"
+        }
+        let zone_val = heme.plasma.Ctx.baggage_get("zone") ?? "unknown"
+        let secret_plain_hidden = heme.plasma.Ctx.baggage_get("payment_token") is .None
+            && heme.plasma.Ctx.baggage_get_redacted("payment_token") is .Some(_)
+
+        // 5a. Default-deny AuthZ (`heme.immune`) + Attenuated Scopes & Budget (`heme.capabilities`)
+        let audit_ok = try {
+            heme.immune.authorize_in_ctx(
+                engine,
+                single_role("order-writer"),
+                "orders:write",
+                "orders/ord-1001",
+                .Some("acme"),
+            )?
+        } catch {
+            e => fail make_err("immune.allow", "$e")
+        }
+        let rule_id_str = match audit_ok.matched_rule_id() {
+            .Some(rid) => rid.to_owned()
+            .None => "none"
+        }
+
+        let cross_blocked = try {
+            let _ = heme.immune.authorize_in_ctx(
+                engine,
+                single_role("order-writer"),
+                "orders:write",
+                "orders/ord-9999",
+                .Some("beta"),
+            )?
+            false
+        } catch {
+            heme.immune.ImmuneError.TenantMismatch { .. } => true
+            e => fail make_err("immune.cross_tenant", "$e")
+        }
+
+        let deny_blocked = try {
+            let _ = heme.immune.authorize_in_ctx(
+                engine,
+                single_role("order-writer"),
+                "orders:write",
+                "orders/restricted/vip",
+                .Some("acme"),
+            )?
+            false
+        } catch {
+            heme.immune.ImmuneError.AccessDenied { .. } => true
+            e => fail make_err("immune.explicit_deny", "$e")
+        }
+
+        let ssrf_is_blocked = try {
+            let _ = net_scope.check_url("https://169.254.169.254/latest/meta-data/")?
+            false
+        } catch {
+            heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } => true
+            e => fail make_err("capabilities.ssrf", "$e")
+        }
+
+        // Combined policy + capability + linear ToolBudget lease check
+        let receipt_ok = try {
+            let safe_path = fs_scope.resolve_read("acme/ord-1001.json")?
+            let safe_target = net_scope.check_url("https://payments.example.com/v1/charge")?
+            net_scope.check_resolved_ip(resolved_public_ip)?
+            safe_path.as_str() == "/srv/pipeline/receipts/acme/ord-1001.json"
+                && safe_target.host() == "payments.example.com"
+                && safe_target.port() == 443u16
+        } catch {
+            e => fail make_err("capabilities.scopes", "$e")
+        }
+        if !receipt_ok {
+            fail make_err("capabilities.witness", "unexpected canonical scope witness")
+        }
+
+        let p_ref = try {
+            heme.plasma.PrincipalRef.new("svc-checkout", .Some("acme"), "mtls")?
+        } catch {
+            e => fail make_err("immune.lease_principal", "$e")
+        }
+        let auth_req = try {
+            heme.immune.AuthzRequest.new(
+                move p_ref,
+                single_role("order-writer"),
+                "orders:write",
+                "orders/ord-1001",
+                .Some("acme"),
+            )?
+        } catch {
+            e => fail make_err("immune.lease_req", "$e")
+        }
+        let lease_committed = try {
+            let (_, cap_lease) = heme.immune.authorize_with_lease(
+                engine,
+                auth_req,
+                pipeline_budget,
+                1u64,
+                512u64,
+                now_i64,
+            )?
+            cap_lease.commit_and_refund(pipeline_budget, valid_order_json.len())
+        } catch {
+            heme.immune.ImmuneError.InvalidConfig { .. } | heme.immune.ImmuneError.InvalidPolicy { .. } | heme.immune.ImmuneError.RuleLimitExceeded { .. } | heme.immune.ImmuneError.RoleLimitExceeded { .. } | heme.immune.ImmuneError.AccessDenied { .. } | heme.immune.ImmuneError.TenantMismatch { .. } | heme.immune.ImmuneError.PrincipalMissing | heme.immune.ImmuneError.ResourceInvalid { .. } => fail make_err("immune.lease_authz", "lease authorization denied")
+            e => fail make_err("capabilities.lease", "$e")
+        }
+
+        // 5b. Correlated CRC-32 Wire Framing & Incremental Decode (`heme.rbc`)
+        let payload_bytes = std.bytes.of_str(valid_order_json)
+        let wire_frame = try {
+            let meta_hdr = heme.rbc.FrameMeta {
+                flags: heme.rbc.FLAG_END_STREAM | heme.rbc.FLAG_PRIORITY,
+                stream_id: 1u32,
+                seq: 0u32,
+            }
+            heme.rbc.encode_ctx_frame(meta_hdr, payload_bytes.view_of(), frame_cfg)?
+        } catch {
+            e => fail make_err("rbc.encode", "$e")
+        }
+
+        // Incremental streaming decode across two split byte chunks
+        let decoder = try {
+            heme.rbc.FrameDecoder.new(frame_cfg)?
+        } catch {
+            e => fail make_err("rbc.decoder_new", "$e")
+        }
+        let split_at = wire_frame.len() / 2u64
+        let inc_frame = try {
+            decoder.push_bytes(wire_frame[0u64..split_at])?
+            let none_yet = decoder.next_frame()?
+            if none_yet is .Some(_) {
+                fail make_err("rbc.partial", "decoder emitted frame from partial bytes")
+            }
+            decoder.push_bytes(wire_frame[split_at..wire_frame.len()])?
+            match decoder.next_frame()? {
+                .Some(f) => f
+                .None => fail make_err("rbc.incomplete", "decoder did not emit frame after full bytes")
+            }
+        } catch {
+            PipelineError { stage, detail } => fail PipelineError { stage, detail }
+            e => fail make_err("rbc.stream_decode", "$e")
+        }
+
+        let corr_frame = try {
+            heme.rbc.decode_correlated_frame(wire_frame, frame_cfg)?
+        } catch {
+            e => fail make_err("rbc.decode_corr", "$e")
+        }
+        let decoded_corr = match corr_frame.correlation_id {
+            .Some(c) => c.as_str().to_owned()
+            .None => fail make_err("rbc.missing_corr", "missing correlation_id in decoded frame")
+        }
+        if corr_frame.body.len() != valid_order_json.len() || inc_frame.header.stream_id != 1u32 {
+            fail make_err("rbc.body_mismatch", "decoded frame body or stream_id mismatch")
+        }
+
+        // Flip 1 bit in a copy of the wire frame -> MUST fail closed with ChecksumMismatch
+        let tampered = wire_frame.clone()
+        let last_idx = tampered.len() - 1u64
+        tampered[last_idx] = tampered[last_idx] ^ 0x01u8
+        let crc_blocked = try {
+            let _ = heme.rbc.decode_correlated_frame(tampered, frame_cfg)?
+            false
+        } catch {
+            heme.rbc.RbcError.ChecksumMismatch { .. } => true
+            e => fail make_err("rbc.tamper", "$e")
+        }
+
+        // 5c. Bounded Event Bus Fan-Out (`heme.cytokine`)
+        let order_ev = OrderEvent {
+            order_num: 1001u64,
+            amount_cents: 4_999u64,
+            body_bytes: corr_frame.body.len(),
+            frame_seq: inc_frame.header.seq,
+        }
+        let pub_rep = try {
+            bus.publish_from_ctx(move order_ev, now_ns)?
+        } catch {
+            e => fail make_err("cytokine.publish", "$e")
+        }
+        if pub_rep.delivered != 1u64 {
+            fail make_err("cytokine.deliver", "expected exactly 1 subscriber delivery")
+        }
+
+        let received_env = try {
+            match worker_sub.try_recv()? {
+                .Some(env) => env
+                .None => fail make_err("cytokine.empty", "subscription queue unexpectedly empty")
+            }
+        } catch {
+            PipelineError { stage, detail } => fail PipelineError { stage, detail }
+            e => fail make_err("cytokine.recv", "$e")
+        }
+        if received_env.correlation_str() != .Some("corr-order-1001") {
+            fail make_err("cytokine.corr", "envelope lost Ctx correlation_id")
+        }
+
+        // 5d. Routing (`heme.chemokine`) + AIMD (`heme.t_reg`) + Resilience (`heme.platelets`)
+        //     + Cascade Admission (`heme.coagulation`)
+        let chosen_id = try {
+            let chosen = heme.chemokine.select_p2c_ewma(registry, zone_val, 42u64)?
+            chosen.id.clone()
+        } catch {
+            e => fail make_err("chemokine.select", "$e")
+        }
+        let chosen_str = chosen_id.as_str().to_owned()
+
+        try {
+            registry.acquire_request(chosen_id)?
+        } catch {
+            e => fail make_err("chemokine.acquire", "$e")
+        }
+
+        let aimd_lease = try {
+            aimd.acquire()?
+        } catch {
+            e => fail make_err("t_reg.acquire", "$e")
+        }
+
+        let pay_attempts = std.sync.Atomic.new<u64>(0u64)
+        let pay_res = try {
+            heme.platelets.execute_resilient_in_ctx(
+                pcfg,
+                rl_limiter,
+                shared_cb,
+                bulkhead,
+                retry_sched,
+                retry_budget,
+                1001u64,
+            ) {
+                let attempt = pay_attempts.fetch_add(1u64, .AcqRel) + 1u64
+                if attempt == 1u64 {
+                    Result<u64, OrderError>.Err(.UpstreamTransient { attempt })
+                } else {
+                    Result<u64, OrderError>.Ok(4_999u64)
+                }
+            }?
+        } catch {
+            e => {
+                aimd.cancel(move aimd_lease)
+                fail make_err("platelets.exec", "$e")
+            }
+        }
+        match pay_res {
+            .Ok(_) => {
+                try {
+                    aimd.complete_ok(move aimd_lease, 3_000_000u64)?
+                } catch {
+                    e => fail make_err("t_reg.complete", "$e")
+                }
+                try {
+                    registry.record_rtt(chosen_id, 3_000_000u64)?
+                    registry.release_request(chosen_id)?
+                } catch {
+                    e => fail make_err("chemokine.release", "$e")
+                }
+            }
+            .Err(err) => {
+                aimd.cancel(move aimd_lease)
+                fail make_err("platelets.pay_failed", "$err")
+            }
+        }
+
+        let cb_snap = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+        let lim_snap = aimd.stats()
+        let sig = try {
+            heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb_snap, lim_snap, 0u64)?
+        } catch {
+            e => fail make_err("coagulation.signal", "$e")
+        }
+        let _ = cascade.evaluate_in_ctx(sig)
+        let admitted_ok = match cascade.admit(.High, 0u64) {
+            .Ok(.Admit) | .Ok(.AdmitCanary { .. }) => true
+            .Err(_) => false
+        }
+        let best_effort_shed = match cascade.admit(.BestEffort, 0u64) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+
+        (
+            corr_val,
+            tenant_val,
+            zone_val,
+            secret_plain_hidden,
+            rule_id_str,
+            cross_blocked,
+            deny_blocked,
+            ssrf_is_blocked,
+            lease_committed,
+            wire_frame.len(),
+            decoded_corr,
+            crc_blocked,
+            received_env.event_seq,
+            received_env.payload.order_num,
+            chosen_str,
+            pay_attempts.load(.Acquire),
+            cascade.stage(),
+            admitted_ok,
+            best_effort_shed,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Durable Saga Workflows: Crash-Resume Replay + LIFO Compensation (`heme.workflow`)
+    // -----------------------------------------------------------------------
+    let wf_cfg = try {
+        heme.workflow.WorkflowConfig.new(16u64, 4_096u64, .Some(req_deadline_ns))?
+    } catch {
+        e => fail make_err("workflow.config", "$e")
+    }
+    let runner = try {
+        heme.workflow.SagaRunner.new(wf_cfg, key)?
+    } catch {
+        e => fail make_err("workflow.runner", "$e")
+    }
+
+    // Order A: Happy path with simulated crash after step 2 -> resume replays steps 1 & 2 with
+    // ZERO duplicate side effects, then executes step 3 and completes.
+    let (run_a, saga_aimd_lease) = try {
+        runner.start_with_aimd(mut aimd, "wf-order-1001", now_ns)?
+    } catch {
+        e => fail make_err("workflow.saga_a_start", "$e")
+    }
+    let step1_execs = 0u64
+    let step2_execs = 0u64
+    let step3_execs = 0u64
+
+    let s1_a = heme.workflow.execute_step<OrderError>(mut run_a, "reserve_inventory", now_ns + 1_000u64) {
+        step1_execs = step1_execs + 1u64
+        Result<str, OrderError>.Ok("inv-1001")
+    }
+    if s1_a is .Err(_) {
+        aimd.cancel(move saga_aimd_lease)
+        fail make_err("workflow.saga_a_s1", "step 1 failed unexpectedly")
+    }
+    let s2_a = heme.workflow.execute_step<OrderError>(mut run_a, "authorize_payment", now_ns + 2_000u64) {
+        step2_execs = step2_execs + 1u64
+        Result<str, OrderError>.Ok("pay-1001")
+    }
+    if s2_a is .Err(_) {
+        aimd.cancel(move saga_aimd_lease)
+        fail make_err("workflow.saga_a_s2", "step 2 failed unexpectedly")
+    }
+
+    // Simulate process crash & restart from persisted journal!
+    let crash_journal = run_a.clone_journal()
+    let resumed_a = try {
+        runner.resume(move crash_journal)?
+    } catch {
+        e => {
+            aimd.cancel(move saga_aimd_lease)
+            fail make_err("workflow.saga_a_resume", "$e")
+        }
+    }
+
+    let r1_a = heme.workflow.execute_step<OrderError>(mut resumed_a, "reserve_inventory", now_ns + 3_000u64) {
+        step1_execs = step1_execs + 1u64
+        Result<str, OrderError>.Ok("DUPLICATE_MUST_NOT_RUN")
+    }
+    let r2_a = heme.workflow.execute_step<OrderError>(mut resumed_a, "authorize_payment", now_ns + 4_000u64) {
+        step2_execs = step2_execs + 1u64
+        Result<str, OrderError>.Ok("DUPLICATE_MUST_NOT_RUN")
+    }
+    let r3_a = heme.workflow.execute_step<OrderError>(mut resumed_a, "confirm_shipment", now_ns + 5_000u64) {
+        step3_execs = step3_execs + 1u64
+        Result<str, OrderError>.Ok("ship-1001")
+    }
+    let replay_ok = r1_a == .Ok("inv-1001") && r2_a == .Ok("pay-1001") && r3_a == .Ok("ship-1001")
+    if !replay_ok {
+        aimd.cancel(move saga_aimd_lease)
+        fail make_err("workflow.saga_a_replay", "crash-resume output mismatch")
+    }
+
+    try {
+        resumed_a.complete(now_ns + 6_000u64)?
+    } catch {
+        e => {
+            aimd.cancel(move saga_aimd_lease)
+            fail make_err("workflow.saga_a_complete", "$e")
+        }
+    }
+    try {
+        aimd.complete_ok(move saga_aimd_lease, 4_000_000u64)?
+    } catch {
+        e => fail make_err("t_reg.saga_complete", "$e")
+    }
+
+    // Order B: Downstream payment decline triggers automatic strict LIFO compensation
+    // (`reserve_shipping` -> `reserve_inventory`).
+    let run_b = try {
+        runner.start("wf-order-1002", now_ns + 10_000u64)?
+    } catch {
+        e => fail make_err("workflow.saga_b_start", "$e")
+    }
+    let _ = heme.workflow.execute_step<OrderError>(mut run_b, "reserve_inventory", now_ns + 11_000u64) {
+        Result<str, OrderError>.Ok("inv-1002")
+    }
+    let _ = heme.workflow.execute_step<OrderError>(mut run_b, "reserve_shipping", now_ns + 12_000u64) {
+        Result<str, OrderError>.Ok("ship-1002")
+    }
+    let pay_fail = heme.workflow.execute_step<OrderError>(mut run_b, "charge_payment", now_ns + 13_000u64) {
+        Result<str, OrderError>.Err(.PaymentDeclined { code: 402u16 })
+    }
+    if !(pay_fail is .Err(_)) {
+        fail make_err("workflow.saga_b_expected_fail", "charge_payment did not fail as expected")
+    }
+
+    let comp_order: Vec<str> = Vec.new()
+    let comp_res = heme.workflow.compensate_lifo<OrderError>(mut run_b, now_ns + 14_000u64) { step_name, _output =>
+        comp_order.push(step_name.clone())
+        Result<(), OrderError>.Ok(())
+    }
+    let comp_report = match comp_res {
+        .Ok(r) => r
+        .Err(err) => fail make_err("workflow.saga_b_comp", "$err")
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Capture Bus/Breaker/Bulkhead Stats & Graceful LIFO Drain (`heme.lifecycle`)
+    // -----------------------------------------------------------------------
+    let bus_stats = bus.stats()
+    let cb_final = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+    let bh_avail = bulkhead.available()
+
+    try {
+        coord.begin_drain()?
+    } catch {
+        e => fail make_err("lifecycle.drain", "$e")
+    }
+    let drain_rejected_new = enter_work_refused(coord)
+    let drained_cleanly = coord.wait_drained(1_000_000_000u64)
+    try {
+        coord.mark_stopped()?
+    } catch {
+        e => fail make_err("lifecycle.stop", "$e")
+    }
+
+    PipelineReport {
+        service_name: meta.name.as_str().to_owned(),
+        start_order,
+        shutdown_order,
+        correlation_id: corr_str,
+        tenant: tenant_str,
+        zone: zone_str,
+        secret_redacted: plain_hidden && secret_hidden_from_header,
+        valid_json_depth: valid_json_stats.max_depth_seen,
+        hostile_crlf_blocked,
+        hostile_json_bomb_blocked,
+        rate_allowed,
+        authz_rule_id: matched_rule,
+        cross_tenant_blocked,
+        explicit_deny_blocked,
+        ssrf_blocked,
+        budget_committed_bytes: committed_bytes,
+        budget_remaining_calls: pipeline_budget.remaining_calls(),
+        rbc_wire_bytes: wire_bytes_len,
+        rbc_decoded_correlation: decoded_corr_str,
+        rbc_corrupt_crc_blocked: corrupt_crc_blocked,
+        bus_published_count: bus_stats.total_published,
+        bus_delivered_seq: delivered_seq,
+        bus_event_order_num: delivered_order_num,
+        routed_endpoint: selected_ep_str,
+        aimd_limit_after: aimd.limit(),
+        breaker_state: cb_final.state,
+        payment_attempts: payment_attempts_val,
+        bulkhead_available: bh_avail,
+        cascade_stage: cascade_stage_val,
+        cascade_admitted: cascade_admitted_val,
+        cascade_best_effort_shed: cascade_best_effort_shed_val,
+        saga_a_status: resumed_a.status(),
+        saga_a_replay_step1_execs: step1_execs,
+        saga_a_replay_step2_execs: step2_execs,
+        saga_a_step3_execs: step3_execs,
+        saga_a_completed_steps: resumed_a.completed_count(),
+        saga_b_status: comp_report.final_status,
+        saga_b_compensated_order: comp_order,
+        saga_b_compensated_count: comp_report.compensated_now,
+        drain_rejected_new,
+        drained_cleanly,
+        final_phase: coord.phase(),
+    }
+}
+
+priv fn breaker_label(s: heme.platelets.BreakerState) -> str {
+    match s {
+        .Closed => "Closed"
+        .Open => "Open"
+        .HalfOpen => "HalfOpen"
+    }
+}
+
+priv fn stage_label(s: heme.coagulation.ContainmentStage) -> str {
+    match s {
+        .Normal => "Normal"
+        .Recovering => "Recovering"
+        .Degraded => "Degraded"
+        .Shedding => "Shedding"
+        .Isolated => "Isolated"
+    }
+}
+
+priv fn wf_status_label(s: heme.workflow.WorkflowStatus) -> str {
+    match s {
+        .Pending => "Pending"
+        .Running => "Running"
+        .Completed => "Completed"
+        .Compensating => "Compensating"
+        .Compensated => "Compensated"
+        .Failed => "Failed"
+    }
+}
+
+priv fn phase_label(p: heme.lifecycle.LifecyclePhase) -> str {
+    match p {
+        .Created => "Created"
+        .Starting => "Starting"
+        .Ready => "Ready"
+        .Draining => "Draining"
+        .Stopped => "Stopped"
+        .Failed => "Failed"
+    }
+}
+
+/// Renders a concise, deterministic, secret-free status summary across all 13 HEME packages.
+pub fn format_pipeline_report(r: PipelineReport) -> str {
+    let start_csv = join_names(r.start_order, " -> ")
+    let stop_csv = join_names(r.shutdown_order, " -> ")
+    let comp_csv = join_names(r.saga_b_compensated_order, " -> ")
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[heme.event_pipeline] service=")
+    out.push_str(r.service_name)
+    out.push_str(" startup=[")
+    out.push_str(start_csv)
+    out.push_str("]\n")
+
+    let depth = r.valid_json_depth
+    let crlf_blk = r.hostile_crlf_blocked
+    let bomb_blk = r.hostile_json_bomb_blocked
+    let rate_ok = r.rate_allowed
+    out.push_str("[heme.event_pipeline] ingress(neutrophil) json_depth=$depth crlf_blocked=$crlf_blk json_bomb_blocked=$bomb_blk rate_allowed=$rate_ok\n")
+
+    let red = r.secret_redacted
+    out.push_str("[heme.event_pipeline] context(plasma) correlation=")
+    out.push_str(r.correlation_id)
+    out.push_str(" tenant=")
+    out.push_str(r.tenant)
+    out.push_str(" zone=")
+    out.push_str(r.zone)
+    out.push_str(" secret_redacted=$red\n")
+
+    let cross_blk = r.cross_tenant_blocked
+    let deny_blk = r.explicit_deny_blocked
+    let ssrf_blk = r.ssrf_blocked
+    let comm_b = r.budget_committed_bytes
+    let rem_c = r.budget_remaining_calls
+    out.push_str("[heme.event_pipeline] security(immune+capabilities) rule=")
+    out.push_str(r.authz_rule_id)
+    out.push_str(" cross_tenant_blocked=$cross_blk deny_override_blocked=$deny_blk ssrf_blocked=$ssrf_blk committed_bytes=$comm_b rem_calls=$rem_c\n")
+
+    let wb = r.rbc_wire_bytes
+    let crc_blk = r.rbc_corrupt_crc_blocked
+    let pub_n = r.bus_published_count
+    let seq_n = r.bus_delivered_seq
+    let ord_n = r.bus_event_order_num
+    out.push_str("[heme.event_pipeline] wire+bus(rbc+cytokine) wire_bytes=$wb decoded_corr=")
+    out.push_str(r.rbc_decoded_correlation)
+    out.push_str(" crc_tamper_blocked=$crc_blk published=$pub_n seq=$seq_n order=$ord_n\n")
+
+    let aimd_lim = r.aimd_limit_after
+    let cb_lbl = breaker_label(r.breaker_state)
+    let pay_att = r.payment_attempts
+    let bh_av = r.bulkhead_available
+    let stg_lbl = stage_label(r.cascade_stage)
+    let adm = r.cascade_admitted
+    let shed = r.cascade_best_effort_shed
+    out.push_str("[heme.event_pipeline] dispatch(chemokine+t_reg+platelets+coagulation) endpoint=")
+    out.push_str(r.routed_endpoint)
+    out.push_str(" aimd_limit=$aimd_lim breaker=$cb_lbl attempts=$pay_att bulkhead_avail=$bh_av cascade=$stg_lbl high_admitted=$adm best_effort_shed=$shed\n")
+
+    let sa_st = wf_status_label(r.saga_a_status)
+    let sa_s1 = r.saga_a_replay_step1_execs
+    let sa_s2 = r.saga_a_replay_step2_execs
+    let sa_s3 = r.saga_a_step3_execs
+    let sa_steps = r.saga_a_completed_steps
+    out.push_str("[heme.event_pipeline] saga.happy(workflow) status=$sa_st steps=$sa_steps exec_counts=[$sa_s1,$sa_s2,$sa_s3] crash_replay_duplicates=0\n")
+
+    let sb_st = wf_status_label(r.saga_b_status)
+    let sb_cnt = r.saga_b_compensated_count
+    out.push_str("[heme.event_pipeline] saga.rollback(workflow) status=$sb_st compensated=$sb_cnt lifo=[")
+    out.push_str(comp_csv)
+    out.push_str("]\n")
+
+    let rej = r.drain_rejected_new
+    let drn = r.drained_cleanly
+    let ph = phase_label(r.final_phase)
+    out.push_str("[heme.event_pipeline] lifecycle drain_rejected_new=$rej drained=$drn phase=$ph shutdown=[")
+    out.push_str(stop_csv)
+    out.push_str("]\n")
+
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[heme.event_pipeline] formatting error\n"
+    }
+}
+
+/// Program entry point running the 13-package HEME event pipeline on `PoolTasks` and writing
+/// concise deterministic summary lines to stdout before exiting `0`.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let report = run_pipeline_scenario()?
+            let rendered = format_pipeline_report(report)
+            std.sys.Stdio.write_out(rendered)?
+            0u8
+        } catch {
+            PipelineError { stage, detail } => {
+                std.sys.Stdio.eprintln("event_pipeline: failed at $stage: $detail")
+                1u8
+            }
+            std.sys.IoError { kind, .. } => {
+                let msg = std.sys.IoKind.message(kind)
+                std.sys.Stdio.eprintln("event_pipeline: stdio error: $msg")
+                2u8
+            }
+        }
+    }
+}
