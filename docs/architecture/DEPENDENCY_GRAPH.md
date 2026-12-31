@@ -1,7 +1,7 @@
 # Project HEME — Acyclic Module Dependency Graph & Capability Ceilings
 
-> **Status:** Phase 1 Architecture Deliverable — synchronized 100% with [ARCHITECTURE.md](../../ARCHITECTURE.md), [MODULE_SPECS.md](./MODULE_SPECS.md), [ADR-0001](../decisions/ADR-0001-workspace-and-package-layout.md)–[ADR-0008](../decisions/ADR-0008-testing-verification-and-benchmarking.md), [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md), and live `blood 0.0.28 (#905363dd)` workspace verification.  
-> **Target Toolchain:** `blood 0.0.28` (`workspace.blood` `toolchain: "0.0.28"`, `members: ["packages/*", "examples/*"]`).
+> **Status:** Architecture Reference — synchronized 100% with [ARCHITECTURE.md](../../ARCHITECTURE.md), [MODULE_SPECS.md](./MODULE_SPECS.md), [ADR-0001](../decisions/ADR-0001-workspace-and-package-layout.md)–[ADR-0008](../decisions/ADR-0008-testing-verification-and-benchmarking.md), [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md), and shipped Phase 3–4 manifests on `blood 0.0.28 (#905363dd)` (updated in Phase 4 to reflect `heme.workflow` achieving pure `caps: []` and `heme.coagulation` using `caps: [.Clock, .Scheduler]` + `heme.t_reg` at Rank 3).  
+> **Target Toolchain:** `blood 0.0.28` (`workspace.blood` `toolchain: "0.0.28"`, `members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]`).
 
 ---
 
@@ -11,7 +11,7 @@ Every package in the Project HEME workspace obeys **five hard graph and capabili
 
 1. **Strict Acyclicity (Topological Rank Monotonicity):** Every workspace dependency edge `A -> B` strictly satisfies `rank(A) > rank(B)`. Circular dependencies between HEME packages are structurally impossible.
 2. **Explicit `caps` Declaration Mandatory on Every Workspace Member:** Because omitting `caps` on a local Blood `v0.0.28` workspace member grants *all* host capabilities locally (empirically verified in the live `ws_test` probe), **every `packages/*/package.blood` MUST declare `caps: [...]` explicitly**.
-3. **Pure Core Ceiling (`caps: []`):** All **11 pure library packages** (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.cytokine`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`) declare **`caps: []`** and **`allow_ffi: false`**, guaranteeing zero ambient host I/O and full freestanding `wasm32-unknown-unknown` compatibility.
+3. **Pure Core Ceiling (`caps: []`):** All **12 pure library packages** (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.cytokine`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`, and `heme.workflow` — which achieved pure `caps: []` via its compile-time `service JournalStore` effect boundary) declare **`caps: []`** and **`allow_ffi: false`**, guaranteeing zero ambient host I/O and full freestanding `wasm32-unknown-unknown` compatibility.
 4. **Capability Ceiling Monotonicity:** For every intra-workspace dependency edge `A -> B`, `caps(A) ⊇ caps(B)` (aligned with Blood's compiler sandbox in `compiler/drive_core/workspace/authority.blood:98` and `cap_sandbox_tests.blood:1128`, where `std.sys.Signals` maps to `.Process` and `std.tasks` maps to `.Scheduler`).
 5. **Zero Native FFI in All 24 HEME Library Packages (`allow_ffi: false`):** Every Phase 3 and Phase 4 HEME library package is 100% pure Blood with zero `std.Unsafe` and zero `ffi:` blocks. Production cryptography and TLS (`pkg/crypto/awslc`, `pkg/tls/awslc`, `allow_ffi: true`) are wired exclusively at application roots (`apps/*` or user binaries) via `provide { ... }` and root `workspace.blood` `grants` (per [ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
 
@@ -44,12 +44,12 @@ flowchart TD
         imm["heme.immune\npackages/immune | caps: []"]
         treg["heme.t_reg\npackages/t_reg | caps: []"]
         comp["heme.complement\npackages/complement | caps: []"]
+        wf["heme.workflow\npackages/workflow | caps: []"]
     end
 
-    subgraph L2B["Layer 2b: Effectful Protocol, Auth & Durability Libraries (Phase 4, allow_ffi: false)"]
+    subgraph L2B["Layer 2b: Effectful Protocol, Auth & Containment Libraries (Phase 4, allow_ffi: false)"]
         ab["heme.antibody\npackages/antibody | caps: Clock..Scheduler"]
-        coag["heme.coagulation\npackages/coagulation | caps: Clock, Fs, Scheduler"]
-        wf["heme.workflow\npackages/workflow | caps: Clock, Fs, Scheduler"]
+        coag["heme.coagulation\npackages/coagulation | caps: Clock, Scheduler"]
         vasc["heme.vascular\npackages/vascular | caps: Clock..Scheduler"]
         capil["heme.capillary\npackages/capillary | caps: Clock..Scheduler"]
     end
@@ -93,6 +93,9 @@ flowchart TD
     comp --> imm
     comp --> neut
     comp --> mac
+    wf --> core
+    wf --> plasma
+    wf --> treg
 
     %% Layer 2b -> Layer 0 / Layer 1 / Layer 2a
     ab --> core
@@ -101,9 +104,7 @@ flowchart TD
     coag --> core
     coag --> plasma
     coag --> plt
-    wf --> core
-    wf --> plasma
-    wf --> treg
+    coag --> treg
     vasc --> core
     vasc --> plasma
     vasc --> life
@@ -158,14 +159,14 @@ All intra-workspace dependencies use explicit `.Path` syntax verified live on `b
 | **2** | L2a | P4A | **`heme.rbc`** | `packages/rbc` | `[]` | `[]` | `false` | `heme.core`, `heme.plasma` | *(none)* / `verify` |
 | **2** | L2a | P4A | **`heme.cytokine`** | `packages/cytokine` | `[]` | `[.Scheduler]` | `false` | `heme.core`, `heme.plasma` | *(none)* / `verify` |
 | **2** | L2a | P4A | **`heme.chemokine`** | `packages/chemokine` | `[]` | `[]` | `false` | `heme.core` | *(none)* / `verify` |
-| **2** | L2a | P4B | **`heme.neutrophil`** | `packages/neutrophil` | `[]` | `[.Clock]` | `false` | `heme.core`, `heme.capabilities` | `ratelimit` (`[]`) / `verify` |
+| **2** | L2a | P4B | **`heme.neutrophil`** | `packages/neutrophil` | `[]` | `[]` | `false` | `heme.core`, `heme.capabilities` | `ratelimit` (`[]`) / `verify` |
 | **2** | L2a | P4B | **`heme.macrophage`** | `packages/macrophage` | `[]` | `[]` | `false` | `heme.core` | *(none)* / `verify` |
 | **2** | L2a | P4B | **`heme.immune`** | `packages/immune` | `[]` | `[]` | `false` | `heme.core`, `heme.plasma`, `heme.capabilities` | *(none)* / `verify` |
-| **2** | L2a | P4C | **`heme.t_reg`** | `packages/t_reg` | `[]` | `[.Clock]` | `false` | `heme.core` | *(none)* / `verify` |
+| **2** | L2a | P4C | **`heme.t_reg`** | `packages/t_reg` | `[]` | `[]` | `false` | `heme.core` | *(none)* / `verify` |
 | **3** | L2a | P4B | **`heme.complement`** | `packages/complement` | `[]` | `[]` | `false` | `heme.core`, `heme.plasma`, `heme.immune`, `heme.neutrophil`, `heme.macrophage` | *(none)* / `verify` |
+| **3** | L2a | P4C | **`heme.workflow`** | `packages/workflow` | `[]` *(tighter than Phase 1 `[.Clock, .Fs, .Scheduler]` via `service JournalStore`)* | `[]` | `false` | `heme.core`, `heme.plasma`, `heme.t_reg` | *(none)* / `verify` |
 | **3** | L2b | P4B | **`heme.antibody`** | `packages/antibody` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `[.Clock, .Random]` | `false` *(roots wire `crypto.awslc` + `tls.awslc`)* | `heme.core`, `heme.capabilities`, `heme.immune` | `jwt`, `crypto`, `http`, `cache` / `verify` |
-| **3** | L2b | P4C | **`heme.coagulation`** | `packages/coagulation` | `[.Clock, .Fs, .Scheduler]` | `[.Clock, .Fs, .Scheduler]` | `false` | `heme.core`, `heme.plasma`, `heme.platelets` | `kv`, `sql` / `verify` |
-| **3** | L2b | P4C | **`heme.workflow`** | `packages/workflow` | `[.Clock, .Fs, .Scheduler]` | `[.Clock, .Fs, .Scheduler]` | `false` | `heme.core`, `heme.plasma`, `heme.t_reg` | `kv`, `sql` / `verify` |
+| **3** | L2b | P4C | **`heme.coagulation`** | `packages/coagulation` | `[.Clock, .Scheduler]` *(tighter than Phase 1 `[.Clock, .Fs, .Scheduler]`)* | `[.Clock, .Scheduler]` | `false` | `heme.core`, `heme.plasma`, `heme.platelets`, `heme.t_reg` | *(none)* / `verify` |
 | **3** | L2b | P4A | **`heme.vascular`** *(extend)* | `packages/vascular` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `[.Clock, .Net, .Scheduler]` | `false` *(roots wire `tls.awslc`)* | `heme.core`, `heme.plasma`, `heme.lifecycle`, `heme.platelets`, `heme.capabilities` | `pool`, `http`, `grpc`, `redis`, `tls` |
 | **4** | L2b | P4A | **`heme.capillary`** *(extend)* | `packages/capillary` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `[.Clock, .Net, .Scheduler]` | `false` | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.platelets`, `heme.immune`, `heme.complement` | `http`, `jsonrpc`, `grpc` |
 | **3** | L3 | P4D | **`heme.ai`** | `packages/ai` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | `[.Clock, .Scheduler]` | `false` *(roots wire `tls.awslc`)* | `heme.core`, `heme.plasma`, `heme.platelets`, `heme.chemokine`, `heme.t_reg` | `http`, `tls` |
@@ -173,7 +174,7 @@ All intra-workspace dependencies use explicit `.Path` syntax verified live on `b
 | **4** | L3 | P4D | **`heme.agent`** | `packages/agent` | `[.Clock, .Fs, .Net, .Process, .Random, .Stdio, .Scheduler]` | `[.Clock, .Scheduler]` | `false` | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.t_reg`, `heme.workflow`, `heme.ai`, `heme.mcp` | *(none)* / `verify` |
 | **—** | Ex | P2 | **`heme.smoke`** *(example binary)* | `examples/smoke` | `[.Stdio, .Clock, .Scheduler]` | `[]` | `false` | `heme.core`, `heme.plasma`, `heme.platelets` | *(none)* |
 
-> **Why `heme.antibody`, `heme.vascular`, `heme.capillary`, `heme.ai`, and `heme.mcp` carry `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`:** First-party `pkg/http` requires `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (`EXISTING_ECOSYSTEM_AUDIT.md`, `DEPENDENCY_AUDIT.md` §3). Because Blood enforces monotonic capability propagation (`authority.blood:98`), any HEME package directly integrating `pkg/http` declares that exact cap ceiling — while all **11 pure HEME core & policy packages** remain strictly `caps: []`!
+> **Why `heme.antibody`, `heme.vascular`, `heme.capillary`, `heme.ai`, and `heme.mcp` carry `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`:** First-party `pkg/http` requires `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (`EXISTING_ECOSYSTEM_AUDIT.md`, `DEPENDENCY_AUDIT.md` §3). Because Blood enforces monotonic capability propagation (`authority.blood:98`), any HEME package directly integrating `pkg/http` declares that exact cap ceiling — while all **12 pure HEME core, policy, signaling & deterministic workflow packages** remain strictly `caps: []`!
 
 ---
 
@@ -192,7 +193,8 @@ Because `R(u) > R(v)` holds strictly for **every** directed edge `(u -> v)` acro
 
 ### 4.2 Proof of Pure-Core Isolation & Zero-FFI Library Boundary
 
-- **Pure `caps: []` closed subgraph (11 library packages):** `{ core, plasma, capabilities, rbc, cytokine, chemokine, neutrophil, macrophage, immune, t_reg, complement }`. Every intra-workspace edge from any package in this set targets **only** other packages in this exact set, guaranteeing zero accidental host capability leakage into pure business logic, security policies, or Wasm32 builds.
+- **Pure `caps: []` closed subgraph (12 library packages):** `{ core, plasma, capabilities, rbc, cytokine, chemokine, neutrophil, macrophage, immune, t_reg, complement, workflow }`. Every intra-workspace edge from any package in this set targets **only** other packages in this exact set, guaranteeing zero accidental host capability leakage into pure business logic, security policies, deterministic workflow replay, or Wasm32 builds.
+- **Capability monotonicity on `heme.coagulation` (Rank 3):** `heme.coagulation` declares `caps: [.Clock, .Scheduler]` and depends on `heme.core` (`[]`), `heme.plasma` (`[]`), `heme.platelets` (`[.Clock, .Scheduler]`), and `heme.t_reg` (`[]`), strictly satisfying `caps(coagulation) ⊇ caps(dep)` and `R(coagulation) = 3 > R(dep) <= 2` on every edge.
 - **Zero-FFI library guarantee:** Every one of the 24 packages in `packages/*` sets `allow_ffi: false` (no `ffi:` block, zero `std.Unsafe`). Native `allow_ffi: true` bindings (`pkg/crypto/awslc`, `pkg/tls/awslc`) enter strictly at top-level binaries (`apps/*` or consumer roots) via `provide { ... }` and root `workspace.blood` `grants`.
 
 ---

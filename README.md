@@ -2,7 +2,7 @@
 
 **A modular, clean-room, open-source infrastructure, resilience, security, workflow, and AI-runtime ecosystem for the [Blood programming language](https://blood-lang.org/) (`anomalyco/blood`).**
 
-> **Current Status:** Phase 3 Core Foundation & Flagship Resilience — **All 5 Core Packages Implemented & Verified** (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`), pinned to `blood 0.0.28` (Pre-Alpha). Phases 0–2 are merged on `main` with green Linux + Windows GitHub Actions CI (`PR #1`); Phase 3 integration, examples, benchmarks, and PR #2 are completing on `feat/phase3-core`.
+> **Current Status:** Phase 4 Differentiated Ecosystem (**Waves 4A–4C Complete on `feat/phase4-ecosystem` — 13 Pure-Blood Library Packages, 18 Workspace Packages, `193/193` Tests, `0` Lint Findings, 27 Benchmarks**), pinned to `blood 0.0.28` (Pre-Alpha). Phases 0–3 are merged on `main` (`774413e`, PRs `#1` & `#2`) with 100% green Linux + Windows GitHub Actions CI and authoritative clean-Clang Linux Phase 3 benchmarks (`52939462044`); Phase 4 PR `#3` and clean-Clang Linux Phase 4 benchmarks are next.
 
 ---
 
@@ -37,22 +37,22 @@ Biological names in Project HEME are strictly governed by the **5-Gate Naming Ru
 | **`heme.config`** | A: Core | Layered validated config `service` extending Blood's `pkg/config` | Plain technical *(Integrate/Extend)* | Planned (P3/4) | `[.Env, .Fs]` |
 | **`heme.observability`** | A: Core | Unified `std.Log` + `pkg/metrics` + `pkg/otel` + `plasma` correlation facade | Plain technical *(Integrate/Extend)* | Planned (P3/4) | `[.Clock..Stdio]` |
 | **`heme.test`** | A: Core | Reusable deterministic test layers & `pkg/verify` harnesses (`test_deps` only) | Plain technical *(Integrate/Extend)* | Planned (P3/4) | `[.Clock, .Fs, .Net, .Scheduler]` |
-| **`heme.rbc`** | B: Transport | Typed bounded message envelopes & streaming framing over `std.json`/`std.bind` | Erythrocytes (cargo carriers) | Planned (P4) | `[]` |
-| **`heme.cytokine`** | B: Transport | Bounded typed in-process event bus & pub/sub over `std.sync.Channel` | Cytokines (intercellular signaling) | Planned (P4) | `[]` |
-| **`heme.chemokine`** | B: Transport | P2C, EWMA latency, consistent-hash & health-weighted endpoint routing | Chemokines (directional gradients) | Planned (P4) | `[]` |
-| **`heme.vascular`** | B: Transport | Pooled health-checked gRPC/Redis/TLS conduits extending `pkg/pool` & `pkg/*` | Vascular trunk *(Integrate/Extend)* | Planned (P4) | `[.Clock..Scheduler]` |
-| **`heme.capillary`** | B: Transport | Unified HTTP/JSON-RPC/gRPC edge middleware extending `pkg/{http,jsonrpc,grpc}` | Capillaries *(Integrate/Extend)* | Planned (P4) | `[.Clock..Scheduler]` |
-| **`heme.immune`** | C: Immunity | Top-level RBAC/ABAC authorization policy facade & prod crypto guard | Plain technical *(replaces rejected `wbc`)* | Planned (P4) | `[]` |
-| **`heme.neutrophil`** | C: Immunity | Fast stateless perimeter validation, decompression bounds & keyed rate limits | Neutrophils (first-line perimeter defense) | Planned (P4) | `[]` |
-| **`heme.macrophage`** | C: Immunity | Zero-copy-fast-path PII/secret scrubbing & DLQ quarantine hygiene | Macrophages (debris phagocytosis) | Planned (P4) | `[]` |
-| **`heme.antibody`** | C: Immunity | Strict JWT/JWKS/Argon2id/API-key verification over `crypto.awslc` | Antibodies (specific credential binding) | Planned (P4) | `[.Clock..Scheduler]` |
-| **`heme.complement`** | C: Immunity | Deterministic multi-stage security rule tagging & enforcement cascade | Complement (multi-stage cascade) | Planned (P4) | `[]` |
-| **`heme.t_reg`** | D: Governance | Non-trapping step/token/cost/blast-radius governance guardrails | Regulatory T cells (self-tolerance) | Planned (P4) | `[]` |
-| **`heme.workflow`** | D: Governance | Compile-time deterministic durable workflow & saga engine (`pkg/kv`/`pkg/sql`) | Plain technical | Planned (P4) | `[.Clock, .Fs, .Scheduler]` |
-| **`heme.coagulation`** | E: Resilience | Transactional outbox, idempotency, staged quarantine & canary recovery | Coagulation (secondary stabilization) | Planned (P4) | `[.Clock, .Fs, .Scheduler]` |
-| **`heme.ai`** | F: Intelligence | Unified streaming LLM provider SDK (`OpenAI`/`Anthropic`/`Gemini`/local/`MockLlm`) | Plain technical | Planned (P4) | `[.Clock..Scheduler]` |
-| **`heme.mcp`** | F: Intelligence | Capability/security/budget hardening over Blood's 10 official `pkg/mcp*` packages | Plain technical *(Integrate/Extend)* | Planned (P4) | `[.Clock..Stdio, .Scheduler]` |
-| **`heme.agent`** | F: Intelligence | Capability-sandboxed, budget-governed deterministic Agent Runtime | Plain technical | Planned (P4) | `[.Clock..Stdio, .Scheduler]` |
+| **[`heme.rbc`](./docs/packages/rbc.md)** | B: Transport | Bounded `HME1` binary framing, IEEE CRC-32 envelopes, slow-loris-safe `FrameDecoder`, chunk reassembly | Erythrocytes (cargo carriers) | **Implemented (P4)** | `[]` |
+| **[`heme.cytokine`](./docs/packages/cytokine.md)** | B: Transport | Bounded typed in-process `linear TopicBus<E>` / `Subscription<E>` event bus over `std.sync.Channel` | Cytokines (intercellular signaling) | **Implemented (P4)** | `[]` |
+| **[`heme.chemokine`](./docs/packages/chemokine.md)** | B: Transport | HashDoS-safe `EndpointRegistry`, P2C+EWMA, smooth WRR & keyed SipHash-1-3 Rendezvous HRW routing | Chemokines (directional gradients) | **Implemented (P4)** | `[]` |
+| **`heme.vascular`** | B: Transport | Pooled health-checked gRPC/Redis/TLS conduits extending `pkg/pool` & `pkg/*` | Vascular trunk *(Integrate/Extend)* | Planned (P4D) | `[.Clock..Scheduler]` |
+| **`heme.capillary`** | B: Transport | Unified HTTP/JSON-RPC/gRPC edge middleware extending `pkg/{http,jsonrpc,grpc}` | Capillaries *(Integrate/Extend)* | Planned (P4D) | `[.Clock..Scheduler]` |
+| **[`heme.immune`](./docs/packages/immune.md)** | C: Immunity | Default-deny, explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, `service Authz` & crypto guard | Plain technical *(replaces rejected `wbc`)* | **Implemented (P4)** | `[]` |
+| **[`heme.neutrophil`](./docs/packages/neutrophil.md)** | C: Immunity | RFC 9110/UTF-8 bidi sanitizers, zero-alloc streaming JSON-bomb guard & `SecureMap` rate limiter | Neutrophils (first-line perimeter defense) | **Implemented (P4)** | `[]` |
+| **`heme.macrophage`** | C: Immunity | Zero-copy-fast-path PII/secret scrubbing & DLQ quarantine hygiene | Macrophages (debris phagocytosis) | Planned (P4D) | `[]` |
+| **`heme.antibody`** | C: Immunity | Strict JWT/JWKS/Argon2id/API-key verification over `crypto.awslc` | Antibodies (specific credential binding) | Planned (P4D) | `[.Clock..Scheduler]` |
+| **`heme.complement`** | C: Immunity | Deterministic multi-stage security rule tagging & enforcement cascade | Complement (multi-stage cascade) | Planned (P4D) | `[]` |
+| **[`heme.t_reg`](./docs/packages/t_reg.md)** | D: Governance | Overflow-free AIMD/Vegas adaptive concurrency limiters & `QuotaGovernor` (`linear` leases) | Regulatory T cells (self-tolerance) | **Implemented (P4)** | `[]` |
+| **[`heme.workflow`](./docs/packages/workflow.md)** | D: Governance | Compile-time deterministic event-sourced durable workflow & idempotent LIFO saga engine (`service JournalStore`) | Plain technical | **Implemented (P4)** | `[]` |
+| **[`heme.coagulation`](./docs/packages/coagulation.md)** | E: Resilience | Multi-stage failure containment, hysteresis anti-flapping, priority load-shedding & fibrinolysis canary ramp | Coagulation (secondary stabilization) | **Implemented (P4)** | `[.Clock, .Scheduler]` |
+| **`heme.ai`** | F: Intelligence | Unified streaming LLM provider SDK (`OpenAI`/`Anthropic`/`Gemini`/local/`MockLlm`) | Plain technical | Planned (P4D) | `[.Clock..Scheduler]` |
+| **`heme.mcp`** | F: Intelligence | Capability/security/budget hardening over Blood's 10 official `pkg/mcp*` packages | Plain technical *(Integrate/Extend)* | Planned (P4D) | `[.Clock..Stdio, .Scheduler]` |
+| **`heme.agent`** | F: Intelligence | Capability-sandboxed, budget-governed deterministic Agent Runtime | Plain technical | Planned (P4D) | `[.Clock..Stdio, .Scheduler]` |
 
 *All 24 library packages enforce `allow_ffi: false` and zero `std.Unsafe`; production cryptography/TLS (`pkg/crypto/awslc`, `pkg/tls/awslc`) is wired strictly at application roots ([ADR-0006](./docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)). See [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md) for the complete formal DAG and Phase 6 deferred modules.*
 
@@ -65,8 +65,9 @@ Biological names in Project HEME are strictly governed by the **5-Gate Naming Ru
 | **Phase 0** | Deep Blood `v0.0.28` Audit, Biology Taxonomy (41 entities), Competitive & Gap Analysis, Live Windows Toolchain Verification | **Complete & Merged** (`c3da903a`) |
 | **Phase 1** | Master Architecture, Phase 3 Deep API Specs, Acyclic DAG, `VISION.md`, `ROADMAP.md`, `ADR-0001`–`ADR-0008` | **Complete & Merged** (`8039024`) |
 | **Phase 2** | Workspace Root (`workspace.blood`), Starter Example (`examples/hello_heme`), Governance Docs, Policy Validator & Linux/Windows CI | **Complete & Merged** (PR #1, `4372240`) |
-| **Phase 3** | Core 5 Packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`), Threat Models, Integration Suite, Resilient Worker Example & Benchmarks | **Wave 3D Final Gate** (`feat/phase3-core`) |
-| **Phase 4–7** | Thin Foundation Facades (`config`/`observability`/`test`), Differentiated Ecosystem Modules, Reference Gateway App, Multi-Node Extensions & `1.0` Hardening | **Planned** (see [ROADMAP.md](./ROADMAP.md)) |
+| **Phase 3** | Core 5 Packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`), Threat Models, Integration Suite, Resilient Worker Example & Clean-Clang Linux Benchmarks | **Complete & Merged** (PR #2, `774413e`) |
+| **Phase 4** | Waves 4A–4C (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `THREAT_MODEL_IMMUNE`, `phase4_bench`) + Wave 4D (`ai`, `mcp`, `agent`, adapters & facades) | **Waves 4A–4C Final Gate** (`feat/phase4-ecosystem`, 18 pkgs / `193` tests) |
+| **Phase 5–7** | End-to-End Reference Gateway App, Chaos Benchmarks, Multi-Node Extensions & `1.0` Hardening | **Planned** (see [ROADMAP.md](./ROADMAP.md)) |
 
 ---
 
@@ -107,7 +108,7 @@ See [docs/tutorials/GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) for
 
 ## Core Documentation Map
 
-- **Package Guides & Threat Models:** [docs/packages/README.md](./docs/packages/README.md) (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`) · [docs/security/README.md](./docs/security/README.md) (`THREAT_MODEL_CAPABILITIES`, `THREAT_MODEL_PLATELETS`)
+- **Package Guides & Threat Models:** [docs/packages/README.md](./docs/packages/README.md) (all 13 implemented packages: `core`, `plasma`, `capabilities`, `lifecycle`, `platelets`, `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) · [docs/security/README.md](./docs/security/README.md) (`THREAT_MODEL_CAPABILITIES`, `THREAT_MODEL_PLATELETS`, `THREAT_MODEL_IMMUNE`)
 - **Strategy & Architecture:** [VISION.md](./VISION.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [ROADMAP.md](./ROADMAP.md) · [MODULE_SPECS.md](./docs/architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md)
 - **Architecture Decision Records:** [docs/decisions/README.md](./docs/decisions/README.md) (`ADR-0001` through `ADR-0008`)
 - **Phase 0 Research & Biology:** [BLOOD_LANGUAGE_AUDIT.md](./docs/research/BLOOD_LANGUAGE_AUDIT.md) · [EXISTING_ECOSYSTEM_AUDIT.md](./docs/research/EXISTING_ECOSYSTEM_AUDIT.md) · [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) · [COMPETITIVE_ANALYSIS.md](./docs/research/COMPETITIVE_ANALYSIS.md) · [DEPENDENCY_AUDIT.md](./docs/research/DEPENDENCY_AUDIT.md) · [NAMING_RATIONALE.md](./docs/biology/NAMING_RATIONALE.md)
