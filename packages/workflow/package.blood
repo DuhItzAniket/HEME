@@ -1,0 +1,18 @@
+/// Pure deterministic event-sourced durable workflow and LIFO compensating saga engine
+/// (`namespace heme.workflow`): crash-and-restart replay with step-order non-determinism
+/// detection, idempotent LIFO saga compensation, `heme.plasma` deadline integration,
+/// `heme.t_reg` admission control, and compile-time `JournalStore` service effect isolation.
+/// Zero host capabilities (`caps: []`), zero FFI, zero external dependencies.
+Package {
+    name: "heme.workflow"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
+    ]
+    test_deps: []
+}

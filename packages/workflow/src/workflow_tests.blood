@@ -1,0 +1,969 @@
+/// Exhaustive unit, crash-and-restart replay, non-determinism detection, strict LIFO saga
+/// compensation, mid-compensation crash recovery, `heme.plasma` deadline integration,
+/// `heme.t_reg` admission control, `JournalStore` service/layer, `@budget(max_heap_allocs: 0)`,
+/// and VM `std.Tape` property tests for `heme.workflow` (zero `sleep()`).
+namespace heme.workflow
+
+priv fn wf_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x21u8, 0x43u8, 0x65u8, 0x87u8, 0xa9u8, 0xcbu8, 0xedu8, 0x0fu8,
+        0xf0u8, 0xdeu8, 0xbcu8, 0x9au8, 0x78u8, 0x56u8, 0x34u8, 0x12u8,
+    ])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleStepErr {
+    DownstreamDown
+    BadRequest
+    CompCrash
+}
+
+impl heme.core.ClassifyError for SampleStepErr {
+    fn error_class(e: SampleStepErr) -> heme.core.ErrorClass {
+        match e {
+            .DownstreamDown => .Transient
+            .BadRequest => .InvalidInput
+            .CompCrash => .Internal
+        }
+    }
+}
+
+/// Parameterless deterministic `JournalStore` test layer simulating a persisted mid-flight
+/// journal where `"step_1"` already committed before crash (100% VM-compatible).
+priv layer JournalStore.MidCrashFixture: JournalStore {
+    fn load_journal(workflow_id: str) -> Option<WorkflowJournal> fails { WorkflowError } {
+        validate_workflow_id(workflow_id)?
+        if workflow_id == "wf-fixture-1" {
+            let j = WorkflowJournal.new("wf-fixture-1", 100u64)?
+            j.append(.StepCompleted { seq: 1u64, step_name: "step_1", output: "out-1" })?
+            return .Some(j)
+        }
+        .None
+    }
+
+    fn exists(workflow_id: str) -> bool {
+        workflow_id == "wf-fixture-1"
+    }
+
+    fn workflow_count() -> u64 {
+        1u64
+    }
+}
+
+/// Pure deterministic workflow function declaring ONLY `needs { JournalStore }` —
+/// Blood's compiler statically forbids ambient `Clock`, `Random`, `Fs`, or `Net` inside it,
+/// and it executes 100% deterministically under `blood test --engine vm`.
+priv fn resume_and_finish_workflow(
+    workflow_id: str,
+    cfg: WorkflowConfig,
+    key: std.crypto.SipKey,
+    now_ns: u64,
+    mut step1_calls: u64,
+    mut step2_calls: u64,
+) -> (WorkflowStatus, WorkflowJournal) needs { JournalStore } fails { WorkflowError } {
+    let run = match WorkflowRun.load_from_store(workflow_id, cfg, key)? {
+        .Some(resumed) => resumed
+        .None => WorkflowRun.new(workflow_id, cfg, key, now_ns)?
+    }
+
+    let res1 = execute_step<SampleStepErr>(mut run, "step_1", now_ns + 10u64) {
+        step1_calls = step1_calls + 1u64
+        Result<str, SampleStepErr>.Ok("out-1")
+    }
+    let r1 = match res1 {
+        .Ok(v) => v
+        .Err(err) => fail err
+    }
+    assert r1 == "out-1"
+
+    let res2 = execute_step<SampleStepErr>(mut run, "step_2", now_ns + 20u64) {
+        step2_calls = step2_calls + 1u64
+        Result<str, SampleStepErr>.Ok("out-2")
+    }
+    let r2 = match res2 {
+        .Ok(v) => v
+        .Err(err) => fail err
+    }
+    assert r2 == "out-2"
+    run.complete(now_ns + 30u64)?
+    (run.status(), run.clone_journal())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_validators_and_errors(bad_long_id: str) -> bool {
+    let ok = WorkflowStatus.Completed.is_terminal()
+        && WorkflowStatus.Compensated.is_terminal()
+        && WorkflowStatus.Failed.is_terminal()
+        && WorkflowStatus.Pending.is_active()
+        && WorkflowStatus.Running.is_active()
+        && WorkflowStatus.Compensating.is_active()
+
+    let valid_ok = try {
+        validate_workflow_id("wf-order-2026:01")?
+        validate_step_name("reserve_inventory")?
+        let cfg = WorkflowConfig.new(16u64, 4096u64, .Some(1000u64))?
+        let tight = cfg.with_tighter_deadline(500u64)
+        tight.deadline_ns == .Some(500u64)
+    } catch {
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+    }
+
+    let reject_ok = try {
+        validate_workflow_id(bad_long_id)?
+        false
+    } catch {
+        WorkflowError.InvalidWorkflowId => true
+        WorkflowError.InvalidConfig | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+    }
+
+    let cls_ok = heme.core.ClassifyError.error_class(WorkflowError.DeadlineExceeded { deadline_ns: 10u64, now_ns: 20u64 }) == .Timeout
+        && heme.core.ClassifyError.is_retryable(WorkflowError.DeadlineExceeded { deadline_ns: 10u64, now_ns: 20u64 })
+        && heme.core.ClassifyError.error_class(WorkflowError.NonDeterminismDetected { seq: 1u64 }) == .Internal
+        && !heme.core.ClassifyError.is_retryable(WorkflowError.NonDeterminismDetected { seq: 1u64 })
+
+    ok && valid_ok && reject_ok && cls_ok
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, WorkflowStatus, WorkflowConfig & identifier validation
+// ---------------------------------------------------------------------------
+
+test "workflow_error ClassifyError mapping, codes, HemeError conversion, and config validation" {
+    let e_cfg = WorkflowError.InvalidConfig
+    let e_wid = WorkflowError.InvalidWorkflowId
+    let e_sn = WorkflowError.InvalidStepName
+    let e_dup = WorkflowError.DuplicateStepName
+    let e_lim = WorkflowError.StepLimitExceeded { max_steps: 10u64 }
+    let e_dl = WorkflowError.DeadlineExceeded { deadline_ns: 100u64, now_ns: 120u64 }
+    let e_nd = WorkflowError.NonDeterminismDetected { seq: 2u64 }
+    let e_sf = WorkflowError.StepFailed { seq: 3u64, class: .Transient }
+    let e_cf = WorkflowError.CompensationFailed { seq: 2u64, compensated: 1u64, failed_remaining: 2u64 }
+    let e_jc = WorkflowError.JournalCorrupt { event_index: 0u64 }
+    let e_trm = WorkflowError.WorkflowAlreadyTerminal { status: .Completed }
+    let e_adm = WorkflowError.AdmissionRejected { cause: heme.t_reg.TregError.LimitReached { limit: 4u64, in_flight: 4u64 } }
+
+    assert heme.core.ClassifyError.error_class(e_cfg) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_wid) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_sn) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_dup) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_lim) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(e_dl) == .Timeout
+    assert heme.core.ClassifyError.error_class(e_nd) == .Internal
+    assert heme.core.ClassifyError.error_class(e_sf) == .Transient
+    assert heme.core.ClassifyError.error_class(e_cf) == .Internal
+    assert heme.core.ClassifyError.error_class(e_jc) == .Internal
+    assert heme.core.ClassifyError.error_class(e_trm) == .Conflict
+    assert heme.core.ClassifyError.error_class(e_adm) == .Overloaded
+
+    assert heme.core.is_error_retryable(e_dl)
+    assert heme.core.is_error_retryable(e_sf)
+    assert heme.core.is_error_retryable(e_adm)
+    assert !heme.core.is_error_retryable(e_nd)
+    assert !heme.core.is_error_retryable(e_cf)
+    assert !heme.core.is_error_retryable(e_lim)
+
+    assert e_cfg.code() == "WF_INVALID_CONFIG"
+    assert e_wid.code() == "WF_INVALID_WORKFLOW_ID"
+    assert e_sn.code() == "WF_INVALID_STEP_NAME"
+    assert e_dup.code() == "WF_DUPLICATE_STEP_NAME"
+    assert e_lim.code() == "WF_STEP_LIMIT_EXCEEDED"
+    assert e_dl.code() == "WF_DEADLINE_EXCEEDED"
+    assert e_nd.code() == "WF_NON_DETERMINISM_DETECTED"
+    assert e_sf.code() == "WF_STEP_FAILED"
+    assert e_cf.code() == "WF_COMPENSATION_FAILED"
+    assert e_jc.code() == "WF_JOURNAL_CORRUPT"
+    assert e_trm.code() == "WF_ALREADY_TERMINAL"
+    assert e_adm.code() == "WF_ADMISSION_REJECTED"
+
+    let he = e_dl.to_heme_error("workflow exceeded deadline")
+    assert he.class == .Timeout && he.http_status() == 408u16 && he.code == "WF_DEADLINE_EXCEEDED"
+
+    // Config validation rejections
+    let bad_steps0 = try { let _ = WorkflowConfig.new(0u64, 1024u64, .None)?; false } catch { WorkflowError.InvalidConfig => true, _ => ? }
+    assert bad_steps0
+    let bad_steps_hi = try { let _ = WorkflowConfig.new(MAX_STEPS + 1u64, 1024u64, .None)?; false } catch { WorkflowError.InvalidConfig => true, _ => ? }
+    assert bad_steps_hi
+    let bad_out0 = try { let _ = WorkflowConfig.new(8u64, 0u64, .None)?; false } catch { WorkflowError.InvalidConfig => true, _ => ? }
+    assert bad_out0
+    let bad_out_hi = try { let _ = WorkflowConfig.new(8u64, MAX_OUTPUT_BYTES + 1u64, .None)?; false } catch { WorkflowError.InvalidConfig => true, _ => ? }
+    assert bad_out_hi
+
+    // Identifier rejections (empty, CRLF, NUL, space, overlong)
+    let bad_empty_wf = try { validate_workflow_id("")?; false } catch { WorkflowError.InvalidWorkflowId => true, _ => ? }
+    assert bad_empty_wf
+    let bad_crlf_wf = try { validate_workflow_id("wf\r\nbad")?; false } catch { WorkflowError.InvalidWorkflowId => true, _ => ? }
+    assert bad_crlf_wf
+    let bad_empty_step = try { validate_step_name("")?; false } catch { WorkflowError.InvalidStepName => true, _ => ? }
+    assert bad_empty_step
+    let bad_nul_step = try { validate_step_name("st\0ep")?; false } catch { WorkflowError.InvalidStepName => true, _ => ? }
+    assert bad_nul_step
+
+    // Monotonic deadline narrowing
+    let c = WorkflowConfig.new(10u64, 1024u64, .Some(500u64))?
+    assert c.with_tighter_deadline(900u64).deadline_ns == .Some(500u64)
+    assert c.with_tighter_deadline(300u64).deadline_ns == .Some(300u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Forward happy path, WorkflowSnapshot fold & JournalEvent JSON round-trip
+// ---------------------------------------------------------------------------
+
+test "forward multi-step happy path, snapshot fold, terminal guard, and JournalEvent JSON round-trip" {
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .Some(5_000u64))?
+    let run = WorkflowRun.new("wf-order-42", cfg, wf_sip_key(), 1_000u64)?
+    assert run.workflow_id() == "wf-order-42"
+    assert run.status() == .Running
+    assert !run.is_replaying()
+
+    let r1 = execute_step<SampleStepErr>(mut run, "reserve_inventory", 1_100u64) {
+        Result<str, SampleStepErr>.Ok("res-100")
+    }
+    let o1 = match r1 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    let r2 = execute_step<SampleStepErr>(mut run, "charge_card", 1_200u64) {
+        Result<str, SampleStepErr>.Ok("chg-200")
+    }
+    let o2 = match r2 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    let r3 = execute_step<SampleStepErr>(mut run, "ship_order", 1_300u64) {
+        Result<str, SampleStepErr>.Ok("trk-300")
+    }
+    let o3 = match r3 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert o1 == "res-100" && o2 == "chg-200" && o3 == "trk-300"
+    assert run.completed_count() == 3u64
+    assert run.output_of("charge_card") == .Some("chg-200")
+    assert run.output_of("missing") == .None
+
+    run.complete(1_400u64)?
+    assert run.status() == .Completed
+
+    // Deterministic fold verification
+    let snap = run.snapshot()?
+    assert snap.workflow_id == "wf-order-42"
+    assert snap.status == .Completed
+    assert snap.started_at_ns == 1_000u64
+    assert snap.finished_at_ns == .Some(1_400u64)
+    assert snap.event_count == 5u64
+    assert snap.completed_steps == 3u64
+    assert snap.compensated_steps == 0u64
+    assert snap.failed_step == .None
+    assert snap.failed_compensation == .None
+
+    // JournalEvent JSON round-trip for every emitted event
+    let evs = run.journal().events()
+    for i in 0u64..evs.len() {
+        let enc = std.json.encode<JournalEvent>(evs[i])
+        let dec = std.json.decode<JournalEvent>(enc)?
+        assert dec == evs[i]
+    }
+
+    // Post-terminal operations fail WorkflowAlreadyTerminal
+    let late_res = execute_step<SampleStepErr>(mut run, "late_step", 1_500u64) {
+        Result<str, SampleStepErr>.Ok("nope")
+    }
+    let after_term = match late_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.WorkflowAlreadyTerminal { status: .Completed }
+    }
+    assert after_term
+
+    let comp_term = try {
+        run.complete(1_500u64)?
+        false
+    } catch {
+        WorkflowError.WorkflowAlreadyTerminal { status } => status == .Completed
+        _ => ?
+    }
+    assert comp_term
+}
+
+// ---------------------------------------------------------------------------
+// 3. Crash-and-restart replay test (ZERO duplicate side effects!)
+// ---------------------------------------------------------------------------
+
+test "crash-and-restart replay skips already-committed steps with zero duplicate side effects" {
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let step1_execs = 0u64
+    let step2_execs = 0u64
+    let step3_execs = 0u64
+
+    // Run 1: execute steps 1 & 2, then simulate abrupt crash before step 3!
+    let run1 = WorkflowRun.new("wf-crash-01", cfg, wf_sip_key(), 100u64)?
+    let res1 = execute_step<SampleStepErr>(mut run1, "debit_ledger", 110u64) {
+        step1_execs = step1_execs + 1u64
+        Result<str, SampleStepErr>.Ok("tx-alpha")
+    }
+    let r1 = match res1 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    let res2 = execute_step<SampleStepErr>(mut run1, "reserve_seat", 120u64) {
+        step2_execs = step2_execs + 1u64
+        Result<str, SampleStepErr>.Ok("seat-14A")
+    }
+    let r2 = match res2 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert r1 == "tx-alpha" && r2 == "seat-14A"
+    assert step1_execs == 1u64 && step2_execs == 1u64 && step3_execs == 0u64
+
+    // Persist durable journal and discard run1 (simulating process crash)
+    let saved_journal = run1.clone_journal()
+
+    // Run 2: resume from journal and re-execute the workflow from step 1!
+    let run2 = WorkflowRun.resume(move saved_journal, cfg, wf_sip_key())?
+    assert run2.is_replaying()
+    assert run2.completed_count() == 2u64
+
+    let rres1 = execute_step<SampleStepErr>(mut run2, "debit_ledger", 500u64) {
+        step1_execs = step1_execs + 1u64
+        Result<str, SampleStepErr>.Ok("SHOULD_NOT_RUN_1")
+    }
+    let rr1 = match rres1 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert rr1 == "tx-alpha"
+    assert step1_execs == 1u64
+    assert run2.is_replaying()
+
+    let rres2 = execute_step<SampleStepErr>(mut run2, "reserve_seat", 510u64) {
+        step2_execs = step2_execs + 1u64
+        Result<str, SampleStepErr>.Ok("SHOULD_NOT_RUN_2")
+    }
+    let rr2 = match rres2 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert rr2 == "seat-14A"
+    assert step2_execs == 1u64
+    assert !run2.is_replaying()
+
+    // Step 3 was never committed prior to crash -> executes live exactly once!
+    let rres3 = execute_step<SampleStepErr>(mut run2, "issue_ticket", 520u64) {
+        step3_execs = step3_execs + 1u64
+        Result<str, SampleStepErr>.Ok("tkt-999")
+    }
+    let rr3 = match rres3 {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert rr3 == "tkt-999"
+    assert step1_execs == 1u64 && step2_execs == 1u64 && step3_execs == 1u64
+
+    run2.complete(530u64)?
+    let snap = run2.snapshot()?
+    assert snap.status == .Completed && snap.completed_steps == 3u64 && snap.event_count == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Non-determinism detection & corrupt journal rejection
+// ---------------------------------------------------------------------------
+
+test "non_determinism_detected when resumed workflow mutates step order or skips committed steps" {
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let run1 = WorkflowRun.new("wf-nondet-01", cfg, wf_sip_key(), 100u64)?
+    let _ = execute_step<SampleStepErr>(mut run1, "step_alpha", 110u64) { Result<str, SampleStepErr>.Ok("a") }
+    let _ = execute_step<SampleStepErr>(mut run1, "step_beta", 120u64) { Result<str, SampleStepErr>.Ok("b") }
+    let j1 = run1.clone_journal()
+    let j2 = run1.clone_journal()
+
+    // Case 1: Mutated step order on resume -> NonDeterminismDetected without executing callback
+    let run_mut = WorkflowRun.resume(move j1, cfg, wf_sip_key())?
+    let side_effects = 0u64
+    let nd_res = execute_step<SampleStepErr>(mut run_mut, "step_beta", 200u64) {
+        side_effects = side_effects + 1u64
+        Result<str, SampleStepErr>.Ok("evil")
+    }
+    let nd_order = match nd_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.NonDeterminismDetected { seq: 1u64 }
+    }
+    assert nd_order && side_effects == 0u64
+
+    // Case 2: Completing before replaying all committed steps -> NonDeterminismDetected
+    let run_skip = WorkflowRun.resume(move j2, cfg, wf_sip_key())?
+    let _ = execute_step<SampleStepErr>(mut run_skip, "step_alpha", 200u64) { Result<str, SampleStepErr>.Ok("x") }
+    let nd_skip = try {
+        run_skip.complete(210u64)?
+        false
+    } catch {
+        WorkflowError.NonDeterminismDetected { seq } => seq == 2u64
+        _ => ?
+    }
+    assert nd_skip
+}
+
+test "fold_journal and WorkflowJournal.from_events fail closed on corrupt event sequences" {
+    // Empty journal fold returns Pending; WorkflowJournal.from_events rejects empty
+    let empty_evs: Vec<JournalEvent> = Vec.new()
+    let pend = fold_journal(empty_evs)?
+    assert pend.status == .Pending && pend.event_count == 0u64
+
+    let bad_empty = try {
+        let _ = WorkflowJournal.from_events(move empty_evs)?
+        false
+    } catch {
+        WorkflowError.JournalCorrupt { event_index } => event_index == 0u64
+        _ => ?
+    }
+    assert bad_empty
+
+    // Missing Started at index 0
+    let no_start: Vec<JournalEvent> = Vec.new()
+    no_start.push(.StepCompleted { seq: 1u64, step_name: "s1", output: "ok" })
+    let bad_start = try { let _ = fold_journal(no_start)?; false } catch { WorkflowError.JournalCorrupt { event_index } => event_index == 0u64, _ => ? }
+    assert bad_start
+
+    // Non-monotonic seq (seq 2 instead of 1)
+    let bad_seq_evs: Vec<JournalEvent> = Vec.new()
+    bad_seq_evs.push(.Started { workflow_id: "wf-1", started_at_ns: 1u64 })
+    bad_seq_evs.push(.StepCompleted { seq: 2u64, step_name: "s1", output: "ok" })
+    let bad_seq = try { let _ = fold_journal(bad_seq_evs)?; false } catch { WorkflowError.JournalCorrupt { event_index } => event_index == 1u64, _ => ? }
+    assert bad_seq
+
+    // Event after Finished
+    let post_fin: Vec<JournalEvent> = Vec.new()
+    post_fin.push(.Started { workflow_id: "wf-2", started_at_ns: 1u64 })
+    post_fin.push(.Finished { status: .Completed, finished_at_ns: 2u64 })
+    post_fin.push(.StepCompleted { seq: 1u64, step_name: "late", output: "x" })
+    let bad_post = try { let _ = fold_journal(post_fin)?; false } catch { WorkflowError.JournalCorrupt { event_index } => event_index == 2u64, _ => ? }
+    assert bad_post
+
+    // Non-terminal Finished status
+    let bad_fin_st: Vec<JournalEvent> = Vec.new()
+    bad_fin_st.push(.Started { workflow_id: "wf-3", started_at_ns: 1u64 })
+    bad_fin_st.push(.Finished { status: .Running, finished_at_ns: 2u64 })
+    let bad_fin = try { let _ = fold_journal(bad_fin_st)?; false } catch { WorkflowError.JournalCorrupt { event_index } => event_index == 1u64, _ => ? }
+    assert bad_fin
+
+    // Duplicate CompensationCompleted for same step
+    let dup_comp_evs: Vec<JournalEvent> = Vec.new()
+    dup_comp_evs.push(.Started { workflow_id: "wf-4", started_at_ns: 1u64 })
+    dup_comp_evs.push(.StepCompleted { seq: 1u64, step_name: "s1", output: "ok" })
+    dup_comp_evs.push(.StepFailed { seq: 2u64, step_name: "s2", error_code: "ERR_TRANSIENT" })
+    dup_comp_evs.push(.CompensationCompleted { seq: 1u64, step_name: "s1" })
+    dup_comp_evs.push(.CompensationCompleted { seq: 1u64, step_name: "s1" })
+    let bad_dup_comp = try { let _ = fold_journal(dup_comp_evs)?; false } catch { WorkflowError.JournalCorrupt { event_index } => event_index == 4u64, _ => ? }
+    assert bad_dup_comp
+}
+
+// ---------------------------------------------------------------------------
+// 5. Strict LIFO compensation, mid-compensation crash replay & failure escalation
+// ---------------------------------------------------------------------------
+
+test "mid-flight failure triggers strict LIFO compensation and idempotent mid-compensation crash replay" {
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let run = WorkflowRun.new("wf-saga-01", cfg, wf_sip_key(), 100u64)?
+
+    let _ = execute_step<SampleStepErr>(mut run, "step1", 110u64) { Result<str, SampleStepErr>.Ok("o1") }
+    let _ = execute_step<SampleStepErr>(mut run, "step2", 120u64) { Result<str, SampleStepErr>.Ok("o2") }
+    let failed_res = execute_step<SampleStepErr>(mut run, "step3", 130u64) {
+        Result<str, SampleStepErr>.Err(.DownstreamDown)
+    }
+    assert failed_res == .Err(WorkflowError.StepFailed { seq: 3u64, class: .Transient })
+    assert run.status() == .Compensating && run.needs_compensation()
+
+    // Save a copy of the journal right after step3 failed for the mid-compensation crash test
+    let crash_journal = run.clone_journal()
+
+    // Case A: Full strict LIFO compensation -> MUST run step2 FIRST, then step1 SECOND
+    let comp_order: Vec<str> = Vec.new()
+    let comp_outputs: Vec<str> = Vec.new()
+    let rep_res = compensate_lifo<SampleStepErr>(mut run, 200u64) { step_name, output =>
+        comp_order.push(step_name.clone())
+        comp_outputs.push(output.clone())
+        Result<(), SampleStepErr>.Ok(())
+    }
+    let rep = match rep_res {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            CompensationReport { compensated_now: 0u64, skipped_already_compensated: 0u64, failed: 1u64, final_status: .Failed }
+        }
+    }
+    assert rep == CompensationReport {
+        compensated_now: 2u64,
+        skipped_already_compensated: 0u64,
+        failed: 0u64,
+        final_status: .Compensated,
+    }
+    assert run.status() == .Compensated
+    assert comp_order.len() == 2u64 && comp_order[0u64] == "step2" && comp_order[1u64] == "step1"
+    assert comp_outputs[0u64] == "o2" && comp_outputs[1u64] == "o1"
+
+    let snap_a = run.snapshot()?
+    assert snap_a.status == .Compensated && snap_a.completed_steps == 2u64 && snap_a.compensated_steps == 2u64
+    assert snap_a.failed_step == .Some("step3")
+
+    // Case B: Mid-compensation crash replay -> step2 already compensated before crash; resume skips step2 & compensates ONLY step1!
+    crash_journal.append(.CompensationCompleted { seq: 2u64, step_name: "step2" })?
+    let resumed = WorkflowRun.resume(move crash_journal, cfg, wf_sip_key())?
+    assert resumed.status() == .Compensating && resumed.needs_compensation()
+
+    let step1_comp_calls = 0u64
+    let step2_comp_calls = 0u64
+    let rep_b_res = SagaRunner.compensate<SampleStepErr>(mut resumed, 300u64) { step_name, _ =>
+        if step_name == "step1" {
+            step1_comp_calls = step1_comp_calls + 1u64
+        } else if step_name == "step2" {
+            step2_comp_calls = step2_comp_calls + 1u64
+        }
+        Result<(), SampleStepErr>.Ok(())
+    }
+    let rep_b = match rep_b_res {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            CompensationReport { compensated_now: 0u64, skipped_already_compensated: 0u64, failed: 1u64, final_status: .Failed }
+        }
+    }
+    assert step2_comp_calls == 0u64
+    assert step1_comp_calls == 1u64
+    assert rep_b == CompensationReport {
+        compensated_now: 1u64,
+        skipped_already_compensated: 1u64,
+        failed: 0u64,
+        final_status: .Compensated,
+    }
+    assert resumed.status() == .Compensated
+    let snap_b = resumed.snapshot()?
+    assert snap_b.compensated_steps == 2u64 && snap_b.status == .Compensated
+}
+
+test "compensation failure escalates to Failed with accurate compensated and remaining counts" {
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let run = WorkflowRun.new("wf-comp-fail", cfg, wf_sip_key(), 10u64)?
+    let _ = execute_step<SampleStepErr>(mut run, "s1", 20u64) { Result<str, SampleStepErr>.Ok("a") }
+    let _ = execute_step<SampleStepErr>(mut run, "s2", 30u64) { Result<str, SampleStepErr>.Ok("b") }
+    let _ = execute_step<SampleStepErr>(mut run, "s3", 40u64) { Result<str, SampleStepErr>.Err(.BadRequest) }
+
+    // s2 compensates cleanly; s1 fails compensation!
+    let comp_res = compensate_lifo<SampleStepErr>(mut run, 50u64) { step_name, _ =>
+        if step_name == "s1" {
+            Result<(), SampleStepErr>.Err(.CompCrash)
+        } else {
+            Result<(), SampleStepErr>.Ok(())
+        }
+    }
+    let comp_err = match comp_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.CompensationFailed { seq: 1u64, compensated: 1u64, failed_remaining: 1u64 }
+    }
+    assert comp_err
+    assert run.status() == .Failed
+
+    let snap = run.snapshot()?
+    assert snap.status == .Failed
+    assert snap.compensated_steps == 1u64
+    assert snap.failed_compensation == .Some("s1")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deadlines, heme.plasma.Ctx integration, step/output limits & duplicate steps
+// ---------------------------------------------------------------------------
+
+test "deadlines, heme.plasma.RequestContext narrowing, duplicate steps, step limits, and oversized output rejection" {
+    let key = wf_sip_key()
+    let cid = heme.core.CorrelationId.parse("corr-wf-99")?
+    let pctx = heme.plasma.RequestContext.new(move cid, key).with_tighter_deadline(500u64)
+
+    let cfg = WorkflowConfig.from_request_ctx(2u64, 16u64, pctx)?
+    assert cfg.deadline_ns == .Some(500u64)
+
+    // Narrower plasma RequestContext deadline (300ns) overrides monotonically in from_request_ctx / execute_step_with_ctx
+    let tight_ctx = pctx.with_tighter_deadline(300u64)
+    let run = WorkflowRun.from_request_ctx("wf-ctx-01", cfg, tight_ctx, key, 100u64)?
+    assert run.config().deadline_ns == .Some(300u64)
+
+    // Duplicate step name rejected without calling op
+    let _ = execute_step_with_ctx<SampleStepErr>(mut run, tight_ctx, "step_one", 150u64) {
+        Result<str, SampleStepErr>.Ok("ok1")
+    }
+    let dup_calls = 0u64
+    let dup_res = execute_step_with_ctx<SampleStepErr>(mut run, tight_ctx, "step_one", 160u64) {
+        dup_calls = dup_calls + 1u64
+        Result<str, SampleStepErr>.Ok("dup")
+    }
+    let got_dup = match dup_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.DuplicateStepName
+    }
+    assert got_dup && dup_calls == 0u64
+
+    // Expired deadline at now_ns == 300ns (and even tighter per-call ctx at 220ns) fails DeadlineExceeded without calling op
+    let tighter_call_ctx = tight_ctx.with_tighter_deadline(220u64)
+    let expired_calls = 0u64
+    let dl_res = execute_step_with_ctx<SampleStepErr>(mut run, tighter_call_ctx, "step_two", 220u64) {
+        expired_calls = expired_calls + 1u64
+        Result<str, SampleStepErr>.Ok("late")
+    }
+    let got_dl = match dl_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.DeadlineExceeded { deadline_ns: 220u64, now_ns: 220u64 }
+    }
+    assert got_dl && expired_calls == 0u64
+
+    // Step 2 before deadline succeeds; step 3 hits StepLimitExceeded (max_steps == 2)
+    let _ = execute_step_with_ctx<SampleStepErr>(mut run, tight_ctx, "step_two", 200u64) {
+        Result<str, SampleStepErr>.Ok("ok2")
+    }
+    let over_calls = 0u64
+    let lim_res = execute_step_with_ctx<SampleStepErr>(mut run, tight_ctx, "step_three", 250u64) {
+        over_calls = over_calls + 1u64
+        Result<str, SampleStepErr>.Ok("ok3")
+    }
+    let got_limit = match lim_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.StepLimitExceeded { max_steps: 2u64 }
+    }
+    assert got_limit && over_calls == 0u64
+
+    // Oversized output (> max_output_bytes == 8) fails closed as StepFailed { class: BudgetExceeded }
+    let run_big = WorkflowRun.new("wf-big-out", WorkflowConfig.new(4u64, 8u64, .None)?, key, 10u64)?
+    let big_res = execute_step<SampleStepErr>(mut run_big, "emit_blob", 20u64) {
+        Result<str, SampleStepErr>.Ok("0123456789abcdef")
+    }
+    let big_err = match big_res {
+        .Ok(_) => false
+        .Err(err) => err == WorkflowError.StepFailed { seq: 1u64, class: .BudgetExceeded }
+    }
+    assert big_err && run_big.status() == .Compensating
+    run_big.mark_failed(30u64)?
+    assert run_big.status() == .Failed
+}
+
+// ---------------------------------------------------------------------------
+// 7. Compile-time `service JournalStore` + `JournalStore.InMemory` layer test
+// ---------------------------------------------------------------------------
+
+test "InMemoryJournalStore and service JournalStore support deterministic checkpoint, crash resume, and cardinality bounds" {
+    let key = wf_sip_key()
+    let cfg = WorkflowConfig.new(8u64, 1024u64, .None)?
+
+    let bad_zero = try {
+        let _ = InMemoryJournalStore.new(key, 0u64)?
+        false
+    } catch {
+        WorkflowError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero
+
+    let store = InMemoryJournalStore.new(key, 2u64)?
+    assert store.max_workflows() == 2u64 && store.workflow_count() == 0u64
+
+    // Direct InMemoryJournalStore: run step 1, checkpoint, crash, load & resume -> 0 duplicate executions!
+    let d1_calls = 0u64
+    let d2_calls = 0u64
+    let run1 = WorkflowRun.new("wf-store-1", cfg, key, 100u64)?
+    let _ = execute_step<SampleStepErr>(mut run1, "step_1", 110u64) {
+        d1_calls = d1_calls + 1u64
+        Result<str, SampleStepErr>.Ok("out-1")
+    }
+    run1.checkpoint_to(mut store)?
+    assert store.exists("wf-store-1") && store.workflow_count() == 1u64
+
+    let loaded_j = match store.load_journal("wf-store-1")? {
+        .Some(j) => j
+        .None => {
+            assert false
+            WorkflowJournal.new("wf-store-1", 100u64)?
+        }
+    }
+    let resumed = WorkflowRun.resume(move loaded_j, cfg, key)?
+    let _ = execute_step<SampleStepErr>(mut resumed, "step_1", 200u64) {
+        d1_calls = d1_calls + 1u64
+        Result<str, SampleStepErr>.Ok("SHOULD_NOT_RUN")
+    }
+    let _ = execute_step<SampleStepErr>(mut resumed, "step_2", 210u64) {
+        d2_calls = d2_calls + 1u64
+        Result<str, SampleStepErr>.Ok("out-2")
+    }
+    resumed.complete(220u64)?
+    resumed.checkpoint_to(mut store)?
+    assert d1_calls == 1u64 && d2_calls == 1u64
+
+    // Fill 2nd slot; 3rd distinct workflow hits bounded max_workflows = 2 HashDoS ceiling
+    let j2 = WorkflowJournal.new("wf-store-2", 300u64)?
+    store.save_journal(move j2)?
+    assert store.workflow_count() == 2u64
+
+    let j3 = WorkflowJournal.new("wf-store-3", 400u64)?
+    let full = try {
+        store.save_journal(move j3)?
+        false
+    } catch {
+        WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.TenantRegistryFull { max_tenants: 2u64 }
+        _ => ?
+    }
+    assert full && store.workflow_count() == 2u64
+    assert store.remove("wf-store-2") && !store.remove("wf-store-2")
+    assert store.workflow_count() == 1u64
+
+    // Compile-time `service JournalStore`: Empty layer starts fresh; MidCrashFixture replays step 1 with 0 side effects!
+    let e1_calls = 0u64
+    let e2_calls = 0u64
+    provide { JournalStore.Empty } {
+        assert !JournalStore.exists("wf-fresh") && JournalStore.workflow_count() == 0u64
+        let (st_empty, _) = resume_and_finish_workflow("wf-fresh", cfg, key, 100u64, mut e1_calls, mut e2_calls)?
+        assert st_empty == .Completed && e1_calls == 1u64 && e2_calls == 1u64
+    }
+
+    let f1_calls = 0u64
+    let f2_calls = 0u64
+    provide { JournalStore.MidCrashFixture } {
+        assert JournalStore.exists("wf-fixture-1") && JournalStore.workflow_count() == 1u64
+        let (st_fix, updated_j) = resume_and_finish_workflow("wf-fixture-1", cfg, key, 200u64, mut f1_calls, mut f2_calls)?
+        assert st_fix == .Completed && f1_calls == 0u64 && f2_calls == 1u64
+        let snap = updated_j.snapshot()?
+        assert snap.status == .Completed && snap.completed_steps == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. `heme.t_reg` admission control (`SagaRunner.start_with_aimd` & `start_with_quota`)
+// ---------------------------------------------------------------------------
+
+test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero lease leaks" {
+    let key = wf_sip_key()
+    let runner = SagaRunner.new(WorkflowConfig.new(8u64, 1024u64, .None)?, key)?
+
+    // AIMD concurrency cap = 1
+    let bp = heme.core.BasisPoints.new(8_000u64)?
+    let aimd = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 1u64, 4u64, bp, 10_000u64)?)?
+
+    // Invalid workflow_id after lease acquisition MUST cancel lease automatically (in_flight stays 0!)
+    let bad_aimd_start = try {
+        let (_, l) = runner.start_with_aimd(mut aimd, "", 10u64)?
+        aimd.cancel(move l)
+        false
+    } catch {
+        WorkflowError.InvalidWorkflowId => true
+        _ => ?
+    }
+    assert bad_aimd_start && aimd.in_flight() == 0u64
+
+    // Valid start holds 1 lease; 2nd start fails AdmissionRejected { cause: LimitReached }
+    let (wf_run, lease) = runner.start_with_aimd(mut aimd, "wf-aimd-1", 10u64)?
+    assert aimd.in_flight() == 1u64
+
+    let rejected_aimd = try {
+        let (_, l2) = runner.start_with_aimd(mut aimd, "wf-aimd-2", 20u64)?
+        aimd.cancel(move l2)
+        false
+    } catch {
+        WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.LimitReached { limit: 1u64, in_flight: 1u64 }
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
+    }
+    assert rejected_aimd
+
+    let _ = execute_step<SampleStepErr>(mut wf_run, "work", 20u64) { Result<str, SampleStepErr>.Ok("done") }
+    let comp_ok = try {
+        wf_run.complete(30u64)?
+        aimd.complete_ok(move lease, 1_000u64)?
+        true
+    } catch {
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => {
+            aimd.cancel(move lease)
+            false
+        }
+        heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.AttenuationWidening => false
+    }
+    assert comp_ok && aimd.in_flight() == 0u64
+
+    // QuotaGovernor tenant isolation & rollback on invalid workflow ID
+    let gov = heme.t_reg.QuotaGovernor.new(key, 4u64, 4u64)?
+    gov.register_tenant("tenant-x", heme.t_reg.TenantPolicy.new(1u64, 50u64)?)?
+
+    let bad_q_start = try {
+        let (_, tl) = runner.start_with_quota(mut gov, "tenant-x", 30u64, "bad\r\nwf", 10u64)?
+        gov.cancel(move tl)
+        false
+    } catch {
+        WorkflowError.InvalidWorkflowId => true
+        _ => ?
+    }
+    assert bad_q_start && gov.global_in_flight() == 0u64
+    match gov.tenant_stats("tenant-x") {
+        .Some(st) => assert st.budget_remaining == 50u64 && st.in_flight == 0u64
+        .None => assert false
+    }
+
+    let (q_run, tlease) = runner.start_with_quota(mut gov, "tenant-x", 40u64, "wf-q-1", 10u64)?
+    assert gov.global_in_flight() == 1u64
+    let over_q = try {
+        let (_, tl2) = runner.start_with_quota(mut gov, "tenant-x", 20u64, "wf-q-2", 20u64)?
+        gov.cancel(move tl2)
+        false
+    } catch {
+        WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.LimitReached { limit: 1u64, in_flight: 1u64 }
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
+    }
+    assert over_q
+    gov.complete(move tlease)
+    assert gov.global_in_flight() == 0u64
+    assert q_run.workflow_id() == "wf-q-1"
+
+    // Remaining budget is 10 -> requesting cost 15 fails AdmissionRejected { cause: QuotaExceeded }
+    let budget_q = try {
+        let (_, tl3) = runner.start_with_quota(mut gov, "tenant-x", 15u64, "wf-q-3", 30u64)?
+        gov.cancel(move tl3)
+        false
+    } catch {
+        WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.QuotaExceeded { requested: 15u64, available: 10u64 }
+        _ => ?
+    }
+    assert budget_q
+}
+
+// ---------------------------------------------------------------------------
+// 9. Zero-allocation validator & classification hot-path check
+// ---------------------------------------------------------------------------
+
+test "zero-allocation validators, status predicates, and error classification (@budget max_heap_allocs: 0)" {
+    let bad_long = "workflow-abcdefghijklmnopqrstuvwxyz012345\r\nX-Injected: 1"
+    assert check_zero_alloc_validators_and_errors(bad_long)
+}
+
+// ---------------------------------------------------------------------------
+// 10. VM `std.Tape` Property-Based Tests (replay exactness & LIFO compensation)
+// ---------------------------------------------------------------------------
+
+test "property: crash-and-restart replay at arbitrary crash point executes every step exactly once" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n = tape.pick(8u64) + 1u64
+    let crash_at = tape.pick(n + 1u64)
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let key = wf_sip_key()
+
+    let names: [str; 8] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]
+    let outs: [str; 8] = ["o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7"]
+    let exec_counts: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { exec_counts.push(0u64) }
+
+    // Pass 1: run steps 0..crash_at, then crash!
+    let run1 = WorkflowRun.new("wf-prop-replay", cfg, key, 100u64)?
+    for i in 0u64..crash_at {
+        let step_res = execute_step<SampleStepErr>(mut run1, names[i], 100u64 + i) {
+            exec_counts[i] = exec_counts[i] + 1u64
+            Result<str, SampleStepErr>.Ok(outs[i].clone())
+        }
+        let out = match step_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; "" }
+        }
+        assert out == outs[i]
+    }
+    let saved = run1.clone_journal()
+
+    // Pass 2: resume from journal and run ALL steps 0..n
+    let run2 = WorkflowRun.resume(move saved, cfg, key)?
+    for i in 0u64..n {
+        let step_res = execute_step<SampleStepErr>(mut run2, names[i], 500u64 + i) {
+            exec_counts[i] = exec_counts[i] + 1u64
+            Result<str, SampleStepErr>.Ok(outs[i].clone())
+        }
+        let out = match step_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; "" }
+        }
+        assert out == outs[i]
+    }
+    run2.complete(900u64)?
+
+    // Every single step MUST have executed its side effect EXACTLY ONCE (0 duplicates, 0 skips)
+    for i in 0u64..n {
+        assert exec_counts[i] == 1u64
+    }
+    let snap = run2.snapshot()?
+    assert snap.status == .Completed && snap.completed_steps == n && snap.compensated_steps == 0u64
+}
+
+test "property: failure at arbitrary step k compensates [k-1..0] in strict LIFO with zero duplicates across crash replay" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n = tape.pick(8u64) + 1u64
+    let fail_idx = tape.pick(n)
+    let pre_comp = tape.pick(fail_idx + 1u64)
+    let cfg = WorkflowConfig.new(16u64, 1024u64, .None)?
+    let key = wf_sip_key()
+
+    let names: [str; 8] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]
+    let outs: [str; 8] = ["o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7"]
+    let comp_counts: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0u64..n { comp_counts.push(0u64) }
+    let observed_order: Vec<str> = Vec.new()
+
+    let run = WorkflowRun.new("wf-prop-lifo", cfg, key, 10u64)?
+    for i in 0u64..fail_idx {
+        let _ = execute_step<SampleStepErr>(mut run, names[i], 20u64 + i) {
+            Result<str, SampleStepErr>.Ok(outs[i].clone())
+        }
+    }
+    let failed = execute_step<SampleStepErr>(mut run, names[fail_idx], 100u64) {
+        Result<str, SampleStepErr>.Err(.DownstreamDown)
+    }
+    assert failed is .Err(WorkflowError.StepFailed { .. })
+
+    // Simulate pre_comp already-committed LIFO compensations before a mid-compensation crash!
+    let j = run.clone_journal()
+    for p in 0u64..pre_comp {
+        let target_idx = (fail_idx - 1u64) - p
+        j.append(.CompensationCompleted {
+            seq: target_idx + 1u64,
+            step_name: names[target_idx].clone(),
+        })?
+        comp_counts[target_idx] = 1u64
+        observed_order.push(names[target_idx].clone())
+    }
+
+    // Resume and run compensate_lifo to finish the remaining (fail_idx - pre_comp) compensations!
+    let resumed = WorkflowRun.resume(move j, cfg, key)?
+    let rep_res = compensate_lifo<SampleStepErr>(mut resumed, 500u64) { step_name, output =>
+        for idx in 0u64..n {
+            if names[idx] == step_name {
+                assert output == outs[idx]
+                comp_counts[idx] = comp_counts[idx] + 1u64
+            }
+        }
+        observed_order.push(step_name.clone())
+        Result<(), SampleStepErr>.Ok(())
+    }
+    let rep = match rep_res {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            CompensationReport { compensated_now: 0u64, skipped_already_compensated: 0u64, failed: 1u64, final_status: .Failed }
+        }
+    }
+
+    assert rep.final_status == .Compensated
+    assert rep.skipped_already_compensated == pre_comp
+    assert rep.compensated_now == fail_idx - pre_comp
+    assert rep.failed == 0u64
+    assert observed_order.len() == fail_idx
+
+    // Verify STRICT reverse LIFO order: fail_idx-1, fail_idx-2, ..., 0
+    for offset in 0u64..fail_idx {
+        let expected_idx = (fail_idx - 1u64) - offset
+        assert observed_order[offset] == names[expected_idx]
+    }
+    // Verify EVERY completed step 0..fail_idx compensated EXACTLY ONCE, and steps >= fail_idx compensated 0 times
+    for idx in 0u64..n {
+        if idx < fail_idx {
+            assert comp_counts[idx] == 1u64
+        } else {
+            assert comp_counts[idx] == 0u64
+        }
+    }
+    let snap = resumed.snapshot()?
+    assert snap.status == .Compensated && snap.completed_steps == fail_idx && snap.compensated_steps == fail_idx
+}

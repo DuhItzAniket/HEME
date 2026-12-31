@@ -1,0 +1,392 @@
+/// Append-only event-sourced workflow journal (`JournalEvent`, `WorkflowJournal`), deterministic
+/// snapshot folder (`fold_journal`, `WorkflowSnapshot`), and compile-time `service JournalStore`
+/// with deterministic `JournalStore.InMemory` layer.
+namespace heme.workflow
+
+/// Durable event recorded in a workflow's append-only journal.
+@derive(Eq, Show, std.Json)
+pub enum JournalEvent {
+    Started { workflow_id: str, started_at_ns: u64 }
+    StepCompleted { seq: u64, step_name: str, output: str }
+    StepFailed { seq: u64, step_name: str, error_code: str }
+    CompensationCompleted { seq: u64, step_name: str }
+    CompensationFailed { seq: u64, step_name: str, error_code: str }
+    Finished { status: WorkflowStatus, finished_at_ns: u64 }
+}
+
+/// Deterministic projection of a workflow's state derived by folding its `JournalEvent` history.
+@derive(Eq, Show)
+pub struct WorkflowSnapshot {
+    pub workflow_id: str
+    pub status: WorkflowStatus
+    pub started_at_ns: u64
+    pub finished_at_ns: Option<u64>
+    pub event_count: u64
+    pub completed_steps: u64
+    pub compensated_steps: u64
+    pub failed_step: Option<str>
+    pub failed_compensation: Option<str>
+}
+
+priv struct FoldStep {
+    pub seq: u64
+    pub step_name: str
+    pub compensated: bool
+}
+
+priv fn find_fold_step(steps: [FoldStep], seq: u64, step_name: str) -> Option<u64> {
+    let n = steps.len()
+    for i in 0u64..n {
+        if steps[i].seq == seq && steps[i].step_name == step_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_fold_step_name(steps: [FoldStep], step_name: str) -> bool {
+    let n = steps.len()
+    for i in 0u64..n {
+        if steps[i].step_name == step_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministically folds a `JournalEvent` slice into a `WorkflowSnapshot`, failing closed
+/// with `WorkflowError.JournalCorrupt { event_index }` on any structural or ordering violation.
+pub fn fold_journal(events: [JournalEvent]) -> WorkflowSnapshot fails { WorkflowError } {
+    let total = events.len()
+    if total == 0u64 {
+        return WorkflowSnapshot {
+            workflow_id: "",
+            status: .Pending,
+            started_at_ns: 0u64,
+            finished_at_ns: .None,
+            event_count: 0u64,
+            completed_steps: 0u64,
+            compensated_steps: 0u64,
+            failed_step: .None,
+            failed_compensation: .None,
+        }
+    }
+    if total > MAX_JOURNAL_EVENTS {
+        fail WorkflowError.JournalCorrupt { event_index: MAX_JOURNAL_EVENTS }
+    }
+
+    let workflow_id = ""
+    let started_at_ns = 0u64
+    let finished_at_ns: Option<u64> = .None
+    let status = WorkflowStatus.Pending
+    let expected_seq = 1u64
+    let completed_count = 0u64
+    let compensated_count = 0u64
+    let failed_step: Option<str> = .None
+    let failed_comp: Option<str> = .None
+    let steps: Vec<FoldStep> = Vec.new()
+
+    for idx in 0u64..total {
+        match events[idx] {
+            .Started { workflow_id: wf_id, started_at_ns: st_ns } => {
+                if idx != 0u64 {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                let id_ok = try {
+                    validate_workflow_id(wf_id)?
+                    true
+                } catch {
+                    WorkflowError.InvalidWorkflowId => false
+                    WorkflowError.InvalidConfig | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+                }
+                if !id_ok {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                workflow_id = wf_id.clone()
+                started_at_ns = st_ns
+                status = .Running
+            }
+            .StepCompleted { seq, step_name, output } => {
+                if idx == 0u64 || status != .Running || seq != expected_seq || completed_count >= MAX_STEPS {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                if output.len() > MAX_OUTPUT_BYTES {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                let name_ok = try {
+                    validate_step_name(step_name)?
+                    true
+                } catch {
+                    WorkflowError.InvalidStepName => false
+                    WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+                }
+                if !name_ok || has_fold_step_name(steps, step_name) {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                steps.push(FoldStep {
+                    seq,
+                    step_name: step_name.clone(),
+                    compensated: false,
+                })
+                completed_count = completed_count + 1u64
+                expected_seq = expected_seq + 1u64
+            }
+            .StepFailed { seq, step_name, .. } => {
+                if idx == 0u64 || status != .Running || seq != expected_seq {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                let name_ok = try {
+                    validate_step_name(step_name)?
+                    true
+                } catch {
+                    WorkflowError.InvalidStepName => false
+                    WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+                }
+                if !name_ok {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                status = .Compensating
+                failed_step = .Some(step_name.clone())
+            }
+            .CompensationCompleted { seq, step_name } => {
+                if idx == 0u64 || status.is_terminal() {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                if status == .Running {
+                    status = .Compensating
+                }
+                if status != .Compensating {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                match find_fold_step(steps, seq, step_name) {
+                    .Some(si) => {
+                        if steps[si].compensated {
+                            fail WorkflowError.JournalCorrupt { event_index: idx }
+                        }
+                        steps[si].compensated = true
+                        compensated_count = compensated_count + 1u64
+                    }
+                    .None => fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+            }
+            .CompensationFailed { seq, step_name, .. } => {
+                if idx == 0u64 || status.is_terminal() {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                if status == .Running {
+                    status = .Compensating
+                }
+                if status != .Compensating {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                match find_fold_step(steps, seq, step_name) {
+                    .Some(si) => {
+                        if steps[si].compensated {
+                            fail WorkflowError.JournalCorrupt { event_index: idx }
+                        }
+                        failed_comp = .Some(step_name.clone())
+                    }
+                    .None => fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+            }
+            .Finished { status: fin_st, finished_at_ns: fin_ns } => {
+                if idx == 0u64 || status.is_terminal() || !fin_st.is_terminal() {
+                    fail WorkflowError.JournalCorrupt { event_index: idx }
+                }
+                status = fin_st
+                finished_at_ns = .Some(fin_ns)
+            }
+        }
+    }
+
+    WorkflowSnapshot {
+        workflow_id,
+        status,
+        started_at_ns,
+        finished_at_ns,
+        event_count: total,
+        completed_steps: completed_count,
+        compensated_steps: compensated_count,
+        failed_step,
+        failed_compensation: failed_comp,
+    }
+}
+
+/// Bounded, deterministic, in-memory append-only workflow journal.
+@derive(Eq, Show)
+pub struct WorkflowJournal {
+    priv workflow_id: str
+    priv events: Vec<JournalEvent>
+}
+
+/// Creates a new `WorkflowJournal` containing the initial `JournalEvent.Started` record.
+pub fn WorkflowJournal.new(
+    workflow_id: str,
+    started_at_ns: u64,
+) -> WorkflowJournal fails { WorkflowError } {
+    validate_workflow_id(workflow_id)?
+    let events: Vec<JournalEvent> = Vec.new()
+    events.push(.Started {
+        workflow_id: workflow_id.clone(),
+        started_at_ns,
+    })
+    WorkflowJournal {
+        workflow_id: workflow_id.clone(),
+        events,
+    }
+}
+
+/// Reconstructs and validates a `WorkflowJournal` from raw `JournalEvent` history.
+/// Fails `WorkflowError.JournalCorrupt` on empty or malformed event sequences.
+pub fn WorkflowJournal.from_events(
+    move events: Vec<JournalEvent>,
+) -> WorkflowJournal fails { WorkflowError } {
+    if events.len() == 0u64 {
+        fail WorkflowError.JournalCorrupt { event_index: 0u64 }
+    }
+    let snap = fold_journal(events)?
+    WorkflowJournal {
+        workflow_id: snap.workflow_id,
+        events,
+    }
+}
+
+pub fn WorkflowJournal.workflow_id(j: WorkflowJournal) -> view str from { j } {
+    j.workflow_id
+}
+
+pub fn WorkflowJournal.len(j: WorkflowJournal) -> u64 {
+    j.events.len()
+}
+
+pub fn WorkflowJournal.events(j: WorkflowJournal) -> [JournalEvent] from { j } {
+    j.events
+}
+
+/// Appends `event` to `j`, enforcing `MAX_JOURNAL_EVENTS`.
+pub fn WorkflowJournal.append(
+    mut j: WorkflowJournal,
+    move event: JournalEvent,
+) fails { WorkflowError } {
+    if j.events.len() >= MAX_JOURNAL_EVENTS {
+        fail WorkflowError.JournalCorrupt { event_index: j.events.len() }
+    }
+    j.events.push(move event)
+}
+
+/// Computes the deterministic `WorkflowSnapshot` by folding all recorded events in `j`.
+pub fn WorkflowJournal.snapshot(j: WorkflowJournal) -> WorkflowSnapshot fails { WorkflowError } {
+    fold_journal(j.events)?
+}
+
+/// Pure compile-time journal store service for deterministic workflow replay.
+///
+/// Workflow functions declaring ONLY `needs { heme.workflow.JournalStore }` are statically
+/// prevented by the Blood compiler from invoking ambient `std.sys.Clock`, `std.sys.Random`,
+/// `std.sys.Net`, or `std.sys.Fs` inside pure orchestration code, while remaining 100%
+/// executable under `blood test --engine vm`.
+pub service JournalStore {
+    fn load_journal(workflow_id: str) -> Option<WorkflowJournal> fails { WorkflowError }
+    fn exists(workflow_id: str) -> bool
+    fn workflow_count() -> u64
+}
+
+/// Pure, HashDoS-safe in-memory journal backing store (`std.SecureMap` + strict `max_workflows`
+/// cap) supporting deterministic checkpointing and crash-and-restart replay without locks or
+/// host capabilities (`caps: []`, 100% VM and Wasm32 compatible).
+pub struct InMemoryJournalStore {
+    priv journals: std.SecureMap<str, WorkflowJournal>
+    priv max_workflows: u64
+}
+
+/// Constructs a bounded `InMemoryJournalStore` (`1 <= max_workflows <= MAX_STORE_WORKFLOWS`).
+pub fn InMemoryJournalStore.new(
+    key: std.crypto.SipKey,
+    max_workflows: u64,
+) -> InMemoryJournalStore fails { WorkflowError } {
+    if max_workflows == 0u64 || max_workflows > MAX_STORE_WORKFLOWS {
+        fail WorkflowError.InvalidConfig
+    }
+    InMemoryJournalStore {
+        journals: heme.core.secure_map_with_key<str, WorkflowJournal>(key),
+        max_workflows,
+    }
+}
+
+pub fn InMemoryJournalStore.max_workflows(store: InMemoryJournalStore) -> u64 {
+    store.max_workflows
+}
+
+pub fn InMemoryJournalStore.workflow_count(store: InMemoryJournalStore) -> u64 {
+    store.journals.len()
+}
+
+pub fn InMemoryJournalStore.exists(store: InMemoryJournalStore, workflow_id: str) -> bool {
+    store.journals.contains_str(workflow_id)
+}
+
+/// Inserts or updates `journal` in `store`, enforcing `max_workflows` against unbounded growth.
+pub fn InMemoryJournalStore.save_journal(
+    mut store: InMemoryJournalStore,
+    move journal: WorkflowJournal,
+) fails { WorkflowError } {
+    let wf_id = journal.workflow_id().to_owned()
+    if !store.journals.contains_str(wf_id) && store.journals.len() >= store.max_workflows {
+        fail WorkflowError.AdmissionRejected {
+            cause: heme.t_reg.TregError.TenantRegistryFull { max_tenants: store.max_workflows },
+        }
+    }
+    store.journals.insert(move wf_id, move journal)
+}
+
+/// Loads a cloned `WorkflowJournal` for `workflow_id`, or `.None` if absent.
+pub fn InMemoryJournalStore.load_journal(
+    store: InMemoryJournalStore,
+    workflow_id: str,
+) -> Option<WorkflowJournal> fails { WorkflowError } {
+    validate_workflow_id(workflow_id)?
+    match store.journals.get_view_str(workflow_id) {
+        .Some(j) => .Some(j.to_owned())
+        .None => .None
+    }
+}
+
+/// Removes `workflow_id` from `store`, returning `true` if it was present.
+pub fn InMemoryJournalStore.remove(
+    mut store: InMemoryJournalStore,
+    workflow_id: str,
+) -> bool {
+    store.journals.remove(workflow_id) is .Some(_)
+}
+
+/// Stateless empty `JournalStore` layer returning `.None` for all lookups (100% VM-compatible).
+pub layer JournalStore.Empty: JournalStore {
+    fn load_journal(workflow_id: str) -> Option<WorkflowJournal> fails { WorkflowError } {
+        validate_workflow_id(workflow_id)?
+        .None
+    }
+
+    fn exists(_workflow_id: str) -> bool {
+        false
+    }
+
+    fn workflow_count() -> u64 {
+        0u64
+    }
+}
+
+/// Deterministic in-memory `JournalStore` layer wired via `provide { JournalStore.InMemory(move store) }`
+/// for native replay and application wiring.
+pub layer JournalStore.InMemory(move store: InMemoryJournalStore): JournalStore {
+    fn load_journal(workflow_id: str) -> Option<WorkflowJournal> fails { WorkflowError } {
+        InMemoryJournalStore.load_journal(store, workflow_id)?
+    }
+
+    fn exists(workflow_id: str) -> bool {
+        InMemoryJournalStore.exists(store, workflow_id)
+    }
+
+    fn workflow_count() -> u64 {
+        InMemoryJournalStore.workflow_count(store)
+    }
+}

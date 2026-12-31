@@ -1,0 +1,247 @@
+/// LIFO compensating saga engine (`compensate_lifo`, `SagaRunner`, `CompensationReport`)
+/// and `heme.t_reg` concurrency / tenant-quota admission helpers.
+namespace heme.workflow
+
+/// Summary returned when a LIFO saga compensation pass finishes cleanly.
+@derive(Copy, Eq, Show)
+pub struct CompensationReport {
+    pub compensated_now: u64
+    pub skipped_already_compensated: u64
+    pub failed: u64
+    pub final_status: WorkflowStatus
+}
+
+priv fn prepare_compensation(mut run: WorkflowRun) fails { WorkflowError } {
+    if run.status.is_terminal() {
+        fail WorkflowError.WorkflowAlreadyTerminal { status: run.status }
+    }
+    run.status = .Compensating
+}
+
+priv fn record_comp_ok(
+    mut run: WorkflowRun,
+    idx: u64,
+) fails { WorkflowError } {
+    let seq = run.completed_steps[idx].seq
+    let step_name = run.completed_steps[idx].step_name.clone()
+    run.journal.append(.CompensationCompleted { seq, step_name })?
+    run.completed_steps[idx].compensated = true
+}
+
+priv fn record_comp_err(
+    mut run: WorkflowRun,
+    idx: u64,
+    now_ns: u64,
+    class: heme.core.ErrorClass,
+    compensated_total: u64,
+) -> WorkflowError {
+    let seq = run.completed_steps[idx].seq
+    let step_name = run.completed_steps[idx].step_name.clone()
+    let err_code = error_class_code(class)
+    let _ = try {
+        run.journal.append(.CompensationFailed {
+            seq,
+            step_name: step_name.clone(),
+            error_code: err_code,
+        })?
+        run.journal.append(.Finished {
+            status: .Failed,
+            finished_at_ns: now_ns,
+        })?
+        true
+    } catch {
+        WorkflowError.JournalCorrupt { event_index } => {
+            return WorkflowError.JournalCorrupt { event_index }
+        }
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+    }
+    let remaining = 0u64
+    for j in 0u64..(idx + 1u64) {
+        if !run.completed_steps[j].compensated {
+            remaining = remaining + 1u64
+        }
+    }
+    run.status = .Failed
+    run.failed_comp_name = .Some(step_name)
+    WorkflowError.CompensationFailed {
+        seq,
+        compensated: compensated_total,
+        failed_remaining: remaining,
+    }
+}
+
+priv fn finish_compensated(
+    mut run: WorkflowRun,
+    now_ns: u64,
+) fails { WorkflowError } {
+    run.journal.append(.Finished {
+        status: .Compensated,
+        finished_at_ns: now_ns,
+    })?
+    run.status = .Compensated
+}
+
+/// Walks all completed forward steps in strict reverse (LIFO) order, skipping any step already
+/// marked `CompensationCompleted` in the journal (idempotent recovery after mid-compensation
+/// crashes) and invoking `@inline compensator(step_name, output)` for each uncompensated step.
+///
+/// Zero stored closures (`ADR-0002`): callers dispatch compensation logic by `step_name` inside
+/// the inline callback.
+@inline
+pub fn compensate_lifo<E: heme.core.ClassifyError>(
+    mut run: WorkflowRun,
+    now_ns: u64,
+    compensator: (str, str) -> Result<(), E>,
+) -> Result<CompensationReport, WorkflowError> {
+    try {
+        prepare_compensation(mut run)?
+    } catch {
+        err => return .Err(err)
+    }
+
+    let n = run.completed_steps.len()
+    let compensated_now = 0u64
+    let skipped = 0u64
+    let offset = 0u64
+
+    while offset < n {
+        let idx = (n - 1u64) - offset
+        if run.completed_steps[idx].compensated {
+            skipped = skipped + 1u64
+        } else {
+            let sname = run.completed_steps[idx].step_name.clone()
+            let sout = run.completed_steps[idx].output.clone()
+            match compensator(sname, sout) {
+                .Ok(()) => {
+                    try {
+                        record_comp_ok(mut run, idx)?
+                    } catch {
+                        err => return .Err(err)
+                    }
+                    compensated_now = compensated_now + 1u64
+                }
+                .Err(domain_err) => {
+                    let cls = heme.core.ClassifyError.error_class(domain_err)
+                    return .Err(record_comp_err(mut run, idx, now_ns, cls, compensated_now + skipped))
+                }
+            }
+        }
+        offset = offset + 1u64
+    }
+
+    try {
+        finish_compensated(mut run, now_ns)?
+    } catch {
+        err => return .Err(err)
+    }
+    .Ok(CompensationReport {
+        compensated_now,
+        skipped_already_compensated: skipped,
+        failed: 0u64,
+        final_status: .Compensated,
+    })
+}
+
+/// Configured saga runner factory pairing validated `WorkflowConfig` and SipHash key with
+/// `heme.t_reg` admission control (`AimdLimiter` and `QuotaGovernor`).
+@derive(Copy)
+pub struct SagaRunner {
+    priv cfg: WorkflowConfig
+    priv key: std.crypto.SipKey
+}
+
+/// Constructs a validated `SagaRunner`.
+pub fn SagaRunner.new(
+    cfg: WorkflowConfig,
+    key: std.crypto.SipKey,
+) -> SagaRunner fails { WorkflowError } {
+    WorkflowConfig.validate(cfg)?
+    SagaRunner { cfg, key }
+}
+
+pub fn SagaRunner.config(runner: SagaRunner) -> WorkflowConfig {
+    runner.cfg
+}
+
+/// Starts a new `WorkflowRun` using `runner`'s configuration and SipHash key.
+pub fn SagaRunner.start(
+    runner: SagaRunner,
+    workflow_id: str,
+    started_at_ns: u64,
+) -> WorkflowRun fails { WorkflowError } {
+    WorkflowRun.new(workflow_id, runner.cfg, runner.key, started_at_ns)?
+}
+
+/// Resumes a `WorkflowRun` from a persisted `WorkflowJournal`.
+pub fn SagaRunner.resume(
+    runner: SagaRunner,
+    move journal: WorkflowJournal,
+) -> WorkflowRun fails { WorkflowError } {
+    WorkflowRun.resume(move journal, runner.cfg, runner.key)?
+}
+
+/// Admits a workflow start through a `heme.t_reg.AimdLimiter`, returning both the started
+/// `WorkflowRun` and its compiler-enforced `linear ConcurrencyLease`.
+///
+/// If admission is rejected, fails `WorkflowError.AdmissionRejected { cause }`.
+/// If `workflow_id` validation fails after acquiring the lease, cancels the lease cleanly
+/// before failing so `limiter.in_flight()` can never drift.
+pub fn SagaRunner.start_with_aimd(
+    runner: SagaRunner,
+    mut limiter: heme.t_reg.AimdLimiter,
+    workflow_id: str,
+    started_at_ns: u64,
+) -> (WorkflowRun, heme.t_reg.ConcurrencyLease) fails { WorkflowError } {
+    let lease = match limiter.try_acquire() {
+        .Ok(l) => l
+        .Err(cause) => fail WorkflowError.AdmissionRejected { cause }
+    }
+    try {
+        let run = WorkflowRun.new(workflow_id, runner.cfg, runner.key, started_at_ns)?
+        (run, lease)
+    } catch {
+        err => {
+            limiter.cancel(move lease)
+            fail err
+        }
+    }
+}
+
+/// Admits a multi-tenant workflow start through a `heme.t_reg.QuotaGovernor`, returning both
+/// the started `WorkflowRun` and its compiler-enforced `linear TenantLease`.
+///
+/// If admission is rejected (`LimitReached`, `QuotaExceeded`, `UnknownTenant`, etc.), fails
+/// `WorkflowError.AdmissionRejected { cause }`. If workflow initialization fails after lease
+/// acquisition, cancels the lease cleanly so tenant `in_flight` and cost budget never leak.
+pub fn SagaRunner.start_with_quota(
+    runner: SagaRunner,
+    mut gov: heme.t_reg.QuotaGovernor,
+    tenant_id: str,
+    cost: u64,
+    workflow_id: str,
+    started_at_ns: u64,
+) -> (WorkflowRun, heme.t_reg.TenantLease) fails { WorkflowError } {
+    let lease = match gov.try_admit(tenant_id, cost) {
+        .Ok(l) => l
+        .Err(cause) => fail WorkflowError.AdmissionRejected { cause }
+    }
+    try {
+        let run = WorkflowRun.new(workflow_id, runner.cfg, runner.key, started_at_ns)?
+        (run, lease)
+    } catch {
+        err => {
+            gov.cancel(move lease)
+            fail err
+        }
+    }
+}
+
+/// Convenience wrapper running strict LIFO saga compensation on `run`.
+@inline
+pub fn SagaRunner.compensate<E: heme.core.ClassifyError>(
+    mut run: WorkflowRun,
+    now_ns: u64,
+    compensator: (str, str) -> Result<(), E>,
+) -> Result<CompensationReport, WorkflowError> {
+    compensate_lifo(mut run, now_ns, compensator)
+}
