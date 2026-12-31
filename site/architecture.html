@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Architecture — Project HEME</title>
+  <meta name="description" content="Pure-Blood infrastructure, resilience, security, durable workflow, and sandboxed AI agent ecosystem for the Blood programming language." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-word">HEME</span>
+        <span class="brand-tag">BLOOD v0.0.28</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+          <a href="index.html" class="nav-link">Overview</a>
+          <a href="packages.html" class="nav-link">Packages (25)</a>
+          <a href="architecture.html" class="nav-link active">Architecture</a>
+          <a href="benchmarks.html" class="nav-link">Benchmarks</a>
+          <a href="security.html" class="nav-link">Security</a>
+          <a href="https://github.com/DuhItzAniket/HEME" class="nav-link nav-ext" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container page-main">
+    <section class="page-head">
+      <div class="kicker">ACYCLIC DEPENDENCY DAG · CAPABILITY MONOTONICITY · ZERO LIBRARY FFI</div>
+      <h1>System Architecture &amp; ADRs</h1>
+      <p class="lead">
+        All 25 shipped HEME library packages form a provably acyclic, capability-monotonic DAG
+        (<code>rank(consumer) &gt; rank(dep)</code> and <code>caps(consumer) &supe; caps(dep)</code>).
+        All 18 pure <code>caps: []</code> packages form a closed subgraph free of ambient host I/O.
+      </p>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Topological Dependency Ranks (Computed Live from <code>package.blood</code>)</h2>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/architecture/DEPENDENCY_GRAPH.md" class="section-link" target="_blank" rel="noopener noreferrer">Full Dependency Graph &rarr;</a>
+      </div>
+      <div class="dag-wrap">
+      <div class="dag-rank">
+        <div class="rank-label">RANK 0 · 1 PACKAGES</div>
+        <div class="dag-row">
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.core</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: none</div>
+          </div>
+        </div>
+      </div>
+      <div class="dag-rank">
+        <div class="rank-label">RANK 1 · 6 PACKAGES</div>
+        <div class="dag-row">
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.capabilities</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.chemokine</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.macrophage</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.plasma</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.t_reg</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.config</code></div>
+            <div class="dag-cap">caps: [.Env, .Fs]</div>
+            <div class="dag-deps">deps: core</div>
+          </div>
+        </div>
+      </div>
+      <div class="dag-rank">
+        <div class="rank-label">RANK 2 · 10 PACKAGES</div>
+        <div class="dag-row">
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.cytokine</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.immune</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, capabilities</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.memory</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.neutrophil</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, capabilities</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.observability</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.rbc</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.test</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, capabilities</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.workflow</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, t_reg</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.lifecycle</code></div>
+            <div class="dag-cap">caps: [.Clock, .Process, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.platelets</code></div>
+            <div class="dag-cap">caps: [.Clock, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma</div>
+          </div>
+        </div>
+      </div>
+      <div class="dag-rank">
+        <div class="rank-label">RANK 3 · 8 PACKAGES</div>
+        <div class="dag-row">
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.agent</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, capabilities, t_reg, immune, neutrophil, workflow</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.antibody</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, immune</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.complement</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, immune, neutrophil, macrophage</div>
+          </div>
+          <div class="dag-node pure">
+            <div class="dag-title"><code>heme.mcp</code></div>
+            <div class="dag-cap">caps: []</div>
+            <div class="dag-deps">deps: core, plasma, capabilities, immune, neutrophil, t_reg</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.ai</code></div>
+            <div class="dag-cap">caps: [.Clock, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma, capabilities, platelets</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.capillary</code></div>
+            <div class="dag-cap">caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma, capabilities, lifecycle</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.coagulation</code></div>
+            <div class="dag-cap">caps: [.Clock, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma, platelets</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.vascular</code></div>
+            <div class="dag-cap">caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]</div>
+            <div class="dag-deps">deps: core, plasma, capabilities, lifecycle</div>
+          </div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Architecture Decision Records (8 Accepted)</h2>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/README.md" class="section-link" target="_blank" rel="noopener noreferrer">ADR Index &rarr;</a>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ADR</th>
+              <th>Decision</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+          <tr>
+            <td><code>ADR-0001</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0001-workspace-and-package-layout.md" target="_blank" rel="noopener noreferrer">Workspace, Monorepo Structure &amp; Package Layout</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0002</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0002-effect-and-composition-architecture.md" target="_blank" rel="noopener noreferrer">Effect System, Trait Purity &amp; Composition Architecture</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0003</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0003-capability-attenuation-and-security-model.md" target="_blank" rel="noopener noreferrer">Capability Attenuation, Linear Resource Leases &amp; Security Model</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0004</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0004-build-vs-integrate-blood-stdlib.md" target="_blank" rel="noopener noreferrer">Build-vs-Integrate Governance for Blood std/ &amp; First-Party pkg/</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0005</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0005-biological-naming-governance.md" target="_blank" rel="noopener noreferrer">Biological Naming Governance &amp; Plain-Technical Boundary</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0006</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md" target="_blank" rel="noopener noreferrer">Cryptography, TLS &amp; Native FFI Provenance Policy</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0007</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0007-resilience-and-fault-containment.md" target="_blank" rel="noopener noreferrer">Resilience Pipelines, Fault Containment &amp; Deterministic Recovery</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          <tr>
+            <td><code>ADR-0008</code></td>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/decisions/ADR-0008-testing-verification-and-benchmarking.md" target="_blank" rel="noopener noreferrer">Testing, Deterministic Verification, Model Checking &amp; Benchmarking</a></td>
+            <td><span class="badge badge-pure">Accepted</span></td>
+          </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>PROJECT HEME</strong> · Pure-Blood Ecosystem for
+        <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">blood-lang.org</a>
+        (<code>anomalyco/blood v0.0.28</code>) · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/DuhItzAniket/HEME" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+      </div>
+    </div>
+  </footer>
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Packages — Project HEME</title>
+  <meta name="description" content="Pure-Blood infrastructure, resilience, security, durable workflow, and sandboxed AI agent ecosystem for the Blood programming language." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-word">HEME</span>
+        <span class="brand-tag">BLOOD v0.0.28</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+          <a href="index.html" class="nav-link">Overview</a>
+          <a href="packages.html" class="nav-link active">Packages (25)</a>
+          <a href="architecture.html" class="nav-link">Architecture</a>
+          <a href="benchmarks.html" class="nav-link">Benchmarks</a>
+          <a href="security.html" class="nav-link">Security</a>
+          <a href="https://github.com/DuhItzAniket/HEME" class="nav-link nav-ext" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container page-main">
+    <section class="page-head">
+      <div class="kicker">COMPLETE ARCHITECTURE CATALOG · 25 LIBRARIES · 18 PURE CAPS: []</div>
+      <h1>HEME Library Packages</h1>
+      <p class="lead">
+        Every library package is 100% pure Blood (<code>allow_ffi: false</code>, zero <code>std.Unsafe</code>)
+        with explicit <code>package.blood</code> capability ceilings verified by <code>tools/verify_workspace.py --strict-security</code>.
+      </p>
+    </section>
+
+    <section class="controls" aria-label="Filter packages">
+      <div class="control-row">
+        <label for="pkg-search" class="sr-only">Search packages</label>
+        <input id="pkg-search" type="search" class="search-input" placeholder="Search by name, capability, or keyword (e.g., circuit, ssrf, jwt, mcp, vegas)..." />
+        <div class="btn-group" role="group" aria-label="Capability filter">
+          <button type="button" class="cap-btn active" data-cap="ALL">All (25)</button>
+          <button type="button" class="cap-btn" data-cap="pure">Pure <code>caps: []</code> (18)</button>
+          <button type="button" class="cap-btn" data-cap="effectful">Effectful (7)</button>
+        </div>
+      </div>
+      <div class="btn-group domain-group" role="group" aria-label="Domain filter">
+        <button type="button" class="filter-btn active" data-domain="ALL">All Domains</button><button type="button" class="filter-btn" data-domain="A">Domain A (6)</button><button type="button" class="filter-btn" data-domain="B">Domain B (6)</button><button type="button" class="filter-btn" data-domain="C">Domain C (5)</button><button type="button" class="filter-btn" data-domain="D">Domain D (2)</button><button type="button" class="filter-btn" data-domain="E">Domain E (2)</button><button type="button" class="filter-btn" data-domain="F">Domain F (4)</button>
+      </div>
+      <div class="filter-status">Showing <strong id="pkg-visible-count">25</strong> of 25 library packages</div>
+    </section>
+
+    <section class="pkg-grid" id="pkg-grid">
+        <article class="pkg-card" data-domain="A" data-cap="pure" data-search="heme.core core domain a pure pure foundational contracts for project heme (`namespace heme.core`): structured error classification, validated identifiers, health/readiness states, and overflow-safe checked `u64` resource/budget/basis-point... std only none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.core</code></span>
+              <span class="pkg-meta">Domain A · Rank 0 · 22 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure foundational contracts for Project HEME (`namespace heme.core`): structured error classification, validated identifiers, health/readiness states, and overflow-safe checked `u64` resource/budget/basis-point...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>std only</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/core.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/core/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="A" data-cap="pure" data-search="heme.capabilities capabilities domain a pure runtime capability attenuation primitives for project heme (`namespace heme.capabilities`): directory-jailed filesystem scopes (`fsscope`, opaque `safepath`), ssrf-safe outbound network allowlists with two-phase... heme.core none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.capabilities</code></span>
+              <span class="pkg-meta">Domain A · Rank 1 · 20 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Runtime capability attenuation primitives for Project HEME (`namespace heme.capabilities`): directory-jailed filesystem scopes (`FsScope`, opaque `SafePath`), SSRF-safe outbound network allowlists with two-phase...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/capabilities.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/capabilities/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_CAPABILITIES.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="A" data-cap="effectful" data-search="heme.config config domain a effectful typed layered configuration and secret-safe startup validation facade over blood&#x27;s official `pkg/config` and `pkg/toml` (`namespace heme.config`). pure blood (zero ffi, zero `std.unsafe`) with explicit... heme.core config">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.config</code></span>
+              <span class="pkg-meta">Domain A · Rank 1 · 7 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Env, .Fs]</span></div>
+          </div>
+          <p class="pkg-desc">Typed layered configuration and secret-safe startup validation facade over Blood&#x27;s official `pkg/config` and `pkg/toml` (`namespace heme.config`). Pure Blood (zero FFI, zero `std.Unsafe`) with explicit...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>config</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/config.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/config/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="A" data-cap="effectful" data-search="heme.lifecycle lifecycle domain a effectful validates acyclic component startup/shutdown dags (kahn topological sort + lifo shutdown), enforces atomic lifecycle phase transitions mapped to `heme.core.healthstatus`/`readinessstate`, tracks active in-flight work... heme.core, heme.plasma none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.lifecycle</code></span>
+              <span class="pkg-meta">Domain A · Rank 2 · 17 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Process, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">validates acyclic component startup/shutdown DAGs (Kahn topological sort + LIFO shutdown), enforces atomic lifecycle phase transitions mapped to `heme.core.HealthStatus`/`ReadinessState`, tracks active in-flight work...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/lifecycle.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/lifecycle/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="A" data-cap="pure" data-search="heme.observability observability domain a pure unified, pure-blood (`caps: []`) structured logging enrichment and prometheus 0.0.4 metrics bundle (`namespace heme.observability`) wrapping blood&#x27;s official `pkg/metrics` and `heme.plasma` request context with... heme.core, heme.plasma metrics">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.observability</code></span>
+              <span class="pkg-meta">Domain A · Rank 2 · 10 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Unified, pure-Blood (`caps: []`) structured logging enrichment and Prometheus 0.0.4 metrics bundle (`namespace heme.observability`) wrapping Blood&#x27;s official `pkg/metrics` and `heme.plasma` request context with...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>metrics</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/observability.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/observability/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="A" data-cap="pure" data-search="heme.test test domain a pure equips blood services and tests with reproducible prng (`deterministicrng`), sans-i/o monotonic virtual clocks (`testclock`), deterministic fault and latency injectors (`faultscript`, `latencyscript`), heme... heme.core, heme.plasma, heme.capabilities none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.test</code></span>
+              <span class="pkg-meta">Domain A · Rank 2 · 9 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">equips Blood services and tests with reproducible PRNG (`DeterministicRng`), sans-I/O monotonic virtual clocks (`TestClock`), deterministic fault and latency injectors (`FaultScript`, `LatencyScript`), HEME...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/test.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/test/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="pure" data-search="heme.chemokine chemokine domain b pure pure zero-capability service discovery and algorithmic load balancing for project heme (`namespace heme.chemokine`): hashdos-safe `endpointregistry` (`std.securemap`), fixed-point overflow-free ewma latency tracking... heme.core none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.chemokine</code></span>
+              <span class="pkg-meta">Domain B · Rank 1 · 14 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure zero-capability service discovery and algorithmic load balancing for Project HEME (`namespace heme.chemokine`): HashDoS-safe `EndpointRegistry` (`std.SecureMap`), fixed-point overflow-free EWMA latency tracking...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/chemokine.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/chemokine/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="pure" data-search="heme.plasma plasma domain b pure carries immutable/copy-on-derive ambient request metadata (correlation/request identifiers, w3c `std.log.spancontext`, monotonic deadlines, cancellation tokens, principal references, and hashdos-safe bounded baggage... heme.core none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.plasma</code></span>
+              <span class="pkg-meta">Domain B · Rank 1 · 16 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">carries immutable/copy-on-derive ambient request metadata (correlation/request identifiers, W3C `std.log.SpanContext`, monotonic deadlines, cancellation tokens, principal references, and HashDoS-safe bounded baggage...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/plasma.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/plasma/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="pure" data-search="heme.cytokine cytokine domain b pure provides thread-safe bounded typed fan-out topics (`topicbus&lt;e&gt;`) and compiler-enforced linear channel subscriptions (`subscription&lt;e&gt;`) with explicit backpressure policies (`failfast`, `dropnewest`, `dropoldest`)... heme.core, heme.plasma none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.cytokine</code></span>
+              <span class="pkg-meta">Domain B · Rank 2 · 13 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">provides thread-safe bounded typed fan-out topics (`TopicBus&lt;E&gt;`) and compiler-enforced linear channel subscriptions (`Subscription&lt;E&gt;`) with explicit backpressure policies (`FailFast`, `DropNewest`, `DropOldest`)...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/cytokine.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/cytokine/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="pure" data-search="heme.rbc rbc domain b pure implements a deterministic, zero-capability binary framing codec (`hme1`, 22-byte big-endian header with ieee crc-32 covering header and payload), a slow-loris-safe incremental `framedecoder` with strict... heme.core, heme.plasma none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.rbc</code></span>
+              <span class="pkg-meta">Domain B · Rank 2 · 10 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">implements a deterministic, zero-capability binary framing codec (`HME1`, 22-byte big-endian header with IEEE CRC-32 covering header and payload), a slow-loris-safe incremental `FrameDecoder` with strict...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/rbc.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/rbc/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="effectful" data-search="heme.capillary capillary domain b effectful reusable http defense, request-context, authorization, ssrf, load-control, resilience, and liveness/readiness probe middleware over blood&#x27;s official `pkg/http` (`namespace heme.capillary`). pure blood (zero ffi, zero... heme.core, heme.plasma, heme.capabilities, heme.lifecycle none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.capillary</code></span>
+              <span class="pkg-meta">Domain B · Rank 3 · 4 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">Reusable HTTP defense, request-context, authorization, SSRF, load-control, resilience, and liveness/readiness probe middleware over Blood&#x27;s official `pkg/http` (`namespace heme.capillary`). Pure Blood (zero FFI, zero...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities, heme.lifecycle</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/capillary.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/capillary/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="B" data-cap="effectful" data-search="heme.vascular vascular domain b effectful outbound ssrf-guarded, load-balanced, pooled, and resilient http/service transport client integrating blood&#x27;s official `pkg/http` and `pkg/pool` with heme&#x27;s resilience, drain, and capability-attenuation primitives... heme.core, heme.plasma, heme.capabilities, heme.lifecycle none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.vascular</code></span>
+              <span class="pkg-meta">Domain B · Rank 3 · 8 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">Outbound SSRF-guarded, load-balanced, pooled, and resilient HTTP/service transport client integrating Blood&#x27;s official `pkg/http` and `pkg/pool` with HEME&#x27;s resilience, drain, and capability-attenuation primitives...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities, heme.lifecycle</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/vascular.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/vascular/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="C" data-cap="pure" data-search="heme.macrophage macrophage domain c pure bounded resource reclamation pool (`reclamationpool`) and escalating subject quarantine table (`quarantinetable`) for project heme (`namespace heme.macrophage`). pure, zero-capability (`caps: []`), zero-ffi... heme.core none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.macrophage</code></span>
+              <span class="pkg-meta">Domain C · Rank 1 · 8 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Bounded resource reclamation pool (`ReclamationPool`) and escalating subject quarantine table (`QuarantineTable`) for Project HEME (`namespace heme.macrophage`). Pure, zero-capability (`caps: []`), zero-FFI...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/macrophage.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/macrophage/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AGENT.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="C" data-cap="pure" data-search="heme.immune immune domain c pure evaluates closed-adt rbac/abac `policyrule` sets in o(1) per role/subject via keyed `std.securemap` (hashdos-safe, bounded cardinality) with strict default-deny, explicit-deny-wins across all rule orderings... heme.core, heme.plasma, heme.capabilities none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.immune</code></span>
+              <span class="pkg-meta">Domain C · Rank 2 · 11 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">evaluates closed-ADT RBAC/ABAC `PolicyRule` sets in O(1) per role/subject via keyed `std.SecureMap` (HashDoS-safe, bounded cardinality) with strict default-deny, explicit-deny-wins across all rule orderings...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/immune.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/immune/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_IMMUNE.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="C" data-cap="pure" data-search="heme.neutrophil neutrophil domain c pure pure-blood heme library package. heme.core, heme.capabilities ratelimit">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.neutrophil</code></span>
+              <span class="pkg-meta">Domain C · Rank 2 · 11 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure-Blood HEME library package.</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.capabilities</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>ratelimit</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/neutrophil.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/neutrophil/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_IMMUNE.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="C" data-cap="pure" data-search="heme.antibody antibody domain c pure authenticates inbound bearer tokens against a strict algorithm allowlist (rejecting `alg: none` and algorithm confusion), verifies signatures via the swappable `crypto.crypto` service (with zero `crypto.unaudited`... heme.core, heme.plasma, heme.immune jwt">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.antibody</code></span>
+              <span class="pkg-meta">Domain C · Rank 3 · 10 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">authenticates inbound bearer tokens against a strict algorithm allowlist (rejecting `alg: none` and algorithm confusion), verifies signatures via the swappable `crypto.Crypto` service (with zero `crypto.Unaudited`...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.immune</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>jwt</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/antibody.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/antibody/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AUTH_MCP.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="C" data-cap="pure" data-search="heme.complement complement domain c pure fail-closed multi-stage security cascade (`securitygate`) composing `heme.macrophage` quarantine, `heme.neutrophil` ingress/rate defense, `heme.immune` default-deny authorization, and `heme.plasma` correlation... heme.core, heme.plasma, heme.immune, heme.neutrophil, heme.macrophage none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.complement</code></span>
+              <span class="pkg-meta">Domain C · Rank 3 · 6 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Fail-closed multi-stage security cascade (`SecurityGate`) composing `heme.macrophage` quarantine, `heme.neutrophil` ingress/rate defense, `heme.immune` default-deny authorization, and `heme.plasma` correlation...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.immune, heme.neutrophil, heme.macrophage</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/complement.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/complement/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AGENT.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="D" data-cap="pure" data-search="heme.t_reg t_reg domain d pure pure adaptive concurrency control, backpressure, and multi-tenant quota governance (`namespace heme.t_reg`): aimd &amp; vegas adaptive limiters, compiler-enforced non-leakable linear admission leases, and hashdos-safe... heme.core none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.t_reg</code></span>
+              <span class="pkg-meta">Domain D · Rank 1 · 18 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure adaptive concurrency control, backpressure, and multi-tenant quota governance (`namespace heme.t_reg`): AIMD &amp; Vegas adaptive limiters, compiler-enforced non-leakable linear admission leases, and HashDoS-safe...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/t_reg.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/t_reg/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="D" data-cap="pure" data-search="heme.workflow workflow domain d pure pure deterministic event-sourced durable workflow and lifo compensating saga engine (`namespace heme.workflow`): crash-and-restart replay with step-order non-determinism detection, idempotent lifo saga compensation... heme.core, heme.plasma, heme.t_reg none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.workflow</code></span>
+              <span class="pkg-meta">Domain D · Rank 2 · 16 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure deterministic event-sourced durable workflow and LIFO compensating saga engine (`namespace heme.workflow`): crash-and-restart replay with step-order non-determinism detection, idempotent LIFO saga compensation...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.t_reg</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/workflow.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/workflow/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="E" data-cap="effectful" data-search="heme.platelets platelets domain e effectful primary fault-containment and resilience engine for project heme (`namespace heme.platelets`): deterministic 3-state circuit breaker with compiler-enforced linear tickets (`circuitbreaker`, `breakerticket`... heme.core, heme.plasma schedule">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.platelets</code></span>
+              <span class="pkg-meta">Domain E · Rank 2 · 15 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">Primary fault-containment and resilience engine for Project HEME (`namespace heme.platelets`): deterministic 3-state circuit breaker with compiler-enforced linear tickets (`CircuitBreaker`, `BreakerTicket`...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>schedule</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/platelets.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/platelets/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_PLATELETS.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="E" data-cap="effectful" data-search="heme.coagulation coagulation domain e effectful pure-blood heme library package. heme.core, heme.plasma, heme.platelets none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.coagulation</code></span>
+              <span class="pkg-meta">Domain E · Rank 3 · 11 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">Pure-Blood HEME library package.</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.platelets</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/coagulation.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/coagulation/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="F" data-cap="pure" data-search="heme.memory memory domain f pure bounded, tenant-isolated, token-budgeted working and episodic memory store for ai agents and long-lived services (`namespace heme.memory`). pure, zero-capability (`caps: []`), zero ffi, zero `std.unsafe`... heme.core, heme.plasma none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.memory</code></span>
+              <span class="pkg-meta">Domain F · Rank 2 · 15 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Bounded, tenant-isolated, token-budgeted working and episodic memory store for AI agents and long-lived services (`namespace heme.memory`). Pure, zero-capability (`caps: []`), zero FFI, zero `std.Unsafe`...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/memory.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/memory/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AGENT.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="F" data-cap="pure" data-search="heme.agent agent domain f pure pure-blood heme library package. heme.core, heme.plasma, heme.capabilities, heme.t_reg, heme.immune, heme.neutrophil, heme.workflow none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.agent</code></span>
+              <span class="pkg-meta">Domain F · Rank 3 · 8 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">Pure-Blood HEME library package.</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities, heme.t_reg, heme.immune, heme.neutrophil, heme.workflow</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/agent.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/agent/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AGENT.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+        <article class="pkg-card" data-domain="F" data-cap="effectful" data-search="heme.ai ai domain f effectful provider-agnostic llm inference, multi-provider failover, bounded streaming, and strict structured-output engine for project heme (`namespace heme.ai`). pure blood (zero ffi, zero `std.unsafe`) with minimal... heme.core, heme.plasma, heme.capabilities, heme.platelets none">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.ai</code></span>
+              <span class="pkg-meta">Domain F · Rank 3 · 7 tests</span>
+            </div>
+            <div><span class="badge badge-eff">caps: [.Clock, .Scheduler]</span></div>
+          </div>
+          <p class="pkg-desc">Provider-agnostic LLM inference, multi-provider failover, bounded streaming, and strict structured-output engine for Project HEME (`namespace heme.ai`). Pure Blood (zero FFI, zero `std.Unsafe`) with minimal...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities, heme.platelets</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>none</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/ai.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/ai/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
+        </article>
+        <article class="pkg-card" data-domain="F" data-cap="pure" data-search="heme.mcp mcp domain f pure wraps `mcp.catalog`, `mcp.session`, `mcp.tool.call`, `mcp.inputlimits`, and `mcp.lineframer` with defense-in-depth admission controls before any tool executes: json nesting/size bomb defense (`heme.neutrophil`)... heme.core, heme.plasma, heme.capabilities, heme.immune, heme.neutrophil, heme.t_reg mcp">
+          <div class="pkg-top">
+            <div>
+              <span class="pkg-name"><code>heme.mcp</code></span>
+              <span class="pkg-meta">Domain F · Rank 3 · 10 tests</span>
+            </div>
+            <div><span class="badge badge-pure">caps: []</span></div>
+          </div>
+          <p class="pkg-desc">wraps `mcp.Catalog`, `mcp.Session`, `mcp.Tool.Call`, `mcp.InputLimits`, and `mcp.LineFramer` with defense-in-depth admission controls before any tool executes: JSON nesting/size bomb defense (`heme.neutrophil`)...</p>
+          <div class="pkg-deps">
+            <span><strong>Local deps:</strong> <code>heme.core, heme.plasma, heme.capabilities, heme.immune, heme.neutrophil, heme.t_reg</code></span>
+            <span><strong>Blood pkg deps:</strong> <code>mcp</code></span>
+          </div>
+          <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/mcp.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/mcp/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AUTH_MCP.md" target="_blank" rel="noopener noreferrer">Threat Model</a></div>
+        </article>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>PROJECT HEME</strong> · Pure-Blood Ecosystem for
+        <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">blood-lang.org</a>
+        (<code>anomalyco/blood v0.0.28</code>) · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/DuhItzAniket/HEME" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+      </div>
+    </div>
+  </footer>
+  <script src="app.js" defer></script>
+</body>
+</html>

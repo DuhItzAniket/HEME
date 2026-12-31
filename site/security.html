@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security — Project HEME</title>
+  <meta name="description" content="Pure-Blood infrastructure, resilience, security, durable workflow, and sandboxed AI agent ecosystem for the Blood programming language." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-word">HEME</span>
+        <span class="brand-tag">BLOOD v0.0.28</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+          <a href="index.html" class="nav-link">Overview</a>
+          <a href="packages.html" class="nav-link">Packages (25)</a>
+          <a href="architecture.html" class="nav-link">Architecture</a>
+          <a href="benchmarks.html" class="nav-link">Benchmarks</a>
+          <a href="security.html" class="nav-link active">Security</a>
+          <a href="https://github.com/DuhItzAniket/HEME" class="nav-link nav-ext" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container page-main">
+    <section class="page-head">
+      <div class="kicker">FAIL-CLOSED CAPABILITY ATTENUATION · 5 STRIDE THREAT MODELS · 0 OPEN BUGS</div>
+      <h1>Security Model &amp; Verification</h1>
+      <p class="lead">
+        HEME enforces explicit least-privilege <code>package.blood</code> capability ceilings, zero FFI and zero
+        <code>std.Unsafe</code> across all 25 library packages, keyed SipHash-1-3 <code>std.SecureMap</code>
+        against HashDoS, and a stateful Blood lexer policy gate in <code>tools/verify_workspace.py --strict-security</code>.
+      </p>
+    </section>
+
+    <section class="stat-strip">
+      <div class="stat-box">
+        <div class="stat-num">5</div>
+        <div class="stat-label">Formal STRIDE Threat Models</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-num">77</div>
+        <div class="stat-label">Documented Invariants (<code>INV-*</code>)</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-num">58</div>
+        <div class="stat-label">Adversarial Test Suites (<code>ADV-*</code>)</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-num">23</div>
+        <div class="stat-label">Resolved Bugs (0 Open)</div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Formal STRIDE Threat Models</h2>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/README.md" class="section-link" target="_blank" rel="noopener noreferrer">Security Index &rarr;</a>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Document</th>
+              <th>Scope</th>
+              <th class="num">Invariants</th>
+              <th class="num">Adversarial Suites</th>
+            </tr>
+          </thead>
+          <tbody>
+          <tr>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AGENT.md" target="_blank" rel="noopener noreferrer"><code>THREAT_MODEL_AGENT.md</code></a></td>
+            <td>Threat Model: heme.agent, heme.memory, heme.macrophage &amp; heme.complement (Domain F AI Safety &amp; Domain C Security Orchestration)</td>
+            <td class="num"><strong>24</strong></td>
+            <td class="num"><strong>16</strong></td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_AUTH_MCP.md" target="_blank" rel="noopener noreferrer"><code>THREAT_MODEL_AUTH_MCP.md</code></a></td>
+            <td>Threat Model: heme.antibody &amp; heme.mcp (Credential Verification &amp; Hardened MCP Tool Dispatch)</td>
+            <td class="num"><strong>12</strong></td>
+            <td class="num"><strong>12</strong></td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_CAPABILITIES.md" target="_blank" rel="noopener noreferrer"><code>THREAT_MODEL_CAPABILITIES.md</code></a></td>
+            <td>Threat Model: heme.capabilities (packages/capabilities)</td>
+            <td class="num"><strong>16</strong></td>
+            <td class="num"><strong>9</strong></td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_IMMUNE.md" target="_blank" rel="noopener noreferrer"><code>THREAT_MODEL_IMMUNE.md</code></a></td>
+            <td>Threat Model: heme.immune &amp; heme.neutrophil (Domain C — Immunity &amp; Perimeter Defense)</td>
+            <td class="num"><strong>16</strong></td>
+            <td class="num"><strong>12</strong></td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/security/THREAT_MODEL_PLATELETS.md" target="_blank" rel="noopener noreferrer"><code>THREAT_MODEL_PLATELETS.md</code></a></td>
+            <td>Threat Model: heme.platelets (packages/platelets)</td>
+            <td class="num"><strong>9</strong></td>
+            <td class="num"><strong>9</strong></td>
+          </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <h2>Hard Security Boundaries</h2>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/quality/BUG_REGISTER.md" class="section-link" target="_blank" rel="noopener noreferrer">Bug Register (23 Resolved) &rarr;</a>
+      </div>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-kicker">ADR-0006 · CRYPTO &amp; FFI PROVENANCE</div>
+          <h3>Zero <code>*.Unaudited</code> in Production Libraries</h3>
+          <p>
+            <code>heme.antibody</code>, <code>heme.immune</code>, and <code>heme.vascular</code> never bind
+            unaudited crypto layers or native C FFI. Production application roots inject audited
+            <code>pkg/crypto/awslc</code> and <code>pkg/tls/awslc</code> via <code>provide</code> and root
+            <code>workspace.blood</code> grants.
+          </p>
+        </article>
+        <article class="card">
+          <div class="card-kicker">STATEFUL BLOOD LEXER · CI GATE</div>
+          <h3><code>tools/verify_workspace.py --strict-security</code></h3>
+          <p>
+            Audits every manifest, <code>workspace.blood</code> <code>grants:</code> block, capability monotonicity,
+            structural BLAKE3 <code>package.lock</code> provenance, whitespace-split <code>std.Unsafe</code> /
+            <code>*.Unaudited</code> references, relative Markdown links, and all UTF-8 files for secret hygiene.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>PROJECT HEME</strong> · Pure-Blood Ecosystem for
+        <a href="https://blood-lang.org/" target="_blank" rel="noopener noreferrer">blood-lang.org</a>
+        (<code>anomalyco/blood v0.0.28</code>) · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/DuhItzAniket/HEME" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/DuhItzAniket/HEME/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">Roadmap</a>
+      </div>
+    </div>
+  </footer>
+  <script src="app.js" defer></script>
+</body>
+</html>
