@@ -692,24 +692,24 @@ test "vegas_limiter queue-depth expansion, deadband hold, contraction, drop back
     assert lim.last_queue_estimate() == 4u64
     assert lim.limit() == 11u64
 
-    // 3. Deep queue: in_flight = 10, rtt = 40ms -> queue = floor(10 * 30 / 40) = 7 >= beta (6) -> contracts 11 -> 10
+    // 3. Deep queue: limit = 11, rtt = 40ms -> queue = floor(11 * 30 / 40) = 8 >= beta (6) -> contracts 11 -> 10
     try {
         let l3 = held.pop_linear()?
         expect_vegas_complete_ok(mut lim, move l3, 40_000_000u64)
     } catch {
         std.NotFound => assert false
     }
-    assert lim.last_queue_estimate() == 7u64
+    assert lim.last_queue_estimate() == 8u64
     assert lim.limit() == 10u64
 
-    // 4. Extreme RTT = std.u64.MAX (in_flight = 9, min_rtt = 10ms) -> queue = 8 >= beta (6) -> contracts 10 -> 9, zero overflow!
+    // 4. Extreme RTT = std.u64.MAX (limit = 10, min_rtt = 10ms) -> queue = 9 >= beta (6) -> contracts 10 -> 9, zero overflow!
     try {
         let l4 = held.pop_linear()?
         expect_vegas_complete_ok(mut lim, move l4, std.u64.MAX)
     } catch {
         std.NotFound => assert false
     }
-    assert lim.last_queue_estimate() == 8u64
+    assert lim.last_queue_estimate() == 9u64
     assert lim.limit() == 9u64
 
     // 5. rtt_ns == 0 fails InvalidSample without dividing by zero or leaking in_flight (8 -> 7)
@@ -771,30 +771,30 @@ test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in
     )?
     let lim = VegasLimiter.new(cfg_blend)?
 
-    // Window 1: sample 1 sets min_rtt = 10_000; samples 2..4 are 30_000 -> window_min is still 10_000 (no decay yet)
+    // Window 1: sample 1 sets min_rtt = 10_000; samples 2..4 are 12_000 (gentle uncongested drift) -> no decay yet
     let a = lim.acquire()?
     lim.complete_ok(move a, 10_000u64)?
     for _ in 0u64..3u64 {
         let l = lim.acquire()?
-        lim.complete_ok(move l, 30_000u64)?
+        lim.complete_ok(move l, 12_000u64)?
     }
     assert lim.min_rtt_ns() == 10_000u64 && lim.total_probe_decays() == 0u64
 
-    // Window 2: all 4 samples are 30_000 -> window_min = 30_000 > 10_000 -> 50% decay moves min_rtt 10_000 -> 20_000
+    // Window 2: all 4 uncongested samples are 12_000 -> window_min = 12_000 > 10_000 -> 50% decay moves min_rtt 10_000 -> 11_000
     for _ in 0u64..4u64 {
         let l = lim.acquire()?
-        lim.complete_ok(move l, 30_000u64)?
+        lim.complete_ok(move l, 12_000u64)?
     }
-    assert lim.min_rtt_ns() == 20_000u64 && lim.total_probe_decays() == 1u64
+    assert lim.min_rtt_ns() == 11_000u64 && lim.total_probe_decays() == 1u64
 
-    // Window 3: all 4 samples are 30_000 -> 50% decay moves min_rtt 20_000 -> 25_000
+    // Window 3: all 4 uncongested samples are 12_000 -> 50% decay moves min_rtt 11_000 -> 11_500
     for _ in 0u64..4u64 {
         let l = lim.acquire()?
-        lim.complete_ok(move l, 30_000u64)?
+        lim.complete_ok(move l, 12_000u64)?
     }
-    assert lim.min_rtt_ns() == 25_000u64 && lim.total_probe_decays() == 2u64
+    assert lim.min_rtt_ns() == 11_500u64 && lim.total_probe_decays() == 2u64
 
-    // Full reset probe_decay_bps = 10_000 jumps directly to window_min
+    // Full reset probe_decay_bps = 10_000 jumps directly to window_min on uncongested drift (10_000 -> 12_000)
     let cfg_full = VegasConfig.new(
         1u64,
         8u64,
@@ -809,13 +809,13 @@ test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in
     let f1 = lim_full.acquire()?
     lim_full.complete_ok(move f1, 10_000u64)?
     let f2 = lim_full.acquire()?
-    lim_full.complete_ok(move f2, 40_000u64)?
+    lim_full.complete_ok(move f2, 12_000u64)?
     assert lim_full.min_rtt_ns() == 10_000u64
     let f3 = lim_full.acquire()?
-    lim_full.complete_ok(move f3, 40_000u64)?
+    lim_full.complete_ok(move f3, 12_000u64)?
     let f4 = lim_full.acquire()?
-    lim_full.complete_ok(move f4, 40_000u64)?
-    assert lim_full.min_rtt_ns() == 40_000u64 && lim_full.total_probe_decays() == 1u64
+    lim_full.complete_ok(move f4, 12_000u64)?
+    assert lim_full.min_rtt_ns() == 12_000u64 && lim_full.total_probe_decays() == 1u64
 
     // probe_decay_bps = 0 disables upward decay
     let cfg_none = VegasConfig.new(
@@ -1124,9 +1124,10 @@ test "quota_governor multi-tenant isolation, global cap, monotonic attenuation, 
     }
     assert post_att_blocked
 
-    // Removing "good" while old leases are live, then re-registering "good", must ignore stale leases!
+    // Removing "good" while 2 old leases are live keeps global_in_flight == 2 (CORE-D3) until leases finish,
+    // and re-registering "good" must never let stale leases corrupt the new registration!
     assert gov.remove_tenant("good")
-    assert gov.global_in_flight() == 0u64
+    assert gov.global_in_flight() == 2u64
     let rereg_ok = try {
         gov.register_tenant("good", TenantPolicy.new(2u64, 100u64)?)?
         true
@@ -1138,7 +1139,8 @@ test "quota_governor multi-tenant isolation, global cap, monotonic attenuation, 
     match gov.try_admit("good", 10u64) {
         .Ok(fresh) => {
             assert fresh.epoch() > good_old_epoch
-            // Drain stale leases from old registration; MUST NOT corrupt fresh registration!
+            assert gov.global_in_flight() == 3u64
+            // Drain 2 orphaned leases from old registration; releases orphaned global slots cleanly WITHOUT corrupting fresh tenant!
             Vec.drain_with(move good_leases) { move stale =>
                 gov.cancel(move stale)
             }
@@ -1516,4 +1518,146 @@ test "property: quota_governor conserves global/per-tenant in_flight, budgets, a
             .None => assert false
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wave 6B Red-Team Regression Tests (CORE-05, BB-08, CORE-24, CORE-D3)
+// ---------------------------------------------------------------------------
+
+test "CORE-05 & BB-08: VegasLimiter contracts to min_limit when limit <= beta and never expands under 10,000x RTT spike" {
+    let cfg = VegasConfig.new(
+        1u64,
+        4u64,
+        100u64,
+        2u64,
+        6u64,
+        100u64,
+        bp_or_trap(5_000u64)?,
+        bp_or_trap(5_000u64)?,
+    )?
+    let lim = VegasLimiter.new(cfg)?
+
+    // Baseline 1ms sample
+    let l0 = lim.acquire()?
+    lim.complete_ok(move l0, 1_000_000u64)?
+    assert lim.min_rtt_ns() == 1_000_000u64
+    let after_base = lim.limit()
+    assert after_base == 4u64
+
+    // 10 sequential in_flight=1 calls at 10s (10,000x baseline!) MUST contract down to min_limit=1 and NEVER expand!
+    for _ in 0u64..10u64 {
+        let l = lim.acquire()?
+        lim.complete_ok(move l, 10_000_000_000u64)?
+        assert lim.limit() <= after_base
+    }
+    assert lim.limit() == 1u64
+    assert lim.in_flight() == 0u64
+
+    // Even at limit = 1 and rtt = std.u64.MAX, VegasLimiter MUST NOT expand!
+    let l_max = lim.acquire()?
+    lim.complete_ok(move l_max, std.u64.MAX)?
+    assert lim.limit() == 1u64
+}
+
+test "CORE-24: VegasLimiter does NOT advance min_rtt_ns upward during sustained congestion windows" {
+    let cfg = VegasConfig.new(
+        1u64,
+        8u64,
+        16u64,
+        2u64,
+        6u64,
+        4u64,
+        bp_or_trap(7_500u64)?,
+        bp_or_trap(5_000u64)?,
+    )?
+    let lim = VegasLimiter.new(cfg)?
+
+    let base = lim.acquire()?
+    lim.complete_ok(move base, 1_000_000u64)?
+    assert lim.min_rtt_ns() == 1_000_000u64
+
+    // Sustain 10x congestion across multiple probe intervals (16 completions = 4 full windows)
+    for _ in 0u64..16u64 {
+        let l = lim.acquire()?
+        lim.complete_ok(move l, 10_000_000u64)?
+    }
+    assert lim.min_rtt_ns() == 1_000_000u64
+    assert lim.total_probe_decays() == 0u64
+    assert lim.limit() == 1u64
+}
+
+test "CORE-D3 & cross-limiter limiter_id isolation: QuotaGovernor enforces global ceiling across remove_tenant and rejects foreign leases" {
+    let gov = QuotaGovernor.with_id(test_sip_key(), 4u64, 2u64, 101u64)?
+    let other_gov = QuotaGovernor.with_id(test_sip_key(), 4u64, 2u64, 202u64)?
+    gov.register_tenant("t1", TenantPolicy.new(2u64, 100u64)?)?
+    gov.register_tenant("t2", TenantPolicy.new(2u64, 100u64)?)?
+    other_gov.register_tenant("t1", TenantPolicy.new(2u64, 100u64)?)?
+
+    // Saturate global ceiling (2) with t1, then remove_tenant("t1") while both leases stay live!
+    let live = Vec.new_linear<TenantLease>()
+    for _ in 0u64..2u64 {
+        match gov.try_admit("t1", 10u64) {
+            .Ok(l) => live.push_linear(move l)
+            .Err(_) => assert false
+        }
+    }
+    assert gov.remove_tenant("t1")
+    assert gov.global_in_flight() == 2u64
+
+    // t2 MUST still be rejected because 2 real orphaned leases are still in flight (global_limit = 2)!
+    let t2_blocked = match gov.try_admit("t2", 10u64) {
+        .Ok(unexpected) => {
+            gov.cancel(move unexpected)
+            false
+        }
+        .Err(err) => err == TregError.LimitReached { limit: 2u64, in_flight: 2u64 }
+    }
+    assert t2_blocked
+
+    // Foreign lease from other_gov passed to gov.complete MUST NOT decrement gov.global_in_flight!
+    match other_gov.try_admit("t1", 10u64) {
+        .Ok(foreign) => gov.complete(move foreign)
+        .Err(_) => assert false
+    }
+    assert gov.global_in_flight() == 2u64
+
+    // Completing the 2 real orphaned leases releases global_in_flight back to 0 cleanly!
+    Vec.drain_with(move live) { move l =>
+        gov.complete(move l)
+    }
+    assert gov.global_in_flight() == 0u64
+
+    // Now t2 can be admitted cleanly
+    let t2_l = gov.admit("t2", 10u64)?
+    gov.complete(move t2_l)
+    assert gov.global_in_flight() == 0u64
+
+    // Cross-AIMD instance isolation via explicit limiter_id
+    let acfg = AimdConfig.new(1u64, 4u64, 8u64, bp_or_trap(8_000u64)?, 1_000u64)?
+    let a1 = AimdLimiter.with_id(acfg, 11u64)?
+    let a2 = AimdLimiter.with_id(acfg, 22u64)?
+    match a1.try_acquire() {
+        .Ok(al1) => {
+            match a2.try_acquire() {
+                .Ok(al2) => {
+                    let cross_aimd = try {
+                        a2.complete_ok(move al1, 500u64)?
+                        false
+                    } catch {
+                        TregError.InvalidSample => true
+                        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => false
+                    }
+                    assert cross_aimd
+                    assert a2.in_flight() == 1u64
+                    a2.cancel(move al2)
+                }
+                .Err(_) => {
+                    a1.cancel(move al1)
+                    assert false
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    assert a2.in_flight() == 0u64
 }

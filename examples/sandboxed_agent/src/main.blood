@@ -93,6 +93,7 @@ priv fn setup_tools(key: std.crypto.SipKey) -> heme.agent.ToolRegistry fails { A
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => {
             fail AgentDemoError { scenario: "setup", detail: "tool registry setup failed" }
         }
@@ -496,7 +497,7 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
         },
     )
     let rollback_compensated_steps = match rb_res {
-        .Err(.CompensatedAfterFailure { compensated_steps }) => compensated_steps
+        .Err(.CompensatedAfterFailure { compensated_steps, .. }) => compensated_steps
         _ => 0u64
     }
     let rollback_lifo_first = if lifo_log.len() >= 1u64 { lifo_log[0u64].clone() } else { "" }

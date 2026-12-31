@@ -33,13 +33,51 @@ priv fn validate_principal_field(s: str, allow_empty: bool) fails { PlasmaError 
     }
 }
 
+@derive(std.Json)
+priv struct PrincipalRefWire {
+    subject: str
+    tenant: Option<str> = .None
+    auth_scheme: str = ""
+}
+
 /// Lightweight authenticated principal reference propagated in request context.
-/// Never carries raw credentials, bearer tokens, or passwords.
-@derive(Eq, Hash, Show, std.Json)
+/// Never carries raw credentials, bearer tokens, or passwords; validates all fields on JSON decode.
+@derive(Eq, Hash, Show)
 pub struct PrincipalRef {
     pub subject: str
     pub tenant: Option<str> = .None
     pub auth_scheme: str = ""
+}
+
+impl std.Json for PrincipalRef {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let wire = PrincipalRefWire {
+            subject: x.subject.clone(),
+            tenant: x.tenant.clone(),
+            auth_scheme: x.auth_scheme.clone(),
+        }
+        std.Json.to_json(wire, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<PrincipalRef>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw = std.Json.from_json_at<PrincipalRefWire>(bytes, mut at, depth)?
+        try {
+            PrincipalRef.new(raw.subject, raw.tenant, raw.auth_scheme)?
+        } catch {
+            PlasmaError.InvalidPrincipal | PlasmaError.BaggageEntryLimitExceeded { .. } | PlasmaError.BaggageByteLimitExceeded { .. } | PlasmaError.KeyTooLong { .. } | PlasmaError.ValueTooLong { .. } | PlasmaError.InvalidKey | PlasmaError.SensitiveKeyRejected | PlasmaError.InvalidValue | PlasmaError.InvalidTraceparent | PlasmaError.InvalidBaggageHeader | PlasmaError.DeadlineWidened { .. } => {
+                fail std.json.Bad { at: start, expected: "PrincipalRef", found: .Open }
+            }
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "PrincipalRef", found: .Missing }
+    }
 }
 
 /// Constructs a validated `PrincipalRef`, rejecting empty `subject`, overlong fields
@@ -292,10 +330,25 @@ pub fn RequestContext.child_context(
     child
 }
 
-/// Parses a W3C Trace Context Level 1 `traceparent` header into Blood's native
-/// `std.log.SpanContext` (delegating to `std.log.SpanContext.parse_traceparent`),
-/// failing closed with `PlasmaError.InvalidTraceparent` on malformed or all-zero IDs.
+/// Parses a strict W3C Trace Context Level 1 `traceparent` header (`00-<32hex>-<16hex>-<2hex>`,
+/// exact 55 bytes for version `00`, rejecting leading/trailing whitespace, tabs, control chars,
+/// and all-zero trace/span IDs) into Blood's native `std.log.SpanContext`.
 pub fn parse_traceparent(header: str) -> std.log.SpanContext fails { PlasmaError } {
+    let n = header.len()
+    if n < 55u64 {
+        fail PlasmaError.InvalidTraceparent
+    }
+    // Reject any whitespace, tab, control byte, or non-ASCII byte (including leading/trailing OWS)
+    for i in 0u64..n {
+        let b = header.byte(i)
+        if b < 0x21u8 || b >= 0x7Fu8 {
+            fail PlasmaError.InvalidTraceparent
+        }
+    }
+    // W3C Trace Context Level 1 version `00` must be strictly 55 bytes
+    if header.byte(0u64) == '0' && header.byte(1u64) == '0' && n != 55u64 {
+        fail PlasmaError.InvalidTraceparent
+    }
     match std.log.SpanContext.parse_traceparent(header) {
         .Some(ctx) => ctx
         .None => fail PlasmaError.InvalidTraceparent

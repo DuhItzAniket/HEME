@@ -306,14 +306,14 @@ test "ADV-CAP-02: FsScope rejects Windows drive/UNC/ADS/DOS-device/trailing-dot/
         assert expect_fs_write_blocked(scope, ctrl_vectors[i])?
     }
 
-    // Non-reserved lookalike filenames MUST still be accepted
+    // Non-reserved lookalike filenames MUST still be accepted (`com0`/`lpt0` are reserved per SEC-20)
     let ok_names: [str; 6] = [
         "console.txt",
         "null.txt",
         "com10.txt",
-        "com0.txt",
-        "lpt0.log",
+        "lpt10.log",
         "printer.txt",
+        "clock.txt",
     ]
     for i in 0u64..6u64 {
         let p = scope.resolve_read(ok_names[i])?
@@ -1036,4 +1036,66 @@ test "ADV-CAP-09 property: IPv4 and IPv6 classifiers reject all synthesized priv
         0xFEu8, (0x80u64 + tape.pick(64u64)).to_u8(), b2, b3, 0u8, 0u8, 0u8, 0u8,
         0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
     ]))
+}
+
+
+test "SEC-02 / BB-03: NetScope.check_url anchors authority strictly and exposes query + canonical_url" {
+    let hosts: Vec<str> = ["api.example.com"]
+    let scope = NetScope.https_only(move hosts)?
+    let pub_scope = NetScope.public_https_only()
+
+    // Unanchored `://` hidden in path and backslash-normalized authorities MUST fail closed!
+    let bad_urls: Vec<str> = [
+        "https:\\\\api.example.com\\@169.254.169.254/://clean",
+        "https:\\\\@api.example.com/://clean",
+        "https:\\\\0x5db8d822/://93.184.216.34",
+        "https:/\\0x5db8d822/://93.184.216.34",
+        "https:0x5db8d822/://93.184.216.34",
+        "https://api.example.com\\@169.254.169.254/path",
+        "https:///api.example.com/path",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let r1 = try scope.check_url(bad_urls[i])
+        assert r1.is_err()
+        let r2 = try pub_scope.check_url(bad_urls[i])
+        assert r2.is_err()
+    }
+
+    // Valid URL preserves query and renders canonical_url cleanly
+    let ok = scope.check_url("HTTPS://API.EXAMPLE.COM/v1/items?limit=10&sort=asc")?
+    assert ok.host() == "api.example.com"
+    assert ok.query() == .Some("limit=10&sort=asc")
+    assert ok.canonical_url() == "https://api.example.com/v1/items?limit=10&sort=asc"
+}
+
+test "SEC-20 / BB-10: FsScope blocks extended Windows devices, double-slash roots, and supports Windows verify_canonical" {
+    let ro = FsScope.read_only("/srv/app", 4096u64)?
+    let bad_devices: Vec<str> = [
+        "CONIN$",
+        "conout$",
+        "CLOCK$",
+        "COM0",
+        "LPT0",
+        "COM0.txt",
+        "LPT0.log",
+        "COM\u{00B9}",
+        "COM\u{00B2}",
+        "LPT\u{00B3}",
+    ]
+    for i in 0u64..bad_devices.len() {
+        let r = try ro.resolve_read(bad_devices[i])
+        assert r.is_err()
+    }
+
+    // Double trailing slash root rejected
+    assert (try FsScope.read_only("/srv/app//", 1024u64)).is_err()
+
+    // Windows canonical drive paths normalized cleanly in verify_canonical & contains_canonical
+    assert ro.contains_canonical("C:\\srv\\app\\docs\\readme.md")
+    assert ro.contains_canonical("\\\\?\\C:\\srv\\app\\docs\\readme.md")
+    ro.verify_canonical("C:\\srv\\app\\docs\\readme.md")?
+    ro.verify_canonical("\\\\?\\C:\\srv\\app\\docs\\readme.md")?
+    assert !ro.contains_canonical("C:\\srv\\app2\\secret.txt")
+    assert !ro.contains_canonical("C:\\srv\\app\\file.txt:ads")
+    assert !ro.contains_canonical("\\\\server\\share\\srv\\app\\file.txt")
 }

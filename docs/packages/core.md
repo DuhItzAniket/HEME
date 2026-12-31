@@ -51,7 +51,7 @@ Package {
 
 ### From an External Blood Workspace
 
-Reference `packages/core` via `.Path` (relative or local checkout) or a pinned `.Git` dependency once released, keeping `caps: []` and `allow_ffi: false` (default). Then reference symbols anywhere in your `.blood` source files via dot-qualified paths such as `heme.core.HemeError`, `heme.core.CorrelationId`, or `heme.core.BasisPoints`.
+In Blood `v0.0.28`, `.Path` dependencies must resolve inside a shared ancestor `Workspace`; pointing `.Path` across unrelated workspace roots is rejected by the compiler. External projects should either place their package inside a shared workspace or reference HEME via a pinned `.Git` dependency (`Dep { name: "heme.core", source: .Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit-sha>" } }`), keeping `caps: []` and `allow_ffi: false` (default). Then reference symbols anywhere in your `.blood` source files via dot-qualified paths such as `heme.core.HemeError`, `heme.core.CorrelationId`, or `heme.core.BasisPoints`.
 
 ---
 
@@ -91,7 +91,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
     - `ErrorClass.is_security_fault(class: ErrorClass) -> bool` (`true` for `Unauthorized`, `Forbidden`)
     - `ErrorClass.default_severity(class: ErrorClass) -> ErrorSeverity`
     - `ErrorClass.default_origin(class: ErrorClass) -> FaultOrigin`
-    - `ErrorClass.http_status(class: ErrorClass) -> u16` (RFC 9110 mapping: `400`, `401`, `403`, `404`, `408`, `409`, `429`, `499`, `500`, `503`)
+    - `ErrorClass.http_status(class: ErrorClass) -> u16` (`400`, `401`, `403`, `404`, `408` client-timeout default unless overridden to `504` at gateway edges, `409`, `429`, `499` Nginx client-cancelled convention, `500`, `503`)
 - **`pub enum ErrorSeverity`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Low`, `Medium`, `High`, `Critical`.
 - **`pub enum FaultOrigin`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Caller`, `Local`, `Downstream`, `Security`, `Cancelled`.
 - **`pub trait ClassifyError`** (strictly pure; zero `needs`):
@@ -131,7 +131,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
 - **`pub struct ComponentId`** (`@derive(Eq, Ord, Hash, Show)`, `impl std.SipHash`, validated `impl std.Json`):
   - Allowed grammar: `1..=64` ASCII bytes, leading `[a-z]`, body `[a-z0-9._-]`, no consecutive dots (`..`), no trailing dot.
   - Methods: `ComponentId.parse(input: str) -> ComponentId fails { CoreError }`, `ComponentId.as_str(id: ComponentId) -> view str from { id }`, `ComponentId.len(id: ComponentId) -> u64`.
-- **`pub struct ServiceMeta`** (`@derive(Eq, Show, std.Json)`):
+- **`pub struct ServiceMeta`** (`@derive(Eq, Show)`, custom validating `impl std.Json` calling `ServiceMeta.new` on decode so malformed/empty/CRLF `version` or `environment` fail closed):
   - Fields: `pub name: ComponentId`, `pub version: str`, `pub environment: str = "dev"`.
   - Methods: `ServiceMeta.new(move name: ComponentId, version: str, environment: str) -> ServiceMeta fails { CoreError }`, `ServiceMeta.validate(meta: ServiceMeta) fails { CoreError }`.
 - **`pub enum ReadinessState`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `NotReady`, `Ready`, `Draining`.

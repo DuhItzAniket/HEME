@@ -90,7 +90,7 @@ All public symbols below match live `blood map heme.rbc` output on `blood 0.0.28
 ### 5.2 Errors & Configuration (`packages/rbc/src/error.blood`)
 
 - **`pub enum RbcError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`):
-  - `InvalidConfig` | `FrameTooLarge { max: u64, actual: u64 }` | `TruncatedHeader { needed: u64, actual: u64 }` | `TruncatedPayload { needed: u64, actual: u64 }` | `InvalidMagic` | `UnsupportedVersion { version: u8 }` | `ChecksumMismatch { expected: u32, actual: u32 }` | `BufferLimitExceeded { max: u64, actual: u64 }` | `ChunkSequenceInvalid { expected: u32, actual: u32 }` | `ChunkLimitExceeded { max: u64 }` | `EmptyPayload` | `InvalidCorrelation`.
+  - `InvalidConfig` | `FrameTooLarge { max: u64, actual: u64 }` | `TruncatedHeader { needed: u64, actual: u64 }` | `TruncatedPayload { needed: u64, actual: u64 }` | `InvalidMagic` | `UnsupportedVersion { version: u8 }` | `ChecksumMismatch { expected: u32, actual: u32 }` | `BufferLimitExceeded { max: u64, actual: u64 }` | `StreamIdMismatch { expected: u32, actual: u32 }` (`"RBC_STREAM_ID_MISMATCH"`) | `ChunkSequenceInvalid { expected: u32, actual: u32 }` | `ChunkLimitExceeded { max: u64 }` | `EmptyPayload` | `InvalidCorrelation`.
   - Methods: `RbcError.code(e) -> str`, `RbcError.to_heme_error(e, move detail: str) -> heme.core.HemeError`.
 - **`pub struct FrameConfig`** (`@derive(Copy, Eq, Show)`):
   - Fields: `max_frame_bytes: u64 = 1_048_576`, `max_buffer_bytes: u64 = 4_194_304`.
@@ -120,7 +120,7 @@ All public symbols below match live `blood map heme.rbc` output on `blood 0.0.28
 - **`split_payload(stream_id: u32, payload: [u8], max_chunk_bytes: u64, cfg: FrameConfig) -> Vec<Vec<u8>> fails { RbcError }`**
 - **`pub struct ChunkAssembler`**:
   - `ChunkAssembler.new(stream_id: u32, max_total_bytes: heme.core.ByteLimit, max_chunks: u64) -> ChunkAssembler fails { RbcError }`
-  - `stream_id`, `expected_seq`, `chunks_received`, `assembled_bytes`, `is_complete`, `push_frame(mut asm, frame: DecodedFrame) -> bool fails { RbcError }`, `take_payload(move asm) -> Vec<u8> fails { RbcError }`.
+  - `stream_id`, `expected_seq`, `chunks_received`, `assembled_bytes`, `is_complete`, `push_frame(mut asm, frame: DecodedFrame) -> bool fails { RbcError }` (fails `StreamIdMismatch` on wrong `stream_id` and rejects `FLAG_HAS_CORRELATION` frames fail-closed with `InvalidCorrelation`), `take_payload(move asm) -> Vec<u8> fails { RbcError }`.
 - **`pub struct CorrelatedFrame`** (`@derive(Eq, Show)`): `header: FrameHeader`, `correlation_id: Option<heme.core.CorrelationId>`, `body: Vec<u8>`.
 - **Correlation Helpers:**
   - `encode_correlated_frame(meta: FrameMeta, correlation_id: heme.core.CorrelationId, body: [u8], cfg: FrameConfig) -> Vec<u8> fails { RbcError }`

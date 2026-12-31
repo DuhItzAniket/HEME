@@ -79,10 +79,10 @@ All public symbols below match live `blood check` / `blood map packages/compleme
 
 ### 5.1 Constants, Stages, Verdicts & Errors (`packages/complement/src/error.blood`)
 
-- **Constants:** `MAX_GATE_HEADERS = 256`, `DEFAULT_MAX_GATE_HEADERS = 64`, `MAX_HEADER_VALUE_BYTES = 65_536`, `DEFAULT_MAX_HEADER_VALUE_BYTES = 4_096`.
-- **`pub enum SecurityStage`** (`@derive(Copy, Eq, Ord, Hash, Show)`): `QuarantineCheck` | `IngressSanitize` | `RateLimit` | `Authorization` | `QuarantineEscalation`.
+- **Constants:** `MAX_GATE_HEADERS = 256`, `DEFAULT_MAX_GATE_HEADERS = 64`, `MAX_HEADER_VALUE_BYTES = 8_192` (aligned with `heme.neutrophil`), `DEFAULT_MAX_HEADER_VALUE_BYTES = 4_096`.
+- **`pub enum SecurityStage`** (`@derive(Copy, Eq, Ord, Hash, Show)`): `QuarantineCheck` | `RateLimit` | `IngressSanitize` | `Authorization` | `QuarantineEscalation`.
 - **`pub enum SecurityVerdict`** (`@derive(Copy, Eq, Show)`):
-  - `Allowed` | `DeniedQuarantined { expires_at_ns: u64, strikes: u64 }` | `DeniedIngress` | `DeniedRateLimited { retry_after_ns: u64 }` | `DeniedAuthz`.
+  - `Allowed` | `DeniedQuarantined { expires_at_ns: u64, strikes: u64 }` | `DeniedRateLimited { retry_after_ns: u64 }` | `DeniedIngress` | `DeniedAuthz` | `DeniedQuarantineFull { max: u64 }`.
   - Method: `SecurityVerdict.is_allowed(v) -> bool`.
 - **`pub enum ComplementError`** (`@derive(Eq, Show)`, `impl heme.core.ClassifyError`):
   - `InvalidConfig { reason: str }` | `SubjectQuarantined { expires_at_ns: u64, strikes: u64 }` | `IngressRejected { code: str, class: heme.core.ErrorClass }` | `RateLimited { retry_after_ns: u64 }` | `AuthzDenied { code: str, class: heme.core.ErrorClass }` | `QuarantineTableFull { max: u64 }`.
@@ -117,13 +117,13 @@ All public symbols below match live `blood check` / `blood map packages/compleme
 
 ```mermaid
 flowchart TD
-    Req["GateRequest + now_ns"] --> S1["Stage 1: QuarantineCheck (heme.macrophage)"]
+    Req["GateRequest + now_ns\n(pre-Stage-1 client_key <= 128 B check)"] --> S1["Stage 1: QuarantineCheck (client_key + principal.subject)"]
     S1 -->|"Quarantined"| D1["DeniedQuarantined (0 downstream work)"]
-    S1 -->|"Clear"| S2["Stage 2: IngressSanitize (heme.neutrophil)"]
-    S2 -->|"CRLF / JSON bomb"| E2["Record Strike -> QuarantineEscalation"]
-    S2 -->|"Clean"| S3["Stage 3: RateLimit (heme.neutrophil)"]
-    S3 -->|"Limited"| D3["DeniedRateLimited (optional strike)"]
-    S3 -->|"Allowed"| S4["Stage 4: Authorization (heme.immune)"]
+    S1 -->|"Clear"| S2["Stage 2: O(1) RateLimit (heme.neutrophil)"]
+    S2 -->|"Limited"| D2["DeniedRateLimited (optional strike)"]
+    S2 -->|"Allowed"| S3["Stage 3: O(n) IngressSanitize (heme.neutrophil)"]
+    S3 -->|"CRLF / JSON bomb"| E3["Record Strike -> QuarantineEscalation"]
+    S3 -->|"Clean"| S4["Stage 4: Authorization (heme.immune)"]
     S4 -->|"Deny / TenantMismatch"| E4["Record Strike -> QuarantineEscalation"]
     S4 -->|"Allowed"| OK["SecurityVerdict.Allowed + SecurityTrace"]
 ```

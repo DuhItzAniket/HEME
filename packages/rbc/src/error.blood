@@ -65,8 +65,10 @@ pub enum RbcError {
     ChecksumMismatch { expected: u32, actual: u32 }
     /// Incremental decoder or chunk assembler would exceed its configured byte ceiling.
     BufferLimitExceeded { max: u64, actual: u64 }
-    /// Chunk sequence number or stream ID violated strict monotonic ordering (`0, 1, 2, ...`).
+    /// Chunk sequence number violated strict monotonic ordering (`0, 1, 2, ...`).
     ChunkSequenceInvalid { expected: u32, actual: u32 }
+    /// Chunk frame belonged to a different `stream_id` than the `ChunkAssembler`.
+    StreamIdMismatch { expected: u32, actual: u32 }
     /// Chunk count exceeded configured `max_chunks` or `MAX_CHUNKS`.
     ChunkLimitExceeded { max: u64 }
     /// Empty payload supplied where non-empty chunk data is required.
@@ -80,7 +82,7 @@ impl heme.core.ClassifyError for RbcError {
         match e {
             .FrameTooLarge { .. } | .BufferLimitExceeded { .. } | .ChunkLimitExceeded { .. } => .BudgetExceeded
             .ChunkSequenceInvalid { .. } => .Conflict
-            .InvalidConfig | .TruncatedHeader { .. } | .TruncatedPayload { .. } | .InvalidMagic | .UnsupportedVersion { .. } | .ChecksumMismatch { .. } | .EmptyPayload | .InvalidCorrelation => .InvalidInput
+            .StreamIdMismatch { .. } | .InvalidConfig | .TruncatedHeader { .. } | .TruncatedPayload { .. } | .InvalidMagic | .UnsupportedVersion { .. } | .ChecksumMismatch { .. } | .EmptyPayload | .InvalidCorrelation => .InvalidInput
         }
     }
 }
@@ -97,6 +99,7 @@ pub fn RbcError.code(e: RbcError) -> str {
         .ChecksumMismatch { .. } => "RBC_CHECKSUM_MISMATCH"
         .BufferLimitExceeded { .. } => "RBC_BUFFER_LIMIT_EXCEEDED"
         .ChunkSequenceInvalid { .. } => "RBC_CHUNK_SEQUENCE_INVALID"
+        .StreamIdMismatch { .. } => "RBC_STREAM_ID_MISMATCH"
         .ChunkLimitExceeded { .. } => "RBC_CHUNK_LIMIT_EXCEEDED"
         .EmptyPayload => "RBC_EMPTY_PAYLOAD"
         .InvalidCorrelation => "RBC_INVALID_CORRELATION"

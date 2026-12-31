@@ -43,6 +43,12 @@ pub const DEFAULT_BASE_QUARANTINE_NS: u64 = 30_000_000_000u64
 /// Default maximum escalated quarantine duration (`1 h` in nanoseconds).
 pub const DEFAULT_MAX_QUARANTINE_NS: u64 = 3_600_000_000_000u64
 
+/// Default TTL after which stale sub-threshold strike records expire in `sweep_expired` (`5 min`).
+pub const DEFAULT_STRIKE_TTL_NS: u64 = 300_000_000_000u64
+
+/// Default retention window for post-cooldown `quarantine_count` backoff history (`24 h`).
+pub const DEFAULT_HISTORY_TTL_NS: u64 = 86_400_000_000_000u64
+
 /// Maximum permitted exponential backoff multiplier for `QuarantineConfig.backoff_factor`.
 pub const MAX_BACKOFF_FACTOR: u64 = 16u64
 

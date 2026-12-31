@@ -11,6 +11,8 @@ pub struct QuarantineConfig {
     pub base_duration_ns: u64 = DEFAULT_BASE_QUARANTINE_NS
     pub max_duration_ns: u64 = DEFAULT_MAX_QUARANTINE_NS
     pub backoff_factor: u64 = 2u64
+    pub strike_ttl_ns: u64 = DEFAULT_STRIKE_TTL_NS
+    pub history_ttl_ns: u64 = DEFAULT_HISTORY_TTL_NS
 }
 
 /// Validates `cfg`, rejecting zero/out-of-bounds limits, zero durations, or inverted bounds.
@@ -25,6 +27,9 @@ pub fn QuarantineConfig.validate(cfg: QuarantineConfig) fails { MacrophageError 
         fail MacrophageError.InvalidConfig
     }
     if cfg.backoff_factor == 0u64 || cfg.backoff_factor > MAX_BACKOFF_FACTOR {
+        fail MacrophageError.InvalidConfig
+    }
+    if cfg.strike_ttl_ns == 0u64 || cfg.history_ttl_ns < cfg.strike_ttl_ns {
         fail MacrophageError.InvalidConfig
     }
 }
@@ -171,12 +176,30 @@ pub fn QuarantineTable.active_quarantined_count(table: QuarantineTable, now_ns: 
     active
 }
 
+priv fn record_is_expired_for_sweep(cfg: QuarantineConfig, rec: QuarantineRecord, now_ns: u64) -> bool {
+    if rec.quarantined_until_ns > now_ns {
+        return false
+    }
+    if rec.quarantined_until_ns == 0u64 {
+        // Sub-threshold warning entry expires after `strike_ttl_ns` of inactivity (SEC-07).
+        heme.core.elapsed_ns(rec.last_violation_ns, now_ns) >= cfg.strike_ttl_ns
+    } else {
+        // Post-cooldown backoff history retained until `history_ttl_ns` after cooldown end (SEC-07).
+        let anchor = if rec.last_violation_ns > rec.quarantined_until_ns {
+            rec.last_violation_ns
+        } else {
+            rec.quarantined_until_ns
+        }
+        heme.core.elapsed_ns(anchor, now_ns) >= cfg.history_ttl_ns
+    }
+}
+
 /// Records one security violation for `subject` at `now_ns` and returns the updated `QuarantineStatus`.
 ///
 /// Once a subject's cumulative strike count reaches `cfg.strike_threshold`, it transitions to
 /// `Quarantined` for `base_duration_ns`; each subsequent violation escalates the quarantine
 /// window by `cfg.backoff_factor` up to `cfg.max_duration_ns` using saturating arithmetic.
-/// Fails closed with `QuarantineTableFull` when adding a new subject past `cfg.max_subjects`.
+/// Automatically sweeps expired entries before failing `QuarantineTableFull` when at capacity.
 pub fn QuarantineTable.record_violation(
     mut table: QuarantineTable,
     subject: str,
@@ -189,6 +212,12 @@ pub fn QuarantineTable.record_violation(
     match table.entries.index_of_str_opt(subject) {
         .Some(idx) => {
             let vals = table.entries.values_view_mut()
+            // Reset stale sub-threshold or stale history records cleanly before recording new strike.
+            if record_is_expired_for_sweep(table.cfg, vals[idx], now_ns) {
+                vals[idx].strikes = 0u64
+                vals[idx].quarantine_count = 0u64
+                vals[idx].quarantined_until_ns = 0u64
+            }
             let new_strikes = saturating_add_u64(vals[idx].strikes, 1u64)
             vals[idx].strikes = new_strikes
             vals[idx].last_violation_ns = now_ns
@@ -217,6 +246,9 @@ pub fn QuarantineTable.record_violation(
             }
         }
         .None => {
+            if table.entries.len() >= table.cfg.max_subjects {
+                let _ = table.sweep_expired(now_ns)
+            }
             if table.entries.len() >= table.cfg.max_subjects {
                 fail MacrophageError.QuarantineTableFull { max: table.cfg.max_subjects }
             }
@@ -274,6 +306,11 @@ pub fn QuarantineTable.quarantine_immediately(
     match table.entries.index_of_str_opt(subject) {
         .Some(idx) => {
             let vals = table.entries.values_view_mut()
+            if record_is_expired_for_sweep(table.cfg, vals[idx], now_ns) {
+                vals[idx].strikes = 0u64
+                vals[idx].quarantine_count = 0u64
+                vals[idx].quarantined_until_ns = 0u64
+            }
             let new_strikes = saturating_add_u64(vals[idx].strikes, 1u64)
             let next_q = saturating_add_u64(vals[idx].quarantine_count, 1u64)
             let until = if candidate_until > vals[idx].quarantined_until_ns {
@@ -295,6 +332,9 @@ pub fn QuarantineTable.quarantine_immediately(
             }
         }
         .None => {
+            if table.entries.len() >= table.cfg.max_subjects {
+                let _ = table.sweep_expired(now_ns)
+            }
             if table.entries.len() >= table.cfg.max_subjects {
                 fail MacrophageError.QuarantineTableFull { max: table.cfg.max_subjects }
             }
@@ -326,13 +366,14 @@ pub fn QuarantineTable.release(mut table: QuarantineTable, subject: str) -> bool
     }
 }
 
-/// Reclaims every previously quarantined subject whose cooldown has elapsed
-/// (`quarantined_until_ns > 0 && now_ns >= quarantined_until_ns`), returning the count removed.
-/// Sub-threshold warning records (`quarantined_until_ns == 0`) are preserved until escalated or cleared.
+/// Reclaims expired sub-threshold strike records (`elapsed >= strike_ttl_ns`) and post-cooldown
+/// quarantine history records (`elapsed >= history_ttl_ns`), returning the count removed.
+/// Active quarantines (`quarantined_until_ns > now_ns`) are never evicted.
 pub fn QuarantineTable.sweep_expired(mut table: QuarantineTable, now_ns: u64) -> u64 {
     let before = table.entries.len()
+    let cfg = table.cfg
     table.entries.retain(|_, rec| {
-        rec.quarantined_until_ns == 0u64 || rec.quarantined_until_ns > now_ns
+        !record_is_expired_for_sweep(cfg, rec, now_ns)
     })
     before - table.entries.len()
 }

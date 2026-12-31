@@ -90,9 +90,15 @@ pub fn TregError.to_heme_error(e: TregError, move detail: str) -> heme.core.Heme
 /// drift or leak across early `?` return paths.
 pub linear struct ConcurrencyLease {
     priv kind: u8
+    priv limiter_id: u64
     priv epoch: u64
     priv in_flight_at_acquire: u64
     priv limit_at_acquire: u64
+}
+
+/// Returns the originating limiter identifier stored on this lease.
+pub fn ConcurrencyLease.limiter_id(lease: ConcurrencyLease) -> u64 {
+    lease.limiter_id
 }
 
 /// Returns the limiter epoch active when this lease was minted.
@@ -126,6 +132,16 @@ pub struct LimiterStats {
     pub total_backoffs: u64
     pub min_rtt_ns: u64
     pub last_rtt_ns: u64
+}
+
+/// Internal deterministic 64-bit splitmix mixer used to derive distinct default limiter IDs
+/// without host effects (preserving 100% pure `--engine vm` compatibility).
+priv fn mix_limiter_id(seed: u64) -> u64 {
+    let x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let y = (x ^ (x >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    let z = (y ^ (y >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    let out = z ^ (z >> 31u64)
+    if out == 0u64 { 1u64 } else { out }
 }
 
 /// Exact, overflow-free `floor((a * b) / d)` for any `a, b: u64` and `d > 0`, saturating at

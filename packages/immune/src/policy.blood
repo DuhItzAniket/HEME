@@ -116,8 +116,30 @@ pub fn validate_action(raw: str) fails { ImmuneError } {
     }
 }
 
-/// Validates a concrete request resource (`1..=256` safe bytes, rejecting `..`, `//`, `\`, `*`,
-/// whitespace, NUL/control bytes, and trailing dots).
+priv fn contains_single_dot_segment(s: str) -> bool {
+    let n = s.len()
+    if n == 1u64 && s.byte(0u64) == '.' {
+        return true
+    }
+    if n >= 2u64 && s.byte(0u64) == '.' && s.byte(1u64) == '/' {
+        return true
+    }
+    if n >= 2u64 && s.byte(n - 2u64) == '/' && s.byte(n - 1u64) == '.' {
+        return true
+    }
+    if n >= 3u64 {
+        for i in 0u64..(n - 2u64) {
+            if s.byte(i) == '/' && s.byte(i + 1u64) == '.' && s.byte(i + 2u64) == '/' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Validates a concrete request resource (`1..=256` safe bytes, rejecting `..`, single-dot
+/// segments (`./`, `/./`, `/.`, `.`), `//`, trailing `/`, `\`, `*`, whitespace, NUL/control
+/// bytes, and trailing dots).
 pub fn validate_resource(raw: str) fails { ImmuneError } {
     let n = raw.len()
     if n == 0u64 || n > MAX_RESOURCE_BYTES {
@@ -126,11 +148,14 @@ pub fn validate_resource(raw: str) fails { ImmuneError } {
     if contains_dot_dot(raw) {
         fail ImmuneError.ResourceInvalid { reason: "resource must not contain '..' traversal" }
     }
+    if contains_single_dot_segment(raw) {
+        fail ImmuneError.ResourceInvalid { reason: "resource must not contain '.' or '/./' segments" }
+    }
     if contains_double_slash(raw) {
         fail ImmuneError.ResourceInvalid { reason: "resource must not contain consecutive slashes '//'" }
     }
-    if raw.byte(n - 1u64) == '.' {
-        fail ImmuneError.ResourceInvalid { reason: "resource must not end with '.'" }
+    if raw.byte(n - 1u64) == '.' || raw.byte(n - 1u64) == '/' {
+        fail ImmuneError.ResourceInvalid { reason: "resource must not end with '.' or '/'" }
     }
     for i in 0u64..n {
         let b = raw.byte(i)
@@ -322,6 +347,11 @@ pub fn PolicyRule.new(
     require_same_tenant: bool,
 ) -> PolicyRule fails { ImmuneError } {
     validate_identifier(rule_id)?
+    if effect == .Deny && require_same_tenant {
+        fail ImmuneError.InvalidPolicy {
+            reason: "Deny rules must have require_same_tenant == false (explicit deny applies unconditionally)",
+        }
+    }
     let action = ActionPattern.parse(action_pattern)?
     let resource = ResourcePattern.parse(resource_pattern)?
     PolicyRule {

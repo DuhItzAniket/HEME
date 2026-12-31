@@ -8,6 +8,9 @@ pub struct CapillaryConfig {
     pub max_header_value_bytes: u64 = DEFAULT_MAX_HEADER_VALUE_BYTES
     pub default_timeout_ns: u64 = DEFAULT_REQUEST_TIMEOUT_NS
     pub preferred_zone: str = ""
+    /// Explicit opt-in for promoting `X-Subject`/`X-Tenant`/`X-Role` proxy headers into
+    /// `RequestContext.principal` (default `false` to prevent untrusted header spoofing).
+    pub trust_proxy_headers: bool = false
     pub json_cfg: heme.neutrophil.JsonGuardConfig = heme.neutrophil.JsonGuardConfig {}
 }
 
@@ -91,6 +94,7 @@ pub fn CapillaryGate.new(
             max_header_value_bytes: cfg.max_header_value_bytes,
             default_timeout_ns: cfg.default_timeout_ns,
             preferred_zone: cfg.preferred_zone.clone(),
+            trust_proxy_headers: cfg.trust_proxy_headers,
             json_cfg: cfg.json_cfg,
         },
         rate_guard: move rate_guard,
@@ -115,12 +119,13 @@ pub fn CapillaryGate.preflight_http(
     now_ns: u64,
     validate_json: bool,
 ) -> ExtractedContext fails { CapillaryError } {
-    let extracted = extract_request_context(
+    let extracted = extract_request_context_with_policy(
         req,
         gate.cfg.sip_key,
         now_ns,
         gate.cfg.default_timeout_ns,
         gate.cfg.max_header_value_bytes,
+        gate.cfg.trust_proxy_headers,
     )?
 
     try {
@@ -190,9 +195,9 @@ pub fn CapillaryGate.authorize_in_ctx(
             }
         }
         heme.immune.ImmuneError.PrincipalMissing => {
-            fail CapillaryError.AuthzDenied {
+            fail CapillaryError.Unauthorized {
                 code: "IMM_PRINCIPAL_MISSING",
-                detail: "authorization denied",
+                detail: "authenticated principal required",
             }
         }
         heme.immune.ImmuneError.AccessDenied { .. }
@@ -209,15 +214,21 @@ pub fn CapillaryGate.authorize_in_ctx(
     }
 }
 
-/// Acquires a bulkhead permit from `bh`, failing closed with `503 ServiceUnavailable` if saturated.
+/// Acquires a bulkhead permit from `bh`, failing closed with `503 ServiceUnavailable` and
+/// distinct codes for closed (`PLT_BULKHEAD_CLOSED`) vs saturated (`PLT_BULKHEAD_FULL`).
 pub fn try_acquire_bulkhead(
     bh: heme.platelets.BulkheadHandle,
 ) -> heme.platelets.BulkheadPermit fails { CapillaryError } {
     try {
         bh.try_acquire()?
     } catch {
+        heme.platelets.PlateletError.BulkheadClosed => {
+            fail CapillaryError.ServiceUnavailable {
+                code: "PLT_BULKHEAD_CLOSED",
+                detail: "service bulkhead closed",
+            }
+        }
         heme.platelets.PlateletError.BulkheadFull { .. }
-        | heme.platelets.PlateletError.BulkheadClosed
         | heme.platelets.PlateletError.InvalidConfig
         | heme.platelets.PlateletError.CircuitOpen { .. }
         | heme.platelets.PlateletError.HalfOpenSaturated
@@ -234,16 +245,48 @@ pub fn try_acquire_bulkhead(
     }
 }
 
-/// Executes coagulation priority admission, AIMD `linear ConcurrencyLease` acquisition,
-/// circuit-breaker gating, P2C+EWMA upstream endpoint routing, RTT recording, and lease/ticket
-/// completion, returning the selected upstream endpoint ID.
-pub fn CapillaryGate.dispatch_protected(
+priv fn mix_seed_u64(x: u64) -> u64 {
+    let z = heme.core.saturating_add_u64(x, 0x9E37_79B9_7F4A_7C15u64)
+    let z1 = (z ^ (z >> 30u64))
+    let z2 = z1 ^ (z1 >> 27u64)
+    let z3 = z2 ^ (z2 << 13u64)
+    z3 ^ (z3 >> 31u64)
+}
+
+/// Linear two-phase upstream dispatch guard holding live `AimdLimiter` `ConcurrencyLease`,
+/// `CircuitBreaker` `BreakerTicket`, and `EndpointRegistry` active-request reservation across
+/// actual upstream I/O. Must be consumed via `CapillaryGate.finish_dispatch` or `cancel_dispatch`.
+pub linear struct DispatchGuard {
+    priv endpoint_id: heme.core.ComponentId
+    priv lease: heme.t_reg.ConcurrencyLease
+    priv ticket: heme.platelets.BreakerTicket
+}
+
+/// Borrows the selected upstream `ComponentId` from `guard` without consuming it.
+pub fn DispatchGuard.endpoint_id(guard: DispatchGuard) -> view heme.core.ComponentId from { guard } {
+    guard.endpoint_id
+}
+
+/// Borrows the selected upstream endpoint name from `guard` without consuming it.
+pub fn DispatchGuard.upstream_str(guard: DispatchGuard) -> view str from { guard } {
+    guard.endpoint_id.as_str()
+}
+
+/// Phase 1 of protected upstream dispatch: unconditionally advances & mixes the sampling seed
+/// BEFORE `CascadeCoordinator.admit` (preventing canary starvation in `Recovering`), acquires a
+/// live `AimdLimiter` `ConcurrencyLease`, opens a `CircuitBreaker` `BreakerTicket`, selects a
+/// healthy backend via P2C+EWMA, and increments `endpoints.active_requests`.
+pub fn CapillaryGate.begin_dispatch(
     mut gate: CapillaryGate,
     priority: heme.coagulation.PriorityTier,
-    observed_rtt_ns: u64,
     now_ns: u64,
-) -> str fails { CapillaryError } {
-    let slot = gate.p2c_seed % 10_000u64
+) -> DispatchGuard fails { CapillaryError } {
+    // CORE-04a / BB-05: Always advance and mix seed BEFORE `cascade.admit` so shed calls never
+    // freeze the canary sample slot.
+    gate.p2c_seed = heme.core.saturating_add_u64(gate.p2c_seed, 1u64)
+    let mixed = mix_seed_u64(gate.p2c_seed)
+    let slot = mixed % 10_000u64
+
     match gate.cascade.admit(priority, slot) {
         .Err(heme.coagulation.CoagulationError.Isolated) => {
             fail CapillaryError.ServiceUnavailable {
@@ -296,11 +339,9 @@ pub fn CapillaryGate.dispatch_protected(
         }
     }
 
-    gate.p2c_seed = heme.core.saturating_add_u64(gate.p2c_seed, 1u64)
-    let seed = gate.p2c_seed
-    let chosen_opt: Option<(heme.core.ComponentId, str)> = try {
-        let ep = heme.chemokine.select_p2c_ewma(gate.endpoints, gate.cfg.preferred_zone, seed)?
-        .Some((ep.id.clone(), ep.id.as_str().to_owned()))
+    let chosen_opt: Option<heme.core.ComponentId> = try {
+        let ep = heme.chemokine.select_p2c_ewma(gate.endpoints, gate.cfg.preferred_zone, mixed)?
+        .Some(ep.id.clone())
     } catch {
         heme.chemokine.ChemokineError.NoHealthyEndpoints
         | heme.chemokine.ChemokineError.InvalidConfig
@@ -319,10 +360,9 @@ pub fn CapillaryGate.dispatch_protected(
                 detail: "no healthy backend endpoints",
             }
         }
-        .Some((ep_id, ep_name)) => {
-            let rtt = if observed_rtt_ns == 0u64 { 1u64 } else { observed_rtt_ns }
+        .Some(ep_id) => {
             let _ = try {
-                gate.endpoints.record_rtt(ep_id, rtt)?
+                gate.endpoints.acquire_request(ep_id)?
                 true
             } catch {
                 heme.chemokine.ChemokineError.EndpointNotFound
@@ -332,25 +372,108 @@ pub fn CapillaryGate.dispatch_protected(
                 | heme.chemokine.ChemokineError.RegistryFull { .. }
                 | heme.chemokine.ChemokineError.DuplicateEndpoint => false
             }
-            let _ = gate.breaker.record_success(move ticket, now_ns)
-            let _ = try {
-                gate.limiter.complete_ok(move lease, rtt)?
-                true
-            } catch {
-                heme.t_reg.TregError.InvalidConfig
-                | heme.t_reg.TregError.InvalidTenantId
-                | heme.t_reg.TregError.LimitReached { .. }
-                | heme.t_reg.TregError.QuotaExceeded { .. }
-                | heme.t_reg.TregError.TenantRegistryFull { .. }
-                | heme.t_reg.TregError.UnknownTenant
-                | heme.t_reg.TregError.DuplicateTenant
-                | heme.t_reg.TregError.InvalidSample
-                | heme.t_reg.TregError.AttenuationWidening => false
+            DispatchGuard {
+                endpoint_id: ep_id,
+                lease: move lease,
+                ticket: move ticket,
             }
-            gate.accepted_dispatches = heme.core.saturating_add_u64(gate.accepted_dispatches, 1u64)
-            ep_name
         }
     }
+}
+
+/// Phase 2 of protected upstream dispatch: releases the endpoint's active-request count, records
+/// real upstream success or failure into `CircuitBreaker` and `AimdLimiter`, and updates EWMA RTT.
+pub fn CapillaryGate.finish_dispatch(
+    mut gate: CapillaryGate,
+    move guard: DispatchGuard,
+    succeeded: bool,
+    observed_rtt_ns: u64,
+    now_ns: u64,
+) -> str {
+    let DispatchGuard { endpoint_id, lease, ticket } = move guard
+    let ep_name = endpoint_id.as_str().to_owned()
+    let rtt = if observed_rtt_ns == 0u64 { 1u64 } else { observed_rtt_ns }
+
+    let _ = try {
+        gate.endpoints.release_request(endpoint_id)?
+        true
+    } catch {
+        heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+    }
+
+    if succeeded {
+        let _ = try {
+            gate.endpoints.record_rtt(endpoint_id, rtt)?
+            true
+        } catch {
+            heme.chemokine.ChemokineError.EndpointNotFound
+            | heme.chemokine.ChemokineError.InvalidConfig
+            | heme.chemokine.ChemokineError.InvalidEndpoint
+            | heme.chemokine.ChemokineError.NoHealthyEndpoints
+            | heme.chemokine.ChemokineError.RegistryFull { .. }
+            | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+        }
+        let _ = gate.breaker.record_success(move ticket, now_ns)
+        let _ = try {
+            gate.limiter.complete_ok(move lease, rtt)?
+            true
+        } catch {
+            heme.t_reg.TregError.InvalidConfig
+            | heme.t_reg.TregError.InvalidTenantId
+            | heme.t_reg.TregError.LimitReached { .. }
+            | heme.t_reg.TregError.QuotaExceeded { .. }
+            | heme.t_reg.TregError.TenantRegistryFull { .. }
+            | heme.t_reg.TregError.UnknownTenant
+            | heme.t_reg.TregError.DuplicateTenant
+            | heme.t_reg.TregError.InvalidSample
+            | heme.t_reg.TregError.AttenuationWidening => false
+        }
+        gate.accepted_dispatches = heme.core.saturating_add_u64(gate.accepted_dispatches, 1u64)
+    } else {
+        let _ = gate.breaker.record_failure(move ticket, now_ns)
+        gate.limiter.complete_dropped(move lease)
+    }
+    ep_name
+}
+
+/// Cancels an in-flight `DispatchGuard` without penalizing `CircuitBreaker` or `AimdLimiter`
+/// (e.g., on caller cancellation before upstream I/O completes).
+pub fn CapillaryGate.cancel_dispatch(
+    mut gate: CapillaryGate,
+    move guard: DispatchGuard,
+) {
+    let DispatchGuard { endpoint_id, lease, ticket } = move guard
+    let _ = try {
+        gate.endpoints.release_request(endpoint_id)?
+        true
+    } catch {
+        heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+    }
+    gate.breaker.record_ignored(move ticket)
+    gate.limiter.cancel(move lease)
+}
+
+/// Convenience single-step protected dispatch calling `begin_dispatch` followed by
+/// `finish_dispatch(..., true, observed_rtt_ns, now_ns)` for in-process / simulated hops.
+/// For real network upstreams, prefer two-phase `begin_dispatch` -> upstream I/O -> `finish_dispatch`.
+pub fn CapillaryGate.dispatch_protected(
+    mut gate: CapillaryGate,
+    priority: heme.coagulation.PriorityTier,
+    observed_rtt_ns: u64,
+    now_ns: u64,
+) -> str fails { CapillaryError } {
+    let guard = gate.begin_dispatch(priority, now_ns)?
+    gate.finish_dispatch(move guard, true, observed_rtt_ns, now_ns)
 }
 
 /// Authorizes an outbound webhook / egress URL against BOTH `heme.immune.PolicyEngine` and
@@ -364,7 +487,7 @@ pub fn CapillaryGate.authorize_egress_in_ctx(
     let principal = match heme.plasma.Ctx.principal() {
         .Some(p) => p
         .None => {
-            fail CapillaryError.AuthzDenied {
+            fail CapillaryError.Unauthorized {
                 code: "IMM_PRINCIPAL_MISSING",
                 detail: "authenticated principal required",
             }
@@ -402,9 +525,9 @@ pub fn CapillaryGate.authorize_egress_in_ctx(
             }
         }
         heme.immune.ImmuneError.PrincipalMissing => {
-            fail CapillaryError.AuthzDenied {
+            fail CapillaryError.Unauthorized {
                 code: "IMM_PRINCIPAL_MISSING",
-                detail: "webhook authorization or SSRF check failed",
+                detail: "authenticated principal required",
             }
         }
         heme.immune.ImmuneError.AccessDenied { .. }

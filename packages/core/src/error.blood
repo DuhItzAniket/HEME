@@ -85,7 +85,12 @@ pub fn ErrorClass.default_origin(class: ErrorClass) -> FaultOrigin {
     }
 }
 
-/// Canonical HTTP status code mapping for edge adapters (RFC 9110 semantics).
+/// Canonical HTTP status code mapping for edge adapters.
+///
+/// Follows RFC 9110 status codes with two explicit operational conventions:
+/// - `.Cancelled` maps to `499` (the widely used non-RFC Nginx client-closed-request status).
+/// - `.Timeout` maps to `408` (Request Timeout) by default; downstream gateway edges reporting
+///   upstream timeouts may override `.Timeout` to `504` (Gateway Timeout).
 pub fn ErrorClass.http_status(class: ErrorClass) -> u16 {
     match class {
         .InvalidInput => 400u16

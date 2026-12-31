@@ -120,6 +120,7 @@ pub fn RestartBudget.reset_backoff(mut b: RestartBudget) {
 }
 
 priv fn prune_expired(mut b: RestartBudget, now_ns: u64) {
+    let had_entries = b.timestamps.len() > 0u64
     let kept: Vec<u64> = Vec.with_capacity(b.timestamps.len())
     for i in 0u64..b.timestamps.len() {
         let ts = b.timestamps[i]
@@ -128,6 +129,39 @@ priv fn prune_expired(mut b: RestartBudget, now_ns: u64) {
         }
     }
     b.timestamps = move kept
+    if had_entries && b.timestamps.is_empty() {
+        b.consecutive = 0u64
+    }
+}
+
+/// Sleeps for `delay_ns` in cancellable slices (advancing virtual `std.sys.Clock.Test` accurately
+/// while waking promptly on `cancel` under real clocks without waiting up to `max_backoff_ns`).
+/// Returns `true` iff the full delay elapsed without cancellation.
+priv fn sleep_backoff_cancellable(
+    delay_ns: u64,
+    cancel: std.tasks.CancelToken,
+    cancel_detached: bool,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    if delay_ns == 0u64 {
+        return cancel_detached || !cancel.is_cancelled()
+    }
+    if cancel_detached {
+        std.sys.Clock.sleep(std.time.nanos(delay_ns))
+        return true
+    }
+    let min_slice = 5_000_000u64
+    let scaled_slice = delay_ns / 1_000u64
+    let slice = if scaled_slice > min_slice { scaled_slice } else { min_slice }
+    let rem = delay_ns
+    while rem > 0u64 {
+        if cancel.is_cancelled() {
+            return false
+        }
+        let step = if rem < slice { rem } else { slice }
+        std.sys.Clock.sleep(std.time.nanos(step))
+        rem = rem - step
+    }
+    !cancel.is_cancelled()
 }
 
 /// Evaluates a worker exit (`failed == true` on error, `false` on clean completion) at
@@ -229,8 +263,8 @@ pub fn supervise_worker<E>(
                 }
             }
             .RestartAfter { delay_ns, .. } => {
-                if delay_ns > 0u64 {
-                    std.sys.Clock.sleep(std.time.nanos(delay_ns))
+                if !sleep_backoff_cancellable(delay_ns, cancel, false) {
+                    fail LifecycleError.Cancelled { worker: worker_name.clone() }
                 }
             }
         }
@@ -279,12 +313,17 @@ pub fn supervise_in_context<E>(
                 if heme.plasma.current_is_expired(now_ns) {
                     fail LifecycleError.DeadlineExceeded { worker: worker_name.clone() }
                 }
-                let sleep_ns = match heme.plasma.current_remaining_ns(now_ns) {
-                    .Some(rem) => if delay_ns < rem { delay_ns } else { rem }
-                    .None => delay_ns
+                match heme.plasma.current_remaining_ns(now_ns) {
+                    .Some(rem) => {
+                        if delay_ns >= rem {
+                            fail LifecycleError.DeadlineExceeded { worker: worker_name.clone() }
+                        }
+                    }
+                    .None => ()
                 }
-                if sleep_ns > 0u64 {
-                    std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+                let detached = heme.plasma.Ctx.is_cancel_detached()
+                if !sleep_backoff_cancellable(delay_ns, cancel, detached) {
+                    fail LifecycleError.Cancelled { worker: worker_name.clone() }
                 }
             }
         }

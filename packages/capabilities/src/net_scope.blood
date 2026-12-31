@@ -27,6 +27,7 @@ pub struct SafeTarget {
     priv host: str
     priv port: u16
     priv path: str
+    priv query: Option<str>
     priv is_ip_literal: bool
 }
 
@@ -48,6 +49,55 @@ pub fn SafeTarget.port(t: SafeTarget) -> u16 {
 /// Returns the canonicalized URL path component without allocating.
 pub fn SafeTarget.path(t: SafeTarget) -> view str from { t } {
     t.path
+}
+
+/// Returns the canonicalized query string (without leading `'?'`) when present, without allocating.
+pub fn SafeTarget.query(t: SafeTarget) -> Option<view str> from { t } {
+    match t.query {
+        .Some(q) => .Some(q)
+        .None => .None
+    }
+}
+
+/// Serializes `t` into a canonical RFC 3986 URL (`scheme://host[:port]path[?query]`) safe to pass
+/// directly to downstream HTTP clients without forwarding unvalidated `raw_url` strings (`SEC-02`).
+pub fn SafeTarget.canonical_url(t: SafeTarget) -> str {
+    let qlen = match t.query {
+        .Some(q) => q.len() + 1u64
+        .None => 0u64
+    }
+    let out = std.bytes.Bytes.with_capacity(t.scheme.len() + t.host.len() + t.path.len() + qlen + 16u64)
+    out.push_str(t.scheme)
+    out.push_str("://")
+    let is_v6 = t.is_ip_literal && std.text.contains(t.host, ":")
+    if is_v6 {
+        out.push_byte('[')
+        out.push_str(t.host)
+        out.push_byte(']')
+    } else {
+        out.push_str(t.host)
+    }
+    let is_default_port = (t.scheme == "https" && t.port == 443u16)
+        || (t.scheme == "http" && t.port == 80u16)
+    if !is_default_port {
+        out.push_byte(':')
+        let ptxt = ""
+        t.port.show(mut ptxt)
+        out.push_str(ptxt)
+    }
+    if t.path.len() == 0u64 {
+        out.push_byte('/')
+    } else {
+        out.push_str(t.path)
+    }
+    match t.query {
+        .Some(q) => {
+            out.push_byte('?')
+            out.push_str(q)
+        }
+        .None => ()
+    }
+    out.into_str_lossy()
 }
 
 /// Returns `true` when `host()` is an IPv4 or IPv6 literal rather than a DNS hostname.
@@ -577,27 +627,47 @@ priv fn validate_hosts_and_ports(
     (norm_hosts, norm_ports)
 }
 
-/// Extracts the raw authority slice (between `://` and first `/`, `?`, `#`) from `raw_url`
-/// to detect backslashes, `@`, and obfuscated IPv4 spellings before WHATWG normalization hides them.
-priv fn extract_raw_authority(raw_url: str) -> str fails { CapError } {
+/// Anchors authority extraction strictly at `raw_url[0..scheme.len()]` + literal `"://"`
+/// (defeating `https:\\host\...`, `https:/\host`, `https:0x...`, and unanchored `://` in paths
+/// per `SEC-02`), rejects leading `/` or `\` at `auth_start`, and rejects any `\` before `?`/`#`.
+priv fn extract_raw_authority(raw_url: str, scheme: str) -> str fails { CapError } {
     let n = raw_url.len()
-    let sep_pos = try {
-        std.text.find(raw_url, "://")?
-    } catch {
-        std.NotFound => fail CapError.InvalidUrl { reason: "URL missing '://' authority separator" }
+    let slen = scheme.len()
+    if slen == 0u64 || n < slen + 4u64 {
+        fail CapError.InvalidUrl { reason: "URL missing anchored '://' authority separator" }
     }
-    let auth_start = sep_pos + 3u64
-    if auth_start >= n {
-        fail CapError.InvalidUrl { reason: "URL missing host authority" }
+    for i in 0u64..slen {
+        let rb = raw_url.byte(i)
+        let low = if rb >= 'A' && rb <= 'Z' { rb + 32u8 } else { rb }
+        if low != scheme.byte(i) {
+            fail CapError.InvalidUrl { reason: "URL scheme prefix mismatch" }
+        }
+    }
+    if raw_url.byte(slen) != ':' || raw_url.byte(slen + 1u64) != '/' || raw_url.byte(slen + 2u64) != '/' {
+        fail CapError.InvalidUrl { reason: "URL must contain literal '://' immediately after scheme" }
+    }
+    let auth_start = slen + 3u64
+    let first = raw_url.byte(auth_start)
+    if first == '/' || first == '\\' || first == '?' || first == '#' {
+        fail CapError.InvalidUrl { reason: "URL authority missing or starts with forbidden delimiter" }
+    }
+    // Reject any backslash anywhere in authority or path (before '?' or '#').
+    let scan = auth_start
+    while scan < n {
+        let sb = raw_url.byte(scan)
+        if sb == '?' || sb == '#' {
+            break
+        }
+        if sb == '\\' {
+            fail CapError.InvalidUrl { reason: "backslash forbidden in URL authority or path" }
+        }
+        scan = scan + 1u64
     }
     let auth_end = auth_start
     while auth_end < n {
         let b = raw_url.byte(auth_end)
         if b == '/' || b == '?' || b == '#' {
             break
-        }
-        if b == '\\' {
-            fail CapError.InvalidUrl { reason: "backslash forbidden in URL authority" }
         }
         auth_end = auth_end + 1u64
     }
@@ -808,8 +878,8 @@ pub fn NetScope.check_url(scope: NetScope, raw_url: str) -> SafeTarget fails { C
         fail CapError.SchemeDenied { scheme: url.scheme.clone() }
     }
 
-    // Verify explicit `://` authority separator and reject `\` or `@` credentials in raw authority.
-    let raw_auth = extract_raw_authority(raw_url)?
+    // Verify anchored `scheme://` authority separator and reject `\` or `@` credentials.
+    let raw_auth = extract_raw_authority(raw_url, url.scheme)?
     if url.userinfo.len() > 0u64 || std.text.contains(raw_auth, "@") {
         fail CapError.HostDenied { host: url.host.clone() }
     }
@@ -848,6 +918,7 @@ pub fn NetScope.check_url(scope: NetScope, raw_url: str) -> SafeTarget fails { C
             host: canon_ip6,
             port: eff_port,
             path: url.path.clone(),
+            query: url.query.clone(),
             is_ip_literal: true,
         }
     }
@@ -886,6 +957,7 @@ pub fn NetScope.check_url(scope: NetScope, raw_url: str) -> SafeTarget fails { C
             host: canon_ip4,
             port: eff_port,
             path: url.path.clone(),
+            query: url.query.clone(),
             is_ip_literal: true,
         }
     }
@@ -903,6 +975,7 @@ pub fn NetScope.check_url(scope: NetScope, raw_url: str) -> SafeTarget fails { C
         host: norm_host,
         port: eff_port,
         path: url.path.clone(),
+        query: url.query.clone(),
         is_ip_literal: false,
     }
 }

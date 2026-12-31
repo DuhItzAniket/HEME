@@ -100,9 +100,9 @@ All public symbols below match live `blood map --docs packages/neutrophil` outpu
 ### 5.3 Input Sanitizers & Capability Perimeter Helpers (`packages/neutrophil/src/sanitize.blood`)
 
 - **`pub enum ControlPolicy`** (`@derive(Copy, Eq, Show)`): `Reject`, `Strip`.
-- **`contains_bidi_override(s: str) -> bool`** — detects UTF-8 `U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, and `U+061C` with zero allocations.
+- **`contains_bidi_override(s: str) -> bool`** — detects UTF-8 `U+202A..=U+202E`, `U+2066..=U+2069`, `U+200B..=U+200F`, `U+2028..=U+2029`, `U+FEFF`, and `U+061C` with zero allocations.
 - **`validate_header_name(name: str) fails { NeutrophilError }`** — strict RFC 9110 §5.6.2 `tchar` check (`1..=256` B, zero allocs).
-- **`validate_header_value(value: str, max_bytes: u64) fails { NeutrophilError }`** — strict RFC 9110 §5.5 check rejecting CR/LF, NUL, non-HTAB CTLs, DEL, C1 controls, and UTF-8 bidi overrides (zero allocs).
+- **`validate_header_value(value: str, max_bytes: u64) fails { NeutrophilError }`** — strict RFC 9110 printable ASCII check (`0x20..=0x7E`, internal `0x09`, rejecting leading/trailing OWS, CR/LF, NUL, non-HTAB CTLs, DEL, and bytes `>= 0x80` with zero allocs).
 - **`validate_sql_identifier(ident: str, max_bytes: u64) fails { NeutrophilError }`** — strict `[A-Za-z_][A-Za-z0-9_]*` safelist (zero allocs).
 - **`validate_payload_size(len_bytes: u64, limit: heme.core.ByteLimit) fails { NeutrophilError }`** — byte-ceiling gate (zero allocs).
 - **`reject_control_chars(text: str, allow_whitespace: bool) fails { NeutrophilError }`** — zero-allocation control & bidi-override rejection.
@@ -117,17 +117,18 @@ All public symbols below match live `blood map --docs packages/neutrophil` outpu
   - Fields: `max_bytes = 1_048_576`, `max_depth = 64`, `max_tokens = 10_000`, `max_string_bytes = 16_384`, `max_object_keys = 1_024`.
   - `JsonGuardConfig.validate(cfg: JsonGuardConfig) fails { NeutrophilError }`.
 - **`pub struct JsonGuardStats`** (`@derive(Copy, Eq, Show)`): `{ bytes_scanned, max_depth_seen, tokens_seen, object_keys_seen }`.
-- **`validate_json_complexity(text: str, cfg: JsonGuardConfig) -> JsonGuardStats fails { NeutrophilError }`** — zero-allocation O(n) single-pass scanner directly over `str`.
-- **`validate_json_bytes(bytes: [u8], cfg: JsonGuardConfig) -> JsonGuardStats fails { NeutrophilError }`** — zero-allocation O(n) single-pass scanner directly over `[u8]`.
+- **`validate_json_complexity(text: str, cfg: JsonGuardConfig) -> JsonGuardStats fails { NeutrophilError }`** — zero-allocation O(n) single-pass scanner directly over `str` (rejecting lone UTF-16 surrogates in `\uXXXX`).
+- **`validate_json_bytes(bytes: [u8], cfg: JsonGuardConfig) -> JsonGuardStats fails { NeutrophilError }`** — zero-allocation O(n) single-pass scanner directly over `[u8]` (validating UTF-8 byte sequences and UTF-16 surrogate pairs).
+- **`validate_json_object_no_dup_keys(text: str, cfg: JsonGuardConfig) -> JsonGuardStats fails { NeutrophilError }`** — rejects duplicate object keys at every nesting depth in addition to complexity/surrogate checks.
 
 ### 5.5 HashDoS-Safe Boundary Rate Limiter (`packages/neutrophil/src/rate_guard.blood`)
 
-- **`pub enum RateDecision`** (`@derive(Copy, Eq, Show)`): `Allowed`, `Limited { retry_after_ns: u64 }`; methods `is_allowed(d) -> bool`, `retry_after_ns(d) -> Option<u64>`.
+- **`pub enum RateDecision`** (`@derive(Copy, Eq, Show)`): `Allowed`, `Limited { retry_after_ns: u64 }` (fail-closed: `ratelimit.Decision.ExceedsBurst` maps to `Limited { retry_after_ns: std.u64.MAX }`); methods `is_allowed(d) -> bool`, `retry_after_ns(d) -> Option<u64>`.
 - **`pub struct BoundaryRateGuard`** (`std.SecureMap<str, ...>` + `ratelimit.Limiter`):
   - `BoundaryRateGuard.new(sip_key: std.crypto.SipKey, config: ratelimit.Config, max_clients: u64) -> BoundaryRateGuard fails { NeutrophilError }`
   - `BoundaryRateGuard.per_second(sip_key: std.crypto.SipKey, tokens_per_sec: u64, burst: u64, max_clients: u64) -> BoundaryRateGuard fails { NeutrophilError }`
   - Accessors: `len`, `is_empty`, `max_clients`, `config`, `contains_client`, `available_tokens`.
-  - Enforcement & eviction: `check_client`, `check_client_n`, `enforce_client`, `evict_idle(mut g, now_ns, idle_ttl_ns) -> u64`, `remove_client`, `clear`.
+  - Enforcement & eviction: `check_client`, `check_client_n` (auto-evicts fully-refilled idle buckets before returning `ClientRegistryFull`), `enforce_client`, `evict_idle(mut g, now_ns, idle_ttl_ns) -> u64` (only evicts entries both idle and refilled to full `burst`, never resetting depleted buckets), `remove_client`, `clear`.
 
 ---
 

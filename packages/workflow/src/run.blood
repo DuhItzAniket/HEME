@@ -298,7 +298,11 @@ priv fn step_gate_prepare(
                 if fname != step_name {
                     fail WorkflowError.NonDeterminismDetected { seq: run.next_seq }
                 }
-                fail WorkflowError.StepFailed { seq: run.next_seq, class: .Internal }
+                let restored_class = match run.failed_error_code {
+                    .Some(code) => parse_error_class_code(code)
+                    .None => heme.core.ErrorClass.Internal
+                }
+                fail WorkflowError.StepFailed { seq: run.next_seq, class: restored_class }
             }
             .None => fail WorkflowError.NonDeterminismDetected { seq: run.next_seq }
         }

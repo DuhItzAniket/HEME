@@ -1,15 +1,24 @@
-/// Thread-safe call/byte quota tracking (`ToolBudget`) and compiler-enforced `linear` execution
-/// leases (`CapabilityLease`) for multi-tenant handlers and AI/MCP tool invocations.
+/// Thread-safe call/byte quota tracking (`ToolBudget`), parent-linked zero-allocation scoped
+/// budgets (`ScopedToolBudget`), and compiler-enforced `linear` execution leases
+/// (`CapabilityLease`) for multi-tenant handlers and AI/MCP tool invocations.
 ///
 /// Uses lock-free atomic CAS (`std.sync.Atomic.compare_exchange`) loops with automatic rollback
 /// so concurrent workers can never oversubscribe quotas or trigger `u64` arithmetic traps
-/// (`INV-CAP-14`, `INV-CAP-16`), and models each lease as a `pub linear struct` so the Blood
-/// compiler statically guarantees every lease is explicitly committed, released, or revoked
-/// (`INV-CAP-15`).
+/// (`INV-CAP-14`, `INV-CAP-16`), tags every budget and lease with a unique `budget_id` so
+/// cross-budget `release`/`commit_and_refund`/`revoke` cannot inflate or revoke an unrelated
+/// budget (`SEC-15`), and models each lease as a `pub linear struct` so the Blood compiler
+/// statically guarantees every lease is explicitly committed, released, or revoked (`INV-CAP-15`).
+///
+/// Revocation model: `ToolBudget.narrow` / `ToolBudget.carve` return independent non-linear
+/// owned budgets, whereas `ToolBudget.narrow_scoped` / `ToolBudget.carve_scoped` return a
+/// zero-allocation `ScopedToolBudget` (`from { parent }`) borrowing `parent`'s atomic revocation
+/// flag so `parent.revoke()` immediately revokes all scoped descendants.
 namespace heme.capabilities
 
-/// Bounded, thread-safe call and byte quota tracker with optional expiration deadline and revocation.
+/// Bounded, thread-safe call and byte quota tracker with optional expiration deadline,
+/// unique budget identity (`SEC-15`), and atomic revocation.
 pub struct ToolBudget {
+    priv budget_id: u64
     priv max_calls: u64
     priv max_bytes: u64
     priv remaining_calls: std.sync.Atomic<u64>
@@ -18,10 +27,26 @@ pub struct ToolBudget {
     priv revoked: std.sync.Atomic<bool>
 }
 
-/// Non-leakable linear execution lease minted from a `ToolBudget`.
+/// Parent-linked, zero-allocation scoped child budget (`from { parent }`) whose revocation state
+/// automatically cascades whenever `parent.revoke()` is called (`SEC-15`).
+pub struct ScopedToolBudget {
+    priv budget_id: u64
+    priv max_calls: u64
+    priv max_bytes: u64
+    priv remaining_calls: std.sync.Atomic<u64>
+    priv remaining_bytes: std.sync.Atomic<u64>
+    priv deadline_ns: Option<i64>
+    priv revoked: std.sync.Atomic<bool>
+    priv parent_revoked: view std.sync.Atomic<bool>
+}
+
+/// Non-leakable linear execution lease minted from a `ToolBudget` or `ScopedToolBudget`.
 /// Because `CapabilityLease` is `linear`, the Blood compiler rejects any code path that drops it
 /// without calling `commit`, `commit_and_refund`, `release`, or `revoke`.
+/// Carries `budget_id` so cross-budget `release`/`commit_and_refund`/`revoke` cannot inflate or
+/// revoke an unrelated budget (`SEC-15`).
 pub linear struct CapabilityLease {
+    priv budget_id: u64
     priv scope_id: u64
     priv reserved_bytes: u64
     priv expires_ns: Option<i64>
@@ -63,9 +88,14 @@ priv fn atomic_try_debit(atom: std.sync.Atomic<u64>, amount: u64) -> bool {
     true
 }
 
+priv fn atomic_bool_load(a: std.sync.Atomic<bool>) -> bool {
+    a.load(.Acquire)
+}
+
 /// Constructs a `ToolBudget` with configured call ceiling, byte ceiling, and optional deadline (`ns`).
 pub fn ToolBudget.new(max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget {
     ToolBudget {
+        budget_id: std.sync.next_unique_id(),
         max_calls,
         max_bytes,
         remaining_calls: std.sync.Atomic.new<u64>(max_calls),
@@ -73,6 +103,11 @@ pub fn ToolBudget.new(max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) 
         deadline_ns,
         revoked: std.sync.Atomic.new<bool>(false),
     }
+}
+
+/// Returns the unique process-local identifier of `b`.
+pub fn ToolBudget.budget_id(b: ToolBudget) -> u64 {
+    b.budget_id
 }
 
 pub fn ToolBudget.max_calls(b: ToolBudget) -> u64 {
@@ -100,7 +135,7 @@ pub fn ToolBudget.is_revoked(b: ToolBudget) -> bool {
     b.revoked.load(.Acquire)
 }
 
-/// Permanently revokes `b` so no further leases or child budgets can be minted from it.
+/// Permanently revokes `b` (and any live `ScopedToolBudget`s narrowed/carved from `b`).
 pub fn ToolBudget.revoke(b: ToolBudget) {
     let _ = b.revoked.compare_exchange(false, true, .AcqRel, .Acquire)
 }
@@ -133,7 +168,8 @@ priv fn narrow_deadline(parent_dl: Option<i64>, child_dl: Option<i64>) -> Option
     }
 }
 
-/// Monotonically narrows `parent` into a tighter child budget without debiting `parent`.
+/// Monotonically narrows `parent` into an independent owned child budget without debiting `parent`.
+/// For cascading parent-to-child revocation, prefer `ToolBudget.narrow_scoped`.
 /// Fails `CapError.AttenuationWidening` if `max_calls` or `max_bytes` exceed `parent`'s
 /// remaining ceilings or if `deadline_ns` extends `parent.deadline_ns`.
 /// Fails `CapError.LeaseExpired` if `parent` is already revoked.
@@ -158,11 +194,41 @@ pub fn ToolBudget.narrow(
     ToolBudget.new(max_calls, max_bytes, next_dl)
 }
 
-/// Atomically carves `(calls, bytes)` out of `parent` to construct a conserved child budget.
+/// Monotonically narrows `parent` into a parent-linked `ScopedToolBudget` (`from { parent }`)
+/// so `parent.revoke()` immediately revokes the child without heap allocation (`SEC-15`).
+pub fn ToolBudget.narrow_scoped(
+    parent: ToolBudget,
+    max_calls: u64,
+    max_bytes: u64,
+    deadline_ns: Option<i64>,
+) -> ScopedToolBudget from { parent } fails { CapError } {
+    if parent.is_revoked() {
+        fail CapError.LeaseExpired
+    }
+    let rem_calls = parent.remaining_calls()
+    let rem_bytes = parent.remaining_bytes()
+    if max_calls > parent.max_calls || max_calls > rem_calls {
+        fail CapError.AttenuationWidening
+    }
+    if max_bytes > parent.max_bytes || max_bytes > rem_bytes {
+        fail CapError.AttenuationWidening
+    }
+    let next_dl = narrow_deadline(parent.deadline_ns, deadline_ns)?
+    ScopedToolBudget {
+        budget_id: std.sync.next_unique_id(),
+        max_calls,
+        max_bytes,
+        remaining_calls: std.sync.Atomic.new<u64>(max_calls),
+        remaining_bytes: std.sync.Atomic.new<u64>(max_bytes),
+        deadline_ns: next_dl,
+        revoked: std.sync.Atomic.new<bool>(false),
+        parent_revoked: parent.revoked,
+    }
+}
+
+/// Atomically carves `(calls, bytes)` out of `parent` to construct an independent owned child budget.
 /// Multiple carved children combined can never exceed `parent`'s total quota.
-/// Fails `CapError.AttenuationWidening` if `deadline_ns` extends `parent.deadline_ns`,
-/// `CapError.LeaseExpired` if `parent` is revoked, or `CapError.BudgetExhausted` if
-/// `parent` lacks sufficient remaining calls or bytes (rolling back cleanly on failure).
+/// For cascading parent-to-child revocation, prefer `ToolBudget.carve_scoped`.
 pub fn ToolBudget.carve(
     parent: ToolBudget,
     calls: u64,
@@ -188,12 +254,43 @@ pub fn ToolBudget.carve(
     ToolBudget.new(calls, bytes, next_dl)
 }
 
+/// Atomically carves `(calls, bytes)` out of `parent` into a parent-linked `ScopedToolBudget`
+/// (`from { parent }`) whose revocation immediately cascades when `parent.revoke()` fires (`SEC-15`).
+pub fn ToolBudget.carve_scoped(
+    parent: ToolBudget,
+    calls: u64,
+    bytes: u64,
+    deadline_ns: Option<i64>,
+) -> ScopedToolBudget from { parent } fails { CapError } {
+    if parent.is_revoked() {
+        fail CapError.LeaseExpired
+    }
+    let next_dl = narrow_deadline(parent.deadline_ns, deadline_ns)?
+    if !atomic_try_debit(parent.remaining_calls, calls) {
+        fail CapError.BudgetExhausted { resource: "calls" }
+    }
+    if !atomic_try_debit(parent.remaining_bytes, bytes) {
+        atomic_refund_capped(parent.remaining_calls, calls, parent.max_calls)
+        fail CapError.BudgetExhausted { resource: "bytes" }
+    }
+    if parent.is_revoked() {
+        atomic_refund_capped(parent.remaining_bytes, bytes, parent.max_bytes)
+        atomic_refund_capped(parent.remaining_calls, calls, parent.max_calls)
+        fail CapError.LeaseExpired
+    }
+    ScopedToolBudget {
+        budget_id: std.sync.next_unique_id(),
+        max_calls: calls,
+        max_bytes: bytes,
+        remaining_calls: std.sync.Atomic.new<u64>(calls),
+        remaining_bytes: std.sync.Atomic.new<u64>(bytes),
+        deadline_ns: next_dl,
+        revoked: std.sync.Atomic.new<bool>(false),
+        parent_revoked: parent.revoked,
+    }
+}
+
 /// Atomically reserves 1 call and `bytes` from `b`, minting a `linear CapabilityLease`.
-///
-/// Enforces `INV-CAP-14` and `INV-CAP-16`:
-/// - Fails `CapError.LeaseExpired` if `b` is revoked or `now_ns >= deadline_ns`.
-/// - Uses lock-free CAS on `remaining_calls` and `remaining_bytes`, rolling back `remaining_calls`
-///   if the `remaining_bytes` CAS fails (preventing call leakage and `u64` underflow traps).
 pub fn ToolBudget.acquire_lease(
     b: ToolBudget,
     scope_id: u64,
@@ -216,10 +313,74 @@ pub fn ToolBudget.acquire_lease(
         fail CapError.LeaseExpired
     }
     CapabilityLease {
+        budget_id: b.budget_id,
         scope_id,
         reserved_bytes: bytes,
         expires_ns: b.deadline_ns,
     }
+}
+
+pub fn ScopedToolBudget.budget_id(s: ScopedToolBudget) -> u64 { s.budget_id }
+pub fn ScopedToolBudget.max_calls(s: ScopedToolBudget) -> u64 { s.max_calls }
+pub fn ScopedToolBudget.max_bytes(s: ScopedToolBudget) -> u64 { s.max_bytes }
+pub fn ScopedToolBudget.remaining_calls(s: ScopedToolBudget) -> u64 { s.remaining_calls.load(.Acquire) }
+pub fn ScopedToolBudget.remaining_bytes(s: ScopedToolBudget) -> u64 { s.remaining_bytes.load(.Acquire) }
+pub fn ScopedToolBudget.deadline_ns(s: ScopedToolBudget) -> Option<i64> { s.deadline_ns }
+
+/// Returns `true` iff `s` OR its parent `ToolBudget` has been revoked (`SEC-15`).
+pub fn ScopedToolBudget.is_revoked(s: ScopedToolBudget) -> bool {
+    s.revoked.load(.Acquire) || atomic_bool_load(s.parent_revoked)
+}
+
+/// Revokes `s` without revoking its parent `ToolBudget`.
+pub fn ScopedToolBudget.revoke(s: ScopedToolBudget) {
+    let _ = s.revoked.compare_exchange(false, true, .AcqRel, .Acquire)
+}
+
+/// Returns `true` when `s` (or its parent) is revoked or `now_ns >= deadline_ns`.
+pub fn ScopedToolBudget.is_expired(s: ScopedToolBudget, now_ns: i64) -> bool {
+    if s.is_revoked() {
+        return true
+    }
+    match s.deadline_ns {
+        .Some(dl) => now_ns >= dl
+        .None => false
+    }
+}
+
+/// Atomically reserves 1 call and `bytes` from parent-linked `s`, minting a `linear CapabilityLease`.
+pub fn ScopedToolBudget.acquire_lease(
+    s: ScopedToolBudget,
+    scope_id: u64,
+    bytes: u64,
+    now_ns: i64,
+) -> CapabilityLease fails { CapError } {
+    if s.is_expired(now_ns) {
+        fail CapError.LeaseExpired
+    }
+    if !atomic_try_debit(s.remaining_calls, 1u64) {
+        fail CapError.BudgetExhausted { resource: "calls" }
+    }
+    if !atomic_try_debit(s.remaining_bytes, bytes) {
+        atomic_refund_capped(s.remaining_calls, 1u64, s.max_calls)
+        fail CapError.BudgetExhausted { resource: "bytes" }
+    }
+    if s.is_revoked() {
+        atomic_refund_capped(s.remaining_bytes, bytes, s.max_bytes)
+        atomic_refund_capped(s.remaining_calls, 1u64, s.max_calls)
+        fail CapError.LeaseExpired
+    }
+    CapabilityLease {
+        budget_id: s.budget_id,
+        scope_id,
+        reserved_bytes: bytes,
+        expires_ns: s.deadline_ns,
+    }
+}
+
+/// Returns the unique identifier of the budget that minted `lease`.
+pub fn CapabilityLease.budget_id(lease: CapabilityLease) -> u64 {
+    lease.budget_id
 }
 
 /// Returns the caller-supplied scope identifier associated with `lease`.
@@ -256,37 +417,81 @@ pub fn CapabilityLease.commit(move lease: CapabilityLease, actual_bytes: u64) ->
     }
 }
 
-/// Consumes `lease` after a completed operation, clamping `actual_bytes` to `lease.reserved_bytes`
-/// and atomically refunding any unused reserved bytes (`reserved_bytes - used`) back to `b`.
+/// Consumes `lease`, clamping `actual_bytes` to `lease.reserved_bytes` and refunding unused
+/// bytes back to `b` ONLY when `lease.budget_id == b.budget_id` (`SEC-15`).
 pub fn CapabilityLease.commit_and_refund(
     move lease: CapabilityLease,
     b: ToolBudget,
     actual_bytes: u64,
 ) -> u64 {
-    let CapabilityLease { reserved_bytes, .. } = move lease
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
     let used = if actual_bytes > reserved_bytes {
         reserved_bytes
     } else {
         actual_bytes
     }
-    let unused = reserved_bytes - used
-    atomic_refund_capped(b.remaining_bytes, unused, b.max_bytes)
+    if budget_id == b.budget_id {
+        let unused = reserved_bytes - used
+        atomic_refund_capped(b.remaining_bytes, unused, b.max_bytes)
+    }
     used
 }
 
-/// Consumes `lease` without executing (e.g. on an error/`errdefer` path), atomically restoring
-/// both `reserved_bytes` and `1` call back to `b` without overflowing `b`'s configured ceilings.
+/// Consumes `lease` without executing, restoring `reserved_bytes` and `1` call back to `b`
+/// ONLY when `lease.budget_id == b.budget_id` (`SEC-15`).
 pub fn CapabilityLease.release(move lease: CapabilityLease, b: ToolBudget) {
-    let CapabilityLease { reserved_bytes, .. } = move lease
-    atomic_refund_capped(b.remaining_bytes, reserved_bytes, b.max_bytes)
-    atomic_refund_capped(b.remaining_calls, 1u64, b.max_calls)
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
+    if budget_id == b.budget_id {
+        atomic_refund_capped(b.remaining_bytes, reserved_bytes, b.max_bytes)
+        atomic_refund_capped(b.remaining_calls, 1u64, b.max_calls)
+    }
 }
 
 /// Consumes `lease`, restores its unused reservation to `b`, and permanently revokes `b`
-/// so no further operations may acquire leases from the compromised or cancelled budget.
+/// ONLY when `lease.budget_id == b.budget_id` (`SEC-15`).
 pub fn CapabilityLease.revoke(move lease: CapabilityLease, b: ToolBudget) {
-    let CapabilityLease { reserved_bytes, .. } = move lease
-    b.revoke()
-    atomic_refund_capped(b.remaining_bytes, reserved_bytes, b.max_bytes)
-    atomic_refund_capped(b.remaining_calls, 1u64, b.max_calls)
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
+    if budget_id == b.budget_id {
+        b.revoke()
+        atomic_refund_capped(b.remaining_bytes, reserved_bytes, b.max_bytes)
+        atomic_refund_capped(b.remaining_calls, 1u64, b.max_calls)
+    }
+}
+
+/// Scoped counterpart of `CapabilityLease.commit_and_refund` for `ScopedToolBudget` (`SEC-15`).
+pub fn CapabilityLease.commit_and_refund_scoped(
+    move lease: CapabilityLease,
+    s: ScopedToolBudget,
+    actual_bytes: u64,
+) -> u64 {
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
+    let used = if actual_bytes > reserved_bytes {
+        reserved_bytes
+    } else {
+        actual_bytes
+    }
+    if budget_id == s.budget_id {
+        let unused = reserved_bytes - used
+        atomic_refund_capped(s.remaining_bytes, unused, s.max_bytes)
+    }
+    used
+}
+
+/// Scoped counterpart of `CapabilityLease.release` for `ScopedToolBudget` (`SEC-15`).
+pub fn CapabilityLease.release_scoped(move lease: CapabilityLease, s: ScopedToolBudget) {
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
+    if budget_id == s.budget_id {
+        atomic_refund_capped(s.remaining_bytes, reserved_bytes, s.max_bytes)
+        atomic_refund_capped(s.remaining_calls, 1u64, s.max_calls)
+    }
+}
+
+/// Scoped counterpart of `CapabilityLease.revoke` for `ScopedToolBudget` (`SEC-15`).
+pub fn CapabilityLease.revoke_scoped(move lease: CapabilityLease, s: ScopedToolBudget) {
+    let CapabilityLease { budget_id, reserved_bytes, .. } = move lease
+    if budget_id == s.budget_id {
+        s.revoke()
+        atomic_refund_capped(s.remaining_bytes, reserved_bytes, s.max_bytes)
+        atomic_refund_capped(s.remaining_calls, 1u64, s.max_calls)
+    }
 }

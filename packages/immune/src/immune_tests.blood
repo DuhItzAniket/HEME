@@ -257,7 +257,7 @@ test "policy_engine enforces default-deny, explicit-deny-wins regardless of orde
     }
     assert no_tt_failed
 
-    // Direct struct literal with empty `.Some("")` tenants on both sides MUST NOT satisfy `require_same_tenant`!
+    // Direct struct literal with empty `.Some("")` tenants on both sides MUST fail closed as `.InvalidRequest` (SEC-16)!
     let forged_empty_req = AuthzRequest {
         principal: heme.plasma.PrincipalRef { subject: "alice", tenant: .Some(""), auth_scheme: "jwt" },
         roles: make_roles("reader"),
@@ -265,14 +265,12 @@ test "policy_engine enforces default-deny, explicit-deny-wins regardless of orde
         resource: "reports/public.json",
         target_tenant: .Some(""),
     }
-    assert eng_a.evaluate_verdict(forged_empty_req) == .TenantMismatch
+    assert eng_a.evaluate_verdict(forged_empty_req) == .InvalidRequest
     let empty_t_failed = try {
         let _ = eng_a.authorize(forged_empty_req)?
         false
     } catch {
-        ImmuneError.TenantMismatch { principal_tenant, target_tenant } => {
-            principal_tenant == "" && target_tenant == ""
-        }
+        ImmuneError.ResourceInvalid { .. } => true
         _ => ?
     }
     assert empty_t_failed
@@ -473,22 +471,22 @@ test "capability bridge gates FsScope and NetScope witnesses fail-closed (VM-pur
     // Global wildcard Deny guardrail overrules any role Allow
     eng.add_rule(PolicyRule.new("deny-banned-path", .Deny, SubjectMatcher.any(), "*", "reports/banned/*", false)?)?
 
-    let fs_ro = heme.capabilities.FsScope.read_only("/srv/app/reports", 4_096u64)?
+    let fs_ro = heme.capabilities.FsScope.read_only("/srv/app", 4_096u64)?
     let hosts: Vec<str> = Vec.new()
     hosts.push("api.example.com")
     let net = heme.capabilities.NetScope.https_only(move hosts)?
     let p = heme.plasma.PrincipalRef.new("svc-1", .Some("acme"), "mtls")?
 
-    // 1. Authorized FS read succeeds and mints opaque SafePath
+    // 1. Authorized FS read succeeds when req.resource matches canonical SafePath.relative()
     let req_fs = AuthzRequest.new(p.clone(), make_roles("reader"), "fs:read", "reports/daily.json", .Some("acme"))?
-    let (audit_fs, safe_path) = authorize_fs_read(eng, req_fs, fs_ro, "daily.json")?
+    let (audit_fs, safe_path) = authorize_fs_read(eng, req_fs, fs_ro, "reports/daily.json")?
     assert audit_fs.matched_rule_id() == .Some("allow-fs-read")
     assert safe_path.as_str() == "/srv/app/reports/daily.json"
 
-    // 2. Global SubjectMatcher.Any Deny blocks before FsScope resolution
+    // 2. Global SubjectMatcher.Any Deny blocks after canonical path binding
     let req_banned = AuthzRequest.new(p.clone(), make_roles("reader"), "fs:read", "reports/banned/x.json", .Some("acme"))?
     let banned_denied = try {
-        let _ = authorize_fs_read(eng, req_banned, fs_ro, "banned/x.json")?
+        let _ = authorize_fs_read(eng, req_banned, fs_ro, "reports/banned/x.json")?
         false
     } catch {
         ImmuneError.AccessDenied { rule_id, .. } => rule_id == "deny-banned-path"
@@ -516,7 +514,7 @@ test "capability bridge gates FsScope and NetScope witnesses fail-closed (VM-pur
     // 4. Authorized write against ReadOnly FsScope still fails ReadOnlyViolation
     let req_w = AuthzRequest.new(move p, make_roles("writer"), "fs:write", "reports/out.txt", .Some("acme"))?
     let ro_blocked = try {
-        let _ = authorize_fs_write(eng, req_w, fs_ro, "out.txt")?
+        let _ = authorize_fs_write(eng, req_w, fs_ro, "reports/out.txt")?
         false
     } catch {
         heme.capabilities.CapError.ReadOnlyViolation => true
@@ -642,6 +640,7 @@ test "prop: explicit-deny-wins and default-deny hold identically under arbitrary
 
     for i in 0u64..rule_n {
         let eff = if raw_effects[i] { PolicyEffect.Allow } else { PolicyEffect.Deny }
+        let same_t_i = if raw_effects[i] { raw_same_t[i] } else { false }
         let act_str = if raw_actions[i] == 3u64 { "*" } else { actions[raw_actions[i]] }
         let r_fwd = PolicyRule.new(
             "rule-$i",
@@ -649,12 +648,13 @@ test "prop: explicit-deny-wins and default-deny hold identically under arbitrary
             SubjectMatcher.role(role_names[raw_roles[i]])?,
             act_str,
             patterns[raw_pats[i]],
-            raw_same_t[i],
+            same_t_i,
         )?
         eng_fwd.add_rule(move r_fwd)?
 
         let j = (rule_n - 1u64) - i
         let eff_j = if raw_effects[j] { PolicyEffect.Allow } else { PolicyEffect.Deny }
+        let same_t_j = if raw_effects[j] { raw_same_t[j] } else { false }
         let act_str_j = if raw_actions[j] == 3u64 { "*" } else { actions[raw_actions[j]] }
         let r_rev = PolicyRule.new(
             "rule-$j",
@@ -662,7 +662,7 @@ test "prop: explicit-deny-wins and default-deny hold identically under arbitrary
             SubjectMatcher.role(role_names[raw_roles[j]])?,
             act_str_j,
             patterns[raw_pats[j]],
-            raw_same_t[j],
+            same_t_j,
         )?
         eng_rev.add_rule(move r_rev)?
     }
@@ -699,9 +699,8 @@ test "prop: explicit-deny-wins and default-deny hold identically under arbitrary
                 oracle_allow = true
             }
         } else {
-            if !raw_same_t[i] || same_tenant {
-                oracle_deny = true
-            }
+            // SEC-04: Explicit Deny ALWAYS applies unconditionally regardless of tenant
+            oracle_deny = true
         }
     }
 
@@ -753,4 +752,97 @@ test "prop: ResourcePattern.parse and validate_resource never accept '..' or con
     if has_forbidden || has_dd {
         assert !pat_ok
     }
+}
+
+test "regression SEC-04/SEC-05/SEC-16: unconditional Deny, /./ & trailing / rejection, SafePath binding, and struct-literal hardening" {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+
+    // SEC-04: add_rule rejects .Deny with require_same_tenant: true
+    let bad_deny_tenant = try {
+        let r = PolicyRule.new("bad-deny-t", .Deny, SubjectMatcher.any(), "*", "secrets/*", true)?
+        eng.add_rule(move r)?
+        false
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => true
+        _ => ?
+    }
+    assert bad_deny_tenant
+
+    // SEC-04: Explicit Deny matches unconditionally across tenants / None target_tenant
+    eng.add_rule(PolicyRule.new("allow-secrets", .Allow, SubjectMatcher.role("reader")?, "read", "secrets/*", false)?)?
+    eng.add_rule(PolicyRule.new("deny-root", .Deny, SubjectMatcher.any(), "*", "secrets/root", false)?)?
+    let p_a = heme.plasma.PrincipalRef.new("u1", .Some("t-a"), "mtls")?
+    let req_root = AuthzRequest.new(p_a.clone(), make_roles("reader"), "read", "secrets/root", .None)?
+    let d_verdict = eng.evaluate_verdict(req_root)
+    assert !d_verdict.is_allowed()
+
+    // SEC-05: validate_resource rejects '.', './', '/./', '/.', and trailing '/'
+    let bad_resources: [str; 5] = [".", "./secret", "reports/./secret/a", "reports/.", "reports/"]
+    for i in 0u64..5u64 {
+        let rej = try {
+            validate_resource(bad_resources[i])?
+            false
+        } catch {
+            ImmuneError.ResourceInvalid { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // SEC-05: authorize_fs_read rejects mismatched req.resource vs rel_path
+    let fs_eng = PolicyEngine.with_defaults(test_sip_key())
+    fs_eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-rep", role: "reader", action: "fs:read", resource: "reports/*" })?)?
+    let fs_scope = heme.capabilities.FsScope.read_only("/srv/app", 4_096u64)?
+    let mismatch_req = AuthzRequest.new(p_a.clone(), make_roles("reader"), "fs:read", "reports/public.txt", .Some("t-a"))?
+    let mismatch_rej = try {
+        let _ = authorize_fs_read(fs_eng, mismatch_req, fs_scope, "secrets/key.pem")?
+        false
+    } catch {
+        ImmuneError.ResourceInvalid { .. } => true
+        heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => false
+        _ => ?
+    }
+    assert mismatch_rej
+
+    // SEC-16: add_rule rejects non-delimited / empty Prefix struct literals; evaluate_verdict rejects CRLF principal/tenant
+    let bad_prefix = try {
+        eng.add_rule(PolicyRule {
+            rule_id: "bad-pref",
+            effect: .Allow,
+            matcher: .Any,
+            action: .Any,
+            resource: .Prefix { prefix: "app" },
+            require_same_tenant: false,
+        })?
+        false
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => true
+        _ => ?
+    }
+    assert bad_prefix
+
+    let bad_empty_prefix = try {
+        eng.add_rule(PolicyRule {
+            rule_id: "bad-empty-pref",
+            effect: .Allow,
+            matcher: .Any,
+            action: .Any,
+            resource: .Prefix { prefix: "" },
+            require_same_tenant: false,
+        })?
+        false
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => true
+        _ => ?
+    }
+    assert bad_empty_prefix
+
+    let crlf_req = AuthzRequest {
+        principal: heme.plasma.PrincipalRef { subject: "u1\r\nFAKE", tenant: .Some("t1"), auth_scheme: "mtls" },
+        roles: make_roles("reader"),
+        action: "read",
+        resource: "secrets/ok",
+        target_tenant: .Some("t1"),
+    }
+    assert eng.evaluate_verdict(crlf_req) == .InvalidRequest
 }

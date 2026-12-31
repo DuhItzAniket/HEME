@@ -88,6 +88,8 @@ All public symbols below match live `blood map --docs packages/antibody` output 
 | `MAX_JTI_BYTES` | `u64` | `128` | Maximum UTF-8 byte length for a `jti` identifier. |
 | `MAX_TOKEN_BYTES` | `u64` | `16_384` | Maximum compact JWS bearer token length (`16 KiB`). |
 | `MAX_CLOCK_SKEW_SECS` | `u64` | `300` | Maximum permitted clock-skew tolerance (`5 minutes`). |
+| `DEFAULT_MAX_TOKEN_LIFETIME_SECS` | `u64` | `86_400` | Default maximum accepted `exp - iat` token lifetime (`24 hours`). |
+| `MAX_TOKEN_LIFETIME_SECS_CEILING` | `u64` | `31_536_000` | Hard ceiling on `TokenPolicy.max_token_lifetime_secs` (`365 days`). |
 | `MAX_ROLES_PER_TOKEN` | `u64` | `64` | Maximum role strings accepted in the `"roles"` claim. |
 | `MAX_CLAIM_BYTES` | `u64` | `128` | Maximum byte length for `iss`, `aud`, `sub`, or `tenant` claims. |
 
@@ -106,24 +108,24 @@ All public symbols below match live `blood map --docs packages/antibody` output 
   - `KeyRing.new(sip_key, max_keys) -> KeyRing fails { AntibodyError }`, `KeyRing.with_defaults(sip_key) -> KeyRing`
   - `len`, `active_len`, `revoked_len`, `max_keys`, `is_empty`, `contains`, `is_active`, `is_revoked`
   - `add_key(mut ring, kid, move key: jwt.VerifyingKey) fails { AntibodyError }`
-  - `rotate_key(mut ring, kid, move new_key: jwt.VerifyingKey) fails { AntibodyError }`
+  - `rotate_key(mut ring, kid, move new_key: jwt.VerifyingKey) fails { AntibodyError }` *(fails `KeyRevoked` on tombstoned `kid`s — revoked keys are never resurrected)*
   - `revoke_key(mut ring, kid) -> bool`, `remove_key(mut ring, kid) -> bool`
   - `get_key(ring, kid) -> view jwt.VerifyingKey from { ring } fails { AntibodyError }`
-- **`pub struct ReplayCache`**:
+- **`pub struct ReplayCache`** (Unix seconds scale eliminating `u64.MAX` nanosecond saturation; auto-sweeps expired `jti` entries before failing `ReplayCacheFull`):
   - `ReplayCache.new(sip_key, max_entries) -> ReplayCache fails { AntibodyError }`, `ReplayCache.with_defaults(sip_key) -> ReplayCache`
   - `len`, `is_empty`, `max_entries`, `total_checked`, `total_replayed`, `total_swept`
-  - `is_replayed(cache, jti, now_ns) -> bool` (zero heap allocations!)
-  - `check_and_record(mut cache, jti, exp_ns, now_ns) fails { AntibodyError }`
-  - `sweep_expired(mut cache, now_ns) -> u64`, `clear(mut cache)`
+  - `is_replayed(cache, jti, now_secs) -> bool` (zero heap allocations!)
+  - `check_and_record(mut cache, jti, exp_secs, now_secs) fails { AntibodyError }`
+  - `sweep_expired(mut cache, now_secs) -> u64`, `clear(mut cache)`
 
 ### 5.4 Verification Policy & Stateful Verifier (`packages/antibody/src/verifier.blood`)
 
 - **`pub struct TokenPolicy`** (`@derive(Eq, Show)`):
   - `TokenPolicy.new(allowed_algorithms: jwt.AlgorithmSet, issuer: str, audience: str) -> TokenPolicy fails { AntibodyError }`
-  - Builders: `with_clock_skew`, `with_default_kid`, `with_required_typ`, `with_require_jti`, `with_require_tenant`, `with_require_nbf`, `with_reject_future_iat`, `with_max_token_bytes`, `with_provenance`, `for_testing_unaudited`
+  - Builders: `with_clock_skew`, `with_default_kid`, `with_required_typ`, `with_require_jti`, `with_require_tenant`, `with_require_nbf`, `with_reject_future_iat`, `with_max_token_bytes`, `with_max_token_lifetime_secs`, `with_provenance`, `for_testing_unaudited`
   - `TokenPolicy.validate(p: TokenPolicy) fails { AntibodyError }`
 - **`pub struct VerifiedIdentity`** (`@derive(Eq, Show)`):
-  - Fields: `principal: heme.plasma.PrincipalRef`, `roles: Vec<str>`, `issuer: str`, `audience: str`, `jti: Option<str>`, `kid: str`, `algorithm: jwt.Algorithm`, `expires_at_secs: u64`, `issued_at_secs: Option<u64>`.
+  - Fields: `principal: heme.plasma.PrincipalRef` (`sub`/`tenant` validated via `heme.immune.validate_identifier`), `roles: Vec<str>`, `issuer: str`, `audience: str`, `jti: Option<str>`, `kid: str`, `algorithm: jwt.Algorithm`, `expires_at_secs: u64`, `issued_at_secs: Option<u64>`.
   - `VerifiedIdentity.attach_to_ctx(id, ctx: heme.plasma.RequestContext) -> heme.plasma.RequestContext`
 - **`verify_token(policy, keyring, mut replay_cache, raw_token, now_secs) -> VerifiedIdentity needs { crypto.Crypto } fails { AntibodyError }`**
 - **`pub struct TokenVerifier`**:

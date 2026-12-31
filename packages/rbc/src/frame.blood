@@ -324,7 +324,15 @@ pub fn FrameDecoder.push_bytes(
     if next_unread > dec.cfg.max_buffer_bytes {
         fail RbcError.BufferLimitExceeded { max: dec.cfg.max_buffer_bytes, actual: next_unread }
     }
-    if dec.offset > 0u64 && (dec.offset >= unread || dec.buf.len() + chunk.len() > dec.cfg.max_buffer_bytes) {
+    // Amortized O(1) compaction: reclaim consumed prefix only once consumed bytes reach half
+    // the backing vector (or at least 4 KiB) or backing length exceeds 2x `max_buffer_bytes`.
+    let half_buf = dec.buf.len() / 2u64
+    let should_compact = dec.offset > 0u64 && (
+        unread == 0u64
+            || (dec.offset >= half_buf && dec.offset >= 4_096u64)
+            || heme.core.saturating_add_u64(dec.buf.len(), chunk.len()) > heme.core.saturating_mul_u64(dec.cfg.max_buffer_bytes, 2u64)
+    )
+    if should_compact {
         compact_decoder(mut dec)
     }
     for i in 0u64..chunk.len() {

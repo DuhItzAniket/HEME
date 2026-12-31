@@ -63,8 +63,8 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
 
 - **Constants:** `DEFAULT_MAX_HEADER_VALUE_BYTES = 1_024`, `MAX_HEADER_VALUE_BYTES = 65_536`, `DEFAULT_REQUEST_TIMEOUT_NS = 2_000_000_000`, `DEFAULT_CORRELATION_ID = "req-default-0001"`.
 - **`pub enum CapillaryError`** (`@derive(Eq, Show)`, `impl heme.core.ClassifyError`):
-  - `InvalidConfig { detail }` (`400`) | `HeaderRejected { code, detail }` (`400`) | `PayloadTooLarge { code, detail }` (`413`) | `JsonRejected { code, detail }` (`400`) | `InvalidContext { code, detail }` (`400`) | `RateLimited { code, detail, retry_after_ns }` (`429` + `Retry-After`) | `AuthzDenied { code, detail }` (`403`) | `EgressDenied { code, detail }` (`403`) | `ServiceUnavailable { code, detail }` (`503`).
-  - Methods: `CapillaryError.code`, `CapillaryError.http_status`, `CapillaryError.to_heme_error`.
+  - `InvalidConfig { detail }` (`500`, `.Internal`) | `HeaderRejected { code, detail }` (`400`) | `PayloadTooLarge { code, detail }` (`413`) | `JsonRejected { code, detail }` (`400`) | `InvalidContext { code, detail }` (`400`) | `Unauthorized { code, detail }` (`401`, mapped from `IMM_PRINCIPAL_MISSING`) | `RateLimited { code, detail, retry_after_ns }` (`429` + `Retry-After`) | `AuthzDenied { code, detail }` (`403`) | `EgressDenied { code, detail }` (`403`) | `ServiceUnavailable { code, detail }` (`503`, distinguishing `PLT_BULKHEAD_CLOSED` vs `PLT_BULKHEAD_FULL`).
+  - Methods: `CapillaryError.code`, `CapillaryError.http_status`, `CapillaryError.to_heme_error` (preserving `retry_after_ms` on `RateLimited`).
 - **Helpers:** `retry_after_seconds(wait_ns) -> u64`, `error_to_http_response(err) -> http.Response`, `phase_label`, `stage_label`.
 
 ### 5.2 Probes, Header/JSON Screening & Context Extraction (`packages/capillary/src/context.blood`)
@@ -76,14 +76,17 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
   - `readyz_response(drain, cascade) -> http.Response`
   - `validate_optional_header(req, name, max_bytes) -> Option<str> fails { CapillaryError }`
   - `validate_json_body(body: [u8], cfg) fails { CapillaryError }`
-  - `parse_priority_header(raw) -> heme.coagulation.PriorityTier`
-  - `extract_request_context(req, sip_key, now_ns, default_timeout_ns, max_header_bytes) -> ExtractedContext fails { CapillaryError }`
+  - `parse_priority_header(raw) -> heme.coagulation.PriorityTier` (case-insensitive)
+  - `parse_roles_header(raw) -> Vec<str>` (comma-split role list)
+  - `extract_request_context(req, sip_key, now_ns, default_timeout_ns, max_header_bytes) -> ExtractedContext fails { CapillaryError }` (safe default: `trust_proxy_headers = false`)
+  - `extract_request_context_with_policy(req, sip_key, now_ns, default_timeout_ns, max_header_bytes, trust_proxy_headers) -> ExtractedContext fails { CapillaryError }`
   - `attach_context_headers(move resp, ctx) -> http.Response`
   - `attach_trace_headers(move resp, correlation_id, traceparent_echo) -> http.Response`
 
 ### 5.3 Stateful HTTP Middleware Gate (`packages/capillary/src/gate.blood`)
 
-- **`pub struct CapillaryConfig`**: `sip_key`, `max_header_value_bytes`, `default_timeout_ns`, `preferred_zone`, `json_cfg` + `CapillaryConfig.validate`.
+- **`pub struct CapillaryConfig`**: `sip_key`, `max_header_value_bytes`, `default_timeout_ns`, `preferred_zone`, `json_cfg`, `trust_proxy_headers: bool = false` + `CapillaryConfig.validate`.
+- **`pub linear struct DispatchGuard`**: holds live `AimdLimiter` `ConcurrencyLease`, `CircuitBreaker` `BreakerTicket`, and endpoint `active_requests` across upstream work; accessors `DispatchGuard.endpoint_id` and `DispatchGuard.upstream_str`.
 - **`pub struct RoutePolicyTarget`**: `action`, `resource`, `target_tenant`.
 - **`pub struct DispatchOutcome`**: `upstream_id`, `matched_rule`.
 - **`pub struct EgressOutcome`**: `host`, `port`, `matched_rule`.
@@ -94,7 +97,8 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
     - `CapillaryGate.new(cfg, move rate_guard, move policy, move net_scope, move endpoints, move limiter, move breaker, move cascade) -> CapillaryGate fails { CapillaryError }`
     - `preflight_http(mut gate, req, now_ns, validate_json) -> ExtractedContext fails { CapillaryError }`
     - `authorize_in_ctx(gate, move roles, target) -> str needs { heme.plasma.Ctx } fails { CapillaryError }`
-    - `dispatch_protected(mut gate, priority, observed_rtt_ns, now_ns) -> str fails { CapillaryError }`
+    - `begin_dispatch(mut gate, priority, now_ns) -> DispatchGuard fails { CapillaryError }` / `finish_dispatch(mut gate, move guard, succeeded, observed_rtt_ns, now_ns)` / `cancel_dispatch(mut gate, move guard)`
+    - `dispatch_protected(mut gate, priority, observed_rtt_ns, now_ns) -> str fails { CapillaryError }` (convenience wrapper delegating to `begin_dispatch`/`finish_dispatch`)
     - `authorize_egress_in_ctx(gate, move roles, target, raw_url) -> EgressOutcome needs { heme.plasma.Ctx } fails { CapillaryError }`
 
 ---
@@ -126,10 +130,12 @@ See [`examples/http_service/src/main.blood`](../../examples/http_service/src/mai
 
 | `CapillaryError` Variant | HTTP Status | Headers | Retryable |
 |---|---|---|---|
-| `InvalidConfig` / `HeaderRejected` / `JsonRejected` / `InvalidContext` | `400` | — | No |
+| `HeaderRejected` / `JsonRejected` / `InvalidContext` | `400` | — | No |
+| `Unauthorized` (`IMM_PRINCIPAL_MISSING`) | `401` | Trace echo | No |
 | `AuthzDenied` / `EgressDenied` | `403` | Trace echo | No |
 | `PayloadTooLarge` | `413` | — | No |
 | `RateLimited { retry_after_ns }` | `429` | `Retry-After: <secs>` | Yes |
+| `InvalidConfig` | `500` | — | No |
 | `ServiceUnavailable` | `503` | Trace echo | Yes |
 
 ---
@@ -144,7 +150,7 @@ See [`examples/http_service/src/main.blood`](../../examples/http_service/src/mai
 ## 10. Limitations
 
 - **Native Test Execution:** Because official `pkg/http` declares host effects (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `blood test` executes `packages/capillary` on `--engine native` and `--guard` rather than the pure `--engine vm` interpreter.
-- **Header-Based Principal Extraction:** `extract_request_context` extracts `X-Subject` / `X-Tenant` headers intended to sit behind a trusted TLS/mTLS terminator or `heme.antibody` JWT verifier—never trust unauthenticated client-supplied identity headers directly from the public internet.
+- **Opt-In Proxy Header Trust (`trust_proxy_headers: bool = false`):** `extract_request_context` and `CapillaryConfig` default to `trust_proxy_headers = false` so untrusted `X-Subject` / `X-Tenant` / `X-Role` headers are never promoted into `PrincipalRef` unless explicitly enabled behind a verified TLS/mTLS terminator or `heme.antibody` JWT verifier via `extract_request_context_with_policy` / `trust_proxy_headers: true`.
 
 ---
 

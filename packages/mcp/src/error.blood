@@ -56,7 +56,7 @@ pub enum McpError {
     ClientRegistryFull { max_clients: u64 }
     /// Monotonic `heme.plasma` deadline already expired before tool execution.
     DeadlineExceeded
-    /// Authenticated `heme.plasma.PrincipalRef` was absent when `require_principal == true`.
+    /// Authenticated `heme.plasma.PrincipalRef` was absent (`McpGuard` always requires authentication).
     PrincipalMissing
     /// `heme.immune.PolicyEngine` denied the tool call (explicit deny or default deny).
     AccessDenied

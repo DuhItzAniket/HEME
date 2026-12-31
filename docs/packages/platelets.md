@@ -110,17 +110,18 @@ All public symbols below match live `blood map --docs packages/platelets` output
   - `CircuitBreaker.force_open(mut cb: CircuitBreaker, now_ns: u64) -> Option<BreakerTransition>`, `CircuitBreaker.reset(mut cb: CircuitBreaker, now_ns: u64) -> Option<BreakerTransition>`
 - **`pub struct BreakerRegistry`** (HashDoS-safe `std.SecureMap` + cardinality cap):
   - `BreakerRegistry.new(key: std.crypto.SipKey, default_cfg: BreakerConfig, max_entries: u64) -> BreakerRegistry fails { PlateletError }`
-  - `len`, `max_entries`, `contains`, `register`, `remove`, `state`, `stats`, `allow`, `record_success`, `record_failure`, `record_ignored`, `reset`.
+  - `len`, `max_entries`, `contains`, `register` (monotonically advances breaker epochs on replacement so stale `BreakerTicket`s cannot pollute replaced breakers), `remove`, `state`, `stats`, `allow`, `record_success`, `record_failure`, `record_ignored`, `reset`.
 
 ### 5.4 Concurrency Bulkhead (`packages/platelets/src/bulkhead.blood`)
 
-- **`pub linear struct Bulkhead`**:
+- **`pub linear struct Bulkhead`** (carries unique `bulkhead_id`, atomic `closed` flag, and atomic `in_flight` counter so shut-down bulkheads fail `BulkheadClosed` immediately and cross-bulkhead permit releases are rejected):
   - `Bulkhead.new(max_concurrent: u64) -> Bulkhead fails { PlateletError }`
-  - `Bulkhead.shutdown(b: Bulkhead)`, `Bulkhead.close(move b: Bulkhead)`, `Bulkhead.handle(b: Bulkhead) -> BulkheadHandle from { b }`
+  - `Bulkhead.bulkhead_id(b: Bulkhead) -> u64`, `Bulkhead.shutdown(b: Bulkhead)`, `Bulkhead.close(move b: Bulkhead)`, `Bulkhead.handle(b: Bulkhead) -> BulkheadHandle from { b }`
   - `is_closed`, `max_concurrent`, `available`, `in_flight`, `rejected`
   - `Bulkhead.try_acquire(b: Bulkhead) -> BulkheadPermit fails { PlateletError }`
   - `Bulkhead.acquire_timeout(b: Bulkhead, timeout_ns: u64) -> BulkheadPermit needs { std.tasks.Tasks } fails { PlateletError }`
-  - `Bulkhead.release(b: Bulkhead, move permit: BulkheadPermit)`
+  - `Bulkhead.acquire_timeout_detached(b: Bulkhead, timeout_ns: u64) -> BulkheadPermit needs { std.tasks.Tasks } fails { PlateletError }` *(used when `cancel_detached == true`)*
+  - `Bulkhead.release(b: Bulkhead, move permit: BulkheadPermit)` *(verifies `permit.bulkhead_id == b.bulkhead_id`)*
   - `@inline Bulkhead.try_run<T: ?Discard>(b: Bulkhead, body: () -> T from { body } fails E) -> Option<T> fails E`
   - `@inline Bulkhead.run_result<T, E>(b: Bulkhead, body: () -> Result<T, E>) -> Result<T, E> fails { PlateletError }`
   - `@inline Bulkhead.run_result_timeout<T, E>(b: Bulkhead, timeout_ns: u64, body: () -> Result<T, E>) -> Result<T, E> needs { std.tasks.Tasks } fails { PlateletError }`
@@ -135,8 +136,8 @@ All public symbols below match live `blood map --docs packages/platelets` output
 - **`pub struct HedgeConfig`** (`@derive(Copy, Eq, Show)`): `delay_ns = 50_000_000`, `max_extra_attempts = 1`, `hedge_cost = 10`; `HedgeConfig.validate(cfg: HedgeConfig) fails { PlateletError }`.
 - **`pub struct PipelineConfig`** (`@derive(Copy, Eq, Show)`): `per_attempt_timeout_ns = 2_000_000_000`, `total_timeout_ns = 10_000_000_000`, `bulkhead_wait_ns = 0`, `retry_cost = 10`; `PipelineConfig.validate(cfg: PipelineConfig) fails { PlateletError }`.
 - **`check_rate_limit(limiter: ratelimit.AtomicLimiter, now_ns: u64) fails { PlateletError }`**
-- **`@inline execute_hedged<T: std.Portable, E: std.Portable>(cfg: HedgeConfig, budget: schedule.RetryBudget, attempt: u64 -> Result<T, E> from {}) -> Result<T, E> needs { std.tasks.Tasks } fails { PlateletError }`**
-- **`@inline execute_resilient<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(cfg: PipelineConfig, breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>, bulkhead: Bulkhead, sched: schedule.Schedule, budget: schedule.RetryBudget, seed: u64, body: () -> Result<T, E> from {}) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError }`**
+- **`@inline execute_hedged<T: std.Portable, E: std.Portable>(cfg: HedgeConfig, budget: schedule.RetryBudget, attempt: u64 -> Result<T, E> from {}) -> Result<T, E> needs { std.tasks.Tasks } fails { PlateletError }`** *(staggers extra backup attempts, checks scope cancellation before/after `wait_cancel` and before spending `RetryBudget`, and propagates `PlateletError.Cancelled`)*
+- **`@inline execute_resilient<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(cfg: PipelineConfig, breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>, bulkhead: Bulkhead, sched: schedule.Schedule, budget: schedule.RetryBudget, seed: u64, body: () -> Result<T, E> from {}) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError }`** *(records caller faults, `.Cancelled`, and `.BudgetExceeded` via `record_ignored` so client cancellations never trip shared downstream breakers)*
 - **`@inline execute_resilient_with_limiter<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(cfg: PipelineConfig, limiter: ratelimit.AtomicLimiter, breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>, bulkhead: Bulkhead, sched: schedule.Schedule, budget: schedule.RetryBudget, seed: u64, body: () -> Result<T, E> from {}) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError }`**
 - **`@inline execute_resilient_in_ctx<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(cfg: PipelineConfig, limiter: ratelimit.AtomicLimiter, breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>, bulkhead: Bulkhead, sched: schedule.Schedule, budget: schedule.RetryBudget, seed: u64, body: () -> Result<T, E> from {}) -> Result<T, E> needs { heme.plasma.Ctx, std.tasks.Tasks, std.sys.Clock } fails { PlateletError }`**
 

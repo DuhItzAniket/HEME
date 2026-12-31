@@ -103,8 +103,10 @@ priv fn validate_json_args(
     args_json: str,
     cfg: heme.neutrophil.JsonGuardConfig,
 ) -> heme.neutrophil.JsonGuardStats fails { McpError } {
+    // SEC-10 / SEC-17: require a strict RFC 8259 JSON object with valid UTF-8, valid UTF-16
+    // surrogate pairs, bounded complexity, and ZERO duplicate keys at every nesting level.
     try {
-        heme.neutrophil.validate_json_complexity(args_json, cfg)?
+        heme.neutrophil.validate_json_object_no_dup_keys(args_json, cfg)?
     } catch {
         heme.neutrophil.NeutrophilError.InvalidConfig
         | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
@@ -192,6 +194,27 @@ priv fn resolve_fs_witness(
         .Some(p) => p
         .None => fail McpError.CapabilityDenied
     }
+    // SEC-10: reject control characters and Unicode bidi/line-separator overrides before scope resolution.
+    let clean_ok = try {
+        heme.neutrophil.reject_control_chars(raw_path, false)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !clean_ok {
+        fail McpError.CapabilityDenied
+    }
     try {
         if fs_write {
             scope.resolve_write(raw_path)?
@@ -225,6 +248,27 @@ priv fn resolve_net_witness(
     let raw_url = match target_url {
         .Some(u) => u
         .None => fail McpError.CapabilityDenied
+    }
+    // SEC-10: reject control characters and Unicode bidi/line-separator overrides before SSRF validation.
+    let clean_ok = try {
+        heme.neutrophil.reject_control_chars(raw_url, false)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !clean_ok {
+        fail McpError.CapabilityDenied
     }
     try {
         scope.check_url(raw_url)?
@@ -272,17 +316,47 @@ priv fn acquire_tool_lease(
     }
 }
 
+/// SEC-12: Always bill the authenticated caller's `principal.tenant` — NEVER `target_tenant` —
+/// so cross-tenant calls can never drain another tenant's `QuotaGovernor` slots or budget.
 priv fn resolve_tenant_for_quota(call_ctx: McpCallContext) -> str fails { McpError } {
-    match call_ctx.target_tenant {
-        .Some(t) => if t.len() > 0u64 { t.clone() } else { fail McpError.TenantMismatch }
-        .None => match call_ctx.principal {
-            .Some(p) => match p.tenant {
-                .Some(pt) => if pt.len() > 0u64 { pt.clone() } else { fail McpError.TenantMismatch }
-                .None => fail McpError.TenantMismatch
+    match call_ctx.principal {
+        .Some(p) => match p.tenant {
+            .Some(pt) => {
+                if pt.len() == 0u64 {
+                    fail McpError.TenantMismatch
+                }
+                pt.clone()
             }
-            .None => fail McpError.PrincipalMissing
+            .None => fail McpError.TenantMismatch
         }
+        .None => fail McpError.PrincipalMissing
     }
+}
+
+priv fn tool_result_output_bytes(res: mcp.Tool.Result) -> u64 {
+    let total = 0u64
+    for i in 0u64..res.content.len() {
+        let block_len = match res.content[i] {
+            .Text { text } => text.len()
+            .Image { data_base64, mime_type } => {
+                heme.core.saturating_add_u64(data_base64.len(), mime_type.len())
+            }
+            .Audio { data_base64, mime_type } => {
+                heme.core.saturating_add_u64(data_base64.len(), mime_type.len())
+            }
+            .Resource { resource } => match resource {
+                .Text { uri, text, .. } => heme.core.saturating_add_u64(uri.len(), text.len())
+                .Blob { uri, blob_base64, .. } => {
+                    heme.core.saturating_add_u64(uri.len(), blob_base64.len())
+                }
+            }
+            .ResourceLink { uri, name, .. } => {
+                heme.core.saturating_add_u64(uri.len(), name.len())
+            }
+        }
+        total = heme.core.saturating_add_u64(total, block_len)
+    }
+    total
 }
 
 /// Capability-sandboxed MCP server tool security guard (`caps: []`, zero FFI, zero `std.Unsafe`).
@@ -336,24 +410,8 @@ priv fn admit_pre_execution(
     req: McpDispatchRequest,
     now_ns: u64,
 ) -> AdmittedCall fails { McpError } {
-    // 1. Call ID hygiene + zero-alloc O(n) JSON complexity / nesting-bomb shield (INV-MCP-02)
+    // 1. O(1) Call ID hygiene, closed allowlist lookup, and per-tool argument byte ceiling (SEC-08 / INV-MCP-01)
     validate_call_id(req.call_id)?
-    let json_stats = validate_json_args(req.arguments_json, g.config.json_guard)?
-
-    // 2. Per-client token-bucket rate limit (INV-MCP-02)
-    enforce_rate_limit(mut g.rate_guard, call_ctx.client_key, now_ns)?
-
-    // 3. Monotonic request deadline check
-    match call_ctx.deadline_ns {
-        .Some(dl) => {
-            if heme.core.is_expired(now_ns, dl) {
-                fail McpError.DeadlineExceeded
-            }
-        }
-        .None => ()
-    }
-
-    // 4. Closed allowlist tool policy lookup & per-tool argument ceiling (INV-MCP-01)
     let policy = match g.registry.get_view(req.tool_name) {
         .Some(p) => p
         .None => fail McpError.ToolNotRegistered
@@ -363,8 +421,24 @@ priv fn admit_pre_execution(
         fail McpError.InputUnsafe
     }
 
-    // 5. Default-deny, tenant-isolated authorization (INV-MCP-03)
-    if g.config.require_principal && call_ctx.principal is .None {
+    // 2. O(1) Per-client token-bucket rate limit BEFORE O(n) JSON scanning (SEC-08 / INV-MCP-02)
+    enforce_rate_limit(mut g.rate_guard, call_ctx.client_key, now_ns)?
+
+    // 3. O(1) Monotonic request deadline check
+    match call_ctx.deadline_ns {
+        .Some(dl) => {
+            if heme.core.is_expired(now_ns, dl) {
+                fail McpError.DeadlineExceeded
+            }
+        }
+        .None => ()
+    }
+
+    // 4. O(n) Strict JSON object complexity + duplicate-key / UTF-8 / surrogate validation (SEC-10 / SEC-17)
+    let json_stats = validate_json_args(req.arguments_json, g.config.json_guard)?
+
+    // 5. Mandatory authenticated principal + default-deny, tenant-isolated authorization (INV-MCP-03)
+    if call_ctx.principal is .None {
         fail McpError.PrincipalMissing
     }
     let audit = authorize_tool_call(g.policy_engine, call_ctx, policy.action, policy.resource)?
@@ -446,7 +520,15 @@ pub fn McpGuard.dispatch_tool(
         }
     }
 
-    let lease = match try acquire_tool_lease(tool_budget, admitted.arg_bytes, now_ns) {
+    // SEC-12: Tools declaring `requires_tenant_quota == true` MUST be invoked via
+    // `dispatch_tool_governed` — fail closed rather than silently bypassing tenant quotas!
+    if admitted.requires_tenant_quota {
+        g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+        fail McpError.QuotaExceeded
+    }
+
+    let reserve_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, admitted.estimated_cost_units)
+    let lease = match try acquire_tool_lease(tool_budget, reserve_bytes, now_ns) {
         .Ok(l) => l
         .Err(err) => {
             g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
@@ -459,7 +541,9 @@ pub fn McpGuard.dispatch_tool(
     let exec_res = handler(admitted.witness)
     match move exec_res {
         .Ok(tool_result) => {
-            let bytes_charged = lease.commit_and_refund(tool_budget, admitted.arg_bytes)
+            let out_bytes = tool_result_output_bytes(tool_result)
+            let actual_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, out_bytes)
+            let bytes_charged = lease.commit_and_refund(tool_budget, actual_bytes)
             g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
             McpDispatchOutcome {
                 result: tool_result,
@@ -511,7 +595,8 @@ pub fn McpGuard.dispatch_tool_governed(
         }
     }
 
-    let cap_lease = match try acquire_tool_lease(tool_budget, admitted.arg_bytes, now_ns) {
+    let reserve_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, admitted.estimated_cost_units)
+    let cap_lease = match try acquire_tool_lease(tool_budget, reserve_bytes, now_ns) {
         .Ok(l) => l
         .Err(err) => {
             g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
@@ -533,7 +618,9 @@ pub fn McpGuard.dispatch_tool_governed(
     let exec_res = handler(admitted.witness)
     match move exec_res {
         .Ok(tool_result) => {
-            let bytes_charged = cap_lease.commit_and_refund(tool_budget, admitted.arg_bytes)
+            let out_bytes = tool_result_output_bytes(tool_result)
+            let actual_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, out_bytes)
+            let bytes_charged = cap_lease.commit_and_refund(tool_budget, actual_bytes)
             let quota_charged = tenant_lease.reserved_cost()
             governor.complete(move tenant_lease)
             g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)

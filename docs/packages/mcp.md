@@ -118,7 +118,7 @@ All public symbols below match live `blood map --docs packages/mcp` output on `b
 - **`pub struct McpToolCapabilities`** (`@derive(Copy, Eq, Show)`): `{ requires_fs_scope = false, fs_write = false, requires_net_scope = false, requires_tenant_quota = false }`.
 - **`pub struct McpToolPolicy`** (`@derive(Eq, Show)`): `McpToolPolicy.new(...)`, `with_fs_write(policy, fs_write)`, `to_mcp_tool(policy, move description, move input_schema) -> mcp.Tool`.
 - **`pub struct McpToolRegistry`**: `new`, `with_defaults`, `len`, `is_empty`, `max_tools`, `contains`, `get_view`, `register`, `deregister`, `build_catalog(reg, move tools: Vec<mcp.Tool>) -> mcp.Catalog fails { McpError }`.
-- **`pub struct McpGuardConfig`** (`@derive(Eq, Show)`): `{ json_guard, input_limits, max_message_bytes, require_principal }`, `McpGuardConfig.validate(cfg) fails { McpError }`.
+- **`pub struct McpGuardConfig`** (`@derive(Eq, Show)`): `{ json_guard, input_limits, max_message_bytes }` (strictly fail-closed on authenticated `PrincipalRef`), `McpGuardConfig.validate(cfg) fails { McpError }`.
 
 ### 5.4 Guarded MCP Dispatch (`packages/mcp/src/guard.blood`)
 
@@ -130,8 +130,8 @@ All public symbols below match live `blood map --docs packages/mcp` output on `b
   - `McpGuard.new(config, move registry, move rate_guard, move policy_engine) -> McpGuard fails { McpError }`
   - Accessors: `config`, `registry`, `policy_engine`, `rate_guard`, `total_allowed`, `total_denied`, `evict_idle_clients(mut g, now_ns, idle_ttl_ns) -> u64`
   - `authorize_and_validate(mut g, call_ctx, req, now_ns) -> McpCapabilitiesWitness fails { McpError }`
-  - `@inline dispatch_tool(mut g, call_ctx, req, tool_budget, now_ns, handler) -> McpDispatchOutcome fails { McpError }`
-  - `@inline dispatch_tool_governed(mut g, call_ctx, req, tool_budget, mut governor, now_ns, handler) -> McpDispatchOutcome fails { McpError }`
+  - `@inline dispatch_tool(mut g, call_ctx, req, tool_budget, now_ns, handler) -> McpDispatchOutcome fails { McpError }` *(fails closed with `QuotaExceeded` if `policy.requires_tenant_quota == true`; reserves `arg_bytes + estimated_cost_units` and charges actual input+output bytes)*
+  - `@inline dispatch_tool_governed(mut g, call_ctx, req, tool_budget, mut governor, now_ns, handler) -> McpDispatchOutcome fails { McpError }` *(bills caller's `principal.tenant`, never `target_tenant`)*
 - **`reply_to_session(mut session: mcp.Session, id: mcp.CallId, move outcome: Result<McpDispatchOutcome, McpError>) -> mcp.ReplyStatus`**
 
 ---
@@ -140,12 +140,11 @@ All public symbols below match live `blood map --docs packages/mcp` output on `b
 
 ```mermaid
 flowchart LR
-    wire["mcp.LineFramer\n-> mcp.Session.feed"] --> jg["1. Call ID + O(n) 0-Alloc\nheme.neutrophil JSON Bomb Shield"]
-    jg --> rl["2. BoundaryRateGuard\n(std.SecureMap Token Bucket)"]
-    rl --> dl["3. heme.plasma Deadline\n+ Closed McpToolRegistry"]
-    dl --> az["4. heme.immune\nDefault-Deny Tenant AuthZ"]
-    az --> cap["5. FsScope / NetScope SSRF\nWitnesses"]
-    cap --> ls["6. linear CapabilityLease\n+ linear TenantLease"]
+    wire["mcp.LineFramer\n-> mcp.Session.feed"] --> rl["1. O(1) Call ID + Tool Registry\n+ max_arg_bytes + BoundaryRateGuard + Deadline"]
+    rl --> jg["2. O(n) 0-Alloc JSON Bomb &\nNo-Duplicate-Key Shield + Control Check"]
+    jg --> az["3. heme.immune\nDefault-Deny Tenant AuthZ"]
+    az --> cap["4. FsScope / NetScope SSRF\nWitnesses"]
+    cap --> ls["5. linear CapabilityLease\n+ Caller-Tenant linear TenantLease"]
     ls --> rep["Tool Handler ->\nreply_to_session (mcp.Session)"]
 ```
 
@@ -193,7 +192,7 @@ Every failure returns a `Copy`, secret-free `McpError` mapped onto `heme.core.Cl
 | `InvalidConfig` | `MCP_INVALID_CONFIG` | `InvalidInput` | `400` | `-32602` | Invalid guard, policy, framer, session config, or duplicate/overflow registry entry |
 | `ProtocolError` | `MCP_PROTOCOL_ERROR` | `InvalidInput` | `400` | `-32602` | Underlying official `pkg/mcp` validation rejected schema/catalog/framer setup |
 | `InputUnsafe` | `MCP_INPUT_UNSAFE` | `InvalidInput` | `400` | `-32602` | Invalid `call_id`, `heme.neutrophil` JSON bomb/depth/token/string rejection, or args > `max_arg_bytes` |
-| `PrincipalMissing` | `MCP_PRINCIPAL_MISSING` | `Unauthorized` | `401` | `-32001` | Missing `heme.plasma.PrincipalRef` when `require_principal == true` |
+| `PrincipalMissing` | `MCP_PRINCIPAL_MISSING` | `Unauthorized` | `401` | `-32001` | Missing `heme.plasma.PrincipalRef` (fail-closed) |
 | `AccessDenied` | `MCP_ACCESS_DENIED` | `Forbidden` | `403` | `-32003` | `heme.immune.PolicyEngine` denied `(principal, roles, action, resource)` |
 | `TenantMismatch` | `MCP_TENANT_MISMATCH` | `Forbidden` | `403` | `-32003` | Cross-tenant tool call violated tenant isolation |
 | `CapabilityDenied` | `MCP_CAPABILITY_DENIED` | `Forbidden` | `403` | `-32003` | `FsScope` jail escape/ADS/read-only/`fs_write` violation or `NetScope` SSRF denial |

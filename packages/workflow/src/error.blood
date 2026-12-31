@@ -132,6 +132,34 @@ priv fn error_class_code(cls: heme.core.ErrorClass) -> str {
     }
 }
 
+/// Maps a persisted journal `error_code` string back to its canonical `heme.core.ErrorClass`
+/// (preserving exact retryability and HTTP status semantics across crash-recovery replay).
+priv fn parse_error_class_code(code: str) -> heme.core.ErrorClass {
+    if code == "ERR_TRANSIENT" {
+        .Transient
+    } else if code == "ERR_TIMEOUT" {
+        .Timeout
+    } else if code == "ERR_OVERLOADED" {
+        .Overloaded
+    } else if code == "ERR_CANCELLED" {
+        .Cancelled
+    } else if code == "ERR_INVALID_INPUT" {
+        .InvalidInput
+    } else if code == "ERR_UNAUTHORIZED" {
+        .Unauthorized
+    } else if code == "ERR_FORBIDDEN" {
+        .Forbidden
+    } else if code == "ERR_NOT_FOUND" {
+        .NotFound
+    } else if code == "ERR_CONFLICT" {
+        .Conflict
+    } else if code == "ERR_BUDGET_EXCEEDED" || code == "ERR_OUTPUT_TOO_LARGE" {
+        .BudgetExceeded
+    } else {
+        .Internal
+    }
+}
+
 priv fn is_safe_ident_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')

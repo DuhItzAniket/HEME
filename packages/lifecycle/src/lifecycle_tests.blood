@@ -606,7 +606,8 @@ test "supervise_worker and supervise_in_context with Clock.Test, Plasma Ctx, and
                 _ => ?
             }
             assert hit_deadline
-            assert std.sys.Clock.Test.reading() == 150_000_000u64
+            // CORE-21c: Attempt 1 fails at t=100ms with next backoff 200ms >= rem 50ms -> fails immediately without wasting sleep!
+            assert std.sys.Clock.Test.reading() == 100_000_000u64
         }
 
         // 4. Cancelled token aborts normal supervision, but succeeds inside `Ctx.Detached`
@@ -736,4 +737,52 @@ test "property: lifecycle_phase transitions are monotonic and terminal states ha
     assert !a.is_terminal() || !allowed
     assert a != .Draining || !allowed || b.is_terminal()
     assert !allowed || a.to_u8() < b.to_u8()
+}
+
+test "regression CORE-19/CORE-20/CORE-21: cross-coordinator guard safety, terminal wait_drained_clock, and healthy-window backoff reset" {
+    // CORE-19: Passing coord1's DrainGuard into coord2.finish_work MUST NOT underflow coord2.in_flight to u64.MAX!
+    let c1 = DrainCoordinator.new()
+    let c2 = DrainCoordinator.new()
+    c1.mark_starting()?
+    c1.mark_ready()?
+    c2.mark_starting()?
+    c2.mark_ready()?
+
+    let g1 = match c1.enter_work() {
+        .Some(g) => g
+        .None => { assert false; return }
+    }
+    assert c1.in_flight() == 1u64 && c2.in_flight() == 0u64
+    c2.finish_work(move g1)
+    assert c2.in_flight() == 0u64
+
+    // CORE-20a: wait_drained_clock stops immediately on terminal .Failed phase without sleeping full timeout
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let cf = DrainCoordinator.new()
+        cf.mark_starting()?
+        cf.mark_failed()?
+        let failed_fast = try {
+            cf.wait_drained_clock("stop", 10_000_000_000u64, 1_000_000u64)?
+            false
+        } catch {
+            LifecycleError.DrainTimeout { elapsed_ms, .. } => elapsed_ms == 0u64
+            _ => ?
+        }
+        assert failed_fast && std.sys.Clock.Test.reading() == 0u64
+    }
+
+    // CORE-21b: RestartBudget resets consecutive backoff once all prior restarts age out of window_ns
+    let b = RestartBudget.new(SupervisorConfig {
+        policy: .Transient,
+        max_restarts: 5u64,
+        window_ns: 1_000u64,
+        base_backoff_ns: 10u64,
+        max_backoff_ns: 160u64,
+    })?
+    assert b.on_exit(true, 100u64) == .RestartAfter { delay_ns: 10u64, attempt: 1u64 }
+    assert b.on_exit(true, 200u64) == .RestartAfter { delay_ns: 20u64, attempt: 2u64 }
+    assert b.on_exit(true, 300u64) == .RestartAfter { delay_ns: 40u64, attempt: 3u64 }
+    // After window_ns elapses cleanly (t = 2_000), consecutive resets back to 0 -> delay_ns = 10!
+    assert b.on_exit(true, 2_000u64) == .RestartAfter { delay_ns: 10u64, attempt: 1u64 }
 }

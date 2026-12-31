@@ -175,6 +175,9 @@ pub fn build_core_state(
         max_header_value_bytes: 1_024u64,
         default_timeout_ns: 2_000_000_000u64,
         preferred_zone: "us-east-1a",
+        // Demo simulates requests arriving behind a trusted mTLS/gateway proxy; production
+        // internet-facing edges should keep `trust_proxy_headers: false` and use `heme.antibody`.
+        trust_proxy_headers: true,
         json_cfg: heme.neutrophil.JsonGuardConfig {
             max_bytes: 8_192u64,
             max_depth: 32u64,

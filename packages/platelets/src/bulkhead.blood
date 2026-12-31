@@ -1,25 +1,60 @@
 /// Cancellable FIFO concurrency bulkhead (`linear Bulkhead`) and compiler-enforced
 /// linear concurrency permits (`linear BulkheadPermit`).
 ///
-/// Plain-English summary: backed by a pre-filled token `std.sync.Channel<()>` rather than
-/// `std.sync.Semaphore` so `acquire_timeout` uses `Channel.recv_timeout` and wakes immediately
-/// when the enclosing `std.tasks` scope is cancelled (`PlateletError.Cancelled`, `INV-PLT-03`).
-/// Every acquired slot yields a `linear BulkheadPermit` that MUST be released via `Bulkhead.release`
-/// or `BulkheadPermit.release`, eliminating permit leaks at compile time.
+/// Plain-English summary: backed by a pre-filled token `std.sync.Channel<()>` paired with
+/// explicit atomic `closed` and `in_flight` state plus a unique `bulkhead_id` (`CORE-01`, `BB-04`,
+/// `BB-06`). Guarantees a shut-down bulkhead immediately refuses new permits (`BulkheadClosed`),
+/// `in_flight` never drifts or pins non-zero after shutdown, cross-bulkhead `release()` cannot
+/// corrupt an unrelated bulkhead, and `acquire_timeout` wakes immediately on `CancelToken`
+/// cancellation (`PlateletError.Cancelled`, `INV-PLT-03`).
 namespace heme.platelets
 
 /// Thread-safe, cancellable FIFO concurrency limiter backed by a bounded token `Channel<()>`.
 /// Marked `linear` so its underlying channel is always explicitly released via `Bulkhead.close`.
 pub linear struct Bulkhead {
+    priv bulkhead_id: u64
     priv slots: std.sync.Channel<()>
     priv max_concurrent: u64
+    priv closed: std.sync.Atomic<bool>
+    priv in_flight: std.sync.Atomic<u64>
     priv rejected: std.sync.Atomic<u64>
 }
 
 /// Non-leakable linear concurrency permit minted by `Bulkhead.try_acquire` / `acquire_timeout`.
-/// The Blood compiler rejects dropping a `BulkheadPermit` without returning it via `release`.
+/// Carries `bulkhead_id` so releasing onto a different `Bulkhead` cannot corrupt its counters (`BB-06`).
 pub linear struct BulkheadPermit {
+    priv bulkhead_id: u64
     priv weight: u64
+}
+
+priv fn atomic_u64_load(a: std.sync.Atomic<u64>) -> u64 {
+    a.load(.Acquire)
+}
+
+priv fn atomic_u64_inc(a: std.sync.Atomic<u64>) {
+    let _ = a.fetch_add(1u64, .AcqRel)
+}
+
+priv fn atomic_u64_dec_sat(a: std.sync.Atomic<u64>) {
+    let done = false
+    while !done {
+        let cur = a.load(.Acquire)
+        if cur == 0u64 {
+            return
+        }
+        let (_, ok) = a.compare_exchange(cur, cur - 1u64, .AcqRel, .Acquire)
+        if ok {
+            done = true
+        }
+    }
+}
+
+priv fn atomic_bool_load(a: std.sync.Atomic<bool>) -> bool {
+    a.load(.Acquire)
+}
+
+priv fn atomic_bool_set(a: std.sync.Atomic<bool>) {
+    a.store(true, .Release)
 }
 
 /// Creates a `Bulkhead` holding `max_concurrent` pre-filled FIFO concurrency permits
@@ -33,65 +68,90 @@ pub fn Bulkhead.new(max_concurrent: u64) -> Bulkhead fails { PlateletError } {
         let _ = slots.try_send(())
     }
     Bulkhead {
+        bulkhead_id: std.sync.next_unique_id(),
         slots,
         max_concurrent,
+        closed: std.sync.Atomic.new<bool>(false),
+        in_flight: std.sync.Atomic.new<u64>(0u64),
         rejected: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
-/// Signals closure without consuming `b`, immediately waking any waiters parked in
-/// `acquire_timeout` with `PlateletError.BulkheadClosed` so scoped workers can join before
-/// `Bulkhead.close(move b)` disposes the channel.
+/// Signals closure without consuming `b`, immediately rejecting future permits with
+/// `PlateletError.BulkheadClosed` (`CORE-01`/`BB-04`) and waking waiters in `acquire_timeout`.
 pub fn Bulkhead.shutdown(b: Bulkhead) {
+    atomic_bool_set(b.closed)
     std.sync.Channel.close(b.slots)
 }
 
 /// Consumes `b`, closing and releasing its underlying token channel cleanly.
 pub fn Bulkhead.close(move b: Bulkhead) {
-    let Bulkhead { slots, .. } = move b
+    let Bulkhead { slots, closed, .. } = move b
+    atomic_bool_set(closed)
     std.sync.Channel.release(move slots)
 }
 
+pub fn Bulkhead.bulkhead_id(b: Bulkhead) -> u64 {
+    b.bulkhead_id
+}
+
 pub fn Bulkhead.is_closed(b: Bulkhead) -> bool {
-    b.slots.is_closed()
+    atomic_bool_load(b.closed) || b.slots.is_closed()
 }
 
 pub fn Bulkhead.max_concurrent(b: Bulkhead) -> u64 {
     b.max_concurrent
 }
 
-pub fn Bulkhead.available(b: Bulkhead) -> u64 {
-    b.slots.len()
+pub fn Bulkhead.in_flight(b: Bulkhead) -> u64 {
+    atomic_u64_load(b.in_flight)
 }
 
-pub fn Bulkhead.in_flight(b: Bulkhead) -> u64 {
-    heme.core.saturating_sub_u64(b.max_concurrent, b.slots.len())
+pub fn Bulkhead.available(b: Bulkhead) -> u64 {
+    if b.is_closed() {
+        0u64
+    } else {
+        heme.core.saturating_sub_u64(b.max_concurrent, atomic_u64_load(b.in_flight))
+    }
 }
 
 pub fn Bulkhead.rejected(b: Bulkhead) -> u64 {
-    b.rejected.load(.Acquire)
+    atomic_u64_load(b.rejected)
 }
 
 /// Non-blocking permit acquisition (zero heap allocations).
-/// Fails `PlateletError.BulkheadFull` when saturated or `PlateletError.BulkheadClosed` when closed.
+/// Fails `PlateletError.BulkheadClosed` immediately if closed (`CORE-01`/`BB-04`) or
+/// `PlateletError.BulkheadFull` when saturated.
 pub fn Bulkhead.try_acquire(b: Bulkhead) -> BulkheadPermit fails { PlateletError } {
+    if b.is_closed() {
+        atomic_u64_inc(b.rejected)
+        fail PlateletError.BulkheadClosed
+    }
     match b.slots.try_recv() {
-        .Ok(()) => BulkheadPermit { weight: 1u64 }
+        .Ok(()) => {
+            if b.is_closed() {
+                atomic_u64_inc(b.rejected)
+                fail PlateletError.BulkheadClosed
+            }
+            atomic_u64_inc(b.in_flight)
+            BulkheadPermit { bulkhead_id: b.bulkhead_id, weight: 1u64 }
+        }
         .Err(.Empty) => {
-            let _ = b.rejected.fetch_add(1u64, .AcqRel)
+            atomic_u64_inc(b.rejected)
+            if b.is_closed() {
+                fail PlateletError.BulkheadClosed
+            }
             fail PlateletError.BulkheadFull { max_concurrent: b.max_concurrent }
         }
         .Err(.Closed) => {
-            let _ = b.rejected.fetch_add(1u64, .AcqRel)
+            atomic_u64_inc(b.rejected)
             fail PlateletError.BulkheadClosed
         }
     }
 }
 
 /// Cancellable FIFO permit acquisition waiting up to `timeout_ns` nanoseconds via
-/// `Channel.recv_timeout` (`INV-PLT-03`).
-/// Wakes immediately on `CancelToken` cancellation (`PlateletError.Cancelled`), fails
-/// `PlateletError.BulkheadClosed` if shut down, or `PlateletError.BulkheadFull` on timeout.
+/// `Channel.recv_timeout` (`INV-PLT-03`, `CORE-01`).
 pub fn Bulkhead.acquire_timeout(
     b: Bulkhead,
     timeout_ns: u64,
@@ -101,24 +161,32 @@ pub fn Bulkhead.acquire_timeout(
         if tok.is_cancelled() {
             fail PlateletError.Cancelled
         }
-        if b.slots.is_closed() {
-            let _ = b.rejected.fetch_add(1u64, .AcqRel)
+        if b.is_closed() {
+            atomic_u64_inc(b.rejected)
             fail PlateletError.BulkheadClosed
         }
         match b.slots.recv_timeout(timeout_ns) {
-            .Ok(()) => BulkheadPermit { weight: 1u64 }
+            .Ok(()) => {
+                if b.is_closed() {
+                    atomic_u64_inc(b.rejected)
+                    fail PlateletError.BulkheadClosed
+                }
+                atomic_u64_inc(b.in_flight)
+                BulkheadPermit { bulkhead_id: b.bulkhead_id, weight: 1u64 }
+            }
             .Err(.Timeout) => {
                 if tok.is_cancelled() {
                     fail PlateletError.Cancelled
                 }
-                let _ = b.rejected.fetch_add(1u64, .AcqRel)
+                atomic_u64_inc(b.rejected)
+                if b.is_closed() {
+                    fail PlateletError.BulkheadClosed
+                }
                 fail PlateletError.BulkheadFull { max_concurrent: b.max_concurrent }
             }
             .Err(.Closed) => {
-                // `Channel.recv_timeout` returns `.Closed` both when the channel is closed and when
-                // the enclosing scope's `CancelToken` cancels the wait; distinguish precisely via `is_closed()`.
-                if b.slots.is_closed() {
-                    let _ = b.rejected.fetch_add(1u64, .AcqRel)
+                if b.is_closed() {
+                    atomic_u64_inc(b.rejected)
                     fail PlateletError.BulkheadClosed
                 }
                 fail PlateletError.Cancelled
@@ -127,15 +195,67 @@ pub fn Bulkhead.acquire_timeout(
     }
 }
 
-/// Consumes `permit` and returns its concurrency slot to `b` (zero heap allocations).
+/// Cancellation-detached timed permit acquisition used when `heme.plasma.Ctx` has detached
+/// from ambient scope cancellation (`CORE-07`). Waits up to `timeout_ns` via `std.sys.Clock`
+/// without failing early on a cancelled outer task scope.
+pub fn Bulkhead.acquire_timeout_detached(
+    b: Bulkhead,
+    timeout_ns: u64,
+) -> BulkheadPermit needs { std.sys.Clock } fails { PlateletError } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = heme.core.deadline_at(start_ns, timeout_ns)
+    loop {
+        if b.is_closed() {
+            atomic_u64_inc(b.rejected)
+            fail PlateletError.BulkheadClosed
+        }
+        match b.slots.try_recv() {
+            .Ok(()) => {
+                if b.is_closed() {
+                    atomic_u64_inc(b.rejected)
+                    fail PlateletError.BulkheadClosed
+                }
+                atomic_u64_inc(b.in_flight)
+                return BulkheadPermit { bulkhead_id: b.bulkhead_id, weight: 1u64 }
+            }
+            .Err(.Closed) => {
+                atomic_u64_inc(b.rejected)
+                fail PlateletError.BulkheadClosed
+            }
+            .Err(.Empty) => {
+                let now_ns = std.sys.Clock.now()
+                let rem = heme.core.remaining_ns(now_ns, deadline_ns)
+                if rem == 0u64 {
+                    atomic_u64_inc(b.rejected)
+                    fail PlateletError.BulkheadFull { max_concurrent: b.max_concurrent }
+                }
+                let slice_ns = if rem < 1_000_000u64 { rem } else { 1_000_000u64 }
+                std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
+            }
+        }
+    }
+}
+
+/// Consumes `permit` and returns its concurrency slot to `b` ONLY if `permit` was minted by `b`
+/// (`bulkhead_id` match prevents cross-bulkhead corruption, `CORE-01`/`BB-06`).
 pub fn Bulkhead.release(b: Bulkhead, move permit: BulkheadPermit) {
-    let BulkheadPermit { .. } = move permit
-    let _ = b.slots.try_send(())
+    let BulkheadPermit { bulkhead_id, .. } = move permit
+    if bulkhead_id == b.bulkhead_id {
+        atomic_u64_dec_sat(b.in_flight)
+        if !b.is_closed() {
+            let _ = b.slots.try_send(())
+        }
+    }
 }
 
 /// Returns the concurrency weight of `p` (`1`).
 pub fn BulkheadPermit.weight(p: BulkheadPermit) -> u64 {
     p.weight
+}
+
+/// Returns the unique identifier of the `Bulkhead` that minted `p`.
+pub fn BulkheadPermit.bulkhead_id(p: BulkheadPermit) -> u64 {
+    p.bulkhead_id
 }
 
 /// Consumes `permit` and returns its concurrency slot to `b`.
@@ -144,51 +264,55 @@ pub fn BulkheadPermit.release(move permit: BulkheadPermit, b: Bulkhead) {
 }
 
 /// Borrowed, `Shareable` handle to a `Bulkhead` for concurrent `std.tasks` `scope` / `fork` tasks.
-/// Because `Bulkhead` is `linear` (so its `Channel<()>` must be closed once via `Bulkhead.close`),
-/// tasks inside a `scope` borrow `let h = b.handle()` (`from { b }`): the compiler statically
-/// guarantees `b` cannot be closed until every task borrowing `h` has joined.
 @derive(Copy)
 pub struct BulkheadHandle {
+    priv bulkhead_id: u64
     priv slots: view std.sync.Channel<()>
     priv max_concurrent: u64
+    priv closed: view std.sync.Atomic<bool>
+    priv in_flight: view std.sync.Atomic<u64>
     priv rejected: view std.sync.Atomic<u64>
 }
 
 /// Borrows a `Shareable` handle to `b` suitable for capture across scoped `std.tasks` `fork` workers.
 pub fn Bulkhead.handle(b: Bulkhead) -> BulkheadHandle from { b } {
     BulkheadHandle {
+        bulkhead_id: b.bulkhead_id,
         slots: b.slots,
         max_concurrent: b.max_concurrent,
+        closed: b.closed,
+        in_flight: b.in_flight,
         rejected: b.rejected,
     }
 }
 
+pub fn BulkheadHandle.bulkhead_id(h: BulkheadHandle) -> u64 {
+    h.bulkhead_id
+}
+
 pub fn BulkheadHandle.shutdown(h: BulkheadHandle) {
+    atomic_bool_set(h.closed)
     std.sync.Channel.close(h.slots)
 }
 
 pub fn BulkheadHandle.is_closed(h: BulkheadHandle) -> bool {
-    h.slots.is_closed()
+    atomic_bool_load(h.closed) || h.slots.is_closed()
 }
 
 pub fn BulkheadHandle.max_concurrent(h: BulkheadHandle) -> u64 {
     h.max_concurrent
 }
 
-pub fn BulkheadHandle.available(h: BulkheadHandle) -> u64 {
-    h.slots.len()
-}
-
 pub fn BulkheadHandle.in_flight(h: BulkheadHandle) -> u64 {
-    heme.core.saturating_sub_u64(h.max_concurrent, h.slots.len())
+    atomic_u64_load(h.in_flight)
 }
 
-priv fn atomic_u64_load(a: std.sync.Atomic<u64>) -> u64 {
-    a.load(.Acquire)
-}
-
-priv fn atomic_u64_inc(a: std.sync.Atomic<u64>) {
-    let _ = a.fetch_add(1u64, .AcqRel)
+pub fn BulkheadHandle.available(h: BulkheadHandle) -> u64 {
+    if h.is_closed() {
+        0u64
+    } else {
+        heme.core.saturating_sub_u64(h.max_concurrent, atomic_u64_load(h.in_flight))
+    }
 }
 
 pub fn BulkheadHandle.rejected(h: BulkheadHandle) -> u64 {
@@ -196,10 +320,24 @@ pub fn BulkheadHandle.rejected(h: BulkheadHandle) -> u64 {
 }
 
 pub fn BulkheadHandle.try_acquire(h: BulkheadHandle) -> BulkheadPermit fails { PlateletError } {
+    if h.is_closed() {
+        atomic_u64_inc(h.rejected)
+        fail PlateletError.BulkheadClosed
+    }
     match h.slots.try_recv() {
-        .Ok(()) => BulkheadPermit { weight: 1u64 }
+        .Ok(()) => {
+            if h.is_closed() {
+                atomic_u64_inc(h.rejected)
+                fail PlateletError.BulkheadClosed
+            }
+            atomic_u64_inc(h.in_flight)
+            BulkheadPermit { bulkhead_id: h.bulkhead_id, weight: 1u64 }
+        }
         .Err(.Empty) => {
             atomic_u64_inc(h.rejected)
+            if h.is_closed() {
+                fail PlateletError.BulkheadClosed
+            }
             fail PlateletError.BulkheadFull { max_concurrent: h.max_concurrent }
         }
         .Err(.Closed) => {
@@ -218,21 +356,31 @@ pub fn BulkheadHandle.acquire_timeout(
         if tok.is_cancelled() {
             fail PlateletError.Cancelled
         }
-        if h.slots.is_closed() {
+        if h.is_closed() {
             atomic_u64_inc(h.rejected)
             fail PlateletError.BulkheadClosed
         }
         match h.slots.recv_timeout(timeout_ns) {
-            .Ok(()) => BulkheadPermit { weight: 1u64 }
+            .Ok(()) => {
+                if h.is_closed() {
+                    atomic_u64_inc(h.rejected)
+                    fail PlateletError.BulkheadClosed
+                }
+                atomic_u64_inc(h.in_flight)
+                BulkheadPermit { bulkhead_id: h.bulkhead_id, weight: 1u64 }
+            }
             .Err(.Timeout) => {
                 if tok.is_cancelled() {
                     fail PlateletError.Cancelled
                 }
                 atomic_u64_inc(h.rejected)
+                if h.is_closed() {
+                    fail PlateletError.BulkheadClosed
+                }
                 fail PlateletError.BulkheadFull { max_concurrent: h.max_concurrent }
             }
             .Err(.Closed) => {
-                if h.slots.is_closed() {
+                if h.is_closed() {
                     atomic_u64_inc(h.rejected)
                     fail PlateletError.BulkheadClosed
                 }
@@ -243,33 +391,50 @@ pub fn BulkheadHandle.acquire_timeout(
 }
 
 pub fn BulkheadHandle.release(h: BulkheadHandle, move permit: BulkheadPermit) {
-    let BulkheadPermit { .. } = move permit
-    let _ = h.slots.try_send(())
+    let BulkheadPermit { bulkhead_id, .. } = move permit
+    if bulkhead_id == h.bulkhead_id {
+        atomic_u64_dec_sat(h.in_flight)
+        if !h.is_closed() {
+            let _ = h.slots.try_send(())
+        }
+    }
 }
 
 /// Non-blocking scoped bulkhead helper forwarding caller `needs` and `fails E`.
-/// Returns `.None` when full/closed and guarantees permit release via `defer` on every normal or `fail` exit.
+/// Returns `.None` when closed or full and guarantees atomic `in_flight` & slot release via `defer`.
 @inline
 pub fn Bulkhead.try_run<T: ?Discard>(
     b: Bulkhead,
     body: () -> T from { body } fails E,
 ) -> Option<T> fails E {
+    if b.is_closed() {
+        atomic_u64_inc(b.rejected)
+        return .None
+    }
     match b.slots.try_recv() {
         .Ok(()) => {
+            if b.is_closed() {
+                atomic_u64_inc(b.rejected)
+                return .None
+            }
+            atomic_u64_inc(b.in_flight)
             defer {
-                let _ = b.slots.try_send(())
+                atomic_u64_dec_sat(b.in_flight)
+                if !b.is_closed() {
+                    let _ = b.slots.try_send(())
+                }
             }
             .Some(body()?)
         }
         .Err(.Empty) | .Err(.Closed) => {
-            let _ = b.rejected.fetch_add(1u64, .AcqRel)
+            atomic_u64_inc(b.rejected)
             .None
         }
     }
 }
 
 /// Scoped bulkhead helper for `Result`-returning operations, failing `BulkheadFull`/`BulkheadClosed`
-/// when saturated and guaranteeing permit release on both `.Ok` and `.Err`.
+/// when saturated/closed and guaranteeing permit release on both `.Ok` and `.Err`.
 @inline
 pub fn Bulkhead.run_result<T, E>(
     b: Bulkhead,

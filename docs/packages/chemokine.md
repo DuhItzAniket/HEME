@@ -112,8 +112,9 @@ All public symbols below match live `blood map --docs packages/chemokine` output
 
 ### 5.4 Load Balancers (`packages/chemokine/src/balancer.blood`)
 
-- **`pub struct WrrCursor`**:
+- **`pub struct WrrCursor`** (keyed by 128-bit SipHash-1-3 of `ComponentId` inside pre-allocated `Vec<WrrSlot>` so `SecureMap.remove` swap-delete and zone alternation never corrupt per-endpoint weights while preserving `0` heap allocations):
   - `WrrCursor.new() -> WrrCursor`
+  - `WrrCursor.with_key(sip_key: std.crypto.SipKey) -> WrrCursor`
   - `WrrCursor.with_capacity(capacity: u64) -> WrrCursor`
   - `WrrCursor.reset(mut c: WrrCursor)`
   - `WrrCursor.selections(c: WrrCursor) -> u64`
@@ -148,7 +149,7 @@ flowchart LR
 | Selector | Time Complexity | State Required | Best Used For |
 |---|---|---|---|
 | `select_p2c_ewma` | `O(N)` zero-alloc scan | Stateless (caller passes `seed: u64`) | General latency-sensitive RPCs with heterogeneous backend capacity and shifting load |
-| `select_weighted_round_robin` / `_in_zone` | `O(N)` zero-alloc (pre-sized cursor) | `WrrCursor` (`Vec<i64>` of length `N`) | Smooth, deterministic weighted distribution across tiers without burst clumping |
+| `select_weighted_round_robin` / `_in_zone` | `O(N)` zero-alloc (pre-sized cursor) | `WrrCursor` (`ComponentId`-keyed `Vec<WrrSlot>`) | Smooth, deterministic weighted distribution across tiers without burst clumping or swap-delete drift |
 | `select_rendezvous_hash` / `_in_zone` | `O(N)` zero-alloc keyed SipHash-1-3 | Stateless (caller passes `SipKey` + `routing_key`) | Cache affinity, stateful sessions, shard routing with minimal disruption on topology changes |
 
 ---

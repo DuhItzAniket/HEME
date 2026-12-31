@@ -53,7 +53,7 @@ Package {
 
 ### From an External Blood Workspace
 
-Reference `packages/t_reg` (and `packages/core`) via `.Path` or a pinned `.Git` dependency with `caps: []` and `allow_ffi: false`. Reference symbols anywhere by dot-qualified path (`heme.t_reg.AimdLimiter`, `heme.t_reg.VegasLimiter`, `heme.t_reg.QuotaGovernor`, `heme.t_reg.ConcurrencyLease`, `heme.t_reg.TenantLease`).
+In Blood `v0.0.28`, `.Path` dependencies must share a common ancestor `Workspace` (pointing `.Path` across unrelated workspace roots is rejected by the compiler). External workspaces should reference `heme.t_reg` and `heme.core` via pinned `.Git` dependencies (`source: .Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit-sha>" }`) with `caps: []` and `allow_ffi: false`. Reference symbols anywhere by dot-qualified path (`heme.t_reg.AimdLimiter`, `heme.t_reg.VegasLimiter`, `heme.t_reg.QuotaGovernor`, `heme.t_reg.ConcurrencyLease`, `heme.t_reg.TenantLease`).
 
 ---
 
@@ -103,14 +103,9 @@ All public symbols below match live `blood map --docs packages/t_reg` output on 
   - `AimdConfig.new(min_limit: u64, initial_limit: u64, max_limit: u64, backoff_bps: heme.core.BasisPoints, rtt_threshold_ns: u64) -> AimdConfig fails { TregError }`
   - `AimdConfig.validate(cfg: AimdConfig) fails { TregError }`
 - **`pub struct AimdLimiter`**:
-  - `AimdLimiter.new(cfg: AimdConfig) -> AimdLimiter fails { TregError }`
-  - `AimdLimiter.config(l: AimdLimiter) -> AimdConfig`, `limit(l: AimdLimiter) -> u64`, `in_flight(l: AimdLimiter) -> u64`, `available(l: AimdLimiter) -> u64`, `epoch(l: AimdLimiter) -> u64`, `stats(l: AimdLimiter) -> LimiterStats`
-  - `AimdLimiter.try_acquire(mut l: AimdLimiter) -> Result<ConcurrencyLease, TregError>`
-  - `AimdLimiter.acquire(mut l: AimdLimiter) -> ConcurrencyLease fails { TregError }`
-  - `AimdLimiter.complete_ok(mut l: AimdLimiter, move lease: ConcurrencyLease, rtt_ns: u64) fails { TregError }`
-  - `AimdLimiter.complete_dropped(mut l: AimdLimiter, move lease: ConcurrencyLease)`
-  - `AimdLimiter.cancel(mut l: AimdLimiter, move lease: ConcurrencyLease)`
-  - `AimdLimiter.reset(mut l: AimdLimiter)`
+  - `AimdLimiter.new(cfg: AimdConfig) -> AimdLimiter fails { TregError }`, `AimdLimiter.with_id(cfg: AimdConfig, limiter_id: u64) -> AimdLimiter fails { TregError }`
+  - `AimdLimiter.limiter_id(l: AimdLimiter) -> u64`, `config`, `limit`, `in_flight`, `available`, `epoch`, `stats`
+  - `try_acquire`, `acquire`, `complete_ok`, `complete_dropped`, `cancel` *(all reject cross-instance leases whose `limiter_id` does not match)*, `reset`.
 
 ### 5.4 Vegas RTT-Gradient Concurrency Limiter (`packages/t_reg/src/vegas.blood`)
 
@@ -118,15 +113,10 @@ All public symbols below match live `blood map --docs packages/t_reg` output on 
   - Fields: `min_limit = 1`, `initial_limit = 16`, `max_limit = 256`, `alpha = 2`, `beta = 6`, `probe_interval = 100`, `increase_step = 1`, `decrease_step = 1`, `drop_backoff_bps: heme.core.BasisPoints`, `probe_decay_bps: heme.core.BasisPoints`.
   - `VegasConfig.new(min_limit: u64, initial_limit: u64, max_limit: u64, alpha: u64, beta: u64, probe_interval: u64, drop_backoff_bps: heme.core.BasisPoints, probe_decay_bps: heme.core.BasisPoints) -> VegasConfig fails { TregError }`
   - `VegasConfig.validate(cfg: VegasConfig) fails { TregError }`
-- **`pub struct VegasLimiter`**:
-  - `VegasLimiter.new(cfg: VegasConfig) -> VegasLimiter fails { TregError }`
-  - `VegasLimiter.config(l: VegasLimiter) -> VegasConfig`, `limit(l: VegasLimiter) -> u64`, `in_flight(l: VegasLimiter) -> u64`, `available(l: VegasLimiter) -> u64`, `epoch(l: VegasLimiter) -> u64`, `min_rtt_ns(l: VegasLimiter) -> u64`, `last_queue_estimate(l: VegasLimiter) -> u64`, `total_probe_decays(l: VegasLimiter) -> u64`, `stats(l: VegasLimiter) -> LimiterStats`
-  - `VegasLimiter.try_acquire(mut l: VegasLimiter) -> Result<ConcurrencyLease, TregError>`
-  - `VegasLimiter.acquire(mut l: VegasLimiter) -> ConcurrencyLease fails { TregError }`
-  - `VegasLimiter.complete_ok(mut l: VegasLimiter, move lease: ConcurrencyLease, rtt_ns: u64) fails { TregError }`
-  - `VegasLimiter.complete_dropped(mut l: VegasLimiter, move lease: ConcurrencyLease)`
-  - `VegasLimiter.cancel(mut l: VegasLimiter, move lease: ConcurrencyLease)`
-  - `VegasLimiter.reset(mut l: VegasLimiter)`
+- **`pub struct VegasLimiter`** (scales effective `alpha`/`beta` when `limit <= beta` so severe RTT spikes contract down to `min_limit`, gates expansion on utilization `>= 50%` & `!severe_latency`, and suppresses upward `probe_decay_bps` drift during congested windows):
+  - `VegasLimiter.new(cfg: VegasConfig) -> VegasLimiter fails { TregError }`, `VegasLimiter.with_id(cfg: VegasConfig, limiter_id: u64) -> VegasLimiter fails { TregError }`
+  - `VegasLimiter.limiter_id(l: VegasLimiter) -> u64`, `config`, `limit`, `in_flight`, `available`, `epoch`, `min_rtt_ns`, `last_queue_estimate`, `total_probe_decays`, `stats`
+  - `try_acquire`, `acquire`, `complete_ok`, `complete_dropped`, `cancel` *(rejects foreign `limiter_id` leases)*, `reset`.
 
 ### 5.5 Multi-Tenant Quota Governance (`packages/t_reg/src/quota.blood`)
 
@@ -144,18 +134,16 @@ All public symbols below match live `blood map --docs packages/t_reg` output on 
   - `TenantLease.reserved_cost(lease: TenantLease) -> u64`
   - `TenantLease.epoch(lease: TenantLease) -> u64`
 - **`pub struct QuotaGovernor`**:
-  - `QuotaGovernor.new(key: std.crypto.SipKey, max_tenants: u64, global_max_in_flight: u64) -> QuotaGovernor fails { TregError }`
-  - `tenant_count`, `max_tenants`, `global_limit`, `global_in_flight`, `contains_tenant`, `stats`, `tenant_stats`
+  - `QuotaGovernor.new(key: std.crypto.SipKey, max_tenants: u64, global_max_in_flight: u64) -> QuotaGovernor fails { TregError }`, `QuotaGovernor.with_id(key, max_tenants, global_max_in_flight, limiter_id) -> QuotaGovernor fails { TregError }`
+  - `limiter_id`, `tenant_count`, `max_tenants`, `global_limit`, `global_in_flight`, `contains_tenant`, `stats`, `tenant_stats`
   - `QuotaGovernor.register_tenant(mut gov: QuotaGovernor, tenant_id: str, policy: TenantPolicy) fails { TregError }`
   - `QuotaGovernor.attenuate_tenant(mut gov: QuotaGovernor, tenant_id: str, max_in_flight: u64, max_tokens: u64) fails { TregError }`
   - `QuotaGovernor.attenuate_global_limit(mut gov: QuotaGovernor, new_global_max: u64) fails { TregError }`
   - `QuotaGovernor.refill_tenant(mut gov: QuotaGovernor, tenant_id: str, tokens: u64) fails { TregError }`
-  - `QuotaGovernor.remove_tenant(mut gov: QuotaGovernor, tenant_id: str) -> bool`
+  - `QuotaGovernor.remove_tenant(mut gov: QuotaGovernor, tenant_id: str) -> bool` *(preserves active in-flight accounting via `orphaned_epochs` until live `TenantLease`s finish so `global_in_flight` never drops prematurely)*
   - `QuotaGovernor.try_admit(mut gov: QuotaGovernor, tenant_id: str, cost: u64) -> Result<TenantLease, TregError>`
   - `QuotaGovernor.admit(mut gov: QuotaGovernor, tenant_id: str, cost: u64) -> TenantLease fails { TregError }`
-  - `QuotaGovernor.complete(mut gov: QuotaGovernor, move lease: TenantLease)`
-  - `QuotaGovernor.complete_with_actual(mut gov: QuotaGovernor, move lease: TenantLease, actual_cost: u64) -> u64`
-  - `QuotaGovernor.cancel(mut gov: QuotaGovernor, move lease: TenantLease)`
+  - `QuotaGovernor.complete`, `complete_with_actual`, `cancel` *(reject foreign `limiter_id` leases)*
 
 ---
 

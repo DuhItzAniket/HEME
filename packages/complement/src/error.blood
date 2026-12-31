@@ -26,8 +26,8 @@ pub const MAX_GATE_HEADERS: u64 = 256u64
 /// Default maximum header count per `GateRequest`.
 pub const DEFAULT_MAX_GATE_HEADERS: u64 = 64u64
 
-/// Hard upper bound on any single header value length (`64 KiB`).
-pub const MAX_HEADER_VALUE_BYTES: u64 = 65_536u64
+/// Hard upper bound on any single header value length (`8 KiB`, aligned with `heme.neutrophil`).
+pub const MAX_HEADER_VALUE_BYTES: u64 = 8_192u64
 
 /// Default maximum header value length (`4 KiB`).
 pub const DEFAULT_MAX_HEADER_VALUE_BYTES: u64 = 4_096u64
@@ -47,6 +47,7 @@ pub enum SecurityStage {
 pub enum SecurityVerdict {
     Allowed
     DeniedQuarantined { expires_at_ns: u64, strikes: u64 }
+    DeniedQuarantineFull { max: u64 }
     DeniedIngress
     DeniedRateLimited { retry_after_ns: u64 }
     DeniedAuthz
@@ -56,7 +57,7 @@ pub enum SecurityVerdict {
 pub fn SecurityVerdict.is_allowed(v: SecurityVerdict) -> bool {
     match v {
         .Allowed => true
-        .DeniedQuarantined { .. } | .DeniedIngress | .DeniedRateLimited { .. } | .DeniedAuthz => false
+        .DeniedQuarantined { .. } | .DeniedQuarantineFull { .. } | .DeniedIngress | .DeniedRateLimited { .. } | .DeniedAuthz => false
     }
 }
 

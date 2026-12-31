@@ -1,0 +1,43 @@
+/// Permanent black-box adversarial & security regression test suite (`heme.blackbox_audit`)
+/// spanning all 21 HEME library packages. Encodes every Wave 6 independent-review finding
+/// (`BB-01`..`BB-15`, `SEC-01`..`SEC-24`, `CORE-01`..`CORE-31`) as executable regression tests
+/// with explicit least-privilege capabilities, zero FFI, zero `std.Unsafe`, and zero `sleep()`.
+Package {
+    name: "heme.blackbox_audit"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" } }
+        Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "heme.rbc", source: .Path { path: "../../packages/rbc" } }
+        Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.macrophage", source: .Path { path: "../../packages/macrophage" } }
+        Dep { name: "heme.complement", source: .Path { path: "../../packages/complement" } }
+        Dep { name: "heme.memory", source: .Path { path: "../../packages/memory" } }
+        Dep { name: "heme.agent", source: .Path { path: "../../packages/agent" } }
+        Dep { name: "heme.observability", source: .Path { path: "../../packages/observability" } }
+        Dep { name: "heme.capillary", source: .Path { path: "../../packages/capillary" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "heme.mcp", source: .Path { path: "../../packages/mcp" } }
+        Dep { name: "heme.antibody", source: .Path { path: "../../packages/antibody" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        Dep { name: "metrics", source: .Blood, caps: [] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "jwt", source: .Blood, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

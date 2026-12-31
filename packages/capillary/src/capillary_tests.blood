@@ -70,6 +70,7 @@ priv fn make_test_gate(
         max_header_value_bytes: 512u64,
         default_timeout_ns: 2_000_000_000u64,
         preferred_zone: "zone-a",
+        trust_proxy_headers: true,
         json_cfg: heme.neutrophil.JsonGuardConfig {
             max_bytes: 1_024u64,
             max_depth: 16u64,
@@ -197,7 +198,9 @@ priv layer TestCapillaryApp(
 }
 
 test "capillary_error ClassifyError mapping, HTTP status codes, and Retry-After rounding" {
-    assert heme.core.ClassifyError.error_class(CapillaryError.InvalidConfig { detail: "x" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CapillaryError.InvalidConfig { detail: "x" }) == .Internal
+    assert CapillaryError.InvalidConfig { detail: "x" }.http_status() == 500u16
+    assert CapillaryError.Unauthorized { code: "U", detail: "d" }.http_status() == 401u16
     assert CapillaryError.PayloadTooLarge { code: "P", detail: "d" }.http_status() == 413u16
     assert CapillaryError.RateLimited { code: "R", detail: "d", retry_after_ns: 1u64 }.http_status() == 429u16
     assert CapillaryError.AuthzDenied { code: "A", detail: "d" }.http_status() == 403u16
@@ -208,12 +211,15 @@ test "capillary_error ClassifyError mapping, HTTP status codes, and Retry-After 
     assert retry_after_seconds(1u64) == 1u64
     assert retry_after_seconds(1_000_000_001u64) == 2u64
 
-    let rl_resp = error_to_http_response(CapillaryError.RateLimited {
+    let rl_err = CapillaryError.RateLimited {
         code: "NEU_RATE_LIMITED",
         detail: "slow down",
         retry_after_ns: 1_500_000_000u64,
-    })
+    }
+    let rl_resp = error_to_http_response(rl_err)
     assert rl_resp.header("Retry-After") == .Some("2")
+    let rl_heme = rl_err.to_heme_error("slow down")
+    assert rl_heme.retry_after_ms == .Some(1_500u64)
 
     let herr = CapillaryError.EgressDenied { code: "CAP_HOST_DENIED", detail: "blocked" }.to_heme_error("ssrf")
     assert herr.code == "CAP_HOST_DENIED" && herr.http_status() == 403u16
@@ -361,4 +367,121 @@ test "attach_context_headers echoes CorrelationId and formatted W3C traceparent"
     let resp = attach_context_headers(http.Response.ok("ok"), ctx)
     assert resp.header("X-Correlation-Id") == .Some("corr-ctx-echo-99")
     assert resp.header("traceparent") == .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+}
+
+test "regression CORE-04/CORE-22/CORE-D4/BB-05: Recovering canary distribution, two-phase begin/finish_dispatch, proxy-header opt-in, and header parsing" {
+    // 1. CORE-04a / BB-05: Recovering (25% canary) MUST admit Normal traffic after first shed (no permanent starvation)
+    let gate = make_test_gate(100u64, 1_000u64)?
+    let bad_sig = heme.coagulation.CascadeSignal.from_metrics(5_000u64, 0u64, 0u64, 0u64)?
+    let _ = gate.cascade.evaluate(bad_sig, 1_000u64)
+    assert gate.cascade.stage() == .Shedding
+    let ok_sig = heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 5u64)?
+    let _ = gate.cascade.evaluate(ok_sig, 10_000_000_000u64)
+    assert gate.cascade.stage() == .Recovering
+
+    let saw_shed = false
+    let admitted_after_shed = 0u64
+    let total_admitted = 0u64
+    for i in 0u64..1_000u64 {
+        let ok = try {
+            let _ = gate.dispatch_protected(.Normal, 1_000_000u64, 10_000_000_000u64 + i)?
+            true
+        } catch {
+            CapillaryError.ServiceUnavailable { .. } => false
+            _ => ?
+        }
+        if ok {
+            total_admitted = total_admitted + 1u64
+            if saw_shed {
+                admitted_after_shed = admitted_after_shed + 1u64
+            }
+        } else {
+            saw_shed = true
+        }
+    }
+    assert saw_shed && admitted_after_shed > 100u64 && total_admitted > 150u64 && total_admitted < 380u64
+
+    // 2. CORE-04b: Two-phase begin_dispatch / finish_dispatch holds live in_flight + active_requests and trips breaker on failure
+    let gate2 = make_test_gate(100u64, 1_000u64)?
+    let d_guard = gate2.begin_dispatch(.Normal, 1_000u64)?
+    assert gate2.limiter.in_flight() == 1u64
+    let ep_res = try heme.core.ComponentId.parse(d_guard.upstream_str().to_owned())
+    let active_before = match ep_res {
+        .Ok(ref_id) => match gate2.endpoints.get_view(ref_id) {
+            .Some(ep) => ep.active_requests
+            .None => 0u64
+        }
+        .Err(_) => 0u64
+    }
+    let _ = gate2.finish_dispatch(move d_guard, false, 5_000_000u64, 1_010u64)
+    assert active_before == 1u64
+    assert gate2.limiter.in_flight() == 0u64
+    let ep_id = ep_res?
+    match gate2.endpoints.get_view(ep_id) {
+        .Some(ep) => assert ep.active_requests == 0u64
+        .None => assert false
+    }
+    // Second failure trips breaker (min_calls = 2, failure_rate_bps = 5_000)
+    let d_guard2 = gate2.begin_dispatch(.Normal, 1_020u64)?
+    let _ = gate2.finish_dispatch(move d_guard2, false, 5_000_000u64, 1_030u64)
+    assert gate2.breaker.stats().state == .Open
+    let open_blocked = try {
+        let g3 = gate2.begin_dispatch(.Normal, 1_040u64)?
+        gate2.cancel_dispatch(move g3)
+        false
+    } catch {
+        CapillaryError.ServiceUnavailable { code, .. } => code == "PLT_CIRCUIT_OPEN"
+        _ => ?
+    }
+    assert open_blocked
+
+    // 3. CORE-22: case-insensitive X-Priority, comma-split X-Role, and distinct BulkheadClosed code
+    assert parse_priority_header(.Some("CRITICAL")) == .Critical
+    assert parse_priority_header(.Some("High")) == .High
+    assert parse_priority_header(.Some("Best-Effort")) == .BestEffort
+    let roles = parse_roles_header("reader, writer , admin")
+    assert roles.len() == 3u64 && roles[0u64] == "reader" && roles[1u64] == "writer" && roles[2u64] == "admin"
+
+    let bh = heme.platelets.Bulkhead.new(2u64)?
+    defer heme.platelets.Bulkhead.close(move bh)
+    bh.shutdown()
+    let closed_code = try {
+        let p = try_acquire_bulkhead(bh.handle())?
+        heme.platelets.BulkheadHandle.release(bh.handle(), move p)
+        ""
+    } catch {
+        CapillaryError.ServiceUnavailable { code, .. } => code
+        _ => ?
+    }
+    assert closed_code == "PLT_BULKHEAD_CLOSED"
+
+    // 4. CORE-D4: trust_proxy_headers defaults to false, refusing unsigned X-Subject promotion -> 401 Unauthorized
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let safe_gate = make_test_gate(10u64, std.sys.Clock.now())?
+        safe_gate.cfg.trust_proxy_headers = false
+        let store = std.sync.Shared.new_mutex<CapillaryGate>(move safe_gate)
+        defer std.sync.Shared.release_mutex(move store)
+        let drain_raw = heme.lifecycle.DrainCoordinator.new()
+        drain_raw.mark_starting()?
+        drain_raw.mark_ready()?
+        let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
+        defer std.sync.Shared.release(move drain)
+        let bh2 = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh2)
+
+        provide { TestCapillaryApp(store, drain, bh2.handle()) } {
+            let spoofed = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "spoof")
+                    .header("X-Subject", "admin")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .body_json("{}"),
+                http.Config {},
+            )
+            assert spoofed.status == 401u16
+        }
+    }
 }

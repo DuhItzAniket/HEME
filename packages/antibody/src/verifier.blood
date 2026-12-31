@@ -11,17 +11,7 @@
 /// wire `pkg/crypto/awslc` at startup.
 namespace heme.antibody
 
-priv const NS_PER_SEC: u64 = 1_000_000_000u64
-priv const MAX_SECS_BEFORE_NS_SAT: u64 = 18_446_744_073u64
 priv const MAX_I64_AS_U64: u64 = 9_223_372_036_854_775_807u64
-
-priv fn secs_to_ns_sat(secs: u64) -> u64 {
-    if secs >= MAX_SECS_BEFORE_NS_SAT {
-        std.u64.MAX
-    } else {
-        secs * NS_PER_SEC
-    }
-}
 
 priv fn is_claim_ascii(b: u8) -> bool {
     b >= 0x20u8 && b <= 0x7Eu8
@@ -78,6 +68,7 @@ pub struct TokenPolicy {
     pub required_typ: Option<str> = .Some("JWT")
     pub default_kid: Option<str> = .None
     pub clock_skew_secs: u64 = 30u64
+    pub max_token_lifetime_secs: u64 = DEFAULT_MAX_TOKEN_LIFETIME_SECS
     pub max_token_bytes: u64 = MAX_TOKEN_BYTES
     pub require_jti: bool = true
     pub require_tenant: bool = false
@@ -169,6 +160,19 @@ pub fn TokenPolicy.with_reject_future_iat(p: TokenPolicy, reject_future_iat: boo
     next
 }
 
+/// Returns a copy of `p` with `max_token_lifetime_secs` bounded in `1..=MAX_TOKEN_LIFETIME_SECS_CEILING`.
+pub fn TokenPolicy.with_max_token_lifetime_secs(
+    p: TokenPolicy,
+    max_lifetime_secs: u64,
+) -> TokenPolicy fails { AntibodyError } {
+    if max_lifetime_secs == 0u64 || max_lifetime_secs > MAX_TOKEN_LIFETIME_SECS_CEILING {
+        fail AntibodyError.InvalidConfig
+    }
+    let next = p.clone()
+    next.max_token_lifetime_secs = max_lifetime_secs
+    next
+}
+
 /// Returns a copy of `p` with `max_token_bytes` capped in `1..=MAX_TOKEN_BYTES`.
 pub fn TokenPolicy.with_max_token_bytes(p: TokenPolicy, max_bytes: u64) -> TokenPolicy fails { AntibodyError } {
     if max_bytes == 0u64 || max_bytes > MAX_TOKEN_BYTES {
@@ -209,6 +213,11 @@ pub fn TokenPolicy.validate(p: TokenPolicy) fails { AntibodyError } {
     validate_policy_claim(p.issuer)?
     validate_policy_claim(p.audience)?
     if p.clock_skew_secs > MAX_CLOCK_SKEW_SECS {
+        fail AntibodyError.InvalidConfig
+    }
+    if p.max_token_lifetime_secs == 0u64
+        || p.max_token_lifetime_secs > MAX_TOKEN_LIFETIME_SECS_CEILING
+    {
         fail AntibodyError.InvalidConfig
     }
     if p.max_token_bytes == 0u64 || p.max_token_bytes > MAX_TOKEN_BYTES {
@@ -367,6 +376,25 @@ priv fn extract_custom_claims(payload_json: str) -> (Option<str>, Vec<str>) fail
     }
 }
 
+priv fn validate_claim_identifier(raw: str) fails { AntibodyError } {
+    let ok = try {
+        heme.immune.validate_identifier(raw)?
+        true
+    } catch {
+        heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+    }
+    if !ok {
+        fail AntibodyError.InvalidClaims
+    }
+}
+
 priv fn build_principal(sub: str, tenant: Option<str>) -> heme.plasma.PrincipalRef fails { AntibodyError } {
     try {
         heme.plasma.PrincipalRef.new(sub, tenant, "bearer-jwt")?
@@ -487,6 +515,9 @@ pub fn verify_token(
         fail AntibodyError.TokenExpired
     }
     let exp_secs = exp_i64.to_u64()
+    if exp_secs > heme.core.saturating_add_u64(now_secs, policy.max_token_lifetime_secs) {
+        fail AntibodyError.InvalidClaims
+    }
 
     let iat_secs: Option<u64> = match verified.claims.iat {
         .Some(v) => {
@@ -502,14 +533,19 @@ pub fn verify_token(
     if policy.require_tenant && tenant is .None {
         fail AntibodyError.InvalidClaims
     }
+    // SEC-22: validate `sub` and optional `tenant` against strict `heme.immune` identifier syntax
+    // before minting a PrincipalRef (blocks `../other`, whitespace, or path-separator injections).
+    validate_claim_identifier(sub)?
+    match tenant {
+        .Some(t) => validate_claim_identifier(t)?
+        .None => ()
+    }
     let principal = build_principal(sub, tenant)?
 
     let jti_out: Option<str> = match verified.claims.jti {
         .Some(j) => {
             let exp_with_skew = heme.core.saturating_add_u64(exp_secs, policy.clock_skew_secs)
-            let exp_ns = secs_to_ns_sat(exp_with_skew)
-            let now_ns = secs_to_ns_sat(now_secs)
-            replay_cache.check_and_record(j, exp_ns, now_ns)?
+            replay_cache.check_and_record(j, exp_with_skew, now_secs)?
             .Some(j)
         }
         .None => {
@@ -580,7 +616,7 @@ pub fn TokenVerifier.revoke_key(mut v: TokenVerifier, kid: str) -> bool {
 
 /// Reclaims expired `jti` entries from `v.replay_cache` at Unix timestamp `now_secs`.
 pub fn TokenVerifier.sweep_expired(mut v: TokenVerifier, now_secs: u64) -> u64 {
-    v.replay_cache.sweep_expired(secs_to_ns_sat(now_secs))
+    v.replay_cache.sweep_expired(now_secs)
 }
 
 /// Verifies `raw_token` at Unix timestamp `now_secs` over the ambient `service crypto.Crypto`.

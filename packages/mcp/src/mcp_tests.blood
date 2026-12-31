@@ -235,7 +235,8 @@ test "ADV-MCP-01 blocks SSRF targets (IMDS and IPv4-mapped IPv6 loopback) with 0
         .Err(e) => e == .CapabilityDenied
     }
 
-    // Valid allowlisted HTTPS target passes cleanly
+    // Valid allowlisted HTTPS target fails QuotaExceeded on ungoverned dispatch_tool (SEC-12),
+    // and passes cleanly via dispatch_tool_governed!
     let ok_req = McpDispatchRequest {
         call_id: "ssrf-3",
         tool_name: "net.fetch",
@@ -243,7 +244,19 @@ test "ADV-MCP-01 blocks SSRF targets (IMDS and IPv4-mapped IPv6 loopback) with 0
         target_path: .None,
         target_url: .Some("https://api.example.com/v1/status"),
     }
-    let r3 = guard.dispatch_tool(call_ctx, ok_req, budget, 3_000u64, |w| {
+    let r_ungov = try guard.dispatch_tool(call_ctx, ok_req, budget, 3_000u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("bypass"))
+    })
+    assert match r_ungov {
+        .Ok(_) => false
+        .Err(e) => e == .QuotaExceeded
+    }
+    assert runs == 0u64
+
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let r3 = guard.dispatch_tool_governed(call_ctx, ok_req, budget, mut gov, 4_000u64, |w| {
         assert w.safe_target is .Some(_)
         runs = runs + 1u64
         Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok"))
@@ -321,8 +334,10 @@ test "ADV-MCP-02 blocks path traversal, Windows ADS, read-only write, and fs_wri
     })
     assert match r_ro { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
 
-    // (e) `fs.write` against read-write `FsScope` with clean relative path succeeds
-    let ok_write = guard.dispatch_tool(rw_ctx, ro_write, budget, 5_000u64, |w| {
+    // (e) `fs.write` against read-write `FsScope` with clean relative path succeeds via dispatch_tool_governed
+    let gov_fs = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov_fs.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let ok_write = guard.dispatch_tool_governed(rw_ctx, ro_write, budget, mut gov_fs, 5_000u64, |w| {
         assert w.safe_path is .Some(_)
         runs = runs + 1u64
         Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("written"))
@@ -367,9 +382,35 @@ test "ADV-MCP-03 blocks 2048-deep JSON nesting bomb and oversized args before Au
     })
     assert match r_bomb { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
     assert runs == 0u64
-    // Rate limiter & ToolBudget were NOT consumed because JSON shield fired first!
+    // Oversized args (> math.sum max_arg_bytes=2048) rejected in O(1) BEFORE rate limiter or ToolBudget!
     assert budget.remaining_calls() == 5u64
     assert !guard.rate_guard().contains_client("client-bomb")
+
+    // SEC-08: Smaller-than-max_arg_bytes JSON nesting bomb (depth=40 > 32, len=81 <= 2048) consumes
+    // a rate-limit token BEFORE O(n) JSON scanning, preventing unthrottled CPU DoS!
+    let small_bomb = std.bytes.Bytes.with_capacity(96u64)
+    for _ in 0u64..40u64 {
+        small_bomb.push_byte('[')
+    }
+    small_bomb.push_byte('0')
+    for _ in 0u64..40u64 {
+        small_bomb.push_byte(']')
+    }
+    let small_bomb_req = McpDispatchRequest {
+        call_id: "bomb-2",
+        tool_name: "math.sum",
+        arguments_json: small_bomb.into_str_lossy(),
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_sb = try guard.dispatch_tool(call_ctx, small_bomb_req, budget, 1_500u64, |_w| {
+        runs = runs + 1u64
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("boom"))
+    })
+    assert match r_sb { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
+    assert runs == 0u64
+    assert budget.remaining_calls() == 5u64
+    assert guard.rate_guard().contains_client("client-bomb")
 
     // Empty call_id rejected fail-closed
     let empty_id = McpDispatchRequest {
@@ -527,14 +568,14 @@ test "enforces ClientRegistryFull HashDoS cap, DeadlineExceeded, and strict_inpu
         .Err(e) => e == .ClientRegistryFull { max_clients: 2u64 }
     }
 
-    // Evicting idle clients reclaims slots cleanly
-    assert guard.evict_idle_clients(5_000u64, 1_000u64) == 2u64
-    let _ = guard.authorize_and_validate(c3, req, 5_000u64)?
+    // Evicting idle clients once refilled (rate=10/s -> 0.1s refills 1 token) reclaims slots cleanly (SEC-19)
+    assert guard.evict_idle_clients(200_000_000u64, 100_000_000u64) == 2u64
+    let _ = guard.authorize_and_validate(c3, req, 200_000_000u64)?
 
     // Expired monotonic deadline fails DeadlineExceeded
     let expired_ctx = build_call_ctx(key, "client-c", "acme", "acme", false)?
-    expired_ctx.deadline_ns = .Some(4_000u64)
-    let r_dl = try guard.authorize_and_validate(expired_ctx, req, 5_000u64)
+    expired_ctx.deadline_ns = .Some(150_000_000u64)
+    let r_dl = try guard.authorize_and_validate(expired_ctx, req, 200_000_000u64)
     assert match r_dl {
         .Ok(_) => false
         .Err(e) => e == .DeadlineExceeded
@@ -635,4 +676,118 @@ test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and te
     }
     assert succeeded <= max_calls
     assert succeeded * 10u64 <= quota_cap
+}
+
+// ---------------------------------------------------------------------------
+// 8. Wave 6B Red-Team Regression Tests (SEC-08, SEC-10, SEC-12, SEC-24 / BB-11 / BB-14)
+// ---------------------------------------------------------------------------
+
+test "SEC-10, SEC-12, SEC-24 / BB-11: dup JSON keys, bidi target_path, caller-tenant quota billing, output bytes, and struct-literal register validation" {
+    let key = test_sip_key()
+
+    // (a) SEC-24 / BB-11: McpToolRegistry.register rejects struct-literal bad action/resource,
+    //     zero estimated_cost_units, and `fs_write: true` with `requires_fs_scope: false`!
+    let reg = McpToolRegistry.with_defaults(key)
+    let bad_res_pol = McpToolPolicy {
+        tool_name: "bad.res",
+        action: "tool.read",
+        resource: "../secret",
+        max_arg_bytes: 512u64,
+        requires_fs_scope: false,
+        fs_write: false,
+        requires_net_scope: false,
+        requires_tenant_quota: false,
+        estimated_cost_units: 10u64,
+    }
+    assert (try reg.register(move bad_res_pol)) is .Err(.InvalidConfig)
+
+    let bad_fs_pol = McpToolPolicy {
+        tool_name: "bad.fswrite",
+        action: "tool.write",
+        resource: "workspace/out",
+        max_arg_bytes: 512u64,
+        requires_fs_scope: false,
+        fs_write: true,
+        requires_net_scope: false,
+        requires_tenant_quota: false,
+        estimated_cost_units: 10u64,
+    }
+    assert (try reg.register(move bad_fs_pol)) is .Err(.InvalidConfig)
+
+    let zero_cost = try McpToolPolicy.new("zero.cost", "tool.read", "workspace/a", 512u64, McpToolCapabilities {}, 0u64)
+    assert zero_cost is .Err(.InvalidConfig)
+
+    // (b) SEC-10: Duplicate JSON keys rejected with InputUnsafe; bidi override U+202E in target_path
+    //     rejected with CapabilityDenied!
+    let guard = build_guard(key, 10u64, 16u64)?
+    let call_ctx = build_call_ctx(key, "client-sec10", "acme", "acme", false)?
+    let dup_req = McpDispatchRequest {
+        call_id: "dup-1",
+        tool_name: "math.sum",
+        arguments_json: "{\"a\":1,\"a\":2}",
+        target_path: .None,
+        target_url: .None,
+    }
+    let r_dup = try guard.authorize_and_validate(call_ctx, dup_req, 1_000u64)
+    assert match r_dup { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
+
+    let bidi_path = "ok\u{202E}txt"
+    let bidi_req = McpDispatchRequest {
+        call_id: "bidi-1",
+        tool_name: "fs.read",
+        arguments_json: "{\"p\":\"ok\"}",
+        target_path: .Some(bidi_path),
+        target_url: .None,
+    }
+    let r_bidi = try guard.authorize_and_validate(call_ctx, bidi_req, 2_000u64)
+    assert match r_bidi { .Ok(_) => false, .Err(e) => e == .CapabilityDenied }
+
+    // (c) SEC-12: Output bytes charged into ToolBudget (not just 2-byte "{}"), and cross-tenant
+    //     admin policy bills CALLER's tenant ("admin-t"), NEVER victim's target_tenant ("victim-t")!
+    let pol2 = heme.immune.PolicyEngine.with_defaults(key)
+    pol2.add_rule(heme.immune.PolicyRule.new(
+        "allow-admin-cross",
+        .Allow,
+        heme.immune.SubjectMatcher.role("mcp.admin")?,
+        "*",
+        "*",
+        false,
+    )?)?
+    let reg2 = build_standard_registry(key)?
+    let rate2 = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 10u64, 16u64)?
+    let guard2 = McpGuard.new(McpGuardConfig {}, move reg2, move rate2, move pol2)?
+
+    let cid_adm = heme.core.CorrelationId.parse("corr-adm-12")?
+    let p_adm = heme.plasma.PrincipalRef.new("admin-1", .Some("admin-t"), "bearer-jwt")?
+    let rctx_adm = heme.plasma.RequestContext.new(move cid_adm, key).with_principal(move p_adm)
+    let fs_adm = heme.capabilities.FsScope.read_only("/srv/tenant-sandbox", 1_048_576u64)?
+    let adm_ctx = McpCallContext.from_request_ctx(
+        rctx_adm,
+        "client-admin",
+        make_roles("mcp.admin"),
+        .Some("victim-t"),
+        .Some(move fs_adm),
+        .None,
+    )
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov.register_tenant("admin-t", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    gov.register_tenant("victim-t", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+
+    let budget = heme.capabilities.ToolBudget.new(4u64, 4_096u64, .None)
+    let req_out = McpDispatchRequest {
+        call_id: "out-1",
+        tool_name: "fs.read",
+        arguments_json: "{}",
+        target_path: .Some("doc.txt"),
+        target_url: .None,
+    }
+    let outcome = guard2.dispatch_tool_governed(adm_ctx, req_out, budget, mut gov, 3_000u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("0123456789"))
+    })?
+    // Input "{}" (2B) + Output "0123456789" (10B) = 12B charged (reserved 2+10=12B)!
+    assert outcome.bytes_charged == 12u64
+    let st_adm = match gov.tenant_stats("admin-t") { .Some(s) => s, .None => fail McpError.InvalidConfig }
+    let st_vic = match gov.tenant_stats("victim-t") { .Some(s) => s, .None => fail McpError.InvalidConfig }
+    assert st_adm.budget_remaining == 90u64
+    assert st_vic.budget_remaining == 100u64
 }

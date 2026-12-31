@@ -316,6 +316,34 @@ priv fn partition_insert_entry(
     .Ok(InsertOutcome { evicted: evicted_now, expired: expired_now })
 }
 
+priv fn ascii_lower_mem(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn mem_contains_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for start in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if ascii_lower_mem(haystack.byte(start + j)) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+/// Returns `true` iff `key` matches a credential/secret identifier (rejected on plaintext `put`;
+/// must be stored via `put_redacted` / `put_redacted_from_ctx`).
+pub fn is_sensitive_memory_key(key: str) -> bool {
+    heme.plasma.is_sensitive_baggage_key(key)
+        || mem_contains_ci(key, "bearer")
+        || mem_contains_ci(key, "jwt")
+}
+
 priv fn store_insert_internal(
     mut store: MemoryStore,
     tenant_id: str,
@@ -327,15 +355,24 @@ priv fn store_insert_internal(
 ) fails { MemoryError } {
     validate_tenant_id(tenant_id)?
     validate_memory_key(key)?
+    if !value.is_redacted() && is_sensitive_memory_key(key) {
+        fail MemoryError.InvalidKey
+    }
 
     let val_len = value.byte_len()
     let entry_bytes = heme.core.saturating_add_u64(key.len(), val_len)
     if entry_bytes > store.cfg.max_entry_bytes {
         fail MemoryError.EntryTooLarge { max: store.cfg.max_entry_bytes, actual: entry_bytes }
     }
+    let min_tokens = estimate_tokens_bytes(entry_bytes)
     let tokens = match opts.token_estimate {
-        .Some(t) => t
-        .None => estimate_tokens_bytes(val_len)
+        .Some(t) => {
+            if t < min_tokens {
+                fail MemoryError.InvalidConfig
+            }
+            t
+        }
+        .None => min_tokens
     }
     if tokens > store.cfg.max_tokens_per_tenant {
         fail MemoryError.TokenBudgetExceeded { max: store.cfg.max_tokens_per_tenant, actual: tokens }
@@ -350,7 +387,6 @@ priv fn store_insert_internal(
     }
 
     // Take or allocate tenant partition within `max_tenants` HashDoS cap
-    let existed = store.tenants.contains_str(tenant_id)
     let part = match store.tenants.remove(tenant_id) {
         .Some(p) => p
         .None => {
@@ -392,8 +428,8 @@ priv fn store_insert_internal(
             store.total_evictions = heme.core.saturating_add_u64(store.total_evictions, outcome.evicted)
         }
         .Err(err) => {
-            // Preserve pre-existing tenant partition; avoid leaving empty phantom partitions on first-write error
-            if existed || !part.entries.is_empty() {
+            // Re-insert ONLY if partition still contains live entries (prevents zombie partitions)
+            if !part.entries.is_empty() {
                 store.tenants.insert(tenant_id.clone(), move part)
             }
             fail err
@@ -598,7 +634,9 @@ pub fn MemoryStore.get(
         }
         .None => ()
     }
-    store.tenants.insert(tenant_id.clone(), move part)
+    if !part.entries.is_empty() {
+        store.tenants.insert(tenant_id.clone(), move part)
+    }
 
     match expired_at {
         .Some(exp) => {
@@ -646,8 +684,22 @@ pub fn MemoryStore.delete(
         }
         .None => false
     }
-    store.tenants.insert(tenant_id.clone(), move part)
+    if !part.entries.is_empty() {
+        store.tenants.insert(tenant_id.clone(), move part)
+    }
     deleted
+}
+
+/// Deletes `key` from `tenant_id`'s partition after verifying `tenant_id` matches
+/// `ctx.principal.tenant` (failing `MemoryError.CrossTenantDenied` on mismatch).
+pub fn MemoryStore.delete_from_ctx(
+    mut store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    tenant_id: str,
+    key: str,
+) -> bool fails { MemoryError } {
+    let authed = resolve_ctx_tenant(ctx, .Some(tenant_id.clone()))?
+    store.delete(authed, key)?
 }
 
 /// Removes an entire tenant partition and all of its entries, returning the number of entries cleared.
@@ -659,8 +711,20 @@ pub fn MemoryStore.clear_tenant(mut store: MemoryStore, tenant_id: str) -> u64 f
     }
 }
 
+/// Clears `tenant_id`'s partition after verifying `tenant_id` matches `ctx.principal.tenant`
+/// (failing `MemoryError.CrossTenantDenied` on mismatch).
+pub fn MemoryStore.clear_tenant_from_ctx(
+    mut store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    tenant_id: str,
+) -> u64 fails { MemoryError } {
+    let authed = resolve_ctx_tenant(ctx, .Some(tenant_id.clone()))?
+    store.clear_tenant(authed)?
+}
+
 /// Sweeps all expired entries across every tenant partition as of `now_ns`, reclaiming byte and
-/// token budgets and returning the total number of expired entries removed.
+/// token budgets, dropping emptied tenant partitions (preventing zombie-partition exhaustion),
+/// and returning the total number of expired entries removed.
 pub fn MemoryStore.sweep_expired(mut store: MemoryStore, now_ns: u64) -> u64 {
     let tids: Vec<str> = Vec.new()
     {
@@ -678,7 +742,9 @@ pub fn MemoryStore.sweep_expired(mut store: MemoryStore, now_ns: u64) -> u64 {
             .Some(part) => {
                 let r = partition_sweep_expired(mut part, now_ns)
                 removed_total = heme.core.saturating_add_u64(removed_total, r)
-                store.tenants.insert(tid, move part)
+                if !part.entries.is_empty() {
+                    store.tenants.insert(tid, move part)
+                }
             }
             .None => ()
         }

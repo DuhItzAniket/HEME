@@ -278,11 +278,11 @@ priv fn build_bench_memory_store() -> Option<heme.memory.MemoryStore> {
     try {
         let store = heme.memory.MemoryStore.with_defaults(bench_sip_key())
         store.put("tenant-a", "sum-goal", "Primary customer goal summary", heme.memory.PutOptions.new(.Summary, 9_500u64)?.with_tokens(12u64), 100u64)?
-        store.put("tenant-a", "work-step-1", "Checked inventory availability", heme.memory.PutOptions.new(.Working, 8_000u64)?.with_tokens(10u64), 110u64)?
+        store.put("tenant-a", "work-step-1", "Checked inventory availability", heme.memory.PutOptions.new(.Working, 8_000u64)?.with_tokens(12u64), 110u64)?
         store.put("tenant-a", "work-step-2", "Calculated shipping quote", heme.memory.PutOptions.new(.Working, 7_500u64)?.with_tokens(10u64), 120u64)?
-        store.put("tenant-a", "ep-hist-1", "Prior order reference #901", heme.memory.PutOptions.new(.Episodic, 5_000u64)?.with_tokens(8u64), 130u64)?
-        store.put("tenant-a", "ep-hist-2", "Customer prefers express", heme.memory.PutOptions.new(.Episodic, 4_000u64)?.with_tokens(8u64), 140u64)?
-        store.put("tenant-a", "ep-old", "Expired short-lived hint", heme.memory.PutOptions.new(.Episodic, 3_000u64)?.with_tokens(6u64).with_ttl(100u64, 50u64)?, 100u64)?
+        store.put("tenant-a", "ep-hist-1", "Prior order reference #901", heme.memory.PutOptions.new(.Episodic, 5_000u64)?.with_tokens(10u64), 130u64)?
+        store.put("tenant-a", "ep-hist-2", "Customer prefers express", heme.memory.PutOptions.new(.Episodic, 4_000u64)?.with_tokens(10u64), 140u64)?
+        store.put("tenant-a", "ep-old", "Expired short-lived hint", heme.memory.PutOptions.new(.Episodic, 3_000u64)?.with_tokens(8u64).with_ttl(100u64, 50u64)?, 100u64)?
         store.put_redacted("tenant-a", "oauth-cred", std.Redacted.new("tok_secret_value"), heme.memory.PutOptions.new(.Summary, 10_000u64)?.with_tokens(10u64), 100u64)?
         store.put("tenant-b", "sum-goal", "Isolated tenant-b memory", heme.memory.PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 100u64)?
         .Some(store)
@@ -390,6 +390,7 @@ priv fn build_bench_agent_env() -> Option<AgentBenchEnv> {
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => .None
     }
     let .Some(spec) = spec_opt else { return .None }
@@ -498,6 +499,7 @@ priv fn step_agent_preconditions(env: AgentBenchEnv, url: str) -> u64 {
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => 0u64
     }
 }
@@ -542,6 +544,7 @@ priv fn build_bench_metrics() -> Option<heme.observability.HemeMetrics> {
         | heme.observability.ObsError.InvalidFieldKey
         | heme.observability.ObsError.FieldValueTooLong { .. }
         | heme.observability.ObsError.FieldLimitExceeded { .. }
+        | heme.observability.ObsError.StageLimitExceeded { .. }
         | heme.observability.ObsError.MetricsBackendError => .None
     }
 }

@@ -248,9 +248,14 @@ pub fn HemeMetrics.observe_latency_ns(m: HemeMetrics, duration_ns: u64) {
     m.request_duration_seconds.observe(secs)
 }
 
-/// Observes a latency duration in seconds in the RED histogram (zero heap allocations).
+/// Observes a finite, non-negative latency duration in seconds in the RED histogram
+/// (zero heap allocations). Silently ignores `NaN`, `±Inf`, and negative values so Prometheus
+/// `_sum` and `_count` can never be poisoned.
 @inline
 pub fn HemeMetrics.observe_latency_seconds(m: HemeMetrics, seconds: f64) {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return
+    }
     m.request_duration_seconds.observe(seconds)
 }
 
@@ -296,9 +301,20 @@ pub fn HemeMetrics.inc_security_denial(m: HemeMetrics) {
 }
 
 /// Records a security denial both in `security_denials_total` and in
-/// `security_denials_by_stage_total{stage=...}` after validating `stage` against label-value rules.
+/// `security_denials_by_stage_total{stage=...}` after validating `stage` against label-value
+/// rules and enforcing the `MAX_SECURITY_STAGES` (`64`) cardinality ceiling.
 pub fn HemeMetrics.record_security_denial(m: HemeMetrics, stage: str) fails { ObsError } {
     validate_label_value(stage)?
+    let existing = try {
+        m.security_denials_by_stage.get([stage.clone()])?
+    } catch {
+        metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
+            fail ObsError.MetricsBackendError
+        }
+    }
+    if existing is .None && m.security_denials_by_stage.len() >= MAX_SECURITY_STAGES {
+        fail ObsError.StageLimitExceeded { max: MAX_SECURITY_STAGES }
+    }
     m.security_denials_total.inc()
     try {
         m.security_denials_by_stage.inc([stage.clone()])?

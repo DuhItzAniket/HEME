@@ -97,6 +97,7 @@ pub enum CoagulationError {
     ShedByPriority { stage: ContainmentStage, priority: PriorityTier }
     Isolated
     FallbackFailed
+    PrimaryRejected { class: heme.core.ErrorClass }
     StageTransitionBlocked
     InvalidSignal
 }
@@ -107,6 +108,7 @@ impl heme.core.ClassifyError for CoagulationError {
             .InvalidConfig | .InvalidSignal => .InvalidInput
             .ShedByPriority { .. } | .Isolated => .Overloaded
             .FallbackFailed => .Transient
+            .PrimaryRejected { class } => class
             .StageTransitionBlocked => .Conflict
         }
     }
@@ -119,6 +121,7 @@ pub fn CoagulationError.code(e: CoagulationError) -> str {
         .ShedByPriority { .. } => "COAG_SHED_BY_PRIORITY"
         .Isolated => "COAG_ISOLATED"
         .FallbackFailed => "COAG_FALLBACK_FAILED"
+        .PrimaryRejected { .. } => "COAG_PRIMARY_REJECTED"
         .StageTransitionBlocked => "COAG_STAGE_TRANSITION_BLOCKED"
         .InvalidSignal => "COAG_INVALID_SIGNAL"
     }

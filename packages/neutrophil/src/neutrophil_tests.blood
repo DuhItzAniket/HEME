@@ -541,15 +541,15 @@ test "ADV-NEU-05: BoundaryRateGuard enforces burst/refill, max_clients HashDoS c
     g.enforce_client("c1", t1)?
     assert !g.check_client("c1", t1)?.is_allowed()
 
-    // Fill client table to exact max_clients = 3
-    assert g.check_client("c2", t0)?.is_allowed()
-    assert g.check_client("c3", t1 + 1_000_000_000u64)?.is_allowed()
+    // Fill client table to exact max_clients = 3 with active (non-full) clients at t1
+    assert g.check_client("c2", t1)?.is_allowed()
+    assert g.check_client("c3", t1)?.is_allowed()
     assert g.len() == 3u64
     assert g.contains_client("c1") && g.contains_client("c2") && g.contains_client("c3")
 
-    // 4th distinct attacker key fails closed with ClientRegistryFull!
+    // 4th distinct attacker key while all 3 clients hold active depleted buckets fails closed!
     let full_err = try {
-        let _ = g.check_client("attacker-4", t1 + 1_000_000_000u64)?
+        let _ = g.check_client("attacker-4", t1)?
         false
     } catch {
         NeutrophilError.ClientRegistryFull { max_clients } => max_clients == 3u64
@@ -561,8 +561,9 @@ test "ADV-NEU-05: BoundaryRateGuard enforces burst/refill, max_clients HashDoS c
     assert g.evict_idle(t0 - 1_000_000u64, 1_000_000_000u64) == 0u64
     let _ = g.check_client("c1", t0 - 500_000u64)?
 
-    // Evict clients idle >= 1s at t_evict = t1 + 1_000_000_000 (c1 last seen at t1 -> 1s idle, c2 at t0 -> 1.5s idle, c3 active now)
-    let t_evict = t1 + 1_000_000_000u64
+    // Refresh c3 at t_evict = t1 + 1_500_000_000 so c1 (0->3 tokens in 1.5s) & c2 are idle >= 1s AND fully refilled while c3 is active
+    let t_evict = t1 + 1_500_000_000u64
+    assert g.check_client("c3", t_evict)?.is_allowed()
     let evicted = g.evict_idle(t_evict, 1_000_000_000u64)
     assert evicted == 2u64
     assert g.len() == 1u64
@@ -687,10 +688,12 @@ test "ADV-NEU-06 property (std.Tape): validate_header_value and strip_control_ch
         }
     }
 
-    // Stripped output MUST ALWAYS pass reject_control_chars(..., false) and validate_header_value!
+    // Stripped output MUST ALWAYS pass reject_control_chars(..., false), and wrapped in non-OWS
+    // bounds MUST ALWAYS pass strict RFC 9110 validate_header_value!
     let cleaned = strip_control_chars(s, false)
     reject_control_chars(cleaned, false)?
-    validate_header_value(cleaned, 256u64)?
+    let bounded = std.text.concat("v", std.text.concat(cleaned, "v"))
+    validate_header_value(bounded, 256u64)?
 }
 
 test "ADV-NEU-06 property (std.Tape): BoundaryRateGuard never exceeds max_clients across arbitrary keys and timestamps" (seed: u64, mut tape: std.Tape) {
@@ -725,4 +728,68 @@ test "ADV-NEU-06 property (std.Tape): BoundaryRateGuard never exceeds max_client
             assert g.len() <= max_c
         }
     }
+}
+
+
+test "SEC-01 / BB-02 & SEC-19: BoundaryRateGuard denies ExceedsBurst, zero-rate exhaustion, and never resets depleted buckets on evict_idle" {
+    // (a) weight > burst MUST fail closed as RateDecision.Limited
+    let g = BoundaryRateGuard.per_second(test_sip_key(), 10u64, 5u64, 4u64)?
+    let d_over = g.check_client_n("c1", 100u64, 6u64)?
+    assert !d_over.is_allowed()
+    assert g.available_tokens("c1", 100u64) == 5u64
+
+    // (b) rate = 0 fixed-quota limiter MUST fail closed after burst is spent
+    let fixed = BoundaryRateGuard.per_second(test_sip_key(), 0u64, 2u64, 4u64)?
+    fixed.enforce_client("k0", 100u64)?
+    fixed.enforce_client("k0", 100u64)?
+    assert (try fixed.enforce_client("k0", 100u64)).is_err()
+    assert (try fixed.enforce_client("k0", 1_000_000_000_000u64)).is_err()
+    // evict_idle MUST NOT evict depleted zero-rate fixed-quota buckets!
+    assert fixed.evict_idle(1_000_000_000_000u64, 1u64) == 0u64
+    assert (try fixed.enforce_client("k0", 1_000_000_000_000u64)).is_err()
+
+    // (c) SEC-19: depleted finite-rate buckets are NOT evicted before full refill, then auto-evicted once refilled!
+    let slow = BoundaryRateGuard.per_second(test_sip_key(), 1u64, 2u64, 2u64)?
+    slow.enforce_client("a", 0u64)?
+    slow.enforce_client("a", 0u64)?
+    slow.enforce_client("b", 0u64)?
+    slow.enforce_client("b", 0u64)?
+    // At t=1s, both "a" and "b" only have 1/2 tokens -> neither may be evicted!
+    assert slow.evict_idle(1_000_000_000u64, 500_000_000u64) == 0u64
+    // At t=3s, both "a" and "b" have refilled to full burst=2 -> new client "c" auto-evicts and succeeds!
+    slow.enforce_client("c", 3_000_000_000u64)?
+    assert slow.contains_client("c")
+}
+
+test "SEC-17 & SEC-21 / BB-15: json_guard UTF-8, lone surrogates, dup keys, and strict RFC 9110 headers" {
+    let cfg = JsonGuardConfig {}
+    // Invalid raw UTF-8 bytes in JSON string rejected
+    let bad_utf8: [u8; 6] = ['"', 0xFFu8, 0xFEu8, 0xC0u8, 0xAFu8, '"']
+    assert (try validate_json_bytes(bad_utf8, cfg)).is_err()
+
+    // Lone high & lone low UTF-16 surrogates rejected; valid surrogate pair accepted
+    assert (try validate_json_complexity("\"\\uD800\"", cfg)).is_err()
+    assert (try validate_json_complexity("\"\\uDC00\"", cfg)).is_err()
+    let _ = validate_json_complexity("\"\\uD83D\\uDE80\"", cfg)?
+
+    // Duplicate keys (literal and Unicode-escaped) rejected by validate_json_object_no_dup_keys
+    assert (try validate_json_object_no_dup_keys("{\"path\":\"ok\",\"path\":\"../etc\"}", cfg)).is_err()
+    assert (try validate_json_object_no_dup_keys("{\"path\":\"ok\",\"\\u0070ath\":\"../etc\"}", cfg)).is_err()
+    assert (try validate_json_object_no_dup_keys("[1,2,3]", cfg)).is_err()
+    let _ = validate_json_object_no_dup_keys("{\"a\":1,\"b\":{\"c\":2}}", cfg)?
+
+    // SEC-21: U+2028/U+2029, ZWSP U+200B, BOM U+FEFF, leading/trailing OWS, and non-ASCII rejected in headers
+    let lsep = make_utf8_with_seq("ok", [0xE2u8, 0x80u8, 0xA8u8], "X-Inj: 1")?
+    let psep = make_utf8_with_seq("ok", [0xE2u8, 0x80u8, 0xA9u8], "X-Inj: 1")?
+    let zwsp = make_utf8_with_seq("ok", [0xE2u8, 0x80u8, 0x8Bu8], "z")?
+    let bom = make_utf8_with_seq("", [0xEFu8, 0xBBu8, 0xBFu8], "ok")?
+    assert (try reject_control_chars(lsep, true)).is_err()
+    assert (try reject_control_chars(psep, true)).is_err()
+    assert (try reject_control_chars(zwsp, true)).is_err()
+    assert (try reject_control_chars(bom, true)).is_err()
+    assert (try validate_header_value(lsep, 256u64)).is_err()
+    assert (try validate_header_value(" leading", 256u64)).is_err()
+    assert (try validate_header_value("trailing ", 256u64)).is_err()
+    assert (try validate_header_value("caf\u{00E9}", 256u64)).is_err()
+    validate_header_value("valid-header; v=1", 256u64)?
 }

@@ -26,6 +26,10 @@ pub const DEFAULT_MAX_IDENTICAL_CALLS: u64 = 2u64
 /// Hard ceiling on `AgentConfig.max_identical_calls`.
 pub const MAX_IDENTICAL_CALLS_CEILING: u64 = 16u64
 
+/// Default maximum total invocations of any single tool name per run before `LoopDetected`
+/// (defeats nonce-jitter loop evasion per `SEC-18`).
+pub const DEFAULT_MAX_CALLS_PER_TOOL: u64 = 16u64
+
 /// Maximum allowed byte length for a registered tool name (`[a-z][a-z0-9._-]*`).
 pub const MAX_TOOL_NAME_BYTES: u64 = 64u64
 
@@ -45,7 +49,8 @@ pub enum AgentError {
     ToolCapabilityDenied
     ToolExecutionFailed
     ModelFailed
-    CompensatedAfterFailure { compensated_steps: u64 }
+    CompensatedAfterFailure { compensated_steps: u64, cause_class: heme.core.ErrorClass }
+    CompensationFailed { compensated_steps: u64, cause_class: heme.core.ErrorClass }
     LoopDetected { repeated_count: u64 }
 }
 
@@ -57,7 +62,9 @@ impl heme.core.ClassifyError for AgentError {
             .DeadlineExceeded => .Timeout
             .ToolNotRegistered => .NotFound
             .ToolAuthDenied | .ToolCapabilityDenied => .Forbidden
-            .ToolExecutionFailed | .ModelFailed | .CompensatedAfterFailure { .. } => .Transient
+            .ToolExecutionFailed | .ModelFailed => .Transient
+            .CompensatedAfterFailure { cause_class, .. } => cause_class
+            .CompensationFailed { .. } => .Internal
         }
     }
 }
@@ -76,6 +83,7 @@ pub fn AgentError.code(e: AgentError) -> str {
         .ToolExecutionFailed => "AGENT_TOOL_EXECUTION_FAILED"
         .ModelFailed => "AGENT_MODEL_FAILED"
         .CompensatedAfterFailure { .. } => "AGENT_COMPENSATED_AFTER_FAILURE"
+        .CompensationFailed { .. } => "AGENT_COMPENSATION_FAILED"
         .LoopDetected { .. } => "AGENT_LOOP_DETECTED"
     }
 }
