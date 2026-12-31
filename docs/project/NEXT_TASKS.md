@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
-> **Last updated:** 2026-12-31
-> **Current Phase:** Wave 6B — **Independent Red-Team Audit Remediation (`fix/wave6-independent-review`, PR #8 Gate Next)** — 32 workspace packages, `311/311` tests, `135/135` 11-pkg pure VM, `0` lint findings, `23` resolved bugs (`0` open), **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (`main` @ `a47c957` PR #7)
+> **Last updated:** 2027-01-01
+> **Current Phase:** Wave 7 — **Complete 25/25 Architecture Ecosystem & Static Docs Site (`feat/wave7-complete-ecosystem`, PR #9 Gate Next)** — 36 workspace packages (**25/25** architecture libraries, 18 strictly `caps: []`), `346/346` tests, `144/144` 12-pkg pure VM, `0` lint findings, `23` resolved bugs (`0` open), Blood-palette static docs site (`site/` + `tools/build_docs_site.py`), **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (`main` @ `b81a40c` PR #8)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -168,21 +168,33 @@
 
 ---
 
-## Wave 6 — Independent Red-Team Security, Systems & Black-Box Audit Remediation (`fix/wave6-independent-review` — Pre-Gate)
+## Wave 6 — Independent Red-Team Security, Systems & Black-Box Audit Remediation (Complete & Merged — PR #8 `b81a40c`)
 
-1. **Cold-Start Independent Read-Only Audits (Complete):**
+1. **Cold-Start Independent Read-Only Audits (Complete & Merged `b81a40c`):**
    - [x] `core-reviewer` (`#227`): audited all 12 core/resilience/runtime/transport/edge packages -> 31 concrete findings + 4 design criticisms.
    - [x] `sec-reviewer` (`#228`): audited all security, capability, auth, MCP, agent, memory & policy-checker code -> 24 concrete findings + 5 design criticisms.
    - [x] `blackbox-tester` (`#229`): authored & ran 49 live compiled black-box adversarial tests in isolated scratch across all 21 libraries -> caught 17 live crashes/bypasses/defects (`BB-01`–`BB-15`).
-2. **Wave 6B Remediation Across All 21 Libraries, Policy Gate & Permanent Black-Box Suite (Complete):**
+2. **Wave 6B Remediation, Live Re-Verification & PR #8 Merge (Complete — `b81a40c`):**
    - [x] Overhauled `tools/verify_workspace.py` (`SEC-03` / `BUG-0007`: stateful Blood lexer, `grants:` audit, strict `allow_ffi`, `.Blood`/`.Git`/`test_deps` cap monotonicity, structural `LockedDep`, all-UTF-8 secret scan, `24/24` self-tests).
-   - [x] Remediated all confirmed `core-eng` (#241: 110/110 tests), `caps-eng` (#242: 100/100 tests), and `treg-eng` (#243: 80/80 tests) defects (`BUG-0004`–`BUG-0023`) across all 21 libraries + `examples/{http_service,sandboxed_agent}` + `tests/phase5_e2e` + `benchmarks/phase{4,6}_bench`.
-   - [x] Created permanent `tests/blackbox_audit` (`heme.blackbox_audit`, 10/10 tests across all 21 libraries) & updated `tests/README.md`.
-   - [x] Synced all affected `docs/packages/*.md` guides, logged `BUG-0004`–`BUG-0023` in `docs/quality/BUG_REGISTER.md`, and updated `TEST_REPORTS.md` (**32 packages, `311/311` tests, `135/135` 11-pkg pure VM**), `CHANGELOG.md`, and `docs/project/*`.
-3. **Final PR #8 Verification Gate & Merge (Next):**
-   - [ ] Run unified 32-package workspace suite (`scripts/check_all.ps1`, `blood test` auto/native/`--guard` 311/311, 11-pkg pure VM 135/135) and commit atomically on `fix/wave6-independent-review`.
-   - [ ] Independent `blackbox-tester` live re-run of `scratch/blackbox-qa` verifying 0/17 failures remaining, followed by `@verifier` Wave 6B gate.
-   - [ ] Push `fix/wave6-independent-review`, open **PR #8**, verify 100% green Linux + Windows + Security CI, and merge **PR #8** cleanly into `main`.
-4. **Future Follow-On Roadmap (Post-PR #8):**
-   - [ ] Remaining Wave 4D packages: `heme.vascular`, `heme.ai` (networked LLM provider clients), `heme.config`, and `heme.test`.
-   - [ ] Deferred adaptive/multi-node Phase 6 modules (`homeostasis`, `spleen`, `dendritic`, `nk` gated on mTLS, `rag`) & upstream Blood `1.0` readiness.
+   - [x] Remediated `BUG-0004`–`BUG-0023` across all 21 libraries, added permanent `tests/blackbox_audit` (10/10), verified `49/49` passing in external `scratch/blackbox-qa` (`0/17` failures remaining, `#247`) & `311/311` / `135/135` pure VM (`#253`), and merged PR [`#8`](https://github.com/DuhItzAniket/HEME/pull/8) cleanly to `main` (`b81a40c`, `Security` `53018341526`, `CI` `53018341489`).
+
+---
+
+## Wave 7 — Complete 25/25 Architecture Libraries & Blood-Themed Static Docs Site (`feat/wave7-complete-ecosystem` — Pre-Gate)
+
+1. **Final 4 Architecture Libraries & Lockfile Expansion (Complete):**
+   - [x] Locked 3 additional pure-Blood official deps (`config`, `toml`, `pool` -> **15** total in `package.lock`, `0` FFI, `0` new `workspace.blood` `grants`).
+   - [x] Implemented & verified `heme.config` (`packages/config`, `caps: [.Env, .Fs]`, 7/7) + `docs/packages/config.md`.
+   - [x] Implemented & verified `heme.vascular` (`packages/vascular`, `caps: [.Clock..Scheduler]`, 8/8) + `docs/packages/vascular.md`.
+   - [x] Implemented & verified `heme.ai` (`packages/ai`, `caps: [.Clock, .Scheduler]`, 7/7) + `docs/packages/ai.md`.
+   - [x] Implemented & verified `heme.test` (`packages/test`, pure `caps: []`, 9/9 VM/native/guard — **12th pure-VM CI package**) + `docs/packages/test.md`.
+   - [x] Extended `tests/blackbox_audit` (`10 -> 14` tests) covering all **25/25** architecture libraries + updated `tests/README.md`.
+2. **Blood-Themed Static Documentation Site & 25-Library Living Docs (Complete):**
+   - [x] Authored zero-dependency `tools/build_docs_site.py` (`--check` CI mode) generating 8 Blood-palette static HTML/CSS/JS/SVG files in `site/` (verified `libs=25`, `pure=18`, `pkgs=36`, `tests=346`, `benches=43`, `bin_sizes=6`, `tms=5`, `adrs=8`).
+   - [x] Synced `docs/packages/README.md` (25/25), `DEPENDENCY_GRAPH.md` (25/25 acyclic DAG, 18 pure `caps: []`), `README.md` (25-lib Mermaid + catalog + `site/index.html` link), `ROADMAP.md`, `CHANGELOG.md`, `TEST_REPORTS.md` (**36 packages / `346/346` / `144/144` 12-pkg pure VM**), and `docs/project/*`.
+3. **Final PR #9 Deep Audit, CI & Release Validation Gate (Next):**
+   - [ ] Update `.github/workflows/{ci,release-validation,compatibility}.yml` pure-VM list (add `packages/test` -> 12 packages = `144/144`), run cold-cache `BLOOD_PKG_CACHE` fetch check + unified 36-package suite (`scripts/check_all.ps1`, `tools/build_docs_site.py --check`), and commit atomically on `feat/wave7-complete-ecosystem`.
+   - [ ] Independent `blackbox-tester` adversarial attack on the 4 new libraries (`config`, `vascular`, `ai`, `test`) + full `scratch/blackbox-qa` re-run, followed by `@verifier` 36-package gate.
+   - [ ] Push `feat/wave7-complete-ecosystem`, open **PR #9**, verify 100% green Linux + Windows + Security CI, merge **PR #9** cleanly into `main`, and run `.github/workflows/release-validation.yml` live on merged `main`.
+4. **Future Follow-On Roadmap (Post-PR #9):**
+   - [ ] Deferred adaptive/multi-node Phase 6+ modules (`homeostasis`, `spleen`, `dendritic`, `nk` gated on mTLS, `rag`) & upstream Blood `1.0` readiness.

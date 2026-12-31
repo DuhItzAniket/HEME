@@ -112,7 +112,7 @@ jobs:
           blood test
           blood test --engine native
           blood test --guard
-          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory packages/antibody examples/hello_heme
+          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory packages/antibody packages/test examples/hello_heme
           mkdir -p target/compat
           blood build --dev heme.hello_heme.main -o target/compat/hello_heme-dev
           ./target/compat/hello_heme-dev
