@@ -1,0 +1,830 @@
+/// Comprehensive unit, boundary, zero-allocation (`@budget(max_heap_allocs: 0)`), and `std.Tape`
+/// property tests for `heme.chemokine` (`EndpointRegistry`, P2C+EWMA, Nginx-style Smooth WRR,
+/// and keyed SipHash-1-3 Rendezvous consistent hashing). Strictly pure (`caps: []`, zero `sleep()`).
+namespace heme.chemokine
+
+priv fn test_key_a() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ])
+}
+
+priv fn test_key_b() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xFEu8, 0xDCu8, 0xBAu8, 0x98u8, 0x76u8, 0x54u8, 0x32u8, 0x10u8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+    ])
+}
+
+priv fn make_ep(id: str, addr: str, zone: str, weight: u64) -> EndpointConfig fails { ChemokineError } {
+    EndpointConfig.new(id, addr, zone, weight)?
+}
+
+priv fn register_ep(
+    mut reg: EndpointRegistry,
+    id: str,
+    addr: str,
+    zone: str,
+    weight: u64,
+    init_rtt: u64,
+) fails { ChemokineError } {
+    let cfg = EndpointConfig.new(id, addr, zone, weight)?
+    let cfg2 = cfg.with_initial_rtt(init_rtt)
+    reg.register(move cfg2)?
+}
+
+priv fn expect_no_healthy_all(reg: EndpointRegistry, mut cursor: WrrCursor, key: std.crypto.SipKey) -> bool fails { ChemokineError } {
+    let p2c = try {
+        let _ = select_p2c_ewma(reg, "us-east-1a", 42u64)?
+        false
+    } catch {
+        ChemokineError.NoHealthyEndpoints => true
+        _ => ?
+    }
+    let wrr = try {
+        let _ = select_weighted_round_robin(reg, mut cursor)?
+        false
+    } catch {
+        ChemokineError.NoHealthyEndpoints => true
+        _ => ?
+    }
+    let wrr_z = try {
+        let _ = select_weighted_round_robin_in_zone(reg, "us-east-1a", mut cursor)?
+        false
+    } catch {
+        ChemokineError.NoHealthyEndpoints => true
+        _ => ?
+    }
+    let hrw = try {
+        let _ = select_rendezvous_hash(reg, key, "tenant-42")?
+        false
+    } catch {
+        ChemokineError.NoHealthyEndpoints => true
+        _ => ?
+    }
+    let hrw_z = try {
+        let _ = select_rendezvous_hash_in_zone(reg, "us-east-1a", key, "tenant-42")?
+        false
+    } catch {
+        ChemokineError.NoHealthyEndpoints => true
+        _ => ?
+    }
+    p2c && wrr && wrr_z && hrw && hrw_z
+}
+
+priv fn key_with_u64(prefix: str, n: u64) -> str {
+    let out = prefix.clone()
+    n.show(mut out)
+    out
+}
+
+// Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+priv fn run_hot_path_zero_alloc(
+    mut reg: EndpointRegistry,
+    mut cursor: WrrCursor,
+    id_a: heme.core.ComponentId,
+    key: std.crypto.SipKey,
+) -> bool fails { ChemokineError } {
+    let p2c = select_p2c_ewma(reg, "us-east-1a", 12345u64)?
+    let s1 = p2c.load_score()
+    let r1 = p2c.is_routable()
+
+    let r_wrr = select_weighted_round_robin(reg, mut cursor)?.is_routable()
+    let r_wrr_z = select_weighted_round_robin_in_zone(reg, "us-east-1a", mut cursor)?.is_routable()
+    let r_hrw = select_rendezvous_hash(reg, key, "user:99812")?.is_routable()
+    let r_hrw_z = select_rendezvous_hash_in_zone(reg, "us-east-1a", key, "user:99812")?.is_routable()
+
+    let ok_view = match reg.get_view(id_a) {
+        .Some(v) => v.is_routable() && v.weight > 0u64
+        .None => false
+    }
+    let ok_contains = reg.contains(id_a)
+
+    // O(1) control/telemetry updates on live endpoints must also allocate zero heap blocks.
+    reg.acquire_request(id_a)?
+    reg.record_rtt(id_a, 2_500_000u64)?
+    reg.release_request(id_a)?
+    reg.eject(id_a)?
+    reg.restore(id_a)?
+    reg.set_health(id_a, .Degraded)?
+    reg.set_health(id_a, .Healthy)?
+
+    r1 && s1 > 0u64
+        && r_wrr
+        && r_wrr_z
+        && r_hrw
+        && r_hrw_z
+        && ok_view
+        && ok_contains
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy & HemeError bridge
+// ---------------------------------------------------------------------------
+
+test "ChemokineError classification, error codes, and HemeError bridge" {
+    assert heme.core.ClassifyError.error_class(ChemokineError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ChemokineError.InvalidEndpoint) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ChemokineError.NoHealthyEndpoints) == .Transient
+    assert heme.core.ClassifyError.error_class(ChemokineError.RegistryFull { max_endpoints: 8u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(ChemokineError.EndpointNotFound) == .NotFound
+    assert heme.core.ClassifyError.error_class(ChemokineError.DuplicateEndpoint) == .Conflict
+
+    assert ChemokineError.code(.InvalidConfig) == "CHEMO_INVALID_CONFIG"
+    assert ChemokineError.code(.InvalidEndpoint) == "CHEMO_INVALID_ENDPOINT"
+    assert ChemokineError.code(.NoHealthyEndpoints) == "CHEMO_NO_HEALTHY_ENDPOINTS"
+    assert ChemokineError.code(.RegistryFull { max_endpoints: 8u64 }) == "CHEMO_REGISTRY_FULL"
+    assert ChemokineError.code(.EndpointNotFound) == "CHEMO_ENDPOINT_NOT_FOUND"
+    assert ChemokineError.code(.DuplicateEndpoint) == "CHEMO_DUPLICATE_ENDPOINT"
+
+    let he = ChemokineError.to_heme_error(.NoHealthyEndpoints, "all backends ejected")
+    assert he.class == .Transient
+    assert he.code == "CHEMO_NO_HEALTHY_ENDPOINTS"
+    assert he.detail == "all backends ejected"
+    assert he.is_retryable()
+}
+
+// ---------------------------------------------------------------------------
+// 2. EndpointConfig & EndpointRegistry input validation
+// ---------------------------------------------------------------------------
+
+test "EndpointConfig and EndpointRegistry validation rejects malformed inputs and ceilings" {
+    let key = test_key_a()
+    let bps20 = heme.core.BasisPoints.new(2_000u64)?
+    let bps0 = heme.core.BasisPoints.new(0u64)?
+
+    // Invalid EndpointRegistry configs
+    let zero_max = try {
+        let _ = EndpointRegistry.new(key, 0u64, bps20)?
+        false
+    } catch {
+        ChemokineError.InvalidConfig => true
+        _ => ?
+    }
+    assert zero_max
+
+    let over_max = try {
+        let _ = EndpointRegistry.new(key, MAX_ENDPOINTS + 1u64, bps20)?
+        false
+    } catch {
+        ChemokineError.InvalidConfig => true
+        _ => ?
+    }
+    assert over_max
+
+    let zero_decay = try {
+        let _ = EndpointRegistry.new(key, 16u64, bps0)?
+        false
+    } catch {
+        ChemokineError.InvalidConfig => true
+        _ => ?
+    }
+    assert zero_decay
+
+    let def_reg = EndpointRegistry.with_defaults(key)
+    assert def_reg.max_endpoints() == MAX_ENDPOINTS
+    assert def_reg.decay_bps() == DEFAULT_EWMA_DECAY_BPS
+    assert def_reg.is_empty()
+    assert def_reg.len() == 0u64
+
+    // Invalid EndpointConfig fields
+    let bad_id = try {
+        let _ = EndpointConfig.new("INVALID_UPPER", "10.0.0.1:8080", "us-east-1a", 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert bad_id
+
+    let empty_addr = try {
+        let _ = EndpointConfig.new("node-1", "", "us-east-1a", 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert empty_addr
+
+    let ws_addr = try {
+        let _ = EndpointConfig.new("node-1", "10.0.0.1:8080\r\n", "us-east-1a", 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert ws_addr
+
+    let bad_zone = try {
+        let _ = EndpointConfig.new("node-1", "10.0.0.1:8080", "us east/1", 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert bad_zone
+
+    let zero_w = try {
+        let _ = EndpointConfig.new("node-1", "10.0.0.1:8080", "us-east-1a", 0u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert zero_w
+
+    let huge_w = try {
+        let _ = EndpointConfig.new("node-1", "10.0.0.1:8080", "us-east-1a", MAX_ENDPOINT_WEIGHT + 1u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert huge_w
+
+    // Oversized address (> MAX_ADDRESS_BYTES) and zone (> MAX_ZONE_BYTES)
+    let long_addr = std.text.repeat("a", MAX_ADDRESS_BYTES + 1u64)
+    let bad_long_addr = try {
+        let _ = EndpointConfig.new("node-1", long_addr, "us-east-1a", 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert bad_long_addr
+
+    let long_zone = std.text.repeat("z", MAX_ZONE_BYTES + 1u64)
+    let bad_long_zone = try {
+        let _ = EndpointConfig.new("node-1", "10.0.0.1:8080", long_zone, 100u64)?
+        false
+    } catch {
+        ChemokineError.InvalidEndpoint => true
+        _ => ?
+    }
+    assert bad_long_zone
+
+    // Builders clamp initial_rtt_ns and preserve health
+    let cfg = EndpointConfig.new("node-1", "10.0.0.1:8080", "", 50u64)?
+    let cfg2 = cfg.with_initial_rtt(std.u64.MAX).with_health(.Starting)
+    assert cfg2.initial_rtt_ns == MAX_SAFE_EWMA_RTT_NS
+    assert cfg2.health == .Starting
+}
+
+// ---------------------------------------------------------------------------
+// 3. Registry CRUD, exact capacity ceiling, duplicates, and missing IDs
+// ---------------------------------------------------------------------------
+
+test "EndpointRegistry CRUD, RegistryFull ceiling, duplicate rejection, and O(1) views" {
+    let key = test_key_a()
+    let bps = heme.core.BasisPoints.new(2_500u64)?
+    let reg = EndpointRegistry.new(key, 2u64, bps)?
+
+    let c1 = make_ep("ep-1", "10.0.0.1:8080", "us-east-1a", 100u64)?
+    let c2 = make_ep("ep-2", "10.0.0.2:8080", "us-east-1b", 200u64)?
+    let c1_dup = make_ep("ep-1", "10.0.0.9:8080", "us-east-1a", 100u64)?
+    let c3 = make_ep("ep-3", "10.0.0.3:8080", "us-east-1c", 300u64)?
+
+    reg.register(move c1)?
+    assert reg.len() == 1u64
+    assert !reg.is_empty()
+
+    let dup_err = try {
+        reg.register(move c1_dup)?
+        false
+    } catch {
+        ChemokineError.DuplicateEndpoint => true
+        _ => ?
+    }
+    assert dup_err
+
+    reg.register(move c2)?
+    assert reg.len() == 2u64
+
+    let full_err = try {
+        reg.register(move c3)?
+        false
+    } catch {
+        ChemokineError.RegistryFull { max_endpoints } => max_endpoints == 2u64
+        _ => ?
+    }
+    assert full_err
+
+    let id1 = heme.core.ComponentId.parse("ep-1")?
+    let id_missing = heme.core.ComponentId.parse("ep-missing")?
+    assert reg.contains(id1)
+    assert !reg.contains(id_missing)
+
+    let got_addr = match reg.get_view(id1) {
+        .Some(v) => v.address == "10.0.0.1:8080" && v.weight == 100u64
+        .None => false
+    }
+    assert got_addr
+    assert reg.endpoints_view().len() == 2u64
+
+    // Deregister frees capacity for ep-3
+    let removed = reg.deregister(id1)?
+    assert removed.address == "10.0.0.1:8080"
+    assert reg.len() == 1u64
+    assert !reg.contains(id1)
+
+    let c3_again = make_ep("ep-3", "10.0.0.3:8080", "us-east-1c", 300u64)?
+    reg.register(move c3_again)?
+    assert reg.len() == 2u64
+
+    // Missing ID fails EndpointNotFound across all mutators
+    let nf_dereg = try { let _ = reg.deregister(id_missing)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_health = try { reg.set_health(id_missing, .Unhealthy)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_weight = try { reg.set_weight(id_missing, 50u64)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_eject = try { reg.eject(id_missing)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_restore = try { reg.restore(id_missing)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_acq = try { reg.acquire_request(id_missing)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_rel = try { reg.release_request(id_missing)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    let nf_rtt = try { reg.record_rtt(id_missing, 1000u64)?; false } catch { ChemokineError.EndpointNotFound => true, _ => ? }
+    assert nf_dereg && nf_health && nf_weight && nf_eject && nf_restore && nf_acq && nf_rel && nf_rtt
+
+    // set_weight rejects 0 and > MAX_ENDPOINT_WEIGHT
+    let id2 = heme.core.ComponentId.parse("ep-2")?
+    let bad_w = try { reg.set_weight(id2, 0u64)?; false } catch { ChemokineError.InvalidEndpoint => true, _ => ? }
+    assert bad_w
+    reg.set_weight(id2, 500u64)?
+    let w_updated = match reg.get_view(id2) {
+        .Some(v) => v.weight == 500u64
+        .None => false
+    }
+    assert w_updated
+}
+
+// ---------------------------------------------------------------------------
+// 4. Health statuses, outlier ejection/restoration, and zone candidates
+// ---------------------------------------------------------------------------
+
+test "EndpointRegistry health states, outlier ejection/restoration, and zone candidates" {
+    let reg = EndpointRegistry.with_defaults(test_key_a())
+    register_ep(mut reg, "e-east-1", "10.0.1.1:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg, "e-east-2", "10.0.1.2:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg, "e-west-1", "10.0.2.1:8080", "us-west-2a", 100u64, 1_000_000u64)?
+
+    let id_e1 = heme.core.ComponentId.parse("e-east-1")?
+    let id_e2 = heme.core.ComponentId.parse("e-east-2")?
+    let id_w1 = heme.core.ComponentId.parse("e-west-1")?
+
+    assert reg.healthy_count() == 3u64
+    assert reg.zone_healthy_count("us-east-1a") == 2u64
+    assert reg.zone_healthy_count("us-west-2a") == 1u64
+    assert reg.zone_healthy_count("") == 0u64
+
+    // Preferred zone returns only local routable nodes
+    let local_cands = reg.zone_preferred_candidates("us-east-1a")
+    assert local_cands.len() == 2u64
+
+    // Degraded remains routable; Starting, Draining, Unhealthy are not routable
+    reg.set_health(id_e1, .Degraded)?
+    assert reg.healthy_count() == 3u64
+    reg.set_health(id_e2, .Draining)?
+    assert reg.healthy_count() == 2u64
+    assert reg.zone_healthy_count("us-east-1a") == 1u64
+
+    // Ejecting e-east-1 empties us-east-1a -> zone_preferred_candidates falls back to us-west-2a
+    reg.eject(id_e1)?
+    assert reg.healthy_count() == 1u64
+    assert reg.zone_healthy_count("us-east-1a") == 0u64
+    let fallback_cands = reg.zone_preferred_candidates("us-east-1a")
+    assert fallback_cands.len() == 1u64
+    assert fallback_cands[0u64] == id_w1
+
+    // Restoring e-east-1 brings us-east-1a back online
+    reg.restore(id_e1)?
+    assert reg.zone_healthy_count("us-east-1a") == 1u64
+    let restored_cands = reg.zone_preferred_candidates("us-east-1a")
+    assert restored_cands.len() == 1u64
+    assert restored_cands[0u64] == id_e1
+
+    // Starting and Unhealthy exclude endpoint
+    reg.set_health(id_e1, .Starting)?
+    reg.set_health(id_w1, .Unhealthy)?
+    assert reg.healthy_count() == 0u64
+    assert reg.zone_preferred_candidates("us-east-1a").len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Active-request saturation and fixed-point integer EWMA accuracy
+// ---------------------------------------------------------------------------
+
+test "EndpointRegistry active_requests saturation and fixed-point EWMA latency accuracy" {
+    let key = test_key_a()
+    // alpha = 2000 bps (20%), complement = 8000 bps (80%)
+    let bps = heme.core.BasisPoints.new(2_000u64)?
+    let reg = EndpointRegistry.new(key, 16u64, bps)?
+    register_ep(mut reg, "ep-a", "10.0.0.1:8080", "z1", 10u64, 5_000_000u64)?
+    let id_a = heme.core.ComponentId.parse("ep-a")?
+
+    // Release on 0 saturates cleanly at 0
+    reg.release_request(id_a)?
+    reg.acquire_request(id_a)?
+    reg.acquire_request(id_a)?
+    let act2 = match reg.get_view(id_a) { .Some(v) => v.active_requests, .None => 999u64 }
+    assert act2 == 2u64
+    reg.release_request(id_a)?
+    let act1 = match reg.get_view(id_a) { .Some(v) => v.active_requests, .None => 999u64 }
+    assert act1 == 1u64
+
+    // First RTT sample initializes ewma_rtt_ns directly
+    reg.record_rtt(id_a, 10_000_000u64)?
+    let rtt1 = match reg.get_view(id_a) { .Some(v) => v.ewma_rtt_ns, .None => 0u64 }
+    let cnt1 = match reg.get_view(id_a) { .Some(v) => v.rtt_samples, .None => 0u64 }
+    assert rtt1 == 10_000_000u64
+    assert cnt1 == 1u64
+
+    // Second sample: (2000 * 20_000_000 + 8000 * 10_000_000) / 10_000 = 12_000_000
+    reg.record_rtt(id_a, 20_000_000u64)?
+    let rtt2 = match reg.get_view(id_a) { .Some(v) => v.ewma_rtt_ns, .None => 0u64 }
+    assert rtt2 == 12_000_000u64
+
+    // load_score = ((1 + 1) * 12_000_000) / 10 = 2_400_000
+    let score = match reg.get_view(id_a) { .Some(v) => v.load_score(), .None => 0u64 }
+    assert score == 2_400_000u64
+
+    // Extreme u64::MAX RTT sample clamps cleanly at MAX_SAFE_EWMA_RTT_NS without overflow
+    reg.record_rtt(id_a, std.u64.MAX)?
+    let rtt3 = match reg.get_view(id_a) { .Some(v) => v.ewma_rtt_ns, .None => 0u64 }
+    assert rtt3 <= MAX_SAFE_EWMA_RTT_NS
+    // (2000 * 10^12 + 8000 * 12_000_000) / 10_000 = 200_009_600_000
+    assert rtt3 == 200_009_600_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Empty & all-unhealthy registries fail NoHealthyEndpoints everywhere
+// ---------------------------------------------------------------------------
+
+test "empty and all-unhealthy registries fail NoHealthyEndpoints across all selectors" {
+    let key = test_key_a()
+    let reg = EndpointRegistry.with_defaults(key)
+    let cursor = WrrCursor.with_capacity(4u64)
+
+    assert expect_no_healthy_all(reg, mut cursor, key)?
+
+    register_ep(mut reg, "ep-1", "10.0.0.1:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg, "ep-2", "10.0.0.2:8080", "us-east-1b", 100u64, 1_000_000u64)?
+    let id1 = heme.core.ComponentId.parse("ep-1")?
+    let id2 = heme.core.ComponentId.parse("ep-2")?
+
+    reg.set_health(id1, .Unhealthy)?
+    reg.eject(id2)?
+    assert expect_no_healthy_all(reg, mut cursor, key)?
+}
+
+// ---------------------------------------------------------------------------
+// 7. P2C+EWMA latency/load steering, determinism, and zone failover
+// ---------------------------------------------------------------------------
+
+test "select_p2c_ewma routes away from high-latency and overloaded nodes with zone preference and failover" {
+    let reg = EndpointRegistry.with_defaults(test_key_a())
+    register_ep(mut reg, "fast-east", "10.0.1.1:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg, "slow-east", "10.0.1.2:8080", "us-east-1a", 100u64, 50_000_000u64)?
+    register_ep(mut reg, "west-backup", "10.0.2.1:8080", "us-west-2a", 100u64, 500_000u64)?
+
+    let id_fast = heme.core.ComponentId.parse("fast-east")?
+    let id_slow = heme.core.ComponentId.parse("slow-east")?
+    let id_west = heme.core.ComponentId.parse("west-backup")?
+
+    // With 2 routable nodes in us-east-1a, P2C ALWAYS samples both distinct nodes and picks fast-east!
+    for s in 0u64..32u64 {
+        let picked = select_p2c_ewma(reg, "us-east-1a", s)?
+        assert picked.id == id_fast
+    }
+
+    // Overload fast-east with 100 active requests -> load_score flips above slow-east!
+    for _ in 0u64..100u64 {
+        reg.acquire_request(id_fast)?
+    }
+    for s in 0u64..16u64 {
+        let picked = select_p2c_ewma(reg, "us-east-1a", s)?
+        assert picked.id == id_slow
+    }
+
+    // Eject both east nodes -> automatic failover to west-backup
+    reg.eject(id_fast)?
+    reg.set_health(id_slow, .Unhealthy)?
+    let failover = select_p2c_ewma(reg, "us-east-1a", 999u64)?
+    assert failover.id == id_west
+
+    // Determinism across repeated calls with identical seed on multi-node pool
+    reg.restore(id_fast)?
+    reg.set_health(id_slow, .Healthy)?
+    let pick_a = select_p2c_ewma(reg, "", 77777u64)?.id.clone()
+    let pick_b = select_p2c_ewma(reg, "", 77777u64)?.id.clone()
+    assert pick_a == pick_b
+}
+
+// ---------------------------------------------------------------------------
+// 8. Nginx-style Smooth Weighted Round-Robin exact sequence (5, 1, 1)
+// ---------------------------------------------------------------------------
+
+test "select_weighted_round_robin matches exact Nginx smooth interleaving (5, 1, 1) and zone failover" {
+    let reg = EndpointRegistry.with_defaults(test_key_a())
+    register_ep(mut reg, "ep-a", "10.0.0.1:8080", "us-east-1a", 5u64, 1_000_000u64)?
+    register_ep(mut reg, "ep-b", "10.0.0.2:8080", "us-east-1a", 1u64, 1_000_000u64)?
+    register_ep(mut reg, "ep-c", "10.0.0.3:8080", "us-west-2a", 1u64, 1_000_000u64)?
+
+    let expected: [str; 7] = ["ep-a", "ep-a", "ep-b", "ep-a", "ep-c", "ep-a", "ep-a"]
+    let cursor = WrrCursor.new()
+
+    // Exact canonical Nginx smooth WRR sequence over 1 full cycle
+    for i in 0u64..7u64 {
+        let ep = select_weighted_round_robin(reg, mut cursor)?
+        assert ep.id.as_str() == expected[i]
+    }
+    assert cursor.selections() == 7u64
+
+    // Exact proportions over 10 full cycles (70 calls -> 50 A, 10 B, 10 C)
+    cursor.reset()
+    assert cursor.selections() == 0u64
+    let cnt_a = 0u64
+    let cnt_b = 0u64
+    let cnt_c = 0u64
+    for _ in 0u64..70u64 {
+        let ep = select_weighted_round_robin(reg, mut cursor)?
+        if ep.id.as_str() == "ep-a" {
+            cnt_a = cnt_a + 1u64
+        } else if ep.id.as_str() == "ep-b" {
+            cnt_b = cnt_b + 1u64
+        } else if ep.id.as_str() == "ep-c" {
+            cnt_c = cnt_c + 1u64
+        }
+    }
+    assert cnt_a == 50u64 && cnt_b == 10u64 && cnt_c == 10u64
+
+    // Zone-aware smooth WRR over us-east-1a (weights 5:1 -> 6 calls yield 5 A, 1 B, 0 C)
+    cursor.reset()
+    let z_a = 0u64
+    let z_b = 0u64
+    for _ in 0u64..6u64 {
+        let ep = select_weighted_round_robin_in_zone(reg, "us-east-1a", mut cursor)?
+        assert ep.zone == "us-east-1a"
+        if ep.id.as_str() == "ep-a" { z_a = z_a + 1u64 } else if ep.id.as_str() == "ep-b" { z_b = z_b + 1u64 }
+    }
+    assert z_a == 5u64 && z_b == 1u64
+
+    // Deregistering ep-a shrinks registry; cursor cleanly handles shrink and routes B & C 1:1
+    let id_a = heme.core.ComponentId.parse("ep-a")?
+    let _ = reg.deregister(id_a)?
+    cursor.reset()
+    let s1 = select_weighted_round_robin(reg, mut cursor)?.id.as_str().to_owned()
+    let s2 = select_weighted_round_robin(reg, mut cursor)?.id.as_str().to_owned()
+    assert s1 != s2
+
+    // Ejecting ep-b forces zone failover to ep-c in us-west-2a
+    let id_b = heme.core.ComponentId.parse("ep-b")?
+    reg.eject(id_b)?
+    let fo = select_weighted_round_robin_in_zone(reg, "us-east-1a", mut cursor)?
+    assert fo.id.as_str() == "ep-c"
+}
+
+// ---------------------------------------------------------------------------
+// 9. Rendezvous (HRW) consistent hashing: determinism, order-independence, weights, zones
+// ---------------------------------------------------------------------------
+
+test "select_rendezvous_hash is deterministic, insertion-order independent, weight-proportional, and zone-aware" {
+    let key_a = test_key_a()
+    let key_b = test_key_b()
+
+    let reg_fwd = EndpointRegistry.with_defaults(key_a)
+    register_ep(mut reg_fwd, "node-1", "10.0.0.1:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_fwd, "node-2", "10.0.0.2:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_fwd, "node-3", "10.0.0.3:8080", "us-west-2a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_fwd, "node-4", "10.0.0.4:8080", "us-west-2a", 100u64, 1_000_000u64)?
+
+    // Reverse insertion order must select the EXACT same winner for every routing key!
+    let reg_rev = EndpointRegistry.with_defaults(key_a)
+    register_ep(mut reg_rev, "node-4", "10.0.0.4:8080", "us-west-2a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_rev, "node-3", "10.0.0.3:8080", "us-west-2a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_rev, "node-2", "10.0.0.2:8080", "us-east-1a", 100u64, 1_000_000u64)?
+    register_ep(mut reg_rev, "node-1", "10.0.0.1:8080", "us-east-1a", 100u64, 1_000_000u64)?
+
+    let diff_under_key_b = 0u64
+    for i in 0u64..100u64 {
+        let rk = key_with_u64("session:", i)
+        let w_fwd = select_rendezvous_hash(reg_fwd, key_a, rk)?.id.as_str().to_owned()
+        let w_rev = select_rendezvous_hash(reg_rev, key_a, rk)?.id.as_str().to_owned()
+        let w_rep = select_rendezvous_hash(reg_fwd, key_a, rk)?.id.as_str().to_owned()
+        assert w_fwd == w_rev
+        assert w_fwd == w_rep
+
+        let w_kb = select_rendezvous_hash(reg_fwd, key_b, rk)?.id.as_str().to_owned()
+        if w_kb != w_fwd {
+            diff_under_key_b = diff_under_key_b + 1u64
+        }
+    }
+    // Distinct SipKeys must produce meaningfully different assignments (HashDoS keying)
+    assert diff_under_key_b > 40u64
+
+    // Weighted HRW proportionality: 300 vs 100 weight should steer ~75% (within [240, 360] of 400)
+    let reg_w = EndpointRegistry.with_defaults(key_a)
+    register_ep(mut reg_w, "heavy", "10.0.0.1:8080", "z1", 300u64, 1_000_000u64)?
+    register_ep(mut reg_w, "light", "10.0.0.2:8080", "z1", 100u64, 1_000_000u64)?
+    let heavy_hits = 0u64
+    for i in 0u64..400u64 {
+        let rk = key_with_u64("obj-key-", i)
+        if select_rendezvous_hash(reg_w, key_a, rk)?.id.as_str() == "heavy" {
+            heavy_hits = heavy_hits + 1u64
+        }
+    }
+    assert heavy_hits >= 240u64 && heavy_hits <= 360u64
+
+    // Zone-aware Rendezvous hash pins to us-east-1a and fails over to us-west-2a when east ejected
+    for i in 0u64..20u64 {
+        let rk = key_with_u64("k-", i)
+        let ep = select_rendezvous_hash_in_zone(reg_fwd, "us-east-1a", key_a, rk)?
+        assert ep.zone == "us-east-1a"
+    }
+    let id1 = heme.core.ComponentId.parse("node-1")?
+    let id2 = heme.core.ComponentId.parse("node-2")?
+    reg_fwd.eject(id1)?
+    reg_fwd.eject(id2)?
+    for i in 0u64..20u64 {
+        let rk = key_with_u64("k-", i)
+        let ep = select_rendezvous_hash_in_zone(reg_fwd, "us-east-1a", key_a, rk)?
+        assert ep.zone == "us-west-2a"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Zero-allocation hot-path budget verification
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot paths for P2C+EWMA, pre-sized smooth WRR, Rendezvous HRW, and O(1) registry updates" {
+    let key = test_key_a()
+    let reg = EndpointRegistry.with_defaults(key)
+    register_ep(mut reg, "ep-a", "10.0.1.1:8080", "us-east-1a", 100u64, 1_500_000u64)?
+    register_ep(mut reg, "ep-b", "10.0.1.2:8080", "us-east-1a", 200u64, 3_000_000u64)?
+    register_ep(mut reg, "ep-c", "10.0.2.1:8080", "us-west-2a", 150u64, 2_000_000u64)?
+    let cursor = WrrCursor.with_capacity(4u64)
+    let id_a = heme.core.ComponentId.parse("ep-a")?
+
+    assert run_hot_path_zero_alloc(mut reg, mut cursor, id_a, key)?
+}
+
+// ---------------------------------------------------------------------------
+// 11. Property test (`std.Tape`): Rendezvous hash minimal disruption
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): Rendezvous hash minimal disruption on endpoint removal and restoration" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let key = test_key_a()
+    let names: [str; 8] = ["n-0", "n-1", "n-2", "n-3", "n-4", "n-5", "n-6", "n-7"]
+    let addrs: [str; 8] = [
+        "10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80", "10.0.0.4:80",
+        "10.0.0.5:80", "10.0.0.6:80", "10.0.0.7:80", "10.0.0.8:80",
+    ]
+
+    let n = 3u64 + tape.pick(6u64) // 3..=8 endpoints
+    let victim_idx = tape.pick(n)
+    let reg = EndpointRegistry.with_defaults(key)
+    for i in 0u64..n {
+        let w = 10u64 + tape.pick(200u64)
+        register_ep(mut reg, names[i], addrs[i], "z1", w, 1_000_000u64)?
+    }
+
+    // Generate 24 routing keys and record initial winners
+    let keys: Vec<str> = Vec.with_capacity(24u64)
+    let before: Vec<str> = Vec.with_capacity(24u64)
+    for _ in 0u64..24u64 {
+        let rk = key_with_u64("rk-", tape.pick(1_000_000u64))
+        let win = select_rendezvous_hash(reg, key, rk)?.id.as_str().to_owned()
+        keys.push(move rk)
+        before.push(move win)
+    }
+
+    // Eject victim endpoint: every key NOT mapped to victim MUST stay pinned to its exact original node!
+    let victim_name = names[victim_idx]
+    let victim_id = heme.core.ComponentId.parse(victim_name)?
+    reg.eject(victim_id)?
+
+    for i in 0u64..24u64 {
+        let after = select_rendezvous_hash(reg, key, keys[i])?.id.as_str().to_owned()
+        assert after != victim_name
+        if before[i] != victim_name {
+            assert after == before[i]
+        }
+    }
+
+    // Restoring victim restores the EXACT original mapping for all 24/24 keys!
+    reg.restore(victim_id)?
+    for i in 0u64..24u64 {
+        let restored = select_rendezvous_hash(reg, key, keys[i])?.id.as_str().to_owned()
+        assert restored == before[i]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Property test (`std.Tape`): EWMA & load_score overflow-freedom
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): EWMA latency updates and load_score never overflow across extreme u64 samples" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let alpha_raw = 1u64 + tape.pick(10_000u64)
+    let alpha = heme.core.BasisPoints.new(alpha_raw)?
+    let reg = EndpointRegistry.new(test_key_a(), 8u64, alpha)?
+    let weight = 1u64 + tape.pick(MAX_ENDPOINT_WEIGHT)
+    register_ep(mut reg, "ep-prop", "10.0.0.1:8080", "z1", weight, 0u64)?
+    let id = heme.core.ComponentId.parse("ep-prop")?
+
+    let steps = 1u64 + tape.pick(16u64)
+    for step in 0u64..steps {
+        let mode = tape.pick(5u64)
+        let sample = if mode == 0u64 {
+            0u64
+        } else if mode == 1u64 {
+            1u64
+        } else if mode == 2u64 {
+            MAX_SAFE_EWMA_RTT_NS
+        } else if mode == 3u64 {
+            std.u64.MAX
+        } else {
+            tape.pick(10_000_000_000u64)
+        }
+        reg.record_rtt(id, sample)?
+        if tape.pick(2u64) == 0u64 {
+            reg.acquire_request(id)?
+        } else {
+            reg.release_request(id)?
+        }
+        let ok = match reg.get_view(id) {
+            .Some(ep) => {
+                let _ = ep.load_score()
+                ep.ewma_rtt_ns <= MAX_SAFE_EWMA_RTT_NS && ep.rtt_samples == step + 1u64
+            }
+            .None => false
+        }
+        assert ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Property test (`std.Tape`): Health & zone invariants across all selectors
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): P2C, smooth WRR, and Rendezvous selectors always obey health and zone invariants" (seed: u64, mut tape: std.Tape) {
+    let key = test_key_a()
+    let reg = EndpointRegistry.with_defaults(key)
+    let names: [str; 6] = ["n-0", "n-1", "n-2", "n-3", "n-4", "n-5"]
+    let addrs: [str; 6] = ["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80", "10.0.0.4:80", "10.0.0.5:80", "10.0.0.6:80"]
+    let zones: [str; 6] = ["za", "za", "za", "zb", "zb", "zb"]
+
+    for i in 0u64..6u64 {
+        let w = 1u64 + tape.pick(500u64)
+        let rtt = tape.pick(50_000_000u64)
+        register_ep(mut reg, names[i], addrs[i], zones[i], w, rtt)?
+        let id = heme.core.ComponentId.parse(names[i])?
+        let st = tape.pick(5u64)
+        let health: heme.core.HealthStatus = if st == 0u64 {
+            .Healthy
+        } else if st == 1u64 {
+            .Degraded
+        } else if st == 2u64 {
+            .Starting
+        } else if st == 3u64 {
+            .Draining
+        } else {
+            .Unhealthy
+        }
+        reg.set_health(id, health)?
+        if tape.pick(4u64) == 0u64 {
+            reg.eject(id)?
+        }
+    }
+
+    let cursor = WrrCursor.with_capacity(6u64)
+    let total_healthy = reg.healthy_count()
+    let za_healthy = reg.zone_healthy_count("za")
+
+    if total_healthy == 0u64 {
+        assert expect_no_healthy_all(reg, mut cursor, key)?
+    } else {
+        let p2c = select_p2c_ewma(reg, "za", seed)?
+        assert p2c.is_routable()
+        if za_healthy > 0u64 {
+            assert p2c.zone == "za"
+        }
+
+        let wrr = select_weighted_round_robin(reg, mut cursor)?
+        assert wrr.is_routable()
+
+        let wrr_z = select_weighted_round_robin_in_zone(reg, "za", mut cursor)?
+        assert wrr_z.is_routable()
+        if za_healthy > 0u64 {
+            assert wrr_z.zone == "za"
+        }
+
+        let hrw = select_rendezvous_hash(reg, key, "prop-key")?
+        assert hrw.is_routable()
+
+        let hrw_z = select_rendezvous_hash_in_zone(reg, "za", key, "prop-key")?
+        assert hrw_z.is_routable()
+        if za_healthy > 0u64 {
+            assert hrw_z.zone == "za"
+        }
+    }
+}
