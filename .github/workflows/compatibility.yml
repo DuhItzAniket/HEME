@@ -1,0 +1,128 @@
+name: Blood Compatibility
+
+on:
+  schedule:
+    - cron: "0 7 * * 0"
+  workflow_dispatch:
+    inputs:
+      blood_tag:
+        description: "Upstream anomalyco/blood release tag to test (e.g. v0.0.29 or 'latest')"
+        required: false
+        default: "latest"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-blood:
+    name: Probe Latest Upstream Blood Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Select clean Clang driver (BLK-001 guard)
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_clean_clang() {
+            local bin="$1"
+            command -v "$bin" >/dev/null 2>&1 || return 1
+            local ver major minor patch
+            ver="$("$bin" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+            [ -n "$ver" ] || return 1
+            IFS='.' read -r major minor patch <<< "$ver"
+            [ "$major" -ge 16 ] && ! { [ "$major" -eq 23 ] && [ "$minor" -eq 1 ] && [ "$patch" -le 6 ]; }
+          }
+          CHOSEN=""
+          for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+            if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+          done
+          if [ -z "$CHOSEN" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+            for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+              if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+            done
+          fi
+          [ -n "$CHOSEN" ] || { echo "::error::No clean Clang driver available"; exit 1; }
+          echo "BLOOD_CC=$CHOSEN" >> "$GITHUB_ENV"
+
+      - name: Resolve, SHA-256 verify, and install upstream Blood release
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQ_TAG="${{ inputs.blood_tag || 'latest' }}"
+          if [ "$REQ_TAG" = "latest" ]; then
+            TAG="$(curl -fsSL -H 'User-Agent: HEME-compatibility-ci' https://api.github.com/repos/anomalyco/blood/releases/latest \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')"
+          else
+            TAG="$REQ_TAG"
+          fi
+          VER="${TAG#v}"
+          ARCHIVE="blood-${VER}-linux-x86_64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/${TAG}"
+          STAGE="${RUNNER_TEMP}/blood-compat"
+          INSTALL_DIR="${RUNNER_TEMP}/blood-compat-bin"
+
+          mkdir -p "$STAGE" "$INSTALL_DIR"
+          curl -fsSL -o "${STAGE}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+          curl -fsSL -o "${STAGE}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+          EXPECTED="$(grep -E "  (\./)?${ARCHIVE}$" "${STAGE}/SHA256SUMS.txt" | awk '{print $1}')"
+          [ -n "$EXPECTED" ] || { echo "::error::Missing checksum for ${ARCHIVE}"; exit 1; }
+          echo "${EXPECTED}  ${STAGE}/${ARCHIVE}" | sha256sum -c -
+
+          tar -xzf "${STAGE}/${ARCHIVE}" -C "$INSTALL_DIR"
+          if [ -x "${INSTALL_DIR}/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}"
+          elif [ -x "${INSTALL_DIR}/bin/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}/bin"
+          else
+            echo "::error::blood executable not found after extracting ${ARCHIVE}"
+            ls -la "${INSTALL_DIR}"
+            exit 1
+          fi
+          echo "${BLOOD_BIN_DIR}" >> "$GITHUB_PATH"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_line=$("${BLOOD_BIN_DIR}/blood" --version)" >> "$GITHUB_OUTPUT"
+          "${BLOOD_BIN_DIR}/blood" --version
+
+      - name: Run compatibility probe against upstream Blood (non-blocking report)
+        id: probe
+        continue-on-error: true
+        env:
+          # Override workspace.blood toolchain pin so this job tests the upstream release binary directly.
+          BLOOD_TOOLCHAIN: "local"
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --engine vm
+          blood test --engine native
+          mkdir -p target/compat
+          blood build --dev heme.hello_heme.main -o target/compat/hello_heme-dev
+          ./target/compat/hello_heme-dev
+          blood build --release heme.hello_heme.main -o target/compat/hello_heme-rel
+          ./target/compat/hello_heme-rel
+
+      - name: Publish compatibility summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Upstream Blood Compatibility Report"
+            echo ""
+            echo "- **Tested Upstream Tag:** \`${{ steps.resolve.outputs.tag }}\`"
+            echo "- **Binary Version:** \`${{ steps.resolve.outputs.version_line }}\`"
+            echo "- **Workspace Pinned Baseline:** \`workspace.blood\` (\`0.0.28\`)"
+            echo "- **Probe Outcome:** \`${{ steps.probe.outcome }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

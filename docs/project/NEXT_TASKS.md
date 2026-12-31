@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 1 — **Verified & Complete** -> Entering Phase 2 (Repository Foundation & CI/CD)
+> **Current Phase:** Phase 2 — **Verified** (PR & Live CI Gate -> Entering Phase 3 Core)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -50,22 +50,29 @@
 
 ---
 
-## Phase 2 — Repository Foundation & Developer Infrastructure
+## Phase 2 — Repository Foundation & Developer Infrastructure (Verified on `feat/phase2-repo-foundation`)
 
-1. **Blood Workspace Initialization:**
-   - Create root `workspace.blood` (`Workspace { members: [...] }`) matching Blood `v0.0.28` manifest syntax.
-   - Add `.gitattributes` (`* text=auto eol=lf`) matching `blood new --workspace` convention to guarantee cross-platform LF consistency.
-   - Add `blood-lint.json` configuration enforcing zero-warning quality gates (including `unwired_export`, dead-code, and soundness lints).
-2. **Baseline Package Scaffolding & Capability Policy:**
-   - Scaffold initial workspace member directories (`packages/...` or `pkg/...`) with explicit minimal `package.blood` manifests (`caps`, `test_caps`, version pinning).
-   - Verify `blood check`, `blood lint`, and `blood test` pass on the empty/skeleton workspace on Windows x86_64.
-3. **CI/CD & Cross-Platform Verification:**
-   - Author `.github/workflows/ci.yml` running `blood check`, `blood lint`, `blood test`, `blood build --release`, and `wasm32-wasip1` checks across **Linux x86_64** (primary Blood CI platform, clean Clang version) and **Windows x86_64** (native MSVC/UCRT target).
-   - Optionally verify Linux parity locally via the running Docker Desktop engine (`29.8.2`) prior to pushing.
-4. **Repository Governance & Documentation:**
-   - Add root `README.md`, `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md` (explicitly documenting Blood pre-alpha caveats and AWS-LC crypto requirements), and `CHANGELOG.md`.
-5. **Local Host Maintenance Item (when admin elevation is convenient):**
-   - Upgrade host `LLVM.LLVM` from `23.1.2` to `23.1.7+` / `23.1.8+` (or install a secondary clean Clang driver and set `BLOOD_CC`) to eliminate `BLK-001` on local `--release` builds.
+1. **Git Milestone & Branch Setup (`toolchain-ops`):**
+   - [x] Commit Phase 1 cleanly on `main` (`8039024a0eafc39ea73dd71d4a9abf374a2f4189`), configure `origin` (`https://github.com/DuhItzAniket/HEME.git`), push `origin/main`, and branch `feat/phase2-repo-foundation`.
+2. **Blood Workspace, Starter Example & Automated Policy Tooling (`blood-researcher`):**
+   - [x] Create root `workspace.blood` (`toolchain: "0.0.28"`), `.gitattributes`, `.editorconfig`, and verified starter example `examples/hello_heme` (`heme.hello_heme`, `caps: [.Stdio]`).
+   - [x] Create `tools/verify_workspace.py` (`--strict-security`), `scripts/check_all.{ps1,sh}`, `docs/contributing/WORKFLOW.md`, `docs/tutorials/GETTING_STARTED.md`, and structural directory READMEs (`benchmarks/`, `integrations/`, `tests/`, `docs/packages/`).
+3. **CI/CD Workflows (`toolchain-ops`):**
+   - [x] Author & YAML-validate `.github/workflows/ci.yml` (Linux + Windows matrix, SHA-256-verified Blood `v0.0.28`, clean-Clang `BLK-001` guard, `verify_workspace.py`, `check`/`lint`/`test`/`map`/`--dev`/`--release`/`wasm32-wasip1`).
+   - [x] Author & YAML-validate `.github/workflows/security.yml` (`verify_workspace.py --strict-security`, tracked-secret & BLAKE3 `package.lock` provenance guard).
+   - [x] Author & YAML-validate `.github/workflows/compatibility.yml` (weekly/manual latest upstream Blood probe with `BLOOD_TOOLCHAIN=local`, non-blocking report).
+   - [x] Author & YAML-validate `.github/workflows/benchmarks.yml` (clean-Clang Linux benchmark runner; graceful no-op until Phase 3 benchmarks land).
+   - [x] Author & YAML-validate `.github/workflows/release-validation.yml` (read-only dry-run pre-release gate; strictly zero automatic publishing).
+   - [x] Sync final `tools/verify_workspace.py` / `scripts/check_all.*` invocations against `blood-researcher`'s live tooling and run live verification (`verify_workspace.py --strict-security`, `blood check`/`lint`/`test --engine vm`/`test --engine native`/`map`/`build --dev`/`wasm32-wasip1` all exit `0`) before `@verifier` handoff.
+4. **Root Open-Source Governance, Templates & Quality/Perf Baselines (`gap-analyst`):**
+   - [x] Author `README.md`, `LICENSE` (MIT), `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `CHANGELOG.md`, `AGENTS.md`.
+   - [x] Author `.github/ISSUE_TEMPLATE/{config,bug_report,feature_request,module_proposal}.yml`, `.github/PULL_REQUEST_TEMPLATE.md`.
+   - [x] Author `docs/quality/{BUG_REGISTER,TEST_REPORTS}.md` and `docs/performance/{BENCHMARK_METHODOLOGY,RESULTS}.md`.
+5. **Phase 2 Verification & PR Gate:**
+   - [x] Independent `@verifier` sign-off on all 3 streams (`verify_workspace.py --strict-security`, `scripts/check_all.ps1`, 5 workflows, OSS docs & templates — 0 open defects).
+   - [ ] Commit `feat/phase2-repo-foundation`, push branch, open PR into `main`, verify live GitHub Actions CI (`ci.yml` + `security.yml`) green, merge PR, and branch `feat/phase3-core`.
+6. **Local Host Maintenance Item (deferred until interactive admin elevation is convenient):**
+   - [ ] Upgrade host `LLVM.LLVM` from `23.1.2` to `23.1.7+` / `23.1.8+` (or set `BLOOD_CC` to a clean Clang 16–22 / `23.1.8+` driver) to eliminate `BLK-001` on local `--release` builds.
 
 ---
 

@@ -1,0 +1,44 @@
+name: Feature Request
+description: Suggest an enhancement to an existing Project HEME package, tool, or documentation (for brand-new packages, use Module Proposal).
+title: "[feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for improvements to **existing** HEME packages, CI tooling, or documentation. To propose a **new HEME package**, please use the **Module Proposal** template instead.
+  - type: input
+    id: target_package
+    attributes:
+      label: Target Package or Area
+      placeholder: "e.g., heme.capabilities, heme.platelets, tools/verify_workspace.py"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Use Case
+      description: What real Blood engineering problem does this solve, and why do Blood `std/` and first-party `pkg/*` not already cover it?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Idiomatic Blood `v0.0.28` Design
+      description: Sketch APIs respecting Blood's constraints (no `dyn Trait`, pure traits, no Rule 15 stored closures, explicit `caps`, linear handles where appropriate).
+    validations:
+      required: true
+  - type: textarea
+    id: caps_impact
+    attributes:
+      label: Capability (`caps`) & FFI Impact
+      description: "Does this change the package's `caps` ceiling or require any external `.Blood`/FFI dependency? (Pure packages must stay `caps: []` and `allow_ffi: false`.)"
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What alternatives were evaluated (including extending Blood `std/`/`pkg/` directly)?
+    validations:
+      required: false

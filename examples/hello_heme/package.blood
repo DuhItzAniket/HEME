@@ -1,0 +1,10 @@
+/// Starter example verifying HEME's Blood v0.0.28 workspace, `service`/`layer` effects,
+/// explicit minimal capabilities (`caps: [.Stdio]`), and unit + property testing.
+Package {
+    name: "heme.hello_heme"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.hello_heme.main"
+    caps: [.Stdio]
+    test_caps: [.Stdio]
+}

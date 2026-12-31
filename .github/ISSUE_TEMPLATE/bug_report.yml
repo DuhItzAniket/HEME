@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a reproducible defect, soundness issue, or regression in Project HEME (not security vulnerabilities — use Security Advisories).
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! For **security vulnerabilities**, please use GitHub Private Security Advisories instead (see `SECURITY.md`).
+  - type: input
+    id: package
+    attributes:
+      label: Affected HEME Package(s)
+      description: Dotted package name(s) and file path(s) if known.
+      placeholder: "e.g., heme.platelets (packages/platelets/)"
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - "Critical (crash / trap / data loss / invariant violation)"
+        - "High (incorrect behavior in core resilience, lifecycle, or policy path)"
+        - "Medium (edge-case defect or degraded ergonomics)"
+        - "Low (minor diagnostic, lint, or documentation defect)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment & Toolchain
+      description: Output of `blood --version`, host OS/arch, Clang version, and build mode (`--dev`, `--release`, `--engine vm`, `--target wasm32`).
+      placeholder: "blood 0.0.28 (#905363dd), Windows x86_64, --engine vm"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Exact Blood code, command, or `bt1_` `blood test --replay` token that reproduces the defect.
+      placeholder: |
+        ```bash
+        blood test --engine vm -k failing_test
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and paste exact compiler/test stdout & stderr.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: Verified this is NOT a suspected security vulnerability (those go to Private Security Advisories).
+          required: true
+        - label: Confirmed the issue is reproducible on the pinned `workspace.blood` toolchain version.
+          required: true

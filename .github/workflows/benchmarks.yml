@@ -1,0 +1,157 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Optional substring filter passed to blood bench -k"
+        required: false
+        default: ""
+        type: string
+      samples:
+        description: "Optional sample count passed to blood bench --samples"
+        required: false
+        default: ""
+        type: string
+  schedule:
+    - cron: "0 9 * * 0"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  bench-linux:
+    name: Reproducible Benchmarks (Clean-Clang Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select and verify clean Clang driver (BLK-001 / ADR-0008 guard)
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_clean_clang() {
+            local bin="$1"
+            command -v "$bin" >/dev/null 2>&1 || return 1
+            local ver major minor patch
+            ver="$("$bin" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+            [ -n "$ver" ] || return 1
+            IFS='.' read -r major minor patch <<< "$ver"
+            [ "$major" -ge 16 ] && ! { [ "$major" -eq 23 ] && [ "$minor" -eq 1 ] && [ "$patch" -le 6 ]; }
+          }
+          CHOSEN=""
+          for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+            if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+          done
+          if [ -z "$CHOSEN" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+            for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+              if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+            done
+          fi
+          [ -n "$CHOSEN" ] || { echo "::error::Clean Clang required for benchmarks (BLK-001 / ADR-0008)"; exit 1; }
+          echo "BLOOD_CC=$CHOSEN" >> "$GITHUB_ENV"
+          "$CHOSEN" --version | head -n 1
+
+      - name: Download, SHA-256 verify, and install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          STAGE="${RUNNER_TEMP}/blood-bench"
+          INSTALL_DIR="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+
+          mkdir -p "$STAGE" "$INSTALL_DIR"
+          curl -fsSL -o "${STAGE}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+          curl -fsSL -o "${STAGE}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+          EXPECTED="$(grep -E "  (\./)?${ARCHIVE}$" "${STAGE}/SHA256SUMS.txt" | awk '{print $1}')"
+          [ -n "$EXPECTED" ] || { echo "::error::Missing checksum for ${ARCHIVE}"; exit 1; }
+          echo "${EXPECTED}  ${STAGE}/${ARCHIVE}" | sha256sum -c -
+
+          tar -xzf "${STAGE}/${ARCHIVE}" -C "$INSTALL_DIR"
+          if [ -x "${INSTALL_DIR}/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}"
+          elif [ -x "${INSTALL_DIR}/bin/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}/bin"
+          else
+            echo "::error::blood executable not found after extracting ${ARCHIVE}"
+            ls -la "${INSTALL_DIR}"
+            exit 1
+          fi
+          echo "${BLOOD_BIN_DIR}" >> "$GITHUB_PATH"
+          "${BLOOD_BIN_DIR}/blood" --version
+
+      - name: Detect and execute Blood benchmarks (graceful no-op prior to Phase 3)
+        id: bench
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/bench
+          OUT_FILE="target/bench/benchmark-results.txt"
+
+          {
+            echo "=== HEME Benchmark Environment ==="
+            echo "Date: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Kernel: $(uname -a)"
+            echo "CPU: $(lscpu | grep -m1 'Model name:' || true)"
+            echo "Blood: $(blood --version)"
+            echo "Clang: $("$BLOOD_CC" --version | head -n 1)"
+            echo ""
+          } | tee "$OUT_FILE"
+
+          SEARCH_DIRS=()
+          for d in benchmarks packages; do
+            if [ -d "$d" ]; then
+              SEARCH_DIRS+=("$d")
+            fi
+          done
+
+          BENCH_FILES=""
+          if [ "${#SEARCH_DIRS[@]}" -gt 0 ]; then
+            BENCH_FILES="$(find "${SEARCH_DIRS[@]}" -type f -name '*.blood' -print0 | xargs -0 -r grep -lE '^[[:space:]]*bench[[:space:]]+"' || true)"
+          fi
+          if [ -z "$BENCH_FILES" ]; then
+            echo "Status: No Blood benchmark targets found yet (benchmarks will populate in Phase 3+)." | tee -a "$OUT_FILE"
+            echo "has_benchmarks=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "has_benchmarks=true" >> "$GITHUB_OUTPUT"
+          ARGS=()
+          if [ -n "${{ inputs.filter }}" ]; then
+            ARGS+=("-k" "${{ inputs.filter }}")
+          fi
+          if [ -n "${{ inputs.samples }}" ]; then
+            ARGS+=("--samples" "${{ inputs.samples }}")
+          fi
+
+          blood bench "${ARGS[@]}" 2>&1 | tee -a "$OUT_FILE"
+
+      - name: Upload benchmark report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heme-benchmark-report
+          path: target/bench/benchmark-results.txt
+          retention-days: 30
+
+      - name: Write step summary
+        shell: bash
+        run: |
+          {
+            echo "## HEME Benchmark Run"
+            echo ""
+            echo "- **Benchmarks Present:** \`${{ steps.bench.outputs.has_benchmarks }}\`"
+            echo "- **Blood Version:** \`v${BLOOD_VERSION}\`"
+            echo "- **Compiler Driver:** \`${BLOOD_CC}\`"
+            echo ""
+            echo '```text'
+            cat target/bench/benchmark-results.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

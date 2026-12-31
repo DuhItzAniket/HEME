@@ -1,0 +1,284 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    name: Linux x86_64 (Blood v0.0.28)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Select and verify clean Clang driver (BLK-001 guard) and lld
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          is_clean_clang() {
+            local bin="$1"
+            command -v "$bin" >/dev/null 2>&1 || return 1
+            local banner ver major minor patch
+            banner="$("$bin" --version | head -n 1)"
+            ver="$(echo "$banner" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+            [ -n "$ver" ] || return 1
+            IFS='.' read -r major minor patch <<< "$ver"
+            if [ "$major" -lt 16 ]; then
+              return 1
+            fi
+            if [ "$major" -eq 23 ] && [ "$minor" -eq 1 ] && [ "$patch" -le 6 ]; then
+              return 1
+            fi
+            return 0
+          }
+
+          CHOSEN_CLANG=""
+          for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+            if is_clean_clang "$cand"; then
+              CHOSEN_CLANG="$(command -v "$cand")"
+              break
+            fi
+          done
+
+          if [ -z "$CHOSEN_CLANG" ] || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+            for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+              if is_clean_clang "$cand"; then
+                CHOSEN_CLANG="$(command -v "$cand")"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$CHOSEN_CLANG" ]; then
+            echo "::error::No clean Clang 16+ driver outside known-buggy 23.1.0..=23.1.6 (BLK-001) found."
+            exit 1
+          fi
+
+          echo "BLOOD_CC=$CHOSEN_CLANG" >> "$GITHUB_ENV"
+          echo "Selected BLOOD_CC=$CHOSEN_CLANG"
+          "$CHOSEN_CLANG" --version | head -n 2
+          wasm-ld --version | head -n 1
+
+      - name: Download, SHA-256 verify, and install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          STAGE="${RUNNER_TEMP}/blood-download"
+          INSTALL_DIR="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+
+          mkdir -p "$STAGE" "$INSTALL_DIR"
+          curl -fsSL -o "${STAGE}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+          curl -fsSL -o "${STAGE}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+          EXPECTED="$(grep -E "  (\./)?${ARCHIVE}$" "${STAGE}/SHA256SUMS.txt" | awk '{print $1}')"
+          if [ -z "$EXPECTED" ]; then
+            echo "::error::Missing checksum entry for ${ARCHIVE} in SHA256SUMS.txt"
+            exit 1
+          fi
+          echo "${EXPECTED}  ${STAGE}/${ARCHIVE}" | sha256sum -c -
+
+          tar -xzf "${STAGE}/${ARCHIVE}" -C "$INSTALL_DIR"
+          if [ -x "${INSTALL_DIR}/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}"
+          elif [ -x "${INSTALL_DIR}/bin/blood" ]; then
+            BLOOD_BIN_DIR="${INSTALL_DIR}/bin"
+          else
+            echo "::error::blood executable not found after extracting ${ARCHIVE}"
+            ls -la "${INSTALL_DIR}"
+            exit 1
+          fi
+          echo "${BLOOD_BIN_DIR}" >> "$GITHUB_PATH"
+          "${BLOOD_BIN_DIR}/blood" --version
+
+      - name: Verify workspace manifests, DAG, capabilities, and Markdown links
+        shell: bash
+        run: python3 tools/verify_workspace.py
+
+      - name: Blood check, lint, test (VM and native), and workspace map
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --engine vm
+          blood test --engine native
+          blood map
+
+      - name: Build and run starter example (dev, clean-Clang release, and wasm32-wasip1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci
+
+          blood build --dev heme.hello_heme.main -o target/ci/hello_heme-dev
+          ./target/ci/hello_heme-dev
+
+          REL_LOG="${RUNNER_TEMP}/release-build.log"
+          blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel 2>&1 | tee "$REL_LOG"
+          if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
+            echo "::error::Clang BLK-001 miscompile warning emitted during release build!"
+            exit 1
+          fi
+          ./target/ci/hello_heme-rel
+
+          blood build --target wasm32-wasip1 heme.hello_heme.main -o target/ci/hello_heme.wasm
+          ls -la target/ci/hello_heme.wasm
+
+      - name: Verify clean working tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Untracked or modified files left behind after CI checks:"
+            git status --short
+            exit 1
+          fi
+
+  windows:
+    name: Windows x86_64 (Blood v0.0.28)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Detect Clang driver and check BLK-001 version boundary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            (Get-Command clang.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "C:\Program Files\LLVM\bin\clang.exe",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang.exe",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+
+          $cleanClang = ""
+          foreach ($c in $candidates) {
+            $banner = (& $c --version | Select-Object -First 1)
+            Write-Output "Detected Clang: $c -> $banner"
+            if ($banner -match '(\d+)\.(\d+)\.(\d+)') {
+              $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+              if ($maj -ge 16 -and -not ($maj -eq 23 -and $min -eq 1 -and $pat -le 6)) {
+                $cleanClang = $c
+                break
+              }
+            }
+          }
+
+          if ($cleanClang) {
+            Write-Output "CLEAN_CLANG=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Output "BLOOD_CC=$cleanClang" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Output "Selected clean BLOOD_CC=$cleanClang"
+          } else {
+            Write-Output "CLEAN_CLANG=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Warning "No clean Clang outside 23.1.0..=23.1.6 (BLK-001); Windows CI will run --dev builds and skip --release."
+          }
+
+      - name: Download, SHA-256 verify, and install Blood v${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $stage = Join-Path $env:RUNNER_TEMP "blood-download"
+          $installDir = Join-Path $env:RUNNER_TEMP "blood-$ver"
+
+          New-Item -ItemType Directory -Force -Path $stage, $installDir | Out-Null
+          $shaPath = Join-Path $stage "SHA256SUMS.txt"
+          $zipPath = Join-Path $stage $archive
+          curl.exe -fsSL -o $shaPath "$baseUrl/SHA256SUMS.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download SHA256SUMS.txt (exit $LASTEXITCODE)" }
+          curl.exe -fsSL -o $zipPath "$baseUrl/$archive"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $archive (exit $LASTEXITCODE)" }
+
+          $line = Select-String -Path $shaPath -Pattern "  (\./)?$([regex]::Escape($archive))$" | Select-Object -First 1
+          if (-not $line) { throw "Missing checksum entry for $archive in SHA256SUMS.txt" }
+          $expected = ($line.Line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
+          }
+          Write-Output "SHA-256 verified: $actual"
+
+          tar.exe -xf $zipPath -C $installDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $archive (exit $LASTEXITCODE)" }
+          $binDir = Join-Path $installDir "bin"
+          Write-Output $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $binDir "blood.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "blood.exe --version failed (exit $LASTEXITCODE)" }
+
+      - name: Verify workspace manifests, DAG, capabilities, and Markdown links
+        shell: pwsh
+        run: python tools/verify_workspace.py
+
+      - name: Blood check, lint, test (VM and native), and workspace map
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine vm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood map
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and run starter example (--dev, plus --release if clean Clang available)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "target/ci" | Out-Null
+
+          blood build --dev heme.hello_heme.main -o target/ci/hello_heme-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\hello_heme-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($env:CLEAN_CLANG -eq "true") {
+            blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\target\ci\hello_heme-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Verify clean working tree
+        shell: pwsh
+        run: |
+          $dirty = git status --porcelain
+          if ($dirty) {
+            Write-Error "Untracked or modified files left behind after CI checks:`n$dirty"
+            exit 1
+          }
