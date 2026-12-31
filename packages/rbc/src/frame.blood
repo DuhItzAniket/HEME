@@ -1,0 +1,324 @@
+/// `HME1` binary wire framing codec, zero-allocation IEEE 802.3 CRC-32 checksum, and
+/// bounded incremental streaming `FrameDecoder` for Project HEME (`namespace heme.rbc`).
+///
+/// Wire layout (22-byte big-endian header + `payload_len` bytes):
+///   bytes  0..4  : magic `"HME1"` (`0x48, 0x4D, 0x45, 0x31`)
+///   byte   4     : version (`1u8`)
+///   byte   5     : flags (`FLAG_END_STREAM | FLAG_HAS_CORRELATION | FLAG_PRIORITY`)
+///   bytes  6..10 : `stream_id` (big-endian `u32`)
+///   bytes 10..14 : `seq` (big-endian `u32`)
+///   bytes 14..18 : `payload_len` (big-endian `u32`)
+///   bytes 18..22 : `crc32` (big-endian IEEE CRC-32 over header bytes `0..18` followed by payload)
+///   bytes 22..   : payload (`payload_len` bytes)
+///
+/// Security note: IEEE CRC-32 is a fast **non-cryptographic transport-corruption check ONLY**.
+/// It detects accidental bit flips and framing desynchronization; it does NOT provide
+/// cryptographic integrity or authentication against an active attacker (use `pkg/tls/awslc`
+/// or `pkg/crypto/awslc` AEAD/MAC per `ADR-0006`).
+namespace heme.rbc
+
+/// Frame metadata supplied by callers to `encode_frame` / `encode_correlated_frame`.
+@derive(Copy, Eq, Show)
+pub struct FrameMeta {
+    pub flags: u8 = 0u8
+    pub stream_id: u32 = 0u32
+    pub seq: u32 = 0u32
+}
+
+/// Decoded 22-byte `HME1` frame header (`Copy`, 20-byte struct, zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub version: u8
+    pub flags: u8
+    pub stream_id: u32
+    pub seq: u32
+    pub payload_len: u32
+    pub crc32: u32
+}
+
+pub fn FrameHeader.is_end_stream(h: FrameHeader) -> bool {
+    (h.flags & FLAG_END_STREAM) != 0u8
+}
+
+pub fn FrameHeader.has_correlation(h: FrameHeader) -> bool {
+    (h.flags & FLAG_HAS_CORRELATION) != 0u8
+}
+
+pub fn FrameHeader.is_priority(h: FrameHeader) -> bool {
+    (h.flags & FLAG_PRIORITY) != 0u8
+}
+
+/// Returns total serialized frame size (`HEADER_BYTES + payload_len`) without overflow.
+pub fn FrameHeader.total_frame_bytes(h: FrameHeader) -> u64 {
+    HEADER_BYTES + h.payload_len.to_u64()
+}
+
+/// Decoded, checksum-verified `HME1` wire frame.
+@derive(Eq, Show)
+pub struct DecodedFrame {
+    pub header: FrameHeader
+    pub payload: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation IEEE 802.3 CRC-32 (`0xEDB88320`, `crc32("123456789") == 0xCBF43926`)
+// ---------------------------------------------------------------------------
+
+/// Updates a running IEEE 802.3 CRC-32 over `data[start .. start + len]` with zero heap allocations.
+/// Caller ensures `start + len <= data.len()` (saturates safely at `data.len()`).
+pub fn crc32_ieee_range(crc_init: u32, data: [u8], start: u64, len: u64) -> u32 {
+    let end = heme.core.saturating_add_u64(start, len)
+    let limit = if end > data.len() { data.len() } else { end }
+    let crc = crc_init ^ 0xFFFF_FFFFu32
+    let i = start
+    while i < limit {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+        i = i + 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Continues an IEEE 802.3 CRC-32 calculation across an additional byte slice (zero heap allocations).
+pub fn crc32_ieee_update(crc_init: u32, data: [u8]) -> u32 {
+    crc32_ieee_range(crc_init, data, 0u64, data.len())
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data` in pure Blood (zero heap allocations).
+/// Non-cryptographic integrity check ONLY — never use as a MAC or security authenticator.
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_ieee_range(0u32, data, 0u64, data.len())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24u32)
+        | (buf[at + 1u64].to_u32() << 16u32)
+        | (buf[at + 2u64].to_u32() << 8u32)
+        | buf[at + 3u64].to_u32()
+}
+
+/// Encodes `meta` and `payload` into a checksummed `HME1` wire frame bounded by `cfg`.
+/// Fails closed on invalid config, unknown reserved flag bits, or `payload.len() > cfg.max_frame_bytes`.
+pub fn encode_frame(
+    meta: FrameMeta,
+    payload: [u8],
+    cfg: FrameConfig,
+) -> Vec<u8> fails { RbcError } {
+    FrameConfig.validate(cfg)?
+    if (meta.flags & KNOWN_FLAGS_MASK) != meta.flags {
+        fail RbcError.InvalidConfig
+    }
+    let plen = payload.len()
+    if plen > cfg.max_frame_bytes {
+        fail RbcError.FrameTooLarge { max: cfg.max_frame_bytes, actual: plen }
+    }
+
+    let total = HEADER_BYTES + plen
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push(FRAME_MAGIC[0u64])
+    out.push(FRAME_MAGIC[1u64])
+    out.push(FRAME_MAGIC[2u64])
+    out.push(FRAME_MAGIC[3u64])
+    out.push(FRAME_VERSION)
+    out.push(meta.flags)
+    push_u32_be(mut out, meta.stream_id)
+    push_u32_be(mut out, meta.seq)
+    push_u32_be(mut out, plen.to_u32())
+
+    // Compute IEEE CRC-32 over header prefix `0..18` followed by `payload` with zero extra allocations.
+    let hdr_crc = crc32_ieee_range(0u32, out, 0u64, HEADER_CRC_OFFSET)
+    let full_crc = crc32_ieee_update(hdr_crc, payload)
+    push_u32_be(mut out, full_crc)
+
+    for i in 0u64..plen {
+        out.push(payload[i])
+    }
+    out
+}
+
+/// Zero-allocation header parser at offset `at` inside `buf`.
+priv fn peek_header_at(buf: [u8], at: u64, cfg: FrameConfig) -> FrameHeader fails { RbcError } {
+    FrameConfig.validate(cfg)?
+    let avail = heme.core.saturating_sub_u64(buf.len(), at)
+    if avail < HEADER_BYTES {
+        fail RbcError.TruncatedHeader { needed: HEADER_BYTES, actual: avail }
+    }
+    if buf[at] != FRAME_MAGIC[0u64]
+        || buf[at + 1u64] != FRAME_MAGIC[1u64]
+        || buf[at + 2u64] != FRAME_MAGIC[2u64]
+        || buf[at + 3u64] != FRAME_MAGIC[3u64]
+    {
+        fail RbcError.InvalidMagic
+    }
+    let version = buf[at + 4u64]
+    if version != FRAME_VERSION {
+        fail RbcError.UnsupportedVersion { version }
+    }
+    let flags = buf[at + 5u64]
+    if (flags & KNOWN_FLAGS_MASK) != flags {
+        fail RbcError.InvalidConfig
+    }
+    let stream_id = read_u32_be(buf, at + 6u64)
+    let seq = read_u32_be(buf, at + 10u64)
+    let payload_len = read_u32_be(buf, at + 14u64)
+    if payload_len.to_u64() > cfg.max_frame_bytes {
+        fail RbcError.FrameTooLarge { max: cfg.max_frame_bytes, actual: payload_len.to_u64() }
+    }
+    let crc32 = read_u32_be(buf, at + HEADER_CRC_OFFSET)
+    FrameHeader {
+        version,
+        flags,
+        stream_id,
+        seq,
+        payload_len,
+        crc32,
+    }
+}
+
+/// Inspects and validates the 22-byte `HME1` header at the start of `buf` with **zero heap
+/// allocations** (`@budget(max_heap_allocs: 0)`), rejecting bad magic, unsupported version,
+/// unknown flags, and oversized `payload_len` BEFORE any payload buffer is allocated.
+pub fn peek_header(buf: [u8], cfg: FrameConfig) -> FrameHeader fails { RbcError } {
+    peek_header_at(buf, 0u64, cfg)?
+}
+
+priv fn decode_frame_at(buf: [u8], at: u64, cfg: FrameConfig) -> DecodedFrame fails { RbcError } {
+    let header = peek_header_at(buf, at, cfg)?
+    let avail = heme.core.saturating_sub_u64(buf.len(), at)
+    let needed = header.total_frame_bytes()
+    if avail < needed {
+        fail RbcError.TruncatedPayload { needed, actual: avail }
+    }
+    let plen = header.payload_len.to_u64()
+    // Verify CRC-32 BEFORE allocating the output payload `Vec<u8>` (DoS resistance).
+    let hdr_crc = crc32_ieee_range(0u32, buf, at, HEADER_CRC_OFFSET)
+    let computed_crc = crc32_ieee_range(hdr_crc, buf, at + HEADER_BYTES, plen)
+    if computed_crc != header.crc32 {
+        fail RbcError.ChecksumMismatch { expected: header.crc32, actual: computed_crc }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    let p_start = at + HEADER_BYTES
+    for i in 0u64..plen {
+        payload.push(buf[p_start + i])
+    }
+    DecodedFrame { header, payload }
+}
+
+/// Decodes and checksum-verifies one complete `HME1` frame from the start of `buf`.
+/// Fails closed on truncated header/payload, bad magic/version, oversized frame, or CRC mismatch
+/// before allocating any payload buffer.
+pub fn decode_frame(buf: [u8], cfg: FrameConfig) -> DecodedFrame fails { RbcError } {
+    decode_frame_at(buf, 0u64, cfg)?
+}
+
+// ---------------------------------------------------------------------------
+// Bounded incremental streaming `FrameDecoder` (slow-loris / buffer-exhaustion safe)
+// ---------------------------------------------------------------------------
+
+/// Incremental streaming `HME1` frame decoder accepting arbitrary trickle or coalesced byte
+/// chunks while strictly bounding buffered bytes to `cfg.max_buffer_bytes`.
+pub struct FrameDecoder {
+    priv cfg: FrameConfig
+    priv buf: Vec<u8>
+    priv offset: u64
+    priv frames_decoded: u64
+}
+
+/// Constructs a validated streaming `FrameDecoder`.
+pub fn FrameDecoder.new(cfg: FrameConfig) -> FrameDecoder fails { RbcError } {
+    FrameConfig.validate(cfg)?
+    FrameDecoder {
+        cfg,
+        buf: Vec.new<u8>(),
+        offset: 0u64,
+        frames_decoded: 0u64,
+    }
+}
+
+pub fn FrameDecoder.config(dec: FrameDecoder) -> FrameConfig { dec.cfg }
+
+pub fn FrameDecoder.buffered_bytes(dec: FrameDecoder) -> u64 {
+    heme.core.saturating_sub_u64(dec.buf.len(), dec.offset)
+}
+
+pub fn FrameDecoder.frames_decoded(dec: FrameDecoder) -> u64 {
+    dec.frames_decoded
+}
+
+/// Resets the decoder's unread buffer while preserving `cfg` and `frames_decoded`.
+pub fn FrameDecoder.clear(mut dec: FrameDecoder) {
+    dec.buf = Vec.new<u8>()
+    dec.offset = 0u64
+}
+
+priv fn compact_decoder(mut dec: FrameDecoder) {
+    if dec.offset == 0u64 {
+        return
+    }
+    let rem = heme.core.saturating_sub_u64(dec.buf.len(), dec.offset)
+    if rem == 0u64 {
+        dec.buf = Vec.new<u8>()
+        dec.offset = 0u64
+        return
+    }
+    let fresh: Vec<u8> = Vec.with_capacity(rem)
+    for i in 0u64..rem {
+        fresh.push(dec.buf[dec.offset + i])
+    }
+    dec.buf = move fresh
+    dec.offset = 0u64
+}
+
+/// Appends an incoming byte chunk into `dec`, failing closed with `RbcError.BufferLimitExceeded`
+/// BEFORE allocating if unread buffered bytes would exceed `cfg.max_buffer_bytes`.
+pub fn FrameDecoder.push_bytes(
+    mut dec: FrameDecoder,
+    chunk: [u8],
+) fails { RbcError } {
+    let unread = dec.buffered_bytes()
+    let next_unread = heme.core.saturating_add_u64(unread, chunk.len())
+    if next_unread > dec.cfg.max_buffer_bytes {
+        fail RbcError.BufferLimitExceeded { max: dec.cfg.max_buffer_bytes, actual: next_unread }
+    }
+    if dec.offset > 0u64 && (dec.offset >= unread || dec.buf.len() + chunk.len() > dec.cfg.max_buffer_bytes) {
+        compact_decoder(mut dec)
+    }
+    for i in 0u64..chunk.len() {
+        dec.buf.push(chunk[i])
+    }
+}
+
+/// Attempts to decode the next complete `HME1` frame from `dec`'s unread buffer.
+/// Returns `.None` when more bytes are required; fails immediately on bad magic, bad version,
+/// oversized declared `payload_len` (without waiting for the attacker's payload), or CRC mismatch.
+pub fn FrameDecoder.next_frame(
+    mut dec: FrameDecoder,
+) -> Option<DecodedFrame> fails { RbcError } {
+    let unread = dec.buffered_bytes()
+    if unread < HEADER_BYTES {
+        return .None
+    }
+    let header = peek_header_at(dec.buf, dec.offset, dec.cfg)?
+    let needed = header.total_frame_bytes()
+    if unread < needed {
+        return .None
+    }
+    let frame = decode_frame_at(dec.buf, dec.offset, dec.cfg)?
+    dec.offset = dec.offset + needed
+    dec.frames_decoded = heme.core.saturating_add_u64(dec.frames_decoded, 1u64)
+    if dec.offset >= dec.buf.len() {
+        dec.buf = Vec.new<u8>()
+        dec.offset = 0u64
+    }
+    .Some(frame)
+}

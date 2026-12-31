@@ -1,0 +1,144 @@
+/// Wire-format constants, flags, configuration bounds, and error taxonomy for Project HEME's
+/// bounded binary framing and chunk reassembly library (`namespace heme.rbc`).
+///
+/// Plain-English engineering summary: defines the `HME1` 22-byte frame constants, bitmask
+/// flags (`FLAG_END_STREAM`, `FLAG_HAS_CORRELATION`, `FLAG_PRIORITY`), validated
+/// `FrameConfig` ceilings against oversized-frame / slow-loris buffer exhaustion, and
+/// zero-allocation `Copy` `RbcError` mapped onto `heme.core.ClassifyError`.
+namespace heme.rbc
+
+/// 4-byte ASCII magic prefix (`"HME1"`) opening every `heme.rbc` wire frame.
+pub const FRAME_MAGIC: [u8; 4] = ['H', 'M', 'E', '1']
+
+/// Supported wire format version (`1`).
+pub const FRAME_VERSION: u8 = 1u8
+
+/// Exact byte length of a serialized `FrameHeader` (`4 + 1 + 1 + 4 + 4 + 4 + 4 = 22` bytes).
+pub const HEADER_BYTES: u64 = 22u64
+
+/// Byte offset of the 4-byte big-endian IEEE CRC-32 field inside the 22-byte header.
+pub const HEADER_CRC_OFFSET: u64 = 18u64
+
+/// Hard upper bound on a single frame's payload length (`16 MiB`).
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+
+/// Hard upper bound on an incremental `FrameDecoder` buffer (`32 MiB`).
+pub const MAX_BUFFER_BYTES: u64 = 33_554_432u64
+
+/// Default maximum payload length per frame (`1 MiB`).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 1_048_576u64
+
+/// Default maximum buffered bytes inside `FrameDecoder` (`4 MiB`).
+pub const DEFAULT_MAX_BUFFER_BYTES: u64 = 4_194_304u64
+
+/// Hard upper bound on chunks in a single split/reassembled payload stream.
+pub const MAX_CHUNKS: u64 = 65_536u64
+
+/// Frame flag indicating the final chunk of a logical stream (`bit 0`).
+pub const FLAG_END_STREAM: u8 = 0x01u8
+
+/// Frame flag indicating the payload opens with `[cid_len: u8][cid_ascii][body]` (`bit 1`).
+pub const FLAG_HAS_CORRELATION: u8 = 0x02u8
+
+/// Frame flag marking a priority control/data frame (`bit 2`).
+pub const FLAG_PRIORITY: u8 = 0x04u8
+
+/// Bitmask of all defined v1 frame flags (`bits 0..=2`).
+pub const KNOWN_FLAGS_MASK: u8 = 0x07u8
+
+/// Zero-allocation typed failure modes returned by `heme.rbc` framing and chunking APIs.
+@derive(Copy, Eq, Show)
+pub enum RbcError {
+    /// Invalid frame/buffer/chunk configuration or unknown reserved v1 flag bits.
+    InvalidConfig
+    /// Encoded or declared frame payload exceeds `FrameConfig.max_frame_bytes`.
+    FrameTooLarge { max: u64, actual: u64 }
+    /// Input buffer contains fewer than `HEADER_BYTES` (22) bytes.
+    TruncatedHeader { needed: u64, actual: u64 }
+    /// Input buffer lacks the full declared payload (or assembler is incomplete).
+    TruncatedPayload { needed: u64, actual: u64 }
+    /// First 4 bytes do not match `FRAME_MAGIC` (`"HME1"`).
+    InvalidMagic
+    /// Wire format version byte is not `FRAME_VERSION` (`1`).
+    UnsupportedVersion { version: u8 }
+    /// Computed IEEE CRC-32 does not match the header checksum (transport corruption).
+    ChecksumMismatch { expected: u32, actual: u32 }
+    /// Incremental decoder or chunk assembler would exceed its configured byte ceiling.
+    BufferLimitExceeded { max: u64, actual: u64 }
+    /// Chunk sequence number or stream ID violated strict monotonic ordering (`0, 1, 2, ...`).
+    ChunkSequenceInvalid { expected: u32, actual: u32 }
+    /// Chunk count exceeded configured `max_chunks` or `MAX_CHUNKS`.
+    ChunkLimitExceeded { max: u64 }
+    /// Empty payload supplied where non-empty chunk data is required.
+    EmptyPayload
+    /// Embedded correlation identifier failed length, UTF-8, or `heme.core.CorrelationId` grammar validation.
+    InvalidCorrelation
+}
+
+impl heme.core.ClassifyError for RbcError {
+    fn error_class(e: RbcError) -> heme.core.ErrorClass {
+        match e {
+            .FrameTooLarge { .. } | .BufferLimitExceeded { .. } | .ChunkLimitExceeded { .. } => .BudgetExceeded
+            .ChunkSequenceInvalid { .. } => .Conflict
+            .InvalidConfig | .TruncatedHeader { .. } | .TruncatedPayload { .. } | .InvalidMagic | .UnsupportedVersion { .. } | .ChecksumMismatch { .. } | .EmptyPayload | .InvalidCorrelation => .InvalidInput
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn RbcError.code(e: RbcError) -> str {
+    match e {
+        .InvalidConfig => "RBC_INVALID_CONFIG"
+        .FrameTooLarge { .. } => "RBC_FRAME_TOO_LARGE"
+        .TruncatedHeader { .. } => "RBC_TRUNCATED_HEADER"
+        .TruncatedPayload { .. } => "RBC_TRUNCATED_PAYLOAD"
+        .InvalidMagic => "RBC_INVALID_MAGIC"
+        .UnsupportedVersion { .. } => "RBC_UNSUPPORTED_VERSION"
+        .ChecksumMismatch { .. } => "RBC_CHECKSUM_MISMATCH"
+        .BufferLimitExceeded { .. } => "RBC_BUFFER_LIMIT_EXCEEDED"
+        .ChunkSequenceInvalid { .. } => "RBC_CHUNK_SEQUENCE_INVALID"
+        .ChunkLimitExceeded { .. } => "RBC_CHUNK_LIMIT_EXCEEDED"
+        .EmptyPayload => "RBC_EMPTY_PAYLOAD"
+        .InvalidCorrelation => "RBC_INVALID_CORRELATION"
+    }
+}
+
+/// Converts an `RbcError` into a cross-module `heme.core.HemeError`.
+pub fn RbcError.to_heme_error(e: RbcError, move detail: str) -> heme.core.HemeError {
+    let code = RbcError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Validated byte ceilings governing frame encoding, decoding, and streaming buffering.
+@derive(Copy, Eq, Show)
+pub struct FrameConfig {
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES
+    pub max_buffer_bytes: u64 = DEFAULT_MAX_BUFFER_BYTES
+}
+
+/// Validates `cfg`, requiring `1 <= max_frame_bytes <= MAX_FRAME_BYTES` and
+/// `HEADER_BYTES + max_frame_bytes <= max_buffer_bytes <= MAX_BUFFER_BYTES`.
+pub fn FrameConfig.validate(cfg: FrameConfig) fails { RbcError } {
+    if cfg.max_frame_bytes == 0u64 || cfg.max_frame_bytes > MAX_FRAME_BYTES {
+        fail RbcError.InvalidConfig
+    }
+    let min_buf = heme.core.saturating_add_u64(HEADER_BYTES, cfg.max_frame_bytes)
+    if cfg.max_buffer_bytes < min_buf || cfg.max_buffer_bytes > MAX_BUFFER_BYTES {
+        fail RbcError.InvalidConfig
+    }
+}
+
+/// Constructs a validated `FrameConfig`.
+pub fn FrameConfig.new(max_frame_bytes: u64, max_buffer_bytes: u64) -> FrameConfig fails { RbcError } {
+    let cfg = FrameConfig { max_frame_bytes, max_buffer_bytes }
+    FrameConfig.validate(cfg)?
+    cfg
+}
+
+/// Constructs a validated `FrameConfig` deriving `max_frame_bytes` from a `heme.core.ByteLimit`.
+pub fn FrameConfig.from_byte_limit(
+    limit: heme.core.ByteLimit,
+    max_buffer_bytes: u64,
+) -> FrameConfig fails { RbcError } {
+    FrameConfig.new(limit.max_bytes(), max_buffer_bytes)?
+}
