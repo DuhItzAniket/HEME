@@ -13,8 +13,8 @@
 | **Phase 0** | Research, Toolchain Verification & Foundations | **Complete (Verified)** | 12 verified research/biology/project docs, clean Git repo on `main`, live Windows `blood 0.0.28` verification |
 | **Phase 1** | System Architecture, Module Contracts & ADRs | **Complete (Verified)** | `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `MODULE_SPECS.md`, `DEPENDENCY_GRAPH.md`, `ADR-0001`–`ADR-0008`, live multi-package workspace probe |
 | **Phase 2** | Repository Foundation, Workspace & CI/CD | **Complete & Merged (PR #1)** | Merged `4372240` w/ green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`); verified `workspace.blood`, `examples/hello_heme`, `tools/verify_workspace.py`, `scripts/check_all.*`, OSS governance |
-| **Phase 3** | Core 5 Packages & Thin Foundation Facades | **In Progress (Wave 3D Gate)** | All 5 core packages + example + integration + 13-fn benchmark harness passing (**99/99** tests across 9 packages, `0` lint findings) awaiting PR #2 & Linux CI benchmarks; thin facades next |
-| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4D) | **Planned** | Transport glue & signaling, Immunity & Security suite, Governance/Workflows/Recovery, AI SDK / Hardened MCP / Agent Runtime |
+| **Phase 3** | Core 5 Packages, Threat Models, Integration & Benchmarks | **Complete & Merged (PR #2)** | Merged `774413e` w/ green Linux + Windows CI (`99/99` tests, `0` lint findings) + 13/13 clean-Clang Linux benchmarks (`52939462044`); thin facades (`config`/`observability`/`test`) carried into Phase 4 |
+| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4D) | **In Progress (Wave 4A)** | Wave 4A active on `feat/phase4-ecosystem` (`heme.cytokine`, `heme.chemokine`, `heme.t_reg`, Phase 3 benchmark report); Waves 4B–4D next |
 | **Phase 5** | End-to-End Reference Application & Chaos Benchmark Suite | **Planned** | Production-shaped Blood service + AI/MCP agent app integrating Phases 3–4 end-to-end, deterministic chaos tests, reproducible perf benchmarks |
 | **Phase 6** | Advanced Modules & Multi-Node Extensions | **Planned** | Deferred adaptive immunity (`dendritic`, `nk`, `thymus`), adaptive coordination (`t_helper`, `t_cytotoxic`, `t_memory`), adaptive resilience (`homeostasis`, `spleen`), `memory`, `rag`, multi-node transports |
 | **Phase 7** | Ecosystem Maturity, Security Audit & `1.0` Readiness | **Planned** | Blood `1.0` alignment, independent security review of immunity & FFI boundaries, semver stability guarantees, cross-platform releases & docs |
@@ -64,30 +64,30 @@
 
 ---
 
-## Phase 3 — Core 5 Packages & Thin Foundation Facades (`IN PROGRESS — WAVE 3D`)
+## Phase 3 — Core 5 Packages, Threat Models, Integration & Benchmarks (`COMPLETE & MERGED — PR #2`)
 
 **Scope:** Implement, formally verify, and benchmark HEME's pure-Blood, zero-FFI core foundation and flagship resilience engine.
 
-**Ordered Milestones:**
-1. **`heme.core`** (`caps: []`, **Implemented & Verified `22cc3d2`**): `HemeError`/`ErrorClass` taxonomy, validated IDs, `HealthStatus`/`ReadinessState`, overflow-safe `u64` bounds & basis-point math, `secure_map_with_key`, `docs/packages/core.md` (21/21 tests).
-2. **`heme.plasma`** (`caps: []`, **Implemented & Verified `1a420dc`**): Typed `RequestContext` & `PrincipalRef`, monotonic deadlines, redacted `std.SecureMap` `Baggage`, W3C `traceparent`, `shareable service Ctx` (`Scoped`, `Detached`, `WithDeadline`, `WithSpan`), `docs/packages/plasma.md` (15/15 tests).
-3. **`heme.capabilities`** (`caps: []`, **Implemented & Verified `e426884`**): Path-jailed `FsScope` (`-> SafePath`), SSRF-safe `NetScope` (`-> SafeTarget`, IPv4/IPv6/mapped/NAT64/6to4/obfuscated-IP/DNS-rebinding defenses), atomic CAS `ToolBudget`, `linear CapabilityLease`, `THREAT_MODEL_CAPABILITIES.md`, `docs/packages/capabilities.md` (17/17 tests, all 16 `INV-CAP` & 9 `ADV-CAP`).
-4. **`heme.lifecycle`** (`caps: [.Clock, .Process, .Scheduler]`, **Implemented & Verified `b288ddc`**): Kahn DAG startup/shutdown planner (`LifecycleGraph`), atomic phase FSM, `DrainCoordinator` + `linear DrainGuard` (incl. `BUG-0002` fix), `std.sys.Signals` bridge, OTP `RestartBudget` & bounded supervision, `docs/packages/lifecycle.md` (16/16 tests).
-5. **`heme.platelets`** (`caps: [.Clock, .Scheduler]`, **Implemented & Verified `b11bc7a`**): **Flagship** `CircuitBreaker` (`linear BreakerTicket`, overflow-free `u64` math, `pkg/verify` model-checked, HashDoS-safe `BreakerRegistry`), `Channel<()>`-backed `linear Bulkhead` (`linear BulkheadPermit` + immediate `CancelToken` wakeup), budget-gated `execute_hedged`, canonical `execute_resilient` pipeline, `THREAT_MODEL_PLATELETS.md`, `package.lock`, `docs/packages/platelets.md` (13/13 tests, all 9 `INV-PLT` & 9 `ADV-PLT`).
-6. **Wave 3D Integration, Example & Benchmark Harness (Active on `feat/phase3-core`):** `examples/resilient_worker`, `tests/phase3_integration`, `benchmarks/phase3_bench`, updated living docs, PR #2 + clean-Clang Linux CI benchmark run.
-7. **Thin Foundation Facades (Phase 3/4 Transition):** `heme.config` (`pkg/config`), `heme.observability` (`std.Log` + `pkg/metrics` + `pkg/otel`), and `heme.test` (`test_deps` fixture kit).
+**Ordered Milestones (All Core 5 Packages + Wave 3D Merged on `main` at `774413e`, PR #2):**
+1. **`heme.core`** (`caps: []`, **Merged `22cc3d2` -> `774413e`**): `HemeError`/`ErrorClass` taxonomy, validated IDs, `HealthStatus`/`ReadinessState`, overflow-safe `u64` bounds & basis-point math, `secure_map_with_key`, `docs/packages/core.md` (21/21 tests; `0.57 ns` `BasisPoints`, `14.52 ns` `CorrelationId.parse`).
+2. **`heme.plasma`** (`caps: []`, **Merged `1a420dc` -> `774413e`**): Typed `RequestContext` & `PrincipalRef`, monotonic deadlines, redacted `std.SecureMap` `Baggage`, W3C `traceparent`, `shareable service Ctx` (`Scoped`, `Detached`, `WithDeadline`, `WithSpan`), `docs/packages/plasma.md` (15/15 tests; `14.95 ns` `std.SecureMap` lookup).
+3. **`heme.capabilities`** (`caps: []`, **Merged `e426884` -> `774413e`**): Path-jailed `FsScope` (`-> SafePath`), SSRF-safe `NetScope` (`-> SafeTarget`, IPv4/IPv6/mapped/NAT64/6to4/obfuscated-IP/DNS-rebinding defenses), atomic CAS `ToolBudget`, `linear CapabilityLease`, `THREAT_MODEL_CAPABILITIES.md`, `docs/packages/capabilities.md` (17/17 tests, all 16 `INV-CAP` & 9 `ADV-CAP`; `4.33 ns` `check_ip_hot`, `138.31 ns` `resolve_safe`).
+4. **`heme.lifecycle`** (`caps: [.Clock, .Process, .Scheduler]`, **Merged `b288ddc` -> `774413e`**): Kahn DAG startup/shutdown planner (`LifecycleGraph`), atomic phase FSM, `DrainCoordinator` + `linear DrainGuard` (incl. `BUG-0002` fix), `std.sys.Signals` bridge, OTP `RestartBudget` & bounded supervision, `docs/packages/lifecycle.md` (16/16 tests).
+5. **`heme.platelets`** (`caps: [.Clock, .Scheduler]`, **Merged `b11bc7a` -> `774413e`**): **Flagship** `CircuitBreaker` (`linear BreakerTicket`, overflow-free `u64` math, `pkg/verify` model-checked, HashDoS-safe `BreakerRegistry`), `Channel<()>`-backed `linear Bulkhead` (`linear BulkheadPermit` + immediate `CancelToken` wakeup), budget-gated `execute_hedged`, canonical `execute_resilient` pipeline, `THREAT_MODEL_PLATELETS.md`, `package.lock`, `docs/packages/platelets.md` (13/13 tests, all 9 `INV-PLT` & 9 `ADV-PLT`; `2.50 ns` breaker, `10.06 ns` bulkhead).
+6. **Wave 3D Integration, Example & Benchmark Harness (`Merged 774413e`):** `examples/resilient_worker` (3 tests + verified 5-pkg smoke run), `tests/phase3_integration` (5 tests), `benchmarks/phase3_bench` (4 tests + 13/13 clean-Clang Linux benchmarks in Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044)), and synced living docs (`BUG_REGISTER.md`, `TEST_REPORTS.md`, `RESULTS.md`).
+7. **Thin Foundation Facades (Carried into Phase 4):** `heme.config` (`pkg/config`), `heme.observability` (`std.Log` + `pkg/metrics` + `pkg/otel`), and `heme.test` (`test_deps` fixture kit).
 
 **Measurable Exit Criteria:**
-- [x] All 5 core packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`) plus Wave 3D `examples/resilient_worker` (3 tests), `tests/phase3_integration` (5 tests), `benchmarks/phase3_bench` (4 tests, 13 `bench_*`), and `examples/hello_heme` (5 tests) pass `blood check`, `blood lint` (`0` findings), `blood test` (auto-routed), `blood test --engine native`, and `blood test --guard` locally (**99/99** tests across 9 packages).
+- [x] All 5 core packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`) plus Wave 3D `examples/resilient_worker` (3 tests), `tests/phase3_integration` (5 tests), `benchmarks/phase3_bench` (4 tests, 13 `bench_*`), and `examples/hello_heme` (5 tests) pass `blood check`, `blood lint` (`0` findings), `blood test` (auto-routed), `blood test --engine native`, and `blood test --guard` (**99/99** tests across 9 packages).
 - [x] `heme.platelets` `CircuitBreaker` and `Channel`-backed `linear Bulkhead` pass **`pkg/verify` finite-state model checks** (`verify.spec.explore`), `std.Tape` property tests, `@budget(max_heap_allocs: 0)` hot-path budgets, and all 9 adversarial suites (`ADV-PLT-01`–`09`).
 - [x] `heme.capabilities` passes all 16 invariants (`INV-CAP-01`–`16`) and all 9 adversarial path-traversal, Windows-escape, SSRF, DNS-rebinding, and `linear CapabilityLease` test suites (`ADV-CAP-01`–`09`) with explicit TOCTOU disclosure.
-- [ ] Wave 3D `examples/resilient_worker`, `tests/phase3_integration`, `benchmarks/phase3_bench`, and PR #2 pass full Linux + Windows GitHub Actions CI (`ci.yml` + `security.yml`) and `wasm32` target checks.
-- [ ] Authoritative clean-Clang Linux `blood bench --json` baselines executed via `.github/workflows/benchmarks.yml` on `main` and recorded in `docs/performance/RESULTS.md` (`BLK-001` compliant).
-- [ ] Thin foundation facades (`heme.config`, `heme.observability`, `heme.test`) implemented for Phase 4 kickoff.
+- [x] Wave 3D `examples/resilient_worker`, `tests/phase3_integration`, `benchmarks/phase3_bench`, and PR [`#2`](https://github.com/DuhItzAniket/HEME/pull/2) passed 100% green on live GitHub Actions CI (`Security` run `52939068250`, `CI` Linux w/ clean Clang `--release` + `wasm32-wasip1` & Windows run `52939068221`) and merged to `main` (`774413e`).
+- [x] Authoritative clean-Clang Linux `blood bench --json` baselines executed via `.github/workflows/benchmarks.yml` on `main` @ `774413e` (Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `Ubuntu clang 22.1.2`, 13/13 benchmarks, `samples = 20`, `-O3`) and published in `docs/performance/RESULTS.md` & `docs/packages/{core,plasma,capabilities,platelets}.md`.
+- [ ] Thin foundation facades (`heme.config`, `heme.observability`, `heme.test`) scheduled alongside Phase 4 Waves.
 
 ---
 
-## Phase 4 — First Differentiated Ecosystem Modules (`PLANNED`)
+## Phase 4 — First Differentiated Ecosystem Modules (`IN PROGRESS — WAVE 4A`)
 
 **Scope:** Deliver the 4 high-impact vertical waves identified in [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) §5.2, cleanly integrating Blood's first-party `pkg/*` libraries rather than rewriting protocols.
 

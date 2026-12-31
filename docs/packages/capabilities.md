@@ -305,7 +305,13 @@ try {
 - **Zero-Copy Witness Accessors:** `SafePath.{as_str, root, relative}`, `FsScope.root`, and `SafeTarget.{scheme, host, path}` return `view str` without copying.
 - **Lock-Free Atomic Accounting:** `ToolBudget` uses inline `std.sync.Atomic` CAS loops with zero mutex allocation or lock contention overhead.
 - **Bounded Policy Tables:** `NetScope` caps allowlists at `MAX_ALLOWED_HOSTS` (`256`) and `MAX_ALLOWED_PORTS` (`32`), bounding lookup cost linearly in a tiny pre-normalized vector.
-- **Benchmarks Status:** Authoritative `blood bench` measurements (`bench_fs_scope_resolve`, `bench_net_scope_check_ip`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated or estimated here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_caps_net_scope_check_ip_hot`: **4.33 ns** median / **4.40 ns** p95 (`0.0` allocs, `0.0` heap B) — well under the `< 30 ns` target.
+  - `bench_caps_fs_scope_reject_traversal`: **50.48 ns** median / **52.15 ns** p95 (`1.0` alloc, `32.0` heap B for diagnostic `CapError.PathTraversal { attempted }`).
+  - `bench_caps_fs_scope_resolve_safe`: **138.31 ns** median / **140.21 ns** p95 (`2.0` allocs, `128.0` heap B for owned `SafePath` witness) — well under the `< 250 ns` target.
+  - `bench_caps_net_scope_ssrf_block_metadata`: **148.15 ns** median / **150.64 ns** p95 (`2.0` allocs, `96.0` heap B).
+  - `bench_caps_net_scope_ssrf_allow`: **221.14 ns** median / **225.62 ns** p95 (`3.0` allocs, `128.0` heap B for full `std.url` parse + allowlist + owned `SafeTarget` witness).
+  - Multi-threaded `ToolBudget` CAS contention benchmarks remain planned for Phase 4/5 (see [RESULTS.md](../performance/RESULTS.md) §4).
 
 ---
 

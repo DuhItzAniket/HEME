@@ -259,7 +259,10 @@ Every resilience rejection fails closed via `fails { heme.platelets.PlateletErro
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** Both [`breaker_tests.blood`](../../packages/platelets/src/breaker_tests.blood) and [`platelets_tests.blood`](../../packages/platelets/src/platelets_tests.blood) enforce `@budget(max_heap_allocs: 0)` on `CircuitBreaker.{allow, record_success, record_failure, record_ignored, state, stats}` and `Bulkhead.{try_acquire, release, available, in_flight}`.
 - **Pre-Allocated Ring Buffer:** `CircuitBreaker.new` allocates one `Vec<u8>` of `window_size` bytes (max `1 MiB` at `MAX_WINDOW_SIZE`); steady-state transitions perform O(1) array indexing with zero allocation and zero floating-point instructions.
 - **Lock-Free Rate Limiting & Retry Budgeting:** Delegates directly to `ratelimit.AtomicLimiter` and `schedule.RetryBudget` (zero-allocation atomic token buckets).
-- **Benchmarks Status:** Authoritative `blood bench` measurements (`bench_breaker_allow_record_closed`, `bench_bulkhead_try_acquire_release`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated or estimated here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_platelets_breaker_allow_record_closed`: **2.50 ns** median / **2.55 ns** p95 (`0.0` allocs, `0.0` heap B, `0.0` buffer copies) — `14x` below the `< 35 ns` budget.
+  - `bench_platelets_bulkhead_try_acquire_release`: **10.06 ns** median / **10.13 ns** p95 (`0.0` allocs, `0.0` heap B, `0.0` buffer copies) — `3x` below the `< 30 ns` budget.
+  - Multi-threaded `Shared<Mutex<CircuitBreaker>>` and multi-core `Bulkhead` contention benchmarks remain planned for Phase 4/5 (see [RESULTS.md](../performance/RESULTS.md) §4).
 
 ---
 
