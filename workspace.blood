@@ -3,4 +3,8 @@
 Workspace {
     toolchain: "0.0.28"
     members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]
+    grants: [
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
