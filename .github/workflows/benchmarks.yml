@@ -115,12 +115,16 @@ jobs:
 
           BENCH_FILES=""
           if [ "${#SEARCH_DIRS[@]}" -gt 0 ]; then
-            BENCH_FILES="$(find "${SEARCH_DIRS[@]}" -type f -name '*.blood' -print0 | xargs -0 -r grep -lE '^[[:space:]]*bench[[:space:]]+"' || true)"
+            BENCH_FILES="$(find "${SEARCH_DIRS[@]}" -type f -name '*.blood' -print0 | xargs -0 -r grep -lE '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+bench_' || true)"
           fi
           if [ -z "$BENCH_FILES" ]; then
             echo "Status: No Blood benchmark targets found yet (benchmarks will populate in Phase 3+)." | tee -a "$OUT_FILE"
             echo "has_benchmarks=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          if [ -f package.lock ]; then
+            blood pkg fetch
           fi
 
           echo "has_benchmarks=true" >> "$GITHUB_OUTPUT"

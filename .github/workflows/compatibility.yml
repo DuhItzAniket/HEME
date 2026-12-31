@@ -104,10 +104,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f package.lock ]; then
+            blood pkg fetch
+          fi
           blood check
           blood lint
-          blood test --engine vm
+          blood test
           blood test --engine native
+          blood test --guard
+          blood test --engine vm packages/core examples/hello_heme
           mkdir -p target/compat
           blood build --dev heme.hello_heme.main -o target/compat/hello_heme-dev
           ./target/compat/hello_heme-dev

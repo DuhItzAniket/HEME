@@ -118,14 +118,19 @@ jobs:
         shell: bash
         run: python3 tools/verify_workspace.py
 
-      - name: Blood check, lint, test (VM and native), and workspace map
+      - name: Blood fetch, check, lint, test (auto, native, guard, pure VM), and workspace map
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f package.lock ]; then
+            blood pkg fetch
+          fi
           blood check
           blood lint
-          blood test --engine vm
+          blood test
           blood test --engine native
+          blood test --guard
+          blood test --engine vm packages/core examples/hello_heme
           blood map
 
       - name: Build and run starter example (dev, clean-Clang release, and wasm32-wasip1)
@@ -241,17 +246,25 @@ jobs:
         shell: pwsh
         run: python tools/verify_workspace.py
 
-      - name: Blood check, lint, test (VM and native), and workspace map
+      - name: Blood fetch, check, lint, test (auto, native, guard, pure VM), and workspace map
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (Test-Path "package.lock") {
+            blood pkg fetch
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test --engine vm
+          blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test --engine native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --guard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine vm packages/core examples/hello_heme
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood map
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -114,14 +114,19 @@ jobs:
         shell: bash
         run: python3 tools/verify_workspace.py --strict-security
 
-      - name: Run full Blood validation suite (check, lint, test, release, wasm)
+      - name: Run full Blood validation suite (fetch, check, lint, test, release, wasm)
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f package.lock ]; then
+            blood pkg fetch
+          fi
           blood check
           blood lint
-          blood test --engine vm
+          blood test
           blood test --engine native
+          blood test --guard
+          blood test --engine vm packages/core examples/hello_heme
           blood map
 
           mkdir -p target/release-val
