@@ -1,0 +1,494 @@
+/// Adversarial (`ADV-PLT-04`, `05`, `06`, `07`, `09`), concurrency, cancellation, hedging,
+/// and canonical resilience pipeline tests for `heme.platelets` (`Bulkhead`, `BulkheadPermit`,
+/// `execute_hedged`, `execute_resilient`, `execute_resilient_with_limiter`, `execute_resilient_in_ctx`).
+/// Uses deterministic barriers (`WaitFlag`) and virtual clock (`std.sys.Clock.Test`) — ZERO `sleep()` calls.
+namespace heme.platelets
+
+// Test-only classified error enum verifying `ClassifyError` retryability filtering in `execute_resilient`.
+@derive(Copy, Eq, Show)
+priv enum DownstreamError {
+    TransientReset
+    BadRequest
+    Unauthorized
+    Forbidden
+}
+
+impl heme.core.ClassifyError for DownstreamError {
+    fn error_class(e: DownstreamError) -> heme.core.ErrorClass {
+        match e {
+            .TransientReset => .Transient
+            .BadRequest => .InvalidInput
+            .Unauthorized => .Unauthorized
+            .Forbidden => .Forbidden
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-09 (Part 2): Bulkhead hot-path zero heap allocations
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_bulkhead_hot_path(b: Bulkhead) -> bool {
+    try {
+        let p = b.try_acquire()?
+        let mid_avail = b.available()
+        let mid_in_flight = b.in_flight()
+        let w = p.weight()
+        Bulkhead.release(b, move p)
+        mid_avail == 1u64 && mid_in_flight == 1u64 && w == 1u64 && b.available() == 2u64
+    } catch {
+        PlateletError.InvalidConfig | PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated | PlateletError.BulkheadFull { .. } | PlateletError.BulkheadClosed | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.Cancelled | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => false
+    }
+}
+
+test "ADV-PLT-09: Bulkhead try_acquire and release perform zero heap allocations" {
+    let b = Bulkhead.new(2u64)?
+    let ok = check_zero_alloc_bulkhead_hot_path(b)
+    Bulkhead.close(move b)
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-04: Bulkhead immediate CancelToken wakeup (`INV-PLT-03`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-04: Bulkhead.acquire_timeout wakes immediately on CancelToken without waiting 60s" {
+    provide { std.tasks.PoolTasks } {
+        let b = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move b)
+        let held = b.try_acquire()?
+        defer Bulkhead.release(b, move held)
+        assert b.available() == 0u64 && b.in_flight() == 1u64
+
+        let bh_handle = b.handle()
+        let waiter_started = std.sync.WaitFlag.new()
+        let got_cancelled = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let t_waiter = fork {
+                waiter_started.notify_all()
+                let is_cancelled = try {
+                    // 60-second timeout MUST wake immediately when `tok.cancel()` fires!
+                    let p = bh_handle.acquire_timeout(60_000_000_000u64)?
+                    BulkheadHandle.release(bh_handle, move p)
+                    false
+                } catch {
+                    PlateletError.Cancelled => true
+                    PlateletError.InvalidConfig | PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated | PlateletError.BulkheadFull { .. } | PlateletError.BulkheadClosed | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => false
+                }
+                got_cancelled.store(is_cancelled, .Release)
+            }
+
+            let t_canceller = fork {
+                let _ = waiter_started.wait_timeout(5_000_000_000u64)
+                tok.cancel()
+            }
+
+            std.tasks.Task.join_ok(move t_waiter)
+            std.tasks.Task.join_ok(move t_canceller)
+        }
+
+        std.sync.WaitFlag.close(move waiter_started)
+        assert got_cancelled.load(.Acquire)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-05: Bulkhead close/shutdown, permit conservation & concurrent stress (`INV-PLT-03`, `07`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-05: Bulkhead shutdown wakes waiters with BulkheadClosed and conserves permits across errors and concurrency" {
+    // Invalid Bulkhead configs fail closed
+    let zero_bad = try {
+        let b = Bulkhead.new(0u64)?
+        Bulkhead.close(move b)
+        false
+    } catch {
+        PlateletError.InvalidConfig => true
+        _ => ?
+    }
+    assert zero_bad
+
+    let huge_bad = try {
+        let b = Bulkhead.new(MAX_BULKHEAD_CONCURRENCY + 1u64)?
+        Bulkhead.close(move b)
+        false
+    } catch {
+        PlateletError.InvalidConfig => true
+        _ => ?
+    }
+    assert huge_bad
+
+    // 1. Scoped helpers release permit cleanly on .Ok, .Err, and saturated rejection
+    let b1 = Bulkhead.new(2u64)?
+    defer Bulkhead.close(move b1)
+    let res_err: Result<u64, DownstreamError> = b1.run_result() { .Err(.BadRequest) }?
+    assert res_err == .Err(.BadRequest)
+    assert b1.available() == 2u64 && b1.in_flight() == 0u64
+
+    let p_a = b1.try_acquire()?
+    let p_b = try {
+        b1.try_acquire()?
+    } catch {
+        e => {
+            p_a.release(b1)
+            fail e
+        }
+    }
+    assert b1.try_run() { 42u64 } == .None
+    assert b1.rejected() == 1u64
+    let full_err = try {
+        let _ = b1.run_result() { Result<u64, DownstreamError>.Ok(1u64) }?
+        false
+    } catch {
+        PlateletError.BulkheadFull { max_concurrent } => max_concurrent == 2u64
+        e => {
+            p_a.release(b1)
+            p_b.release(b1)
+            fail e
+        }
+    }
+    assert full_err
+    p_a.release(b1)
+    p_b.release(b1)
+    assert b1.try_run() { 99u64 } == .Some(99u64)
+    assert b1.available() == 2u64
+
+    // 2. Shutdown wakes a blocked waiter immediately with BulkheadClosed
+    provide { std.tasks.PoolTasks } {
+        let b2 = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move b2)
+        let hold = b2.try_acquire()?
+        defer Bulkhead.release(b2, move hold)
+        let h2 = b2.handle()
+        let waiter_ready = std.sync.WaitFlag.new()
+        let saw_closed = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let t_wait = fork {
+                waiter_ready.notify_all()
+                let closed = try {
+                    let p = h2.acquire_timeout(60_000_000_000u64)?
+                    BulkheadHandle.release(h2, move p)
+                    false
+                } catch {
+                    PlateletError.BulkheadClosed => true
+                    PlateletError.InvalidConfig | PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated | PlateletError.BulkheadFull { .. } | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.Cancelled | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => false
+                }
+                saw_closed.store(closed, .Release)
+            }
+            let t_close = fork {
+                let _ = waiter_ready.wait_timeout(5_000_000_000u64)
+                h2.shutdown()
+            }
+            std.tasks.Task.join_ok(move t_wait)
+            std.tasks.Task.join_ok(move t_close)
+        }
+
+        std.sync.WaitFlag.close(move waiter_ready)
+        assert b2.is_closed()
+        assert saw_closed.load(.Acquire)
+    }
+
+    // 3. Concurrent PoolTasks stress: active workers never exceed max_concurrent and all permits return
+    provide { std.tasks.PoolTasks } {
+        let b3 = Bulkhead.new(3u64)?
+        defer Bulkhead.close(move b3)
+        let h3 = b3.handle()
+        let active = std.sync.Atomic.new<u64>(0u64)
+        let peak = std.sync.Atomic.new<u64>(0u64)
+        let completed = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..16u64 {
+                let t = fork {
+                    let _ = try {
+                        let p = h3.acquire_timeout(5_000_000_000u64)?
+                        let cur = active.fetch_add(1u64, .AcqRel) + 1u64
+                        let done_max = false
+                        while !done_max {
+                            let prev = peak.load(.Acquire)
+                            if cur <= prev {
+                                done_max = true
+                            } else {
+                                let (_, ok) = peak.compare_exchange(prev, cur, .AcqRel, .Acquire)
+                                if ok { done_max = true }
+                            }
+                        }
+                        let _ = completed.fetch_add(1u64, .AcqRel)
+                        let _ = active.fetch_sub(1u64, .AcqRel)
+                        BulkheadHandle.release(h3, move p)
+                        true
+                    } catch {
+                        PlateletError.InvalidConfig | PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated | PlateletError.BulkheadFull { .. } | PlateletError.BulkheadClosed | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.Cancelled | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => false
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t =>
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+
+        assert peak.load(.Acquire) <= 3u64
+        assert completed.load(.Acquire) == 16u64
+        assert b3.available() == 3u64 && b3.in_flight() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-06: execute_hedged winner cancellation & RetryBudget amplification defense (`INV-PLT-02`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-06: execute_hedged cancels slow primary when backup wins and stops hedging when RetryBudget depletes" {
+    // Invalid hedge config rejected cleanly
+    let bad_hedge = try {
+        let b = schedule.RetryBudget.new(20u64, 1u64)
+        provide { std.tasks.PoolTasks } {
+            let _ = execute_hedged(
+                HedgeConfig { delay_ns: 0u64, max_extra_attempts: MAX_HEDGE_EXTRA_ATTEMPTS + 1u64, hedge_cost: 10u64 },
+                b,
+            ) { _ => Result<u64, DownstreamError>.Ok(1u64) }?
+        }
+        false
+    } catch {
+        PlateletError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_hedge
+
+    // 1. Slow primary waits on cancellation; fast backup hedge wins and cancels slow primary immediately
+    provide { std.tasks.PoolTasks } {
+        let budget = schedule.RetryBudget.new(20u64, 0u64)
+        let primary_started = std.sync.WaitFlag.new()
+        let primary_cancelled = std.sync.Atomic.new<bool>(false)
+        let hedge_calls = std.sync.Atomic.new<u64>(0u64)
+
+        let res = execute_hedged(
+            HedgeConfig { delay_ns: 0u64, max_extra_attempts: 1u64, hedge_cost: 10u64 },
+            budget,
+        ) { idx =>
+            if idx == 0u64 {
+                scope {
+                    primary_started.notify_all()
+                    let tok = std.tasks.scope_token()
+                    tok.wait()
+                    primary_cancelled.store(tok.is_cancelled(), .Release)
+                }
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            } else {
+                let _ = primary_started.wait_timeout(5_000_000_000u64)
+                let _ = hedge_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Ok(777u64)
+            }
+        }?
+
+        std.sync.WaitFlag.close(move primary_started)
+        assert res == .Ok(777u64)
+        assert primary_cancelled.load(.Acquire)
+        assert hedge_calls.load(.Acquire) == 1u64
+        assert budget.available() == 10u64
+
+        // 2. Drain remaining budget; subsequent call MUST NOT launch backup hedge (zero amplification storm!)
+        assert budget.try_spend(10u64)
+        assert budget.available() == 0u64
+        let blocked_hedges = std.sync.Atomic.new<u64>(0u64)
+        let primary_calls = std.sync.Atomic.new<u64>(0u64)
+
+        let res2 = execute_hedged(
+            HedgeConfig { delay_ns: 0u64, max_extra_attempts: 2u64, hedge_cost: 10u64 },
+            budget,
+        ) { idx =>
+            if idx == 0u64 {
+                let _ = primary_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Ok(123u64)
+            } else {
+                let _ = blocked_hedges.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Ok(999u64)
+            }
+        }?
+
+        assert res2 == .Ok(123u64)
+        assert primary_calls.load(.Acquire) == 1u64
+        assert blocked_hedges.load(.Acquire) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-07: execute_resilient canonical ordering, non-retryable short-circuit,
+//             open-breaker fast-fail, rate limiting & plasma deadline integration (`INV-PLT-01`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-07: execute_resilient enforces canonical ordering, zero retries on permanent errors, and open-circuit fast-fail" {
+    // Invalid PipelineConfig rejected cleanly
+    let bad_pipe = try {
+        PipelineConfig.validate(PipelineConfig {
+            per_attempt_timeout_ns: 500u64,
+            total_timeout_ns: 100u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        })?
+        false
+    } catch {
+        PlateletError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_pipe
+
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = CircuitBreaker.new(BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 10_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+        let shared_cb = std.sync.Shared.new_mutex<CircuitBreaker>(move cb)
+        defer std.sync.Shared.release_mutex(move shared_cb)
+        let bh = Bulkhead.new(2u64)?
+        defer Bulkhead.close(move bh)
+        let sched = schedule.recurs(4u64)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let pcfg = PipelineConfig {
+            per_attempt_timeout_ns: 1_000_000_000u64,
+            total_timeout_ns: 5_000_000_000u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        // 1. Permanent caller faults (InvalidInput / Unauthorized / Forbidden) MUST abort on attempt 1
+        //    and MUST NOT trip the downstream circuit breaker!
+        let perm_errs: [DownstreamError; 3] = [.BadRequest, .Unauthorized, .Forbidden]
+        for i in 0u64..3u64 {
+            let err_to_send = perm_errs[i]
+            let calls = std.sync.Atomic.new<u64>(0u64)
+            let out = execute_resilient(pcfg, shared_cb, bh, sched, budget, 42u64) {
+                let _ = calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Err(err_to_send)
+            }?
+            assert out == .Err(err_to_send)
+            assert calls.load(.Acquire) == 1u64
+        }
+        let st_after_perm = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+        assert st_after_perm.state == .Closed && st_after_perm.window_failures == 0u64
+        assert bh.available() == 2u64
+
+        // 2. Retryable transient error succeeds on attempt 2 (1 retry spent, then budget replenished)
+        let transient_calls = std.sync.Atomic.new<u64>(0u64)
+        let recovered = execute_resilient(pcfg, shared_cb, bh, sched, budget, 42u64) {
+            let n = transient_calls.fetch_add(1u64, .AcqRel) + 1u64
+            if n < 2u64 {
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            } else {
+                Result<u64, DownstreamError>.Ok(200u64)
+            }
+        }?
+        assert recovered == .Ok(200u64)
+        assert transient_calls.load(.Acquire) == 2u64
+        assert bh.available() == 2u64
+
+        // 3. Open breaker short-circuits immediately with 0 downstream calls and 0 retries
+        std.sync.Shared.with_mutex(shared_cb) { mut b =>
+            let _ = b.force_open(std.sys.Clock.now())
+        }
+        let open_calls = std.sync.Atomic.new<u64>(0u64)
+        let open_blocked = try {
+            let _ = execute_resilient(pcfg, shared_cb, bh, sched, budget, 42u64) {
+                let _ = open_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Ok(1u64)
+            }?
+            false
+        } catch {
+            PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == 10_000u64
+            _ => ?
+        }
+        assert open_blocked
+        assert open_calls.load(.Acquire) == 0u64
+        assert bh.available() == 2u64
+
+        // Advance virtual clock past cool-down -> breaker recovers via HalfOpen probe!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000i64 })
+        let probed = execute_resilient(pcfg, shared_cb, bh, sched, budget, 42u64) {
+            Result<u64, DownstreamError>.Ok(300u64)
+        }?
+        assert probed == .Ok(300u64)
+        let st_recovered = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+        assert st_recovered.state == .Closed
+
+        // 4. Outer Rate Limiter rejects BEFORE touching Bulkhead, CircuitBreaker, or downstream
+        let tight_lim = ratelimit.AtomicLimiter.with_origin(
+            ratelimit.Config.per_second(1u64, 1u64),
+            std.sys.Clock.now(),
+        )
+        let first_rl = execute_resilient_with_limiter(pcfg, tight_lim, shared_cb, bh, sched, budget, 7u64) {
+            Result<u64, DownstreamError>.Ok(10u64)
+        }?
+        assert first_rl == .Ok(10u64)
+
+        let rl_calls = std.sync.Atomic.new<u64>(0u64)
+        let rate_limited = try {
+            let _ = execute_resilient_with_limiter(pcfg, tight_lim, shared_cb, bh, sched, budget, 7u64) {
+                let _ = rl_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Ok(11u64)
+            }?
+            false
+        } catch {
+            PlateletError.RateLimited { retry_after_ns } => retry_after_ns > 0u64
+            _ => ?
+        }
+        assert rate_limited
+        assert rl_calls.load(.Acquire) == 0u64
+        assert bh.available() == 2u64
+
+        // 5. heme.plasma.Ctx deadline integration: expired context fails Timeout with 0 downstream calls
+        let sip = std.crypto.SipKey.from_bytes([
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        ])
+        let cid = heme.core.CorrelationId.parse("corr-platelets-test")?
+        let expired_ctx = heme.plasma.RequestContext.new(move cid, sip)
+            .with_tighter_deadline(std.sys.Clock.now())
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let ctx_calls = std.sync.Atomic.new<u64>(0u64)
+        let ctx_timed_out = provide { heme.plasma.Ctx.Scoped(move expired_ctx) } {
+            try {
+                let _ = execute_resilient_in_ctx(pcfg, unlim, shared_cb, bh, sched, budget, 7u64) {
+                    let _ = ctx_calls.fetch_add(1u64, .AcqRel)
+                    Result<u64, DownstreamError>.Ok(1u64)
+                }?
+                false
+            } catch {
+                PlateletError.Timeout { .. } => true
+                _ => ?
+            }
+        }
+        assert ctx_timed_out
+        assert ctx_calls.load(.Acquire) == 0u64
+        assert bh.available() == 2u64
+
+        // 6. Mid-retry-loop circuit trip: retries stop immediately once breaker trips Open (no hammering!)
+        std.sync.Shared.with_mutex(shared_cb) { mut b =>
+            let _ = b.reset(std.sys.Clock.now())
+        }
+        let mid_trip_calls = std.sync.Atomic.new<u64>(0u64)
+        let mid_tripped = try {
+            // `min_calls = 2, failure_rate_bps = 5000`, `sched = recurs(4)` -> attempts 1 & 2 trip Open,
+            // attempt 3 MUST abort with CircuitOpen without calling downstream a 3rd time!
+            let _ = execute_resilient(pcfg, shared_cb, bh, sched, budget, 9u64) {
+                let _ = mid_trip_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            }?
+            false
+        } catch {
+            PlateletError.CircuitOpen { .. } => true
+            _ => ?
+        }
+        assert mid_tripped
+        assert mid_trip_calls.load(.Acquire) == 2u64
+        assert bh.available() == 2u64
+    }
+}

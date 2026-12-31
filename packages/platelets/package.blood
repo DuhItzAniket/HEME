@@ -1,0 +1,22 @@
+/// Primary fault-containment and resilience engine for Project HEME (`namespace heme.platelets`):
+/// deterministic 3-state circuit breaker with compiler-enforced linear tickets (`CircuitBreaker`,
+/// `BreakerTicket`, `BreakerRegistry`), cancellable FIFO token-channel bulkhead (`Bulkhead`,
+/// `BulkheadPermit`), retry-budget-gated request hedging (`execute_hedged`), and canonically
+/// ordered resilience pipeline (`execute_resilient`) composing `schedule` and `ratelimit`.
+/// Minimal capabilities (`caps: [.Clock, .Scheduler]`), zero `.Fs`/`.Net`/`.Env`/FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.platelets"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}
