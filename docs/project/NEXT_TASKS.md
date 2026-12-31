@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 5 — **End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (`feat/phase5-integration`, PR #4 Gate Next)** — 21 workspace packages, `204/204` tests, `0` lint findings, 31 compiled benchmarks
+> **Current Phase:** Phase 6 & 7 — **Security Orchestration, Sandboxed AI Agent & Release Readiness (`feat/phase6-security-and-agent`, PR #5 Gate Next)** — 26 workspace packages, `236/236` tests, `108/108` 10-pkg pure VM, `0` lint findings, 31/31 Linux CI benchmarks published
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -120,20 +120,32 @@
 
 ---
 
-## Phase 5 — End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (`feat/phase5-integration` — Pre-Gate)
+## Phase 5 — End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity (Complete & Merged — PR #4 `cfc1f8c`)
 
-1. **Authoritative Phase 4 Benchmark Publication & Living Docs (Complete):**
-   - [x] Publish all 14/14 Phase 4 + 13/13 Phase 3 clean-Clang Linux Run `52947963056` benchmarks in `docs/performance/RESULTS.md` and `docs/packages/{cytokine,chemokine,t_reg,immune,neutrophil,workflow}.md` §9 (programmatically verified 0 JSON mismatches).
-   - [x] Sync Phase 5 living docs (`TEST_REPORTS.md` 21-pkg `204/204`, `CHANGELOG.md`, `README.md`, `ROADMAP.md`, `GETTING_STARTED.md`, `docs/project/*`).
-2. **Integrated Applications, Chaos E2E & Full Benchmark Coverage (Complete):**
-   - [x] Probe & lock pure-Blood official `pkg/http` (`http`, `html`, `tls`, `tls.io`, zero FFI, 2 `workspace.blood` `grants`).
-   - [x] Implement & verify `examples/event_pipeline` (`heme.event_pipeline`, all 13 HEME libs, 4/4 tests + verified stdout) + `docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md`.
-   - [x] Implement & verify `examples/http_service` (`heme.http_service`, official `pkg/http` `http.App`, 3/3 tests + verified stdout) + `integrations/README.md`.
-   - [x] Implement & verify `tests/phase5_e2e` (`heme.phase5_e2e`, 4 full-ecosystem chaos scenarios, 4/4 tests) + `tests/README.md`.
-   - [x] Expand `benchmarks/phase4_bench` with 4 new `heme.rbc` & `heme.coagulation` benchmarks (**18** in `phase4_bench`, **31** workspace total, 4/4 tests) + `benchmarks/README.md`.
-3. **Phase 5 Final Gate, PR #4 CI & 31-Benchmark Linux Run (Next):**
-   - [ ] Update `scripts/check_all.{ps1,sh}` + `.github/workflows/{ci,release-validation}.yml` to build & smoke-run `event_pipeline` & `http_service`, register `http`/`html`/`tls`/`tls.io` in `docs/research/DEPENDENCY_AUDIT.md` §3.1, run unified 21-package verification, commit atomically on `feat/phase5-integration`, and pass independent `@verifier` Phase 5 sign-off.
-   - [ ] Push `feat/phase5-integration`, open **PR #4**, verify 100% green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`), merge PR #4 to `main`, and run clean-Clang Linux `benchmarks.yml` capturing all **31** benchmarks (including `rbc` & `coagulation`).
-4. **Wave 4D / Phase 6 Follow-On (Planned):**
-   - [ ] Remaining adapters, thin facades & immunity modules: `heme.vascular`, `heme.capillary`, `heme.config`, `heme.observability`, `heme.test`, `heme.macrophage`, `heme.antibody` (`crypto.awslc`), `heme.complement`.
-   - [ ] Intelligence & Hardened MCP runtime: `heme.ai`, `heme.mcp` (hardening Blood's 10 official `pkg/mcp*` packages), `heme.agent`.
+1. **Authoritative Phase 4 Benchmark Publication & Integrated Apps (Complete & Merged `cfc1f8c`):**
+   - [x] Publish all 14/14 Phase 4 + 13/13 Phase 3 clean-Clang Linux Run `52947963056` benchmarks (`2f08f59`).
+   - [x] Implement & verify `examples/event_pipeline` (`da11723`, all 13 HEME libs, 4/4 tests) + `docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md`.
+   - [x] Implement & verify `examples/http_service` (`0b8621b`, official pure-Blood `pkg/http` + `package.lock` 7 deps + 2 `workspace.blood` `grants` + `DEPENDENCY_AUDIT.md` §3.1 + `integrations/README.md`, 3/3 tests).
+   - [x] Implement & verify `tests/phase5_e2e` (`c74c08a`, 4 full-ecosystem chaos scenarios, 4/4 tests) & expand `benchmarks/phase4_bench` (+4 `rbc`/`coagulation` benchmarks = **31** workspace total).
+   - [x] Sync `scripts/check_all.*` (11/11 across 4/4 examples), CI workflows, and living docs (`8093f1e`), pass `@verifier` Phase 5 gate (`#154`, `204/204` tests across 21 packages), merge PR [`#4`](https://github.com/DuhItzAniket/HEME/pull/4) to `main` (`cfc1f8c`) with 100% green CI (`Security` `52951332858`, `CI` `52951332897`), and capture all **31/31** clean-Clang Linux benchmarks in Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503).
+
+---
+
+## Phase 6 & 7 — Security Orchestration, Sandboxed AI Agent & Release Readiness (`feat/phase6-security-and-agent` — Pre-Gate)
+
+1. **31/31 Benchmark Publication & Formal Agent Threat Model (Complete):**
+   - [x] Publish all 31/31 Run `52951840503` benchmarks (`AMD EPYC 9V45`) in `docs/performance/RESULTS.md` and close final pending §9 sections in `docs/packages/{rbc,coagulation}.md` (programmatically verified 0 JSON mismatches).
+   - [x] Author `docs/security/THREAT_MODEL_AGENT.md` (`INV-AGT-01..08`, `INV-MEM-01..06`, `INV-MAC-01..05`, `INV-CMP-01..05`) and update `docs/security/README.md`.
+2. **Domain C Security Orchestration & Domain F Sandboxed AI Agent / Memory Packages (Complete):**
+   - [x] Implement & verify `heme.macrophage` (`packages/macrophage`, `caps: []`, 7/7 VM/native/guard) + `docs/packages/macrophage.md`.
+   - [x] Implement & verify `heme.complement` (`packages/complement`, `caps: []`, 5/5 VM/native/guard) + `docs/packages/complement.md`.
+   - [x] Implement & verify `heme.memory` (`packages/memory`, `caps: []`, 12/12 VM/native/guard) + `docs/packages/memory.md`.
+   - [x] Implement & verify `heme.agent` (`packages/agent`, `caps: []`, 7/7 auto/native/guard) + `docs/packages/agent.md` + 5th runnable example `examples/sandboxed_agent` (`caps: [.Stdio]`, 1/1 test + verified stdout).
+   - [x] Sync all 26-package living docs (`docs/packages/README.md` 17 libs, `DEPENDENCY_GRAPH.md` 14 pure `caps: []` subgraph, `TEST_REPORTS.md` `236/236`, `CHANGELOG.md`, `README.md`, `ROADMAP.md`, `GETTING_STARTED.md`, `docs/project/*`).
+3. **Final PR #5 Gate & Live All-5-Workflow Verification on `main` (Next):**
+   - [ ] Update `scripts/check_all.{ps1,sh}` and `.github/workflows/{ci,release-validation}.yml` (add `heme.sandboxed_agent.main` as 5th smoke-built/executed example + expand pure-VM list to all **10** pure VM packages = `108/108`), commit atomically on `feat/phase6-security-and-agent`, and pass independent `@verifier` Phase 6/7 gate.
+   - [ ] Push `feat/phase6-security-and-agent`, open **PR #5**, verify 100% green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`), and merge **PR #5** cleanly into `main`.
+   - [ ] Run `.github/workflows/release-validation.yml` (dry-run release gate) and `.github/workflows/compatibility.yml` (upstream Blood probe) live on merged `main`, proving all 5 workflows in `.github/workflows/` end-to-end.
+4. **Future Follow-On Roadmap (Post-PR #5):**
+   - [ ] Networked adapters, thin facades & credential verification: `heme.vascular`, `heme.capillary`, `heme.config`, `heme.observability`, `heme.test`, `heme.antibody` (`crypto.awslc`), `heme.ai`, `heme.mcp` (over Blood's 10 official `pkg/mcp*` packages).
+   - [ ] Deferred adaptive/multi-node Phase 6 modules (`homeostasis`, `spleen`, `dendritic`, `nk` gated on mTLS, `rag`) & upstream Blood `1.0` readiness.

@@ -1,8 +1,8 @@
 # Project HEME — Package Documentation Index
 
-Per-package user guides, verified Blood `v0.0.28` API references, architectural invariants, security models, and compiling examples for all **13 implemented HEME library packages** (5 Phase 3 core packages + 8 Phase 4 ecosystem packages).
+Per-package user guides, verified Blood `v0.0.28` API references, architectural invariants, security models, and compiling examples for all **17 implemented HEME library packages** spanning Domains A–F (5 Phase 3 core packages + 8 Phase 4 ecosystem packages + 4 Phase 6 security orchestration & AI agent packages).
 
-All 13 library packages are 100% pure Blood (`allow_ffi: false`, zero `std.Unsafe`, zero wall-clock `sleep()` in tests) and verified across `blood check`, `blood lint` (`0` findings), `blood test` (auto-routed + `--engine native` + `--guard`, plus pure `--engine vm`), and `tools/verify_workspace.py --strict-security`.
+All 17 library packages are 100% pure Blood (`allow_ffi: false`, zero `std.Unsafe`, zero wall-clock `sleep()` in tests), **14 of 17 declare strictly `caps: []`**, and all are verified across `blood check`, `blood lint` (`0` findings), `blood test` (auto-routed + `--engine native` + `--guard`, plus pure `--engine vm`), and `tools/verify_workspace.py --strict-security`.
 
 ---
 
@@ -18,7 +18,7 @@ All 13 library packages are 100% pure Blood (`allow_ffi: false`, zero `std.Unsaf
 
 ---
 
-## Phase 4 — Differentiated Ecosystem Packages (8 Packages — Waves 4A–4C on `feat/phase4-ecosystem`)
+## Phase 4 — Differentiated Ecosystem Packages (8 Packages — Merged `main` @ `d3d3ec1`)
 
 | Package (`Package.name`) | Directory | Wave | `caps` Ceiling | Plain-English Technical Role | Guide & Threat Model |
 |---|---| :---: |---|---|---|
@@ -33,6 +33,17 @@ All 13 library packages are 100% pure Blood (`allow_ffi: false`, zero `std.Unsaf
 
 ---
 
+## Phase 6 — Security Orchestration & Sandboxed AI Agent Infrastructure (4 Packages — `feat/phase6-security-and-agent`)
+
+| Package (`Package.name`) | Directory | Domain | `caps` Ceiling | Plain-English Technical Role | Guide & Threat Model |
+|---|---| :---: |---|---|---|
+| **`heme.macrophage`** | `packages/macrophage` | C: Immunity | `[]` | Bounded ephemeral resource reclamation (`ReclamationPool`, `MAX_TRACKED_RESOURCES = 16_384`, round-robin batch `sweep_expired`) and escalating subject quarantine (`QuarantineTable`, saturating backoff cooldowns, zero-alloc `is_quarantined`) | [macrophage.md](./macrophage.md) · [Threat Model](../security/THREAT_MODEL_AGENT.md) |
+| **`heme.complement`** | `packages/complement` | C: Immunity | `[]` | Fail-closed 5-stage `SecurityGate` composing `heme.macrophage` quarantine short-circuit, `heme.neutrophil` header/JSON-bomb/rate guards, `heme.immune` default-deny tenant AuthZ, and automatic strike escalation with correlated secret-free `SecurityTrace` | [complement.md](./complement.md) · [Threat Model](../security/THREAT_MODEL_AGENT.md) |
+| **`heme.memory`** | `packages/memory` | F: Intelligence | `[]` | Bounded, tenant-partitioned working & episodic memory store (`MemoryStore`, keyed `std.SecureMap`, `MemoryValue.Redacted` excluded from `Show` and `assemble_context_window`, deterministic `Fifo`/`Lru`/`LowestImportance` eviction, fail-closed TTL expiry) | [memory.md](./memory.md) · [Threat Model](../security/THREAT_MODEL_AGENT.md) |
+| **`heme.agent`** | `packages/agent` | F: Intelligence | `[]` | Pure sans-I/O capability-sandboxed AI agent execution loop (`@inline run_agent_loop`, closed-ADT `ModelDirective`, `ToolRegistry`, loop/turn/token/deadline guards, `neutrophil` JSON shield, `immune` tenant AuthZ, `capabilities` `FsScope`/`NetScope`/`linear CapabilityLease`, `workflow` replay + LIFO rollback) | [agent.md](./agent.md) · [Threat Model](../security/THREAT_MODEL_AGENT.md) |
+
+---
+
 ## Live API Inspection via Blood CLI
 
 Blood provides built-in offline CLI documentation queries directly over `///` doc comments across every HEME package:
@@ -40,27 +51,24 @@ Blood provides built-in offline CLI documentation queries directly over `///` do
 ```sh
 blood map --docs packages/core
 blood map --docs packages/platelets
-blood map --docs packages/cytokine
-blood map --docs packages/chemokine
-blood map --docs packages/t_reg
 blood map --docs packages/immune
-blood map --docs packages/neutrophil
 blood map --docs packages/workflow
-blood map --docs packages/rbc
-blood map --docs packages/coagulation
+blood map --docs packages/macrophage
+blood map --docs packages/complement
+blood map --docs packages/memory
+blood map --docs packages/agent
 blood show --docs heme.platelets.CircuitBreaker
 blood show --docs heme.capabilities.FsScope
-blood show --docs heme.immune.PolicyEngine
-blood show --docs heme.workflow.WorkflowRun
+blood show --docs heme.complement.SecurityGate
+blood show --docs heme.agent.run_agent_loop
 ```
 
 ---
 
-## Remaining Planned Package Guides (Phase 4D & Thin Facades)
+## Remaining Planned Package Guides (Future Adapters & Facades)
 
 - **Thin Foundation Facades (Integrate / Extend Blood `pkg/*`):** `heme.config`, `heme.observability`, `heme.test`
 - **Transport Adapters (Integrate / Extend Blood `pkg/*`):** `heme.vascular`, `heme.capillary`
-- **Additional Immunity Packages:** `heme.macrophage`, `heme.antibody`, `heme.complement`
-- **Intelligence & Hardened MCP:** `heme.ai`, `heme.mcp`, `heme.agent`
+- **Credential Verification & Networked AI/MCP Providers:** `heme.antibody` (`crypto.awslc`), `heme.ai`, `heme.mcp` (over Blood's 10 official `pkg/mcp*` packages)
 
 See [ARCHITECTURE.md](../../ARCHITECTURE.md), [MODULE_SPECS.md](../architecture/MODULE_SPECS.md), and [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md) for contracts, acyclic edges, and capability ceilings.

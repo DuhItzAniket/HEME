@@ -126,7 +126,7 @@ jobs:
           blood test
           blood test --engine native
           blood test --guard
-          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc examples/hello_heme
+          blood test --engine vm packages/core packages/chemokine packages/t_reg packages/neutrophil packages/workflow packages/rbc packages/macrophage packages/complement packages/memory examples/hello_heme
           blood map
 
           mkdir -p target/release-val
@@ -135,6 +135,7 @@ jobs:
           blood build --release heme.resilient_worker.main -o target/release-val/resilient_worker 2>&1 | tee -a "$REL_LOG"
           blood build --release heme.event_pipeline.main -o target/release-val/event_pipeline 2>&1 | tee -a "$REL_LOG"
           blood build --release heme.http_service.main -o target/release-val/http_service 2>&1 | tee -a "$REL_LOG"
+          blood build --release heme.sandboxed_agent.main -o target/release-val/sandboxed_agent 2>&1 | tee -a "$REL_LOG"
           if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
             echo "::error::Clang BLK-001 miscompile warning emitted during release validation!"
             exit 1
@@ -143,6 +144,7 @@ jobs:
           ./target/release-val/resilient_worker
           ./target/release-val/event_pipeline
           ./target/release-val/http_service
+          ./target/release-val/sandboxed_agent
 
           blood build --target wasm32-wasip1 heme.hello_heme.main -o target/release-val/hello_heme.wasm
           ls -la target/release-val/hello_heme.wasm
