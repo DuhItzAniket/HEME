@@ -1,0 +1,292 @@
+/// Bounded OTP-style supervision, sliding-window restart-intensity budgets, capped exponential
+/// backoff, and context-aware worker supervision for Project HEME (`namespace heme.lifecycle`).
+///
+/// Plain-English summary: tracks child exits inside a sliding time window (`RestartBudget`),
+/// escalates cleanly with `LifecycleError.RestartIntensityExceeded` instead of looping forever,
+/// caps exponential backoff without `u64` overflow, and supervises inline worker callbacks over
+/// `std.tasks`, `std.sys.Clock`, and `heme.plasma.Ctx` with zero stored capturing closures.
+namespace heme.lifecycle
+
+/// OTP-style per-child restart policy controlling which exits qualify for restart.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum RestartPolicy {
+    /// Restart on both failure and unexpected clean exit.
+    Permanent
+    /// Restart only when the worker exits with an error.
+    Transient
+    /// Never restart; any exit terminates the worker cleanly.
+    Temporary
+}
+
+/// OTP-style group restart strategy when a supervised child exits.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum RestartStrategy {
+    /// Restart only the exited child.
+    OneForOne
+    /// Restart all children in the supervision group when any child restarts.
+    OneForAll
+}
+
+/// Validated configuration for a sliding-window restart budget and capped backoff.
+@derive(Copy, Eq, Show)
+pub struct SupervisorConfig {
+    pub policy: RestartPolicy = .Transient
+    pub strategy: RestartStrategy = .OneForOne
+    pub max_restarts: u64 = 5
+    pub window_ns: u64 = 60_000_000_000
+    pub base_backoff_ns: u64 = 100_000_000
+    pub max_backoff_ns: u64 = 5_000_000_000
+}
+
+/// Validates `cfg`, rejecting zero window, `base_backoff_ns > max_backoff_ns`, or
+/// `max_restarts > MAX_SUPERVISOR_RESTARTS`.
+pub fn SupervisorConfig.validate(cfg: SupervisorConfig) fails { LifecycleError } {
+    if cfg.window_ns == 0u64 {
+        fail LifecycleError.InvalidConfig { reason: "window_ns must be > 0" }
+    }
+    if cfg.max_restarts > MAX_SUPERVISOR_RESTARTS {
+        fail LifecycleError.InvalidConfig { reason: "max_restarts exceeds MAX_SUPERVISOR_RESTARTS" }
+    }
+    if cfg.base_backoff_ns > cfg.max_backoff_ns {
+        fail LifecycleError.InvalidConfig { reason: "base_backoff_ns must be <= max_backoff_ns" }
+    }
+}
+
+/// Decision produced by `RestartBudget.on_exit` on each worker termination.
+@derive(Copy, Eq, Show)
+pub enum RestartDecision {
+    RestartAfter { delay_ns: u64, attempt: u64 }
+    StopClean
+    Escalate { restarts_in_window: u64 }
+}
+
+/// Overflow-safe capped exponential backoff (`base_ns * 2^attempt`, clamped at `max_ns`).
+pub fn capped_backoff_ns(base_ns: u64, max_ns: u64, attempt: u64) -> u64 {
+    if base_ns == 0u64 || max_ns == 0u64 {
+        return 0u64
+    }
+    if base_ns >= max_ns {
+        return max_ns
+    }
+    let delay = base_ns
+    let cap_steps = if attempt > 63u64 { 63u64 } else { attempt }
+    for _ in 0u64..cap_steps {
+        delay = heme.core.saturating_mul_u64(delay, 2u64)
+        if delay >= max_ns {
+            return max_ns
+        }
+    }
+    delay
+}
+
+/// Pure, deterministic sliding-window restart-intensity budget (OTP `max_restarts` / `window_ns`).
+/// Accepts explicit monotonic `now_ns: u64` timestamps and never invokes host clocks directly.
+pub struct RestartBudget {
+    priv cfg: SupervisorConfig
+    priv timestamps: Vec<u64>
+    priv consecutive: u64 = 0
+    priv total_restarts: u64 = 0
+}
+
+/// Constructs a validated `RestartBudget`.
+pub fn RestartBudget.new(cfg: SupervisorConfig) -> RestartBudget fails { LifecycleError } {
+    cfg.validate()?
+    RestartBudget {
+        cfg,
+        timestamps: Vec.new<u64>(),
+        consecutive: 0u64,
+        total_restarts: 0u64,
+    }
+}
+
+pub fn RestartBudget.config(b: RestartBudget) -> SupervisorConfig { b.cfg }
+pub fn RestartBudget.total_restarts(b: RestartBudget) -> u64 { b.total_restarts }
+pub fn RestartBudget.consecutive_restarts(b: RestartBudget) -> u64 { b.consecutive }
+
+/// Counts recorded restarts still within `[now_ns - window_ns, now_ns]` without mutating `b`.
+pub fn RestartBudget.restarts_in_window(b: RestartBudget, now_ns: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..b.timestamps.len() {
+        if heme.core.elapsed_ns(b.timestamps[i], now_ns) < b.cfg.window_ns {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Resets consecutive exponential backoff depth (e.g. after a worker remained healthy).
+pub fn RestartBudget.reset_backoff(mut b: RestartBudget) {
+    b.consecutive = 0u64
+}
+
+priv fn prune_expired(mut b: RestartBudget, now_ns: u64) {
+    let kept: Vec<u64> = Vec.with_capacity(b.timestamps.len())
+    for i in 0u64..b.timestamps.len() {
+        let ts = b.timestamps[i]
+        if heme.core.elapsed_ns(ts, now_ns) < b.cfg.window_ns {
+            kept.push(ts)
+        }
+    }
+    b.timestamps = move kept
+}
+
+/// Evaluates a worker exit (`failed == true` on error, `false` on clean completion) at
+/// monotonic timestamp `now_ns`, pruning expired window timestamps and enforcing `max_restarts`.
+pub fn RestartBudget.on_exit(
+    mut b: RestartBudget,
+    failed: bool,
+    now_ns: u64,
+) -> RestartDecision {
+    match b.cfg.policy {
+        .Temporary => return .StopClean
+        .Transient => {
+            if !failed {
+                return .StopClean
+            }
+        }
+        .Permanent => ()
+    }
+
+    prune_expired(mut b, now_ns)
+    if b.timestamps.len() >= b.cfg.max_restarts {
+        return .Escalate { restarts_in_window: heme.core.saturating_add_u64(b.timestamps.len(), 1u64) }
+    }
+
+    let delay_ns = capped_backoff_ns(b.cfg.base_backoff_ns, b.cfg.max_backoff_ns, b.consecutive)
+    b.timestamps.push(now_ns)
+    b.consecutive = heme.core.saturating_add_u64(b.consecutive, 1u64)
+    b.total_restarts = heme.core.saturating_add_u64(b.total_restarts, 1u64)
+    .RestartAfter { delay_ns, attempt: b.consecutive }
+}
+
+/// Evaluates a group supervision action under `RestartStrategy` (`OneForOne` vs `OneForAll`):
+/// returns the indices of children that must restart (`[failed_idx]` for `OneForOne`,
+/// `[0..child_count]` for `OneForAll`), or empty if the exit stops cleanly.
+pub fn group_restart_targets(
+    strategy: RestartStrategy,
+    child_count: u64,
+    failed_idx: u64,
+    decision: RestartDecision,
+) -> Vec<u64> fails { LifecycleError } {
+    if failed_idx >= child_count {
+        fail LifecycleError.InvalidConfig { reason: "failed_idx out of bounds" }
+    }
+    match decision {
+        .StopClean | .Escalate { .. } => Vec.new<u64>()
+        .RestartAfter { .. } => match strategy {
+            .OneForOne => {
+                let out: Vec<u64> = Vec.with_capacity(1u64)
+                out.push(failed_idx)
+                out
+            }
+            .OneForAll => {
+                let out: Vec<u64> = Vec.with_capacity(child_count)
+                for i in 0u64..child_count {
+                    out.push(i)
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Supervises an inline `u64 -> Result<(), E>` worker callback (receiving 0-indexed attempt
+/// count) under bounded restart intensity, capped backoff, and cooperative cancellation.
+/// Returns the total number of restarts performed upon clean exit; fails
+/// `LifecycleError.Cancelled` on cancellation or `LifecycleError.RestartIntensityExceeded`
+/// on budget exhaustion.
+///
+/// Compatible with virtual `std.sys.Clock.Test` (zero wall-clock sleeps in deterministic tests).
+@inline
+pub fn supervise_worker<E>(
+    worker_name: str,
+    cfg: SupervisorConfig,
+    cancel: std.tasks.CancelToken,
+    body: u64 -> Result<(), E>,
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { LifecycleError } {
+    let budget = RestartBudget.new(cfg)?
+    let run_idx: u64 = 0
+    loop {
+        if cancel.is_cancelled() {
+            fail LifecycleError.Cancelled { worker: worker_name.clone() }
+        }
+        let failed = match body(run_idx) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        run_idx = heme.core.saturating_add_u64(run_idx, 1u64)
+        if cancel.is_cancelled() {
+            fail LifecycleError.Cancelled { worker: worker_name.clone() }
+        }
+        let now_ns = std.sys.Clock.now()
+        match budget.on_exit(failed, now_ns) {
+            .StopClean => break budget.total_restarts()
+            .Escalate { restarts_in_window } => {
+                fail LifecycleError.RestartIntensityExceeded {
+                    worker: worker_name.clone(),
+                    restarts: restarts_in_window,
+                    window_ms: cfg.window_ns / 1_000_000u64,
+                }
+            }
+            .RestartAfter { delay_ns, .. } => {
+                if delay_ns > 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(delay_ns))
+                }
+            }
+        }
+    }
+}
+
+/// Context-aware variant of `supervise_worker` integrating `heme.plasma.Ctx`:
+/// respects ambient `Ctx.deadline_ns()` (clamping backoff delays and stopping with
+/// `LifecycleError.DeadlineExceeded` once expired) and honors `Ctx.Detached` cancellation policy.
+@inline
+pub fn supervise_in_context<E>(
+    worker_name: str,
+    cfg: SupervisorConfig,
+    cancel: std.tasks.CancelToken,
+    body: u64 -> Result<(), E>,
+) -> u64 needs { heme.plasma.Ctx, std.tasks.Tasks, std.sys.Clock } fails { LifecycleError } {
+    let budget = RestartBudget.new(cfg)?
+    let run_idx: u64 = 0
+    loop {
+        if heme.plasma.current_is_cancelled_with(cancel) {
+            fail LifecycleError.Cancelled { worker: worker_name.clone() }
+        }
+        let before_ns = std.sys.Clock.now()
+        if heme.plasma.current_is_expired(before_ns) {
+            fail LifecycleError.DeadlineExceeded { worker: worker_name.clone() }
+        }
+        let failed = match body(run_idx) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        run_idx = heme.core.saturating_add_u64(run_idx, 1u64)
+        if heme.plasma.current_is_cancelled_with(cancel) {
+            fail LifecycleError.Cancelled { worker: worker_name.clone() }
+        }
+        let now_ns = std.sys.Clock.now()
+        match budget.on_exit(failed, now_ns) {
+            .StopClean => break budget.total_restarts()
+            .Escalate { restarts_in_window } => {
+                fail LifecycleError.RestartIntensityExceeded {
+                    worker: worker_name.clone(),
+                    restarts: restarts_in_window,
+                    window_ms: cfg.window_ns / 1_000_000u64,
+                }
+            }
+            .RestartAfter { delay_ns, .. } => {
+                if heme.plasma.current_is_expired(now_ns) {
+                    fail LifecycleError.DeadlineExceeded { worker: worker_name.clone() }
+                }
+                let sleep_ns = match heme.plasma.current_remaining_ns(now_ns) {
+                    .Some(rem) => if delay_ns < rem { delay_ns } else { rem }
+                    .None => delay_ns
+                }
+                if sleep_ns > 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+                }
+            }
+        }
+    }
+}

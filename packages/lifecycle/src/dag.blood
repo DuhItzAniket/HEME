@@ -1,0 +1,319 @@
+/// Lifecycle phases, typed errors, and acyclic component startup/shutdown DAG planning
+/// for Project HEME (`namespace heme.lifecycle`).
+///
+/// Plain-English summary: defines the monotonic `LifecyclePhase` state machine mapped onto
+/// `heme.core.HealthStatus` / `ReadinessState`, typed `LifecycleError` classification, and
+/// `LifecycleGraph` using deterministic Kahn topological sort to validate acyclicity and
+/// compute forward startup and reverse (LIFO) shutdown plans.
+namespace heme.lifecycle
+
+/// Maximum number of components permitted in a single `LifecycleGraph`.
+pub const MAX_COMPONENTS: u64 = 256
+
+/// Maximum number of direct dependencies permitted on a single `ComponentSpec`.
+pub const MAX_COMPONENT_DEPS: u64 = 64
+
+/// Default per-component drain timeout in milliseconds (`5_000` ms).
+pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 5000
+
+/// Maximum `max_restarts` ceiling permitted in a `SupervisorConfig`.
+pub const MAX_SUPERVISOR_RESTARTS: u64 = 10_000
+
+/// Monotonic application or subsystem lifecycle phase.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum LifecyclePhase {
+    Created
+    Starting
+    Ready
+    Draining
+    Stopped
+    Failed
+}
+
+/// Encodes a `LifecyclePhase` into its canonical atomic wire byte (`0..=5`).
+pub fn LifecyclePhase.to_u8(p: LifecyclePhase) -> u8 {
+    match p {
+        .Created => 0u8
+        .Starting => 1u8
+        .Ready => 2u8
+        .Draining => 3u8
+        .Stopped => 4u8
+        .Failed => 5u8
+    }
+}
+
+/// Decodes a canonical atomic wire byte (`0..=5`) into a `LifecyclePhase`.
+pub fn LifecyclePhase.from_u8(raw: u8) -> Option<LifecyclePhase> {
+    match raw {
+        0u8 => .Some(.Created)
+        1u8 => .Some(.Starting)
+        2u8 => .Some(.Ready)
+        3u8 => .Some(.Draining)
+        4u8 => .Some(.Stopped)
+        5u8 => .Some(.Failed)
+        _ => .None
+    }
+}
+
+/// Projects `LifecyclePhase` onto `heme.core.HealthStatus` for orchestrator probes.
+pub fn LifecyclePhase.health(p: LifecyclePhase) -> heme.core.HealthStatus {
+    match p {
+        .Created | .Starting => .Starting
+        .Ready => .Healthy
+        .Draining => .Draining
+        .Stopped | .Failed => .Unhealthy
+    }
+}
+
+/// Projects `LifecyclePhase` onto `heme.core.ReadinessState`.
+pub fn LifecyclePhase.readiness(p: LifecyclePhase) -> heme.core.ReadinessState {
+    p.health().readiness()
+}
+
+pub fn LifecyclePhase.is_live(p: LifecyclePhase) -> bool { p.health().is_live() }
+pub fn LifecyclePhase.is_ready(p: LifecyclePhase) -> bool { p.health().is_ready() }
+pub fn LifecyclePhase.is_draining(p: LifecyclePhase) -> bool { p == .Draining }
+pub fn LifecyclePhase.is_terminal(p: LifecyclePhase) -> bool { p == .Stopped || p == .Failed }
+
+/// Returns `true` iff transitioning directly from `from` to `to` is legal.
+/// Enforces monotonic shutdown: `Draining` can never revert to `Ready`, and terminal
+/// states (`Stopped`, `Failed`) accept no further transitions.
+pub fn LifecyclePhase.can_transition(from: LifecyclePhase, to: LifecyclePhase) -> bool {
+    match from {
+        .Created => to == .Starting || to == .Failed
+        .Starting => to == .Ready || to == .Draining || to == .Failed
+        .Ready => to == .Draining || to == .Failed
+        .Draining => to == .Stopped || to == .Failed
+        .Stopped | .Failed => false
+    }
+}
+
+/// Typed errors returned by `heme.lifecycle` DAG validation, drain, and supervision APIs.
+@derive(Eq, Show)
+pub enum LifecycleError {
+    InvalidTransition { from: LifecyclePhase, to: LifecyclePhase }
+    DuplicateComponent { name: str }
+    MissingDependency { component: str, dep: str }
+    DependencyCycle { component: str }
+    TooManyComponents { max: u64, actual: u64 }
+    DrainTimeout { stage: str, elapsed_ms: u64 }
+    RestartIntensityExceeded { worker: str, restarts: u64, window_ms: u64 }
+    Cancelled { worker: str }
+    DeadlineExceeded { worker: str }
+    InvalidConfig { reason: str }
+}
+
+impl heme.core.ClassifyError for LifecycleError {
+    fn error_class(e: LifecycleError) -> heme.core.ErrorClass {
+        match e {
+            .DrainTimeout { .. } | .DeadlineExceeded { .. } => .Timeout
+            .RestartIntensityExceeded { .. } => .Overloaded
+            .Cancelled { .. } => .Cancelled
+            .DuplicateComponent { .. } | .MissingDependency { .. } | .DependencyCycle { .. } | .TooManyComponents { .. } | .InvalidConfig { .. } => .InvalidInput
+            .InvalidTransition { .. } => .Conflict
+        }
+    }
+}
+
+priv fn validate_component_name(name: str) fails { LifecycleError } {
+    try {
+        let _ = heme.core.ComponentId.parse(name)?
+    } catch {
+        heme.core.CoreError.Empty => fail LifecycleError.InvalidConfig { reason: "component name cannot be empty" }
+        heme.core.CoreError.TooLong { .. } => fail LifecycleError.InvalidConfig { reason: "component name exceeds 64 bytes" }
+        heme.core.CoreError.InvalidChar { .. } => fail LifecycleError.InvalidConfig { reason: "component name must be lowercase [a-z][a-z0-9._-] without .. or trailing ." }
+        _ => fail LifecycleError.InvalidConfig { reason: "invalid component name" }
+    }
+}
+
+/// Pure component node descriptor used to construct an acyclic `LifecycleGraph`.
+@derive(Eq, Show)
+pub struct ComponentSpec {
+    pub name: str
+    pub depends_on: Vec<str> = []
+    pub drain_timeout_ms: u64 = DEFAULT_DRAIN_TIMEOUT_MS
+}
+
+/// Constructs a validated `ComponentSpec` (lowercase `heme.core.ComponentId` grammar,
+/// positive `drain_timeout_ms`, and bounded dependency count).
+pub fn ComponentSpec.new(
+    name: str,
+    move depends_on: Vec<str>,
+    drain_timeout_ms: u64,
+) -> ComponentSpec fails { LifecycleError } {
+    validate_component_name(name)?
+    if drain_timeout_ms == 0u64 {
+        fail LifecycleError.InvalidConfig { reason: "drain_timeout_ms must be > 0" }
+    }
+    if depends_on.len() > MAX_COMPONENT_DEPS {
+        fail LifecycleError.InvalidConfig { reason: "component exceeds MAX_COMPONENT_DEPS" }
+    }
+    for d in depends_on {
+        validate_component_name(d)?
+    }
+    ComponentSpec {
+        name: name.clone(),
+        depends_on,
+        drain_timeout_ms,
+    }
+}
+
+/// Validated, acyclic startup and reverse (LIFO) shutdown plan built via deterministic
+/// Kahn topological sorting.
+pub struct LifecycleGraph {
+    priv order: Vec<ComponentSpec>
+}
+
+priv fn find_spec_index(specs: [ComponentSpec], name: str) -> Option<u64> {
+    for i in 0u64..specs.len() {
+        if specs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Validates component specifications and computes a deterministic topological startup order
+/// (dependencies strictly before dependents). Fails closed on invalid names, duplicates,
+/// unknown dependencies, self-dependencies, or dependency cycles.
+pub fn LifecycleGraph.build(specs: Vec<ComponentSpec>) -> LifecycleGraph fails { LifecycleError } {
+    let n = specs.len()
+    if n > MAX_COMPONENTS {
+        fail LifecycleError.TooManyComponents { max: MAX_COMPONENTS, actual: n }
+    }
+    if n == 0u64 {
+        return LifecycleGraph { order: Vec.new<ComponentSpec>() }
+    }
+
+    // 1. Validate every node and reject duplicate component names.
+    for i in 0u64..n {
+        validate_component_name(specs[i].name)?
+        if specs[i].drain_timeout_ms == 0u64 {
+            fail LifecycleError.InvalidConfig { reason: "drain_timeout_ms must be > 0" }
+        }
+        if specs[i].depends_on.len() > MAX_COMPONENT_DEPS {
+            fail LifecycleError.InvalidConfig { reason: "component exceeds MAX_COMPONENT_DEPS" }
+        }
+        for j in 0u64..i {
+            if specs[j].name == specs[i].name {
+                fail LifecycleError.DuplicateComponent { name: specs[i].name.clone() }
+            }
+        }
+    }
+
+    // 2. Build adjacency lists (dep -> dependents) and in-degrees, deduplicating repeat edges.
+    let in_deg: Vec<u64> = Vec.filled(n, 0u64)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        dependents.push(Vec.new<u64>())
+    }
+
+    for i in 0u64..n {
+        let deps = specs[i].depends_on.view_of()
+        for d_idx in 0u64..deps.len() {
+            let dep_name = deps[d_idx]
+            validate_component_name(dep_name)?
+            let target = match find_spec_index(specs.view_of(), dep_name) {
+                .Some(idx) => idx
+                .None => fail LifecycleError.MissingDependency {
+                    component: specs[i].name.clone(),
+                    dep: dep_name.clone(),
+                }
+            }
+            if target == i {
+                fail LifecycleError.DependencyCycle { component: specs[i].name.clone() }
+            }
+            let already = for k in 0u64..dependents[target].len() {
+                if dependents[target][k] == i { break true }
+            } else { false }
+            if !already {
+                dependents[target].push(i)
+                in_deg[i] = in_deg[i] + 1u64
+            }
+        }
+    }
+
+    // 3. Deterministic Kahn sort: at each step select the lowest-index unvisited node
+    //    with in-degree 0 so ordering is independent of hash seeds.
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<ComponentSpec> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let picked: Option<u64> = for i in 0u64..n {
+            if !visited[i] && in_deg[i] == 0u64 {
+                break .Some(i)
+            }
+        } else { .None }
+
+        match picked {
+            .Some(u) => {
+                visited[u] = true
+                order.push(specs[u].clone())
+                for k in 0u64..dependents[u].len() {
+                    let v = dependents[u][k]
+                    in_deg[v] = in_deg[v] - 1u64
+                }
+            }
+            .None => {
+                let stuck: u64 = for i in 0u64..n {
+                    if !visited[i] { break i }
+                } else { 0u64 }
+                fail LifecycleError.DependencyCycle { component: specs[stuck].name.clone() }
+            }
+        }
+    }
+
+    LifecycleGraph { order }
+}
+
+pub fn LifecycleGraph.len(g: LifecycleGraph) -> u64 { g.order.len() }
+pub fn LifecycleGraph.is_empty(g: LifecycleGraph) -> bool { g.order.len() == 0u64 }
+
+/// Borrows the validated topological startup order (dependencies before dependents).
+pub fn LifecycleGraph.start_order(g: LifecycleGraph) -> [ComponentSpec] from { g } {
+    g.order.view_of()
+}
+
+/// Returns the reverse (LIFO) shutdown order (dependents drained before their dependencies).
+pub fn LifecycleGraph.shutdown_order(g: LifecycleGraph) -> Vec<ComponentSpec> {
+    let n = g.order.len()
+    let rev: Vec<ComponentSpec> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let idx = n - 1u64 - i
+        rev.push(g.order[idx].clone())
+    }
+    rev
+}
+
+/// Returns the component names in forward startup order.
+pub fn LifecycleGraph.start_names(g: LifecycleGraph) -> Vec<str> {
+    let n = g.order.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(g.order[i].name.clone())
+    }
+    out
+}
+
+/// Returns the component names in reverse (LIFO) shutdown order.
+pub fn LifecycleGraph.shutdown_names(g: LifecycleGraph) -> Vec<str> {
+    let n = g.order.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let idx = n - 1u64 - i
+        out.push(g.order[idx].name.clone())
+    }
+    out
+}
+
+/// Returns `true` if `name` is present in `g`.
+pub fn LifecycleGraph.contains(g: LifecycleGraph, name: str) -> bool {
+    find_spec_index(g.order.view_of(), name) is .Some(_)
+}
+
+/// Returns the configured drain timeout in milliseconds for component `name`, if present.
+pub fn LifecycleGraph.drain_timeout_ms(g: LifecycleGraph, name: str) -> Option<u64> {
+    match find_spec_index(g.order.view_of(), name) {
+        .Some(i) => .Some(g.order[i].drain_timeout_ms)
+        .None => .None
+    }
+}

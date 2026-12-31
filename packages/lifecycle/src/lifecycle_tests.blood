@@ -1,0 +1,739 @@
+/// Comprehensive unit, adversarial, concurrency, virtual-clock, signal-bridge,
+/// allocation-budget, and VM `std.Tape` property-based tests for `heme.lifecycle`.
+/// Zero wall-clock `sleep()` calls.
+namespace heme.lifecycle
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8,
+        0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8, 0x10u8,
+    ])
+}
+
+@derive(Copy, Eq, Show)
+priv enum SampleWorkerErr {
+    Boom
+}
+
+priv fn enter_refused(c: DrainCoordinator) -> bool {
+    match c.enter_work() {
+        .None => true
+        .Some(g) => {
+            c.finish_work(move g)
+            false
+        }
+    }
+}
+
+priv fn index_of_name(names: [str], target: str) -> u64 {
+    for i in 0u64..names.len() {
+        if names[i] == target {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_coordinator_hot_paths(c: DrainCoordinator) -> bool {
+    let phase_ok = c.phase() == .Ready
+        && c.health() == .Healthy
+        && c.readiness() == .Ready
+        && c.is_live()
+        && c.is_ready()
+        && !c.is_draining()
+        && !c.is_drained()
+        && LifecyclePhase.can_transition(.Ready, .Draining)
+        && !LifecyclePhase.can_transition(.Draining, .Ready)
+        && capped_backoff_ns(100u64, 500u64, 2u64) == 400u64
+        && capped_backoff_ns(100u64, 500u64, 100u64) == 500u64
+
+    let work_ok = match c.enter_work() {
+        .Some(g) => {
+            let active = c.in_flight() == 1u64
+            c.finish_work(move g)
+            active && c.in_flight() == 0u64
+        }
+        .None => false
+    }
+    phase_ok && work_ok
+}
+
+// ---------------------------------------------------------------------------
+// Error classification & LifecyclePhase state machine tests
+// ---------------------------------------------------------------------------
+
+test "lifecycle_error classifies via heme.core.ClassifyError" {
+    assert heme.core.ClassifyError.error_class(LifecycleError.DrainTimeout { stage: "http", elapsed_ms: 5000u64 }) == .Timeout
+    assert heme.core.ClassifyError.error_class(LifecycleError.DeadlineExceeded { worker: "w" }) == .Timeout
+    assert heme.core.ClassifyError.error_class(LifecycleError.RestartIntensityExceeded { worker: "w", restarts: 6u64, window_ms: 60000u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(LifecycleError.Cancelled { worker: "w" }) == .Cancelled
+    assert heme.core.ClassifyError.error_class(LifecycleError.DependencyCycle { component: "a" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(LifecycleError.MissingDependency { component: "a", dep: "b" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(LifecycleError.DuplicateComponent { name: "a" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(LifecycleError.TooManyComponents { max: 256u64, actual: 257u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(LifecycleError.InvalidConfig { reason: "bad" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(LifecycleError.InvalidTransition { from: .Draining, to: .Ready }) == .Conflict
+
+    assert heme.core.is_error_retryable(LifecycleError.DrainTimeout { stage: "s", elapsed_ms: 1u64 })
+    assert !heme.core.is_error_retryable(LifecycleError.DependencyCycle { component: "a" })
+
+    let herr = heme.core.HemeError.from_classified(
+        LifecycleError.RestartIntensityExceeded { worker: "bg", restarts: 6u64, window_ms: 1000u64 },
+        "SUP_ESCALATE",
+        "restart budget exhausted",
+    )
+    assert herr.class == .Overloaded && herr.http_status() == 429u16
+}
+
+test "lifecycle_phase transitions, wire encoding, and health/readiness mapping" {
+    let all: [LifecyclePhase; 6] = [.Created, .Starting, .Ready, .Draining, .Stopped, .Failed]
+    for i in 0u64..6u64 {
+        let p = all[i]
+        assert LifecyclePhase.from_u8(p.to_u8()) == .Some(p)
+        assert p.is_live() == p.health().is_live()
+        assert p.is_ready() == p.health().is_ready()
+        assert p.readiness() == p.health().readiness()
+    }
+    assert LifecyclePhase.from_u8(99u8) == .None
+
+    assert LifecyclePhase.Created.health() == .Starting && !LifecyclePhase.Created.is_ready()
+    assert LifecyclePhase.Ready.health() == .Healthy && LifecyclePhase.Ready.is_ready() && LifecyclePhase.Ready.is_live()
+    assert LifecyclePhase.Draining.health() == .Draining && LifecyclePhase.Draining.is_draining() && !LifecyclePhase.Draining.is_ready()
+    assert LifecyclePhase.Stopped.health() == .Unhealthy && LifecyclePhase.Stopped.is_terminal() && !LifecyclePhase.Stopped.is_live()
+    assert LifecyclePhase.Failed.health() == .Unhealthy && LifecyclePhase.Failed.is_terminal() && !LifecyclePhase.Failed.is_live()
+
+    // Legal transitions
+    assert LifecyclePhase.can_transition(.Created, .Starting)
+    assert LifecyclePhase.can_transition(.Created, .Failed)
+    assert LifecyclePhase.can_transition(.Starting, .Ready)
+    assert LifecyclePhase.can_transition(.Starting, .Draining)
+    assert LifecyclePhase.can_transition(.Starting, .Failed)
+    assert LifecyclePhase.can_transition(.Ready, .Draining)
+    assert LifecyclePhase.can_transition(.Ready, .Failed)
+    assert LifecyclePhase.can_transition(.Draining, .Stopped)
+    assert LifecyclePhase.can_transition(.Draining, .Failed)
+
+    // Illegal transitions
+    assert !LifecyclePhase.can_transition(.Created, .Ready)
+    assert !LifecyclePhase.can_transition(.Created, .Draining)
+    assert !LifecyclePhase.can_transition(.Ready, .Starting)
+    assert !LifecyclePhase.can_transition(.Draining, .Ready)
+    assert !LifecyclePhase.can_transition(.Draining, .Starting)
+    for i in 0u64..6u64 {
+        assert !LifecyclePhase.can_transition(.Stopped, all[i])
+        assert !LifecyclePhase.can_transition(.Failed, all[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LifecycleGraph DAG topological sort & negative tests
+// ---------------------------------------------------------------------------
+
+test "lifecycle_graph builds empty, diamond, and deduplicated-edge DAGs with exact LIFO shutdown" {
+    // Empty graph is valid
+    let empty = LifecycleGraph.build(Vec.new<ComponentSpec>())?
+    assert empty.is_empty() && empty.len() == 0u64
+    assert empty.start_names().len() == 0u64
+    assert empty.shutdown_names().len() == 0u64
+
+    // Diamond DAG listed in reverse order + duplicate dependency edge on `api`
+    let specs: Vec<ComponentSpec> = [
+        ComponentSpec.new("api", ["auth", "cache", "cache"], 3000u64)?,
+        ComponentSpec.new("auth", ["db", "cache"], 4000u64)?,
+        ComponentSpec.new("cache", ["db"], 2000u64)?,
+        ComponentSpec.new("db", Vec.new<str>(), 8000u64)?,
+    ]
+    let g = LifecycleGraph.build(specs)?
+    assert g.len() == 4u64
+    assert g.contains("api") && !g.contains("unknown")
+    assert g.drain_timeout_ms("db") == .Some(8000u64)
+    assert g.drain_timeout_ms("missing") == .None
+
+    let fwd = g.start_names()
+    let rev = g.shutdown_names()
+    assert fwd.len() == 4u64 && rev.len() == 4u64
+    assert fwd[0] == "db" && fwd[1] == "cache" && fwd[2] == "auth" && fwd[3] == "api"
+    assert rev[0] == "api" && rev[1] == "auth" && rev[2] == "cache" && rev[3] == "db"
+
+    let start_view = g.start_order()
+    let shut_vec = g.shutdown_order()
+    for i in 0u64..4u64 {
+        assert start_view[i].name == shut_vec[3u64 - i].name
+    }
+}
+
+test "lifecycle_graph rejects cycles, self-loops, missing deps, duplicates, bad config, and oversize graphs" {
+    // Self-loop
+    let self_loop = try {
+        let _ = LifecycleGraph.build([ComponentSpec { name: "a", depends_on: ["a"] }])?
+        false
+    } catch {
+        LifecycleError.DependencyCycle { component } => component == "a"
+        _ => ?
+    }
+    assert self_loop
+
+    // 2-node cycle
+    let two_cycle = try {
+        let _ = LifecycleGraph.build([
+            ComponentSpec { name: "a", depends_on: ["b"] },
+            ComponentSpec { name: "b", depends_on: ["a"] },
+        ])?
+        false
+    } catch {
+        LifecycleError.DependencyCycle { .. } => true
+        _ => ?
+    }
+    assert two_cycle
+
+    // 3-node cycle attached to valid root
+    let three_cycle = try {
+        let _ = LifecycleGraph.build([
+            ComponentSpec { name: "root", depends_on: Vec.new<str>() },
+            ComponentSpec { name: "a", depends_on: ["root", "c"] },
+            ComponentSpec { name: "b", depends_on: ["a"] },
+            ComponentSpec { name: "c", depends_on: ["b"] },
+        ])?
+        false
+    } catch {
+        LifecycleError.DependencyCycle { .. } => true
+        _ => ?
+    }
+    assert three_cycle
+
+    // Missing dependency
+    let missing = try {
+        let _ = LifecycleGraph.build([
+            ComponentSpec { name: "api", depends_on: ["ghost"] },
+        ])?
+        false
+    } catch {
+        LifecycleError.MissingDependency { component, dep } => component == "api" && dep == "ghost"
+        _ => ?
+    }
+    assert missing
+
+    // Duplicate component
+    let dup = try {
+        let _ = LifecycleGraph.build([
+            ComponentSpec { name: "db", depends_on: Vec.new<str>() },
+            ComponentSpec { name: "db", depends_on: Vec.new<str>() },
+        ])?
+        false
+    } catch {
+        LifecycleError.DuplicateComponent { name } => name == "db"
+        _ => ?
+    }
+    assert dup
+
+    // Invalid component name and zero drain timeout
+    let bad_name = try {
+        let _ = ComponentSpec.new("Bad_Upper", Vec.new<str>(), 1000u64)?
+        false
+    } catch {
+        LifecycleError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_name
+
+    let zero_to = try {
+        let _ = ComponentSpec.new("db", Vec.new<str>(), 0u64)?
+        false
+    } catch {
+        LifecycleError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert zero_to
+
+    // Exceeds MAX_COMPONENTS (257)
+    let huge: Vec<ComponentSpec> = Vec.with_capacity(MAX_COMPONENTS + 1u64)
+    for i in 0u64..(MAX_COMPONENTS + 1u64) {
+        huge.push(ComponentSpec { name: "c$i", depends_on: Vec.new<str>() })
+    }
+    let too_many = try {
+        let _ = LifecycleGraph.build(huge)?
+        false
+    } catch {
+        LifecycleError.TooManyComponents { max, actual } => max == MAX_COMPONENTS && actual == MAX_COMPONENTS + 1u64
+        _ => ?
+    }
+    assert too_many
+}
+
+// ---------------------------------------------------------------------------
+// DrainCoordinator, linear DrainGuard, concurrency, virtual-clock drain & Signals
+// ---------------------------------------------------------------------------
+
+test "drain_coordinator phase transitions, illegal jumps, and linear DrainGuard defer release" {
+    let c = DrainCoordinator.new()
+    assert c.phase() == .Created && c.in_flight() == 0u64
+    assert enter_refused(c)
+
+    // Illegal Created -> Ready rejected
+    let bad_jump = try {
+        c.mark_ready()?
+        false
+    } catch {
+        LifecycleError.InvalidTransition { from, to } => from == .Created && to == .Ready
+        _ => ?
+    }
+    assert bad_jump
+
+    c.mark_starting()?
+    assert c.phase() == .Starting && enter_refused(c)
+    c.mark_ready()?
+    assert c.is_ready() && c.is_live() && c.health() == .Healthy
+
+    // `with_work` releases linear guard automatically on both normal and error exits
+    let ok_val = c.with_work() { 42u64 }
+    assert ok_val == .Some(42u64) && c.in_flight() == 0u64
+
+    let err_released = try {
+        let _: Option<u64> = c.with_work() {
+            let cond = true
+            if cond { fail SampleWorkerErr.Boom }
+            0u64
+        }
+        false
+    } catch {
+        SampleWorkerErr.Boom => true
+    }
+    assert err_released && c.in_flight() == 0u64
+
+    // Request drain is idempotent
+    assert c.request_drain()
+    assert !c.request_drain()
+    assert c.is_draining() && c.is_drained() && enter_refused(c)
+
+    // Illegal Draining -> Ready rejected
+    let bad_revert = try {
+        c.mark_ready()?
+        false
+    } catch {
+        LifecycleError.InvalidTransition { from, to } => from == .Draining && to == .Ready
+        _ => ?
+    }
+    assert bad_revert
+
+    c.mark_stopped()?
+    assert c.is_stopped() && !c.is_live() && !c.is_ready()
+}
+
+test "drain_coordinator concurrent in-flight guards wake wait_drained immediately (PoolTasks, zero sleep)" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    let release_workers = std.sync.WaitFlag.new()
+    let started_count = std.sync.Atomic.new<u64>(0u64)
+    let all_entered = std.sync.WaitFlag.new()
+
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let t1 = fork {
+                match c.enter_work() {
+                    .Some(g) => {
+                        defer c.finish_work(move g)
+                        let prev = started_count.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                        if prev == 1u64 { all_entered.notify_all() }
+                        let _ = release_workers.wait_cancel(.Some(5_000_000_000u64))
+                        true
+                    }
+                    .None => false
+                }
+            }
+
+            let t2 = fork {
+                match c.enter_work() {
+                    .Some(g) => {
+                        defer c.finish_work(move g)
+                        let prev = started_count.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                        if prev == 1u64 { all_entered.notify_all() }
+                        let _ = release_workers.wait_cancel(.Some(5_000_000_000u64))
+                        true
+                    }
+                    .None => false
+                }
+            }
+
+            // Wait deterministically until both workers hold DrainGuards (no sleep!)
+            let both_in = all_entered.wait_cancel(.Some(5_000_000_000u64))
+            assert both_in
+            assert c.in_flight() == 2u64
+
+            // Begin drain: new work rejected immediately, wait_drained(0) is false while guards held
+            assert c.request_drain()
+            assert enter_refused(c)
+            assert !c.wait_drained(0u64)
+
+            // Release both workers and wait on WaitFlag drain completion
+            release_workers.notify_all()
+            let drained = c.wait_drained(5_000_000_000u64)
+            assert drained
+            assert t1.join_ok()
+            assert t2.join_ok()
+            assert c.in_flight() == 0u64
+        }
+    }
+}
+
+test "drain_coordinator virtual-clock drain timeout expiration (Clock.Test, zero wall-clock wait)" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+
+    provide { std.sys.Clock.Test } {
+        {
+            let guard = match c.enter_work() {
+                .Some(g) => g
+                .None => { assert false; return }
+            }
+            defer c.finish_work(move guard)
+            c.begin_drain()?
+            assert !c.is_drained() && c.in_flight() == 1u64
+
+            let timed_out = try {
+                c.wait_drained_clock("http_edge", 5_000_000_000u64, 1_000_000_000u64)?
+                false
+            } catch {
+                LifecycleError.DrainTimeout { stage, elapsed_ms } => stage == "http_edge" && elapsed_ms == 5000u64
+                _ => ?
+            }
+            assert timed_out
+            assert std.sys.Clock.Test.reading() == 5_000_000_000u64
+        }
+
+        // Guard released by block-exit defer -> subsequent drain wait succeeds immediately
+        assert c.is_drained() && c.in_flight() == 0u64
+        c.wait_drained_clock("http_edge", 5_000_000_000u64, 1_000_000_000u64)?
+        assert std.sys.Clock.Test.reading() == 5_000_000_000u64
+    }
+}
+
+test "drain_coordinator wait_drained returns false immediately on terminal Failed/Stopped without spinning (Clock.Test)" {
+    provide { std.sys.Clock.Test } {
+        // Case 1: Failed coordinator returns false immediately with 0 clock advance (no sticky-WaitFlag busy spin)
+        let c1 = DrainCoordinator.new()
+        c1.mark_starting()?
+        c1.mark_ready()?
+        c1.mark_failed()?
+        assert !c1.wait_drained(5_000_000_000u64)
+        assert std.sys.Clock.Test.reading() == 0u64
+
+        // Case 2: Stopped coordinator with an unreturned guard returns false immediately with 0 clock advance
+        let c2 = DrainCoordinator.new()
+        c2.mark_starting()?
+        c2.mark_ready()?
+        {
+            let guard = match c2.enter_work() {
+                .Some(g) => g
+                .None => { assert false; return }
+            }
+            defer c2.finish_work(move guard)
+            c2.begin_drain()?
+            c2.mark_stopped()?
+            assert !c2.is_drained() && c2.in_flight() == 1u64
+            assert !c2.wait_drained(5_000_000_000u64)
+            assert std.sys.Clock.Test.reading() == 0u64
+        }
+        assert c2.is_drained() && c2.wait_drained(5_000_000_000u64)
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "watch_shutdown_signals bridges SIGTERM to drain and CancelSource (Signals.Test)" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    let shared = std.sync.Shared.new<DrainCoordinator>(move c)
+    defer shared.release()
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+
+    provide { std.sys.Signals.Test } {
+        let watcher = open_shutdown_watcher()?
+        assert std.sys.Signals.Test.open_count() == 1u64
+        assert std.sys.Signals.Test.is_watching(std.sys.Signal.Term)
+        assert std.sys.Signals.Test.is_watching(std.sys.Signal.Int)
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let got = watch_shutdown_watcher(move watcher, shared, cancel_src, .Some(1_000_000_000u64))?
+        assert got == .Some(std.sys.Signal.Term)
+        assert shared.with { coord => coord.is_draining() }
+        assert cancel_src.is_cancelled()
+        assert std.sys.Signals.Test.open_count() == 0u64
+
+        // Convenience `watch_shutdown_signals` returns `.None` cleanly on timeout with no pending signal
+        let none_got = watch_shutdown_signals(shared, cancel_src, .Some(0u64))?
+        assert none_got == .None
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OTP Supervision, RestartBudget, backoff, and Plasma context tests
+// ---------------------------------------------------------------------------
+
+test "supervisor_config validation, capped_backoff_ns overflow safety, and group_restart_targets" {
+    let bad_win = try {
+        SupervisorConfig { window_ns: 0u64 }.validate()?
+        false
+    } catch {
+        LifecycleError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_win
+
+    let bad_bo = try {
+        SupervisorConfig { base_backoff_ns: 1000u64, max_backoff_ns: 500u64 }.validate()?
+        false
+    } catch {
+        LifecycleError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_bo
+
+    assert capped_backoff_ns(100u64, 500u64, 0u64) == 100u64
+    assert capped_backoff_ns(100u64, 500u64, 1u64) == 200u64
+    assert capped_backoff_ns(100u64, 500u64, 2u64) == 400u64
+    assert capped_backoff_ns(100u64, 500u64, 3u64) == 500u64
+    assert capped_backoff_ns(100u64, 500u64, 9999u64) == 500u64
+    assert capped_backoff_ns(0u64, 500u64, 3u64) == 0u64
+
+    let restart_dec = RestartDecision.RestartAfter { delay_ns: 10u64, attempt: 1u64 }
+    let one = group_restart_targets(.OneForOne, 3u64, 1u64, restart_dec)?
+    assert one.len() == 1u64 && one[0] == 1u64
+    let all = group_restart_targets(.OneForAll, 3u64, 1u64, restart_dec)?
+    assert all.len() == 3u64 && all[0] == 0u64 && all[1] == 1u64 && all[2] == 2u64
+    let clean = group_restart_targets(.OneForAll, 3u64, 1u64, .StopClean)?
+    assert clean.len() == 0u64
+
+    let bad_idx = try {
+        let _ = group_restart_targets(.OneForOne, 2u64, 2u64, restart_dec)?
+        false
+    } catch {
+        LifecycleError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_idx
+}
+
+test "restart_budget policies, intensity exhaustion, sliding-window eviction, and reset_backoff" {
+    // Temporary never restarts
+    let tmp = RestartBudget.new(SupervisorConfig { policy: .Temporary })?
+    assert tmp.on_exit(true, 100u64) == .StopClean
+
+    // Transient stops on clean exit, restarts on failure up to max_restarts, then escalates
+    let tr = RestartBudget.new(SupervisorConfig {
+        policy: .Transient,
+        max_restarts: 3u64,
+        window_ns: 10_000u64,
+        base_backoff_ns: 100u64,
+        max_backoff_ns: 500u64,
+    })?
+    assert tr.on_exit(false, 50u64) == .StopClean
+    assert tr.on_exit(true, 100u64) == .RestartAfter { delay_ns: 100u64, attempt: 1u64 }
+    assert tr.on_exit(true, 200u64) == .RestartAfter { delay_ns: 200u64, attempt: 2u64 }
+    assert tr.on_exit(true, 300u64) == .RestartAfter { delay_ns: 400u64, attempt: 3u64 }
+    assert tr.restarts_in_window(350u64) == 3u64
+    // 4th crash inside window escalates!
+    assert tr.on_exit(true, 400u64) == .Escalate { restarts_in_window: 4u64 }
+
+    // Once t=100 ages out (>= 100 + 10_000 = 10_100), window drops to 2 and restart succeeds again
+    assert tr.restarts_in_window(10_100u64) == 2u64
+    tr.reset_backoff()
+    assert tr.on_exit(true, 10_100u64) == .RestartAfter { delay_ns: 100u64, attempt: 1u64 }
+    assert tr.total_restarts() == 4u64
+
+    // Permanent restarts even on clean exit
+    let perm = RestartBudget.new(SupervisorConfig {
+        policy: .Permanent,
+        max_restarts: 1u64,
+        window_ns: 1000u64,
+        base_backoff_ns: 50u64,
+        max_backoff_ns: 50u64,
+    })?
+    assert perm.on_exit(false, 0u64) == .RestartAfter { delay_ns: 50u64, attempt: 1u64 }
+    assert perm.on_exit(false, 10u64) == .Escalate { restarts_in_window: 2u64 }
+}
+
+test "supervise_worker and supervise_in_context with Clock.Test, Plasma Ctx, and CancelSource" {
+    let cfg = SupervisorConfig {
+        policy: .Transient,
+        max_restarts: 3u64,
+        window_ns: 10_000_000_000u64,
+        base_backoff_ns: 100_000_000u64,
+        max_backoff_ns: 400_000_000u64,
+    }
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let tok = cancel_src.token()
+
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        // 1. Fails attempts 0 and 1, succeeds on attempt 2 -> 2 restarts, virtual clock = 100ms + 200ms = 300ms
+        let restarts = supervise_worker<SampleWorkerErr>("importer", cfg, tok) { attempt =>
+            if attempt < 2u64 { .Err(SampleWorkerErr.Boom) } else { .Ok(()) }
+        }?
+        assert restarts == 2u64
+        assert std.sys.Clock.Test.reading() == 300_000_000u64
+
+        // 2. Always fails -> escalates with RestartIntensityExceeded
+        std.sys.Clock.Test.reset()
+        let escalated = try {
+            let _ = supervise_worker<SampleWorkerErr>("crasher", cfg, tok) { _ => .Err(SampleWorkerErr.Boom) }?
+            false
+        } catch {
+            LifecycleError.RestartIntensityExceeded { worker, restarts: r, .. } => worker == "crasher" && r == 4u64
+            _ => ?
+        }
+        assert escalated
+
+        // 3. Context-aware supervision reads ambient heme.plasma.Ctx and enforces ambient deadline
+        std.sys.Clock.Test.reset()
+        let cid = heme.core.CorrelationId.parse("sup-corr-1")?
+        let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+            .with_tighter_deadline(150_000_000u64)
+
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            let hit_deadline = try {
+                let _ = supervise_in_context<SampleWorkerErr>("ctx_worker", cfg, tok) { _ =>
+                    assert heme.plasma.Ctx.correlation_id().as_str() == "sup-corr-1"
+                    .Err(SampleWorkerErr.Boom)
+                }?
+                false
+            } catch {
+                LifecycleError.DeadlineExceeded { worker } => worker == "ctx_worker"
+                _ => ?
+            }
+            assert hit_deadline
+            assert std.sys.Clock.Test.reading() == 150_000_000u64
+        }
+
+        // 4. Cancelled token aborts normal supervision, but succeeds inside `Ctx.Detached`
+        cancel_src.cancel()
+        let was_cancelled = try {
+            let _ = supervise_worker<SampleWorkerErr>("cancelled_w", cfg, tok) { _ => .Ok(()) }?
+            false
+        } catch {
+            LifecycleError.Cancelled { worker } => worker == "cancelled_w"
+            _ => ?
+        }
+        assert was_cancelled
+
+        std.sys.Clock.Test.reset()
+        let cid2 = heme.core.CorrelationId.parse("detached-sup")?
+        let ctx2 = heme.plasma.RequestContext.new(move cid2, test_sip_key())
+        provide { heme.plasma.Ctx.Scoped(move ctx2), heme.plasma.Ctx.Detached } {
+            let det_restarts = supervise_in_context<SampleWorkerErr>("audit_flusher", cfg, tok) { attempt =>
+                if attempt == 0u64 { .Err(SampleWorkerErr.Boom) } else { .Ok(()) }
+            }?
+            assert det_restarts == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot paths for DrainCoordinator enter/finish and phase probes (@budget)" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    assert check_zero_alloc_coordinator_hot_paths(c)
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests (`std.Tape` under Blood VM with automatic shrinking)
+// ---------------------------------------------------------------------------
+
+test "property: lifecycle_graph topological sort places every dependency before dependent and reverses cleanly" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n: u64 = tape.pick(10u64) + 1u64
+    // Build guaranteed-acyclic edge matrix (node i may depend only on nodes j < i)
+    let specs: Vec<ComponentSpec> = Vec.with_capacity(n)
+    // Emit in reversed index order so Kahn's algorithm must genuinely reorder nodes
+    for rev_idx in 0u64..n {
+        let i = n - 1u64 - rev_idx
+        let deps: Vec<str> = Vec.new<str>()
+        for j in 0u64..i {
+            if tape.pick(3u64) == 0u64 {
+                deps.push("n$j")
+            }
+        }
+        specs.push(ComponentSpec { name: "n$i", depends_on: move deps })
+    }
+    let g = LifecycleGraph.build(specs)?
+    assert g.len() == n
+    let fwd = g.start_names()
+    let shut = g.shutdown_names()
+    assert fwd.len() == n && shut.len() == n
+
+    let start_view = g.start_order()
+    for i in 0u64..n {
+        // Exact reverse shutdown invariant
+        assert fwd[i] == shut[n - 1u64 - i]
+        // Every dependency strictly precedes its dependent in start_order
+        let pos_c = index_of_name(fwd.view_of(), start_view[i].name)
+        let deps = start_view[i].depends_on.view_of()
+        for k in 0u64..deps.len() {
+            let pos_d = index_of_name(fwd.view_of(), deps[k])
+            assert pos_d < pos_c
+            let shut_c = index_of_name(shut.view_of(), start_view[i].name)
+            let shut_d = index_of_name(shut.view_of(), deps[k])
+            assert shut_c < shut_d
+        }
+    }
+}
+
+test "property: restart_budget enforces max_restarts in sliding window and capped backoff" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_r: u64 = tape.pick(8u64) + 1u64
+    let win: u64 = tape.pick(5000u64) + 100u64
+    let base: u64 = tape.pick(200u64) + 1u64
+    let max_bo: u64 = base + tape.pick(1000u64)
+    let b = RestartBudget.new(SupervisorConfig {
+        policy: .Transient,
+        max_restarts: max_r,
+        window_ns: win,
+        base_backoff_ns: base,
+        max_backoff_ns: max_bo,
+    })?
+
+    let now: u64 = 0
+    let steps: u64 = tape.pick(24u64) + 1u64
+    for _ in 0u64..steps {
+        let dt: u64 = tape.pick(win / 2u64 + 1u64)
+        now = heme.core.saturating_add_u64(now, dt)
+        let failed = tape.pick(4u64) != 0u64
+        match b.on_exit(failed, now) {
+            .RestartAfter { delay_ns, .. } => {
+                assert failed
+                assert delay_ns <= max_bo
+                assert b.restarts_in_window(now) <= max_r
+            }
+            .StopClean => {
+                assert !failed
+            }
+            .Escalate { restarts_in_window } => {
+                assert failed
+                assert restarts_in_window == max_r + 1u64
+                assert b.restarts_in_window(now) == max_r
+            }
+        }
+    }
+}
+
+test "property: lifecycle_phase transitions are monotonic and terminal states have zero exits" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let all: [LifecyclePhase; 6] = [.Created, .Starting, .Ready, .Draining, .Stopped, .Failed]
+    let a = all[tape.pick(6u64)]
+    let b = all[tape.pick(6u64)]
+    assert LifecyclePhase.from_u8(a.to_u8()) == .Some(a)
+    assert a.is_live() == a.health().is_live()
+    assert a.is_ready() == a.health().is_ready()
+    let allowed = LifecyclePhase.can_transition(a, b)
+    assert !a.is_terminal() || !allowed
+    assert a != .Draining || !allowed || b.is_terminal()
+    assert !allowed || a.to_u8() < b.to_u8()
+}
