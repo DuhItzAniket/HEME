@@ -46,7 +46,8 @@ Every threat identified in a package's threat model MUST map to:
 |---|---|---|---|
 | **`heme.capabilities`** | [THREAT_MODEL_CAPABILITIES.md](./THREAT_MODEL_CAPABILITIES.md) | `FsScope`/`SafePath` path jails, `NetScope`/`SafeTarget` SSRF & DNS rebinding, `ToolBudget`, `linear CapabilityLease`, TOCTOU symlink race boundaries | **Phase 3 — Wave 3B** |
 | **`heme.platelets`** | [THREAT_MODEL_PLATELETS.md](./THREAT_MODEL_PLATELETS.md) | `CircuitBreaker` (`linear BreakerTicket`), `Channel`-backed `linear Bulkhead`, `execute_hedged`, `execute_resilient`, amplification DoS, overflow & HashDoS | **Phase 3 — Wave 3C** |
-| **`heme.immune` / `neutrophil` / `antibody` / `complement` / `macrophage`** | *(Planned for Phase 4B)* | RBAC/ABAC fail-closed authZ, JWT/JWKS/Ed25519 verification (`crypto.awslc`), perimeter sanitization, blast-radius caps, PII scrubbing | **Phase 4 — Wave 4B** |
+| **`heme.immune` & `heme.neutrophil`** | [THREAT_MODEL_IMMUNE.md](./THREAT_MODEL_IMMUNE.md) | Default-deny / explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, CRLF/bidi/SQL-ident sanitizers, O(n) zero-alloc JSON-bomb guard, `std.SecureMap` boundary rate limiter (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`) | **Phase 4 — Wave 4B** |
+| **`heme.macrophage` / `antibody` / `complement`** | *(Planned for Phase 4B+)* | JWT/JWKS/Ed25519 verification (`crypto.awslc`), multi-stage security cascade, blast-radius caps, PII scrubbing & DLQ quarantine | **Phase 4 — Wave 4B+** |
 | **`heme.mcp` / `heme.agent`** | *(Planned for Phase 4D)* | Prompt-injected confused-deputy tool execution, cross-tool privilege escalation, budget bypass, OAuth 2.1 token binding | **Phase 4 — Wave 4D** |
 
 ---
