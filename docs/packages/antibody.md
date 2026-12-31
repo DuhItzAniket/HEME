@@ -215,7 +215,8 @@ Every failure returns a `Copy`, secret-free `AntibodyError` mapped onto `heme.co
 
 - **Zero-Allocation Hot-Path Lookups:** Both `ReplayCache.is_replayed` and `KeyRing.contains` / `is_active` / `is_revoked` execute in O(1) over keyed `std.SecureMap` with **`0` heap allocations**, statically verified under `@budget(max_heap_allocs: 0)` in [`antibody_tests.blood`](../../packages/antibody/src/antibody_tests.blood).
 - **Signature-Before-Payload Verification:** Delegating to official `pkg/jwt` verifies signatures before allocating or decoding untrusted payload JSON, preventing CPU/memory exhaustion on forged tokens.
-- **Micro-Benchmark Status (Pending Post-PR #6 CI):** Wave 5 adds `bench_antibody_replay_check` in `benchmarks/phase6_bench`; authoritative clean-Clang Linux `blood bench` measurements will be recorded in [RESULTS.md](../performance/RESULTS.md) once CI runs (no fabricated numbers are reported here).
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_antibody_replay_check` (O(1) keyed `std.SecureMap` `ReplayCache.is_replayed` check): **5.65 ns** median (`5.85 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
 
 ---
 

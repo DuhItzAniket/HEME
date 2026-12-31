@@ -206,7 +206,9 @@ pub fn check_attacker(
   - `QuarantineTable.status_of(subject, now_ns)`: O(1) keyed `SecureMap.get_view_str`, **0 heap allocations**.
   - `ReclamationPool.stats()`, `state_of`, and `touch` (in-place `values_view_mut`): O(1), **0 heap allocations**.
 - **Bounded Sweeps:** `ReclamationPool.sweep_expired(now_ns, max_batch)` scans strictly `<= max_batch` entries per call.
-- **Measured Benchmarks:** Dedicated Linux CI `-O3` microbenchmarks for `heme.macrophage` are pending a future benchmark-suite expansion (see [docs/performance/RESULTS.md](../performance/RESULTS.md) for current measured suites).
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_macrophage_quarantine_check` (`QuarantineTable.is_quarantined`): **5.72 ns** median (`5.87 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_macrophage_sweep_batch` (`ReclamationPool.sweep_expired` bounded batch): **16.93 ns** median (`17.73 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
 
 ---
 

@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Wave 5 — **Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul (`feat/wave5-ecosystem-and-brand`, PR #6 Gate Next)** — 31 workspace packages, `268/268` tests, `118/118` 11-pkg pure VM, `0` lint findings, **43** compiled benchmarks across 19 libraries (`main` merged at `3313d40` PR #5 w/ 5/5 green workflows)
+> **Current Phase:** Wave 5 Complete & Merged (PR #6 `3940618`) + Benchmark Publication (`docs/wave5-bench-results`, PR #7) — 31 workspace packages, `268/268` tests, `118/118` 11-pkg pure VM, `0` lint findings, **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (Run `52994651378`)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -148,9 +148,9 @@
 
 ---
 
-## Wave 5 — Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul (`feat/wave5-ecosystem-and-brand` — Pre-Gate)
+## Wave 5 — Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul (Complete & Merged — PR #6 `3940618`)
 
-1. **GitHub Identity, Lockfile & Engineering Streams (Complete):**
+1. **GitHub Identity, Lockfile & Engineering Streams (Complete & Merged `3940618`):**
    - [x] Branched `feat/wave5-ecosystem-and-brand` from `main` (`3313d40`), updated `DuhItzAniket/HEME` GitHub description & 12 topics, and locked 5 pure-Blood `.Blood` deps (`metrics`, `mcp`, `jsonrpc`, `jwt`, `crypto` -> 12 total in `package.lock`, `0` FFI, `0` new `workspace.blood` `grants`).
    - [x] Optimize `heme.rbc` `crc32_ieee_range` with pure-Blood 256-entry `const CRC32_IEEE_TABLE: [u32; 256]` + VM `std.Tape` bit-by-bit oracle parity test (9/9 auto/vm/native/guard).
    - [x] Implement & verify `heme.capillary` (`packages/capillary`, 3/3 auto/native/guard) + `docs/packages/capillary.md` and refactor `examples/http_service` onto `heme.capillary` (1,165 -> 625 LOC, 3/3 tests).
@@ -158,14 +158,14 @@
    - [x] Implement & verify `heme.mcp` (`packages/mcp`, `caps: []`, 9/9 auto/native/guard) + `docs/packages/mcp.md`.
    - [x] Implement & verify `heme.observability` (`packages/observability`, `caps: []`, 7/7 auto/native/guard) + `docs/packages/observability.md`.
    - [x] Implement & verify `benchmarks/phase6_bench` (`caps: []`, 3/3 tests, 12 `pub fn bench_*` -> **43** workspace benchmarks across **19** HEME libraries) + `benchmarks/README.md`.
-2. **Threat Model, Visual Brand & 31-Package Living Docs (Complete):**
+2. **Threat Model, Visual Brand & 31-Package Living Docs (Complete & Merged `3940618`):**
    - [x] Author `docs/security/THREAT_MODEL_AUTH_MCP.md` (`INV-AB-01..06`, `INV-MCP-01..06`, `ADV-AB-01..06`, `ADV-MCP-01..06`) & update `docs/security/README.md` (5 formal threat models).
-   - [x] Create Blood-palette `docs/assets/heme-banner.svg` (`1280×320`, valid XML) and complete zero-slop `README.md` overhaul with 5 restrained badges, official `blood-lang.org` links, 21-library Blood-palette Mermaid diagram, verified `v0.0.28` code snippet, and Run `52951840503` benchmarks.
+   - [x] Create Blood-palette `docs/assets/heme-banner.svg` (`1280×320`, valid XML) and complete zero-slop `README.md` overhaul with 5 restrained badges, official `blood-lang.org` links, 21-library Blood-palette Mermaid diagram, verified `v0.0.28` code snippet, and clean-Clang Linux benchmarks.
    - [x] Sync all 31-package living docs (`docs/packages/README.md` 21 libs, `DEPENDENCY_GRAPH.md` 17 pure `caps: []` subgraph, `TEST_REPORTS.md` `268/268` & `118/118` 11-pkg pure VM, `CHANGELOG.md`, `ROADMAP.md`, `docs/project/*`).
-3. **Final PR #6 Gate & Post-Merge 43-Benchmark + Binary-Size Linux Run (Next):**
-   - [ ] Update `scripts/check_all.{ps1,sh}` and `.github/workflows/{ci,release-validation,benchmarks}.yml` (expand pure-VM CI list to all **11** pure-VM packages = `118/118` adding `packages/antibody`, and add native/WASM binary-size reporting in `benchmarks.yml`), run unified 31-package verification, commit atomically on `feat/wave5-ecosystem-and-brand`, and pass independent `@verifier` Wave 5 gate.
-   - [ ] Push `feat/wave5-ecosystem-and-brand`, open **PR #6**, verify 100% green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`), and merge **PR #6** cleanly into `main`.
-   - [ ] Run `.github/workflows/benchmarks.yml` on merged `main` post-PR #6 to capture all **43/43** clean-Clang Linux benchmarks (including `heme.rbc` 256-entry LUT speedup & all 12 `phase6_bench` numbers) + native/WASM binary sizes, and publish verified results in `docs/performance/RESULTS.md` & package §9 docs.
-4. **Future Follow-On Roadmap (Post-PR #6):**
+3. **PR #6 Merge & Clean-Clang Linux 43-Benchmark + Binary-Size Publication (Complete — PR #7 Next to Merge):**
+   - [x] Updated `scripts/check_all.{ps1,sh}` and `.github/workflows/{ci,release-validation,benchmarks}.yml` (11 pure-VM packages = `118/118` + `wasm-ld` guard + release ELF/`wasm32-wasip1` binary-size capture), passed `@verifier` Wave 5 gate (`#210`), and merged PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) cleanly to `main` (`3940618`) with 100% green CI (`Security` `52993860148`, `CI` `52993860191`).
+   - [x] Executed `.github/workflows/benchmarks.yml` on merged `main` (`3940618`, Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378)) capturing all **43/43** clean-Clang Linux benchmarks (**2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` numbers) + **6** release binary sizes, and published verbatim results in `docs/performance/RESULTS.md`, `README.md`, and all 8 package §9 guides (`rbc`, `macrophage`, `complement`, `memory`, `agent`, `observability`, `mcp`, `antibody`).
+   - [ ] Pass `@verifier` audit and merge docs-only **PR #7** (`docs/wave5-bench-results`) into `main`.
+4. **Future Follow-On Roadmap (Post-PR #7):**
    - [ ] Remaining Wave 4D packages: `heme.vascular`, `heme.ai` (networked LLM provider clients), `heme.config`, and `heme.test`.
    - [ ] Deferred adaptive/multi-node Phase 6 modules (`homeostasis`, `spleen`, `dendritic`, `nk` gated on mTLS, `rag`) & upstream Blood `1.0` readiness.

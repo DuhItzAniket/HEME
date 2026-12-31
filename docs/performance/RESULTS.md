@@ -1,97 +1,163 @@
 # Project HEME — Authoritative Benchmark Results
 
 > **Last Updated:** `2026-12-31`  
-> **Latest Authoritative Run:** GitHub Actions [`benchmarks.yml` Run `52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) (Clean-Clang Linux x86_64, `main` @ `cfc1f8ce3c7c92d24c858d96b592f0c06c444d8c`, **31 / 31** benchmarks across **all 13 benchmarked Phase 3–4 libraries**, `--samples 20`, `-O3`)  
-> **Historical Baselines Preserved:** Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) (`Intel Xeon 6975P-C`, 27/27) · Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044) (`AMD EPYC 9V74`, 13/13)  
+> **Latest Authoritative Run:** GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) (Clean-Clang Linux x86_64, `main` @ `394061827c6e01227aa5b4f689ed87271a4f2f5e`, **43 / 43** benchmarks across **19 HEME library packages** + **6** release ELF / `wasm32-wasip1` binary sizes, `--samples 20`, `-O3`)  
+> **Historical Baselines Preserved:** Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) (`AMD EPYC 9V45`, 31/31) · Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) (`Intel Xeon 6975P-C`, 27/27) · Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044) (`AMD EPYC 9V74`, 13/13)  
 > **Methodology:** [BENCHMARK_METHODOLOGY.md](./BENCHMARK_METHODOLOGY.md) ([ADR-0008](../decisions/ADR-0008-testing-verification-and-benchmarking.md), `BLK-001` compliant)
 
 ---
 
-## 1. Latest Authoritative Environment Metadata (Run `52951840503`)
+## 1. Latest Authoritative Environment Metadata (Run `52994651378`)
 
-All numbers in §2, §3, and §4 are transcribed verbatim from `benchmark-results.json` (`--json`, `samples = 20`, `-O3`) produced by artifact `heme-benchmark-report` in GitHub Actions Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) on `main`:
+All numbers in §2–§6 are transcribed verbatim from `benchmark-results.json` (`--json`, `samples = 20`, `-O3`) and `binary-sizes.txt` produced by artifact `heme-benchmark-report` in GitHub Actions Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) on `main`:
 
-- **Timestamp (UTC):** `2026-12-31T10:55:33Z`
-- **Commit SHA (`main`):** `cfc1f8ce3c7c92d24c858d96b592f0c06c444d8c` (PR [`#4`](https://github.com/DuhItzAniket/HEME/pull/4) merge commit)
+- **Timestamp (UTC):** `2026-12-31T15:55:34Z` (binary sizes recorded `2026-12-31T15:56:23Z`)
+- **Commit SHA (`main`):** `394061827c6e01227aa5b4f689ed87271a4f2f5e` (PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) merge commit)
 - **Blood Toolchain:** `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 - **Clang Driver (Verified Clean — Zero `BLK-001` Warnings):** `Ubuntu clang version 22.1.2 (1ubuntu1)`
 - **OS & Kernel:** `Linux runnervmtxfie 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux`
-- **CPU:** `AMD EPYC 9V45 96-Core Processor`
-- **Benchmark Suites Executed:** `benchmarks/phase3_bench/src/bench.blood` (**13** `pub fn bench_*`) + `benchmarks/phase4_bench/src/bench.blood` (**18** `pub fn bench_*`) = **31 / 31 benchmarks**, peak RSS `2.43–2.55 MiB` (`2,551,808–2,674,688` bytes)
+- **CPU:** `AMD EPYC 9V74 80-Core Processor`
+- **Benchmark Suites Executed:** `benchmarks/phase3_bench/src/bench.blood` (**13** `pub fn bench_*`) + `benchmarks/phase4_bench/src/bench.blood` (**18** `pub fn bench_*`) + `benchmarks/phase6_bench/src/bench.blood` (**12** `pub fn bench_*`) = **43 / 43 benchmarks** across **19 HEME library packages** (**31 of 43** strictly `0.0` heap allocations/iter), peak RSS `2.49–2.82 MiB` (`2,613,248–2,961,408` bytes)
 
 ---
 
-## 2. Phase 4 + 4C Complete 18-Benchmark Table (Run `52951840503`, `samples = 20`, `-O3`)
+## 2. Phase 6 & Wave 5 Complete 12-Benchmark Table (Run `52994651378`, `samples = 20`, `-O3`)
+
+| Package | Benchmark (`heme.phase6_bench.*`) | Total Iters | Min (ns) | **Median (ns)** | Mean (ns) | **p95 (ns)** | Max (ns) | Allocs / Iter | Heap B / Iter | Buf Copies / Iter | Peak RSS (B) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`heme.observability`** | `bench_observability_counter_inc` | 41,943,040 | 3.81 | **3.82** | 3.82 | **3.83** | 3.85 | `0.0` | `0.0` | `0.0` | 2,932,736 |
+| **`heme.antibody`** | `bench_antibody_replay_check` | 20,971,520 | 5.52 | **5.65** | 5.66 | **5.85** | 5.93 | `0.0` | `0.0` | `0.0` | 2,793,472 |
+| **`heme.macrophage`** | `bench_macrophage_quarantine_check` | 20,971,520 | 5.64 | **5.72** | 5.74 | **5.87** | 5.88 | `0.0` | `0.0` | `0.0` | 2,842,624 |
+| **`heme.complement`** | `bench_complement_security_gate_quarantined` | 10,485,760 | 15.35 | **15.53** | 15.52 | **15.67** | 15.72 | `0.0` | `0.0` | `0.0` | 2,838,528 |
+| **`heme.macrophage`** | `bench_macrophage_sweep_batch` | 10,485,760 | 16.81 | **16.93** | 17.22 | **17.73** | 21.39 | `0.0` | `0.0` | `0.0` | 2,760,704 |
+| **`heme.memory`** | `bench_memory_store_get_view` | 5,242,880 | 19.79 | **20.09** | 20.05 | **20.27** | 20.48 | `0.0` | `0.0` | `0.0` | 2,895,872 |
+| **`heme.memory`** | `bench_memory_assemble_window` | 2,621,440 | 71.94 | **72.72** | 72.75 | **73.41** | 73.98 | `2.0` | `584.0` | `0.0` | 2,859,008 |
+| **`heme.complement`** | `bench_complement_security_gate_allow` | 327,680 | 346.81 | **350.09** | 350.81 | **355.78** | 356.19 | `1.0` | `32.0` | `1.0` | 2,891,776 |
+| **`heme.agent`** | `bench_agent_tool_preconditions_ssrf_block` | 163,840 | 615.51 | **619.96** | 632.56 | **708.09** | 794.20 | `5.0` | `192.0` | `3.0` | 2,871,296 |
+| **`heme.observability`** | `bench_observability_prometheus_render` | 163,840 | 711.25 | **713.43** | 713.57 | **715.98** | 719.63 | `1.0` | `3,080.0` | `0.0` | 2,961,408 |
+| **`heme.mcp`** | `bench_mcp_guard_allow` | 163,840 | 718.31 | **724.55** | 725.48 | **733.50** | 735.78 | `6.0` | `224.0` | `3.0` | 2,764,800 |
+| **`heme.agent`** | `bench_agent_tool_preconditions_allow` | 163,840 | 729.16 | **736.93** | 740.77 | **763.39** | 791.31 | `6.0` | `224.0` | `3.0` | 2,781,184 |
+
+---
+
+## 3. Phase 4 Complete 18-Benchmark Table (Run `52994651378`, `samples = 20`, `-O3`)
 
 | Package | Benchmark (`heme.phase4_bench.*`) | Total Iters | Min (ns) | **Median (ns)** | Mean (ns) | **p95 (ns)** | Max (ns) | Allocs / Iter | Heap B / Iter | Buf Copies / Iter | Peak RSS (B) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`heme.t_reg`** | `bench_treg_aimd_acquire_complete` | 167,772,160 | 1.07 | **1.07** | 1.09 | **1.12** | 1.13 | `0.0` | `0.0` | `0.0` | 2,568,192 |
-| **`heme.coagulation`** | `bench_coagulation_admit_hot` | 167,772,160 | 1.15 | **1.18** | 1.23 | **1.45** | 1.88 | `0.0` | `0.0` | `0.0` | 2,592,768 |
-| *Baseline* | `bench_baseline_ratelimit_direct` | 83,886,080 | 1.80 | **1.83** | 1.85 | **1.93** | 1.93 | `0.0` | `0.0` | `0.0` | 2,609,152 |
-| **`heme.t_reg`** | `bench_treg_vegas_acquire_complete` | 83,886,080 | 2.09 | **2.16** | 2.17 | **2.29** | 2.34 | `0.0` | `0.0` | `0.0` | 2,584,576 |
-| **`heme.rbc`** | `bench_rbc_peek_header` | 20,971,520 | 5.41 | **5.46** | 5.52 | **5.79** | 5.85 | `0.0` | `0.0` | `0.0` | 2,633,728 |
-| **`heme.chemokine`** | `bench_chemokine_wrr_select` | 10,485,760 | 9.89 | **9.91** | 9.94 | **10.02** | 10.06 | `0.0` | `0.0` | `0.0` | 2,609,152 |
-| **`heme.neutrophil`** | `bench_neutrophil_rate_guard_check` | 10,485,760 | 12.62 | **12.64** | 12.65 | **12.71** | 12.74 | `0.0` | `0.0` | `0.0` | 2,551,808 |
-| **`heme.t_reg`** | `bench_treg_quota_admit_complete` | 10,485,760 | 15.19 | **15.51** | 15.49 | **15.71** | 15.73 | `0.0` | `0.0` | `0.0` | 2,588,672 |
-| **`heme.chemokine`** | `bench_chemokine_p2c_ewma_select` | 5,242,880 | 27.03 | **27.13** | 27.14 | **27.25** | 27.39 | `0.0` | `0.0` | `0.0` | 2,674,688 |
-| **`heme.immune`** | `bench_immune_evaluate_verdict_allow` | 2,621,440 | 45.64 | **48.15** | 48.22 | **49.59** | 50.17 | `0.0` | `0.0` | `0.0` | 2,584,576 |
-| **`heme.immune`** | `bench_immune_evaluate_verdict_deny` | 2,621,440 | 49.58 | **50.93** | 51.80 | **56.15** | 58.74 | `0.0` | `0.0` | `0.0` | 2,658,304 |
-| **`heme.cytokine`** | `bench_cytokine_publish_try_recv` | 1,310,720 | 79.20 | **79.30** | 79.44 | **79.89** | 80.20 | `0.0` | `0.0` | `0.0` | 2,646,016 |
-| **`heme.neutrophil`** | `bench_neutrophil_json_guard_valid` | 1,310,720 | 81.22 | **82.95** | 82.88 | **84.83** | 86.20 | `0.0` | `0.0` | `0.0` | 2,637,824 |
-| **`heme.neutrophil`** | `bench_neutrophil_json_guard_bomb_reject` | 1,310,720 | 100.07 | **100.42** | 100.91 | **102.25** | 102.25 | `0.0` | `0.0` | `0.0` | 2,637,824 |
-| **`heme.chemokine`** | `bench_chemokine_rendezvous_hash` | 1,310,720 | 140.46 | **140.82** | 140.82 | **141.21** | 141.31 | `0.0` | `0.0` | `0.0` | 2,662,400 |
-| **`heme.workflow`** | `bench_workflow_replay_cached_step` | 655,360 | 205.10 | **206.77** | 207.61 | **209.97** | 218.51 | `5.0` | `1,064.0` | `1.0` | 2,605,056 |
-| **`heme.rbc`** | `bench_rbc_encode_decode_frame` | 163,840 | 882.57 | **891.53** | 891.23 | **892.71** | 893.94 | `2.0` | `176.0` | `0.0` | 2,641,920 |
-| **`heme.rbc`** | `bench_rbc_crc32_ieee_1kb` | 20,480 | 4925.94 | **5516.36** | 5488.71 | **5526.14** | 5532.97 | `0.0` | `0.0` | `0.0` | 2,637,824 |
-
-*(Note: 16 of 18 Phase 4/4C benchmarks achieved strictly `0.0` heap allocations/iter and `0.0` buffer copies/iter. The companion text pass `benchmark-results.txt` in the same CI job ran independently and closely tracked `--json`, e.g., `1.19 ns` `coagulation_admit_hot`, `5.64 ns` `rbc_peek_header`, `916.3 ns` `rbc_encode_decode_frame`, `5594.4 ns` `rbc_crc32_ieee_1kb`; `--json` above is HEME's canonical baseline record.)*
+| **`heme.t_reg`** | `bench_treg_aimd_acquire_complete` | 83,886,080 | 1.63 | **1.64** | 1.64 | **1.65** | 1.65 | `0.0` | `0.0` | `0.0` | 2,748,416 |
+| **`heme.coagulation`** | `bench_coagulation_admit_hot` | 41,943,040 | 1.84 | **1.91** | 1.90 | **1.96** | 1.97 | `0.0` | `0.0` | `0.0` | 2,674,688 |
+| **`heme.t_reg`** | `bench_treg_vegas_acquire_complete` | 83,886,080 | 2.27 | **2.27** | 2.27 | **2.28** | 2.32 | `0.0` | `0.0` | `0.0` | 2,678,784 |
+| *Baseline* | `bench_baseline_ratelimit_direct` | 41,943,040 | 3.27 | **3.27** | 3.28 | **3.30** | 3.31 | `0.0` | `0.0` | `0.0` | 2,662,400 |
+| **`heme.rbc`** | `bench_rbc_peek_header` | 20,971,520 | 8.99 | **9.00** | 9.05 | **9.28** | 9.37 | `0.0` | `0.0` | `0.0` | 2,793,472 |
+| **`heme.chemokine`** | `bench_chemokine_wrr_select` | 10,485,760 | 15.26 | **15.50** | 16.39 | **19.69** | 25.92 | `0.0` | `0.0` | `0.0` | 2,834,432 |
+| **`heme.t_reg`** | `bench_treg_quota_admit_complete` | 5,242,880 | 21.84 | **21.92** | 21.95 | **22.19** | 22.20 | `0.0` | `0.0` | `0.0` | 2,682,880 |
+| **`heme.neutrophil`** | `bench_neutrophil_rate_guard_check` | 5,242,880 | 28.65 | **28.71** | 28.77 | **28.98** | 29.00 | `0.0` | `0.0` | `0.0` | 2,727,936 |
+| **`heme.chemokine`** | `bench_chemokine_p2c_ewma_select` | 5,242,880 | 33.52 | **33.69** | 33.72 | **33.93** | 34.01 | `0.0` | `0.0` | `0.0` | 2,781,184 |
+| **`heme.immune`** | `bench_immune_evaluate_verdict_allow` | 1,310,720 | 74.15 | **80.06** | 79.58 | **81.97** | 83.41 | `0.0` | `0.0` | `0.0` | 2,768,896 |
+| **`heme.immune`** | `bench_immune_evaluate_verdict_deny` | 1,310,720 | 84.57 | **89.17** | 88.76 | **90.43** | 91.22 | `0.0` | `0.0` | `0.0` | 2,801,664 |
+| **`heme.cytokine`** | `bench_cytokine_publish_try_recv` | 1,310,720 | 99.15 | **99.41** | 99.59 | **99.96** | 101.80 | `0.0` | `0.0` | `0.0` | 2,842,624 |
+| **`heme.neutrophil`** | `bench_neutrophil_json_guard_valid` | 1,310,720 | 139.69 | **139.97** | 140.17 | **141.04** | 141.37 | `0.0` | `0.0` | `0.0` | 2,748,416 |
+| **`heme.neutrophil`** | `bench_neutrophil_json_guard_bomb_reject` | 1,310,720 | 146.10 | **147.09** | 148.08 | **152.75** | 154.45 | `0.0` | `0.0` | `0.0` | 2,772,992 |
+| **`heme.chemokine`** | `bench_chemokine_rendezvous_hash` | 655,360 | 207.99 | **208.75** | 209.95 | **215.53** | 223.83 | `0.0` | `0.0` | `0.0` | 2,748,416 |
+| **`heme.workflow`** | `bench_workflow_replay_cached_step` | 655,360 | 301.61 | **304.59** | 310.75 | **310.59** | 430.41 | `5.0` | `1,064.0` | `1.0` | 2,707,456 |
+| **`heme.rbc`** | `bench_rbc_encode_decode_frame` *(256-LUT)* | 327,680 | 392.54 | **393.40** | 395.74 | **402.67** | 424.03 | `2.0` | `176.0` | `0.0` | 2,682,880 |
+| **`heme.rbc`** | `bench_rbc_crc32_ieee_1kb` *(256-LUT)* | 81,920 | 2202.10 | **2204.26** | 2223.14 | **2207.75** | 2577.14 | `0.0` | `0.0` | `0.0` | 2,711,552 |
 
 ---
 
-## 3. Phase 3 Complete 13-Benchmark Table (Run `52951840503` on `AMD EPYC 9V45`, `samples = 20`, `-O3`)
+## 4. Phase 3 Complete 13-Benchmark Table (Run `52994651378`, `samples = 20`, `-O3`)
 
 | Package | Benchmark (`heme.phase3_bench.*`) | Total Iters | Min (ns) | **Median (ns)** | Mean (ns) | **p95 (ns)** | Max (ns) | Allocs / Iter | Heap B / Iter | Buf Copies / Iter | Peak RSS (B) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`heme.core`** | `bench_core_basis_points_ratio` | 335,544,320 | 0.45 | **0.45** | 0.45 | **0.45** | 0.46 | `0.0` | `0.0` | `0.0` | 2,641,920 |
-| *Baseline* | `bench_baseline_u64_div` | 335,544,320 | 0.58 | **0.60** | 0.60 | **0.61** | 0.61 | `0.0` | `0.0` | `0.0` | 2,641,920 |
-| **`heme.platelets`** | `bench_platelets_breaker_allow_record_closed` | 167,772,160 | 0.79 | **0.84** | 0.84 | **0.88** | 0.91 | `0.0` | `0.0` | `0.0` | 2,641,920 |
-| **`heme.capabilities`** | `bench_caps_net_scope_check_ip_hot` | 41,943,040 | 2.96 | **2.97** | 2.97 | **3.01** | 3.02 | `0.0` | `0.0` | `0.0` | 2,617,344 |
-| *Baseline* | `bench_baseline_baggage_plain_map` (`std.Map`) | 41,943,040 | 4.36 | **4.44** | 4.45 | **4.59** | 4.59 | `0.0` | `0.0` | `0.0` | 2,650,112 |
-| **`heme.core`** | `bench_core_id_parse` | 20,971,520 | 8.88 | **9.14** | 9.12 | **9.16** | 9.55 | `0.0` | `0.0` | `0.0` | 2,637,824 |
-| *Baseline* | `bench_baseline_str_scan` | 20,971,520 | 8.90 | **9.21** | 9.30 | **9.80** | 10.03 | `0.0` | `0.0` | `0.0` | 2,555,904 |
-| **`heme.plasma`** | `bench_plasma_baggage_get` (`std.SecureMap`) | 10,485,760 | 9.72 | **9.74** | 9.75 | **9.79** | 9.83 | `0.0` | `0.0` | `0.0` | 2,617,344 |
-| **`heme.platelets`** | `bench_platelets_bulkhead_try_acquire_release` | 5,242,880 | 21.12 | **21.28** | 21.39 | **21.77** | 22.22 | `0.0` | `0.0` | `0.0` | 2,650,112 |
-| **`heme.capabilities`** | `bench_caps_fs_scope_reject_traversal` | 5,242,880 | 29.60 | **30.36** | 30.47 | **31.43** | 31.63 | `1.0` | `32.0` | `0.0` | 2,658,304 |
-| **`heme.capabilities`** | `bench_caps_fs_scope_resolve_safe` | 2,621,440 | 70.31 | **71.32** | 71.40 | **72.77** | 72.94 | `2.0` | `128.0` | `0.0` | 2,576,384 |
-| **`heme.capabilities`** | `bench_caps_net_scope_ssrf_block_metadata` | 1,310,720 | 91.75 | **92.34** | 92.32 | **93.01** | 93.08 | `2.0` | `96.0` | `0.0` | 2,654,208 |
-| **`heme.capabilities`** | `bench_caps_net_scope_ssrf_allow` | 1,310,720 | 132.00 | **133.48** | 133.60 | **136.19** | 137.10 | `3.0` | `128.0` | `0.0` | 2,617,344 |
+| **`heme.core`** | `bench_core_basis_points_ratio` | 335,544,320 | 0.54 | **0.55** | 0.59 | **0.77** | 0.79 | `0.0` | `0.0` | `0.0` | 2,715,648 |
+| *Baseline* | `bench_baseline_u64_div` | 167,772,160 | 0.94 | **0.95** | 0.95 | **0.96** | 0.96 | `0.0` | `0.0` | `0.0` | 2,695,168 |
+| **`heme.platelets`** | `bench_platelets_breaker_allow_record_closed` | 83,886,080 | 1.36 | **1.36** | 1.37 | **1.38** | 1.38 | `0.0` | `0.0` | `0.0` | 2,621,440 |
+| **`heme.capabilities`** | `bench_caps_net_scope_check_ip_hot` | 20,971,520 | 5.17 | **5.18** | 5.19 | **5.25** | 5.31 | `0.0` | `0.0` | `0.0` | 2,871,296 |
+| *Baseline* | `bench_baseline_baggage_plain_map` (`std.Map`) | 20,971,520 | 6.06 | **6.08** | 6.08 | **6.10** | 6.14 | `0.0` | `0.0` | `0.0` | 2,813,952 |
+| **`heme.platelets`** | `bench_platelets_bulkhead_try_acquire_release` | 10,485,760 | 9.59 | **9.66** | 9.66 | **9.73** | 9.75 | `0.0` | `0.0` | `0.0` | 2,805,760 |
+| **`heme.core`** | `bench_core_id_parse` | 10,485,760 | 13.56 | **13.97** | 14.10 | **14.78** | 14.88 | `0.0` | `0.0` | `0.0` | 2,666,496 |
+| **`heme.plasma`** | `bench_plasma_baggage_get` (`std.SecureMap`) | 10,485,760 | 14.47 | **14.51** | 14.54 | **14.62** | 14.83 | `0.0` | `0.0` | `0.0` | 2,772,992 |
+| *Baseline* | `bench_baseline_str_scan` | 10,485,760 | 16.66 | **16.73** | 16.76 | **16.94** | 17.12 | `0.0` | `0.0` | `0.0` | 2,613,248 |
+| **`heme.capabilities`** | `bench_caps_fs_scope_reject_traversal` | 2,621,440 | 51.90 | **52.77** | 52.92 | **54.34** | 54.44 | `1.0` | `32.0` | `0.0` | 2,768,896 |
+| **`heme.capabilities`** | `bench_caps_net_scope_ssrf_block_metadata` | 1,310,720 | 139.88 | **141.84** | 141.94 | **143.79** | 143.93 | `2.0` | `96.0` | `0.0` | 2,670,592 |
+| **`heme.capabilities`** | `bench_caps_fs_scope_resolve_safe` | 655,360 | 157.71 | **161.58** | 161.44 | **163.96** | 168.03 | `2.0` | `128.0` | `0.0` | 2,813,952 |
+| **`heme.capabilities`** | `bench_caps_net_scope_ssrf_allow` | 655,360 | 215.64 | **217.78** | 218.30 | **220.25** | 230.99 | `3.0` | `128.0` | `0.0` | 2,736,128 |
 
 ---
 
-## 4. Honest Paired Baseline Delta & Workload Analysis (Run `52951840503`)
+## 5. Measured CRC-32 LUT Optimization & Release Binary Sizes (Run `52994651378`)
+
+### 5.1 `heme.rbc` 256-Entry Pure-Blood CRC-32 LUT Before/After Comparison
+
+Wave 5 (`4fbf2c9`) replaced the 8-bit bitwise inner loop in `heme.rbc.crc32_ieee_range` with a 256-entry `const CRC32_IEEE_TABLE: [u32; 256]` lookup table (`0` heap allocations, verified bit-for-bit against the bitwise oracle via VM `std.Tape`).
+
+| Benchmark | Pre-LUT Baseline (Run `52951840503`, `AMD EPYC 9V45`) | Post-LUT Measured (Run `52994651378`, `AMD EPYC 9V74`) | Wall-Clock Speedup | Allocs / Iter | Throughput / Notes |
+|---|---:|---:|---:|---:|---|
+| `bench_rbc_crc32_ieee_1kb` | 5,516.36 ns (`5,526.14` p95) | **2,204.26 ns** (`2,207.75` p95) | **2.50× faster** | `0.0` | `~177.0 MiB/s` (`5.39 ns/B`) -> **`~443.0 MiB/s`** (`2.15 ns/B`) |
+| `bench_rbc_encode_decode_frame` | 891.53 ns (`892.71` p95) | **393.40 ns** (`402.67` p95) | **2.27× faster** | `2.0` (`176.0` B) | 64-byte frame encode + decode round-trip incl. 2× IEEE CRC-32 |
+
+> **Cross-CPU Transparency Note:** Run `52951840503` executed on a faster `AMD EPYC 9V45` host (where `bench_rbc_peek_header` measured `5.46 ns`) whereas Run `52994651378` executed on `AMD EPYC 9V74` (where `bench_rbc_peek_header` measured `9.00 ns`). The **2.50×** and **2.27×** raw wall-clock speedups above are therefore conservative lower bounds relative to same-CPU execution.
+
+### 5.2 Measured Clean-Clang Linux Release ELF & `wasm32-wasip1` Binary Sizes (`binary-sizes.txt`)
+
+Recorded verbatim in GitHub Actions Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) (`2026-12-31T15:56:23Z`, `blood 0.0.28 #de7e0ab5`, `Ubuntu clang 22.1.2`, unstripped `--release` ELF & `wasm32-wasip1`):
+
+| Target | Profile | Exact Bytes | Human Size | Scope |
+|---|---|---:|---:|---|
+| `hello_heme` | `wasm32-wasip1` | **27,041** | **26.4 KiB** | Minimal `caps: [.Stdio]` WebAssembly binary (`service`/`layer`) |
+| `hello_heme` | `linux-x64-release` | **120,408** | **117.6 KiB** | Native Linux x86_64 release ELF starter |
+| `sandboxed_agent` | `linux-x64-release` | **527,504** | **515.1 KiB** | Capability-sandboxed AI agent demo (`agent` + `memory` + `workflow` + `immune` + `capabilities` + `neutrophil`) |
+| `resilient_worker` | `linux-x64-release` | **805,336** | **786.5 KiB** | 5-package core resilience worker (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`) |
+| `event_pipeline` | `linux-x64-release` | **1,020,536** | **996.6 KiB** | Flagship 13-package order-fulfillment & event pipeline |
+| `http_service` | `linux-x64-release` | **1,057,336** | **1.01 MiB** | Official `pkg/http` service powered by `heme.capillary` middleware stack |
+
+---
+
+## 6. Honest Paired Baseline Delta & Workload Analysis (Run `52994651378`)
 
 | Comparison / Workload | HEME Median | Paired Baseline / Scope | Delta & Engineering Interpretation |
 |---|---:|---:|---|
-| **`CascadeCoordinator.admit` (`Recovering`, 4 priority tiers + canary)** | **1.18 ns** (`0.0` allocs) | *(all 4 `PriorityTier`s + canary modulo)* | Sub-2-nanosecond branchless-friendly priority admission across `Critical`/`High`/`Normal`/`BestEffort` and canary slot gating with strictly `0.0` heap allocations. |
-| **`heme.rbc.peek_header` (22-byte `HME1` header validation)** | **5.46 ns** (`0.0` allocs) | *(magic + version + flags + `max_frame_bytes`)* | Validates frame magic, version, flags, and payload-length bounds in `5.46 ns` with `0.0` allocations *before* allocating any payload buffer. |
-| **`heme.rbc.encode_frame` + `decode_frame` (64-byte payload round-trip)** | **891.53 ns** (`2.0` allocs, `176.0` B) | *(2× pure-Blood bitwise IEEE CRC-32 + header/payload encode/decode)* | Allocates once for the 86-byte wire `Vec<u8>` and once for the 64-byte decoded payload `Vec<u8>` (`176.0` B total); latency is dominated by two bitwise IEEE CRC-32 passes over 82 bytes each way. |
-| **`heme.rbc.crc32_ieee` (1,024-byte buffer)** | **5,516.36 ns** (`0.0` allocs) | *(`5.39 ns/byte`, `~177.0 MiB/s`)* | Pure-Blood bitwise IEEE 802.3 CRC-32 (`0xEDB88320`) uses `0` table memory and `0` heap allocations; an explicit future optimization candidate (256-entry lookup table or slicing-by-8 in pure Blood) could lift throughput to multi-GiB/s if wire-speed multi-gigabit framing is needed. |
-| **`BoundaryRateGuard.check_client` vs. direct `ratelimit.Limiter.check_n`** | **12.64 ns** (`0.0` allocs) | 1.83 ns (`0.0` allocs) | **`+10.81 ns` exact (`6.89x` on EPYC 9V45; `+15.29 ns` / `5.85x` on Xeon):** Exact, zero-allocation cost of per-client key validation + keyed SipHash-1-3 `std.SecureMap` lookup across 4 clients + in-place `ratelimit.Limiter` check + idle-timestamp update defeating HashDoS and OOM. |
-| **`Baggage.get_view` (`std.SecureMap`) vs. plain `std.Map`** | **9.74 ns** (`0.0` allocs) | 4.44 ns (`0.0` allocs) | **`+5.30 ns` exact (`2.19x` on EPYC 9V45; `+6.46 ns` Xeon / `+8.37 ns` EPYC 9V74):** Transparent keyed SipHash-1-3 + redaction flag cost eliminating HashDoS on untrusted baggage keys with `0.0` allocs. |
-| **`BasisPoints` ratio vs. `u64` division** | **0.45 ns** (`0.0` allocs) | 0.60 ns (`0.0` allocs) | Cross-multiplication avoids hardware `DIV` latency across all three measured CPU families while staying overflow-free for `denominator <= 10^12`. |
-| **`AimdLimiter` / `VegasLimiter` (`try_acquire` + `complete_ok`)** | **1.07 ns** / **2.16 ns** (`0.0` allocs) | *(compiler-enforced `linear ConcurrencyLease`)* | Pure integer adaptive concurrency control with zero heap allocations and compile-time non-leakable `linear` leases. |
-| **`QuotaGovernor` (`try_admit` + `complete_with_actual`, 4 SSO tenants)** | **15.51 ns** (`0.0` allocs) | *(reserve 10 & settle 0)* | HashDoS-safe `std.SecureMap` lookup + global/tenant concurrency cap + `TokenBudget` reserve/refund in `15.51 ns` (`0.0` allocs for SSO tenant IDs `<= 23` B). |
-| **`heme.chemokine` selectors (8 weighted endpoints, 2 zones)** | **9.91 ns** (WRR) · **27.13 ns** (P2C) · **140.82 ns** (HRW) | *(all `0.0` allocs)* | Smooth WRR scans 8 endpoints in `< 10 ns`; zone-preferring P2C+EWMA runs in `27.13 ns`; keyed SipHash-1-3 Q16 integer HRW runs in `140.82 ns` (`~17.6 ns` per candidate). |
-| **`PolicyEngine.evaluate_verdict` (`Allow` / `Deny`)** | **48.15 ns** / **50.93 ns** (`0.0` allocs) | *(5 rules, keyed `std.SecureMap`)* | Full default-deny, explicit-deny-wins, delimiter-bounded prefix & same-tenant evaluation in `~48–51 ns` with `0.0` allocs. |
-| **`TopicBus<u64>.publish` + `Subscription<u64>.try_recv`** | **79.30 ns** (`0.0` allocs) | *(1 subscriber, mutex + bounded `Channel`)* | Full thread-safe mutex lock, monotonic sequence increment, `EventEnvelope` wrap, bounded `Channel.try_send`, and zero-copy `try_recv` in `79.30 ns` (`0.0` allocs). |
-| **`validate_json_complexity` (93-byte valid vs. 128-deep bomb)** | **82.95 ns** (valid) · **100.42 ns** (bomb) | *(0 allocs, stack `[u8; 512]`)* | Iterative `O(n)` scanner validates a 93-byte nested order object in `82.95 ns` and rejects a 128-deep nesting bomb at depth `65` in `100.42 ns`, both with strictly `0.0` heap allocations. |
-| **`WorkflowRun.resume` + 4× cached `execute_step` replays** | **206.77 ns** (`5.0` allocs, `1,064.0` B, `1.0` copy) | *(full 4-step journal clone + fold + 4 replays)* | Clones a 4-event `WorkflowJournal`, runs fail-closed `fold_journal` into keyed `std.SecureMap` + `Vec<CompletedStep>`, and replays 4 cached steps with `0` side-effect executions (`~51.7 ns` amortized per replayed step). |
+| **`HemeMetrics` counter increment (`observability_counter_inc`)** | **3.82 ns** (`0.0` allocs) | *(lock-free striped atomic counter via `pkg/metrics`)* | Sub-4 ns counter increment with `0.0` allocations; `prometheus_render` emits full Prometheus `0.0.4` text across 9 metric families in **713.43 ns** (`1.0` alloc, `3,080.0` B). |
+| **`ReplayCache.is_replayed` (`antibody_replay_check`)** | **5.65 ns** (`0.0` allocs) | *(bounded keyed `std.SecureMap` lookup)* | O(1) HashDoS-safe `jti` replay check in `5.65 ns` with strictly `0.0` heap allocations. |
+| **`QuarantineTable` & `ReclamationPool` (`macrophage`)** | **5.72 ns** (check) · **16.93 ns** (sweep) | *(both `0.0` allocs)* | `is_quarantined` completes in `5.72 ns` (`0.0` allocs); bounded batch `sweep_expired` runs in `16.93 ns` (`0.0` allocs). |
+| **`SecurityGate` Stage-1 short-circuit vs. full 5-stage allow (`complement`)** | **15.53 ns** (`0.0` allocs) vs. **350.09 ns** (`1.0` alloc, `32.0` B) | *(quarantined abort vs. full 5-stage pass)* | Quarantined subjects abort **22.5× faster** (`15.53 ns`, `0.0` allocs) before header parsing, JSON scanning, rate-limit updates, or RBAC evaluation. |
+| **`MemoryStore` (`get_view` vs. `assemble_context_window`)** | **20.09 ns** (`0.0` allocs) · **72.72 ns** (`2.0` allocs, `584.0` B) | *(tenant lookup vs. budget-sorted plaintext prompt assembly)* | Keyed per-tenant `get_view` executes in `20.09 ns` (`0.0` allocs); `assemble_context_window` filters out `MemoryValue.Redacted` entries and sorts live plaintext entries within budget in `72.72 ns`. |
+| **Sandboxed Tool Preconditions (`mcp_guard_allow` & `agent_tool_preconditions_*`)** | **619.96 ns** (SSRF block) · **724.55 ns** (`mcp` allow) · **736.93 ns** (`agent` allow) | *(full JSON bomb + rate + tenant AuthZ + `NetScope`/`FsScope` + `linear` lease)* | Sub-microsecond end-to-end defense-in-depth tool admission (~`0.62–0.74 µs`), allocating `5.0–6.0` small scoped objects (`192–224` B) and blocking prompt-injected SSRF `117 ns` earlier than full allow. |
+| **`BoundaryRateGuard.check_client` vs. direct `ratelimit.Limiter.check_n`** | **28.71 ns** (`0.0` allocs) | 3.27 ns (`0.0` allocs) | **`+25.44 ns` exact (`8.77×` on EPYC 9V74; `+10.81 ns` / `6.89×` on EPYC 9V45):** Exact zero-allocation cost of key validation + keyed SipHash-1-3 `std.SecureMap` lookup + in-place `ratelimit` check + idle-timestamp update defeating HashDoS and OOM. |
+| **`Baggage.get_view` (`std.SecureMap`) vs. plain `std.Map`** | **14.51 ns** (`0.0` allocs) | 6.08 ns (`0.0` allocs) | **`+8.44 ns` exact (`2.39×` on EPYC 9V74; `+5.30 ns` / `2.19×` on EPYC 9V45):** Transparent keyed SipHash-1-3 + redaction flag overhead eliminating HashDoS on untrusted baggage keys with `0.0` allocs. |
+| **`BasisPoints` ratio vs. `u64` division** | **0.55 ns** (`0.0` allocs) | 0.95 ns (`0.0` allocs) | Cross-multiplication avoids hardware `DIV` latency across all measured CPU families while staying overflow-free for `denominator <= 10^12`. |
+| **`CircuitBreaker` & `Bulkhead` (`heme.platelets`)** | **1.36 ns** (breaker) · **9.66 ns** (bulkhead) | *(both `0.0` allocs)* | Closed-state breaker admission+record runs in `1.36 ns`; `Channel<()>`-backed `Bulkhead` acquire+release runs in `9.66 ns`. |
+| **`AimdLimiter` / `VegasLimiter` / `QuotaGovernor` (`heme.t_reg`)** | **1.64 ns** / **2.27 ns** / **21.92 ns** | *(all `0.0` allocs, `linear` leases)* | Pure integer adaptive concurrency control and HashDoS-safe multi-tenant quota reservation/settlement with zero heap allocations. |
+| **`CascadeCoordinator.admit` (`heme.coagulation`)** | **1.91 ns** (`0.0` allocs) | *(4 priority tiers + canary modulo)* | Sub-2 ns priority load-shedding across `Critical`/`High`/`Normal`/`BestEffort` and canary slot gating with `0.0` allocs. |
 
 ---
 
-## 5. Historical Clean-Clang Linux Baselines (Preserved Verbatim)
+## 7. Historical Clean-Clang Linux Baselines (Preserved Verbatim)
 
-### 5.1 Run `52947963056` (`Intel(R) Xeon(R) 6975P-C`, 27/27 Benchmarks, `main` @ `d3d3ec1`)
+### 7.1 Run `52951840503` (`AMD EPYC 9V45 96-Core Processor`, 31/31 Benchmarks, `main` @ `cfc1f8c`)
+
+Recorded `2026-12-31T10:55:33Z` (`PR #4`, `Ubuntu clang 22.1.2`, `blood 0.0.28 #de7e0ab5`, `samples = 20`, `-O3`, peak RSS `2.43–2.55 MiB`, pre-LUT `heme.rbc`):
+
+| Suite | Benchmark | Median (ns) | p95 (ns) | Allocs / Iter | Heap B / Iter |
+|---|---|---:|---:|---:|---:|
+| `phase3_bench` | `bench_core_basis_points_ratio` / `bench_baseline_u64_div` | **0.45** / 0.60 | 0.45 / 0.61 | `0.0` | `0.0` |
+| `phase3_bench` | `bench_core_id_parse` / `bench_baseline_str_scan` | **9.14** / 9.21 | 9.16 / 9.80 | `0.0` | `0.0` |
+| `phase3_bench` | `bench_plasma_baggage_get` / `bench_baseline_baggage_plain_map` | **9.74** / 4.44 | 9.79 / 4.59 | `0.0` | `0.0` |
+| `phase3_bench` | `bench_caps_net_scope_check_ip_hot` | **2.97** | 3.01 | `0.0` | `0.0` |
+| `phase3_bench` | `bench_caps_fs_scope_reject_traversal` / `resolve_safe` | **30.36** / **71.32** | 31.43 / 72.77 | `1.0` / `2.0` | `32.0` / `128.0` |
+| `phase3_bench` | `bench_caps_net_scope_ssrf_block_metadata` / `ssrf_allow` | **92.34** / **133.48** | 93.01 / 136.19 | `2.0` / `3.0` | `96.0` / `128.0` |
+| `phase3_bench` | `bench_platelets_breaker_allow_record_closed` / `bulkhead` | **0.84** / **21.28** | 0.88 / 21.77 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_treg_aimd_acquire_complete` / `vegas` / `quota` | **1.07** / **2.16** / **15.51** | 1.12 / 2.29 / 15.71 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_coagulation_admit_hot` | **1.18** | 1.45 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_neutrophil_rate_guard_check` / `bench_baseline_ratelimit_direct` | **12.64** / 1.83 | 12.71 / 1.93 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_rbc_peek_header` / `encode_decode_frame` / `crc32_ieee_1kb` *(pre-LUT)* | **5.46** / **891.53** / **5,516.36** | 5.79 / 892.71 / 5,526.14 | `0.0` / `2.0` / `0.0` | `0.0` / `176.0` / `0.0` |
+| `phase4_bench` | `bench_chemokine_wrr_select` / `p2c_ewma` / `rendezvous_hash` | **9.91** / **27.13** / **140.82** | 10.02 / 27.25 / 141.21 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_immune_evaluate_verdict_allow` / `deny` | **48.15** / **50.93** | 49.59 / 56.15 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_cytokine_publish_try_recv` | **79.30** | 79.89 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_neutrophil_json_guard_valid` / `bomb_reject` | **82.95** / **100.42** | 84.83 / 102.25 | `0.0` | `0.0` |
+| `phase4_bench` | `bench_workflow_replay_cached_step` | **206.77** | 209.97 | `5.0` | `1,064.0` |
+
+### 7.2 Run `52947963056` (`Intel(R) Xeon(R) 6975P-C`, 27/27 Benchmarks, `main` @ `d3d3ec1`)
 
 Recorded `2026-12-31T10:27:44Z` (`PR #3`, `Ubuntu clang 22.1.2`, `blood 0.0.28 #de7e0ab5`, `samples = 20`, `-O3`, peak RSS `2.39–2.53 MiB`):
 
@@ -112,7 +178,7 @@ Recorded `2026-12-31T10:27:44Z` (`PR #3`, `Ubuntu clang 22.1.2`, `blood 0.0.28 #
 | `phase4_bench` | `bench_neutrophil_json_guard_bomb_reject` / `valid` | **132.26** / **151.73** | 133.01 / 155.87 | `0.0` | `0.0` |
 | `phase4_bench` | `bench_workflow_replay_cached_step` | **257.61** | 261.59 | `5.0` | `1,064.0` |
 
-### 5.2 Run `52939462044` (`AMD EPYC 9V74`, 13/13 Phase 3 Benchmarks, `main` @ `774413e`)
+### 7.3 Run `52939462044` (`AMD EPYC 9V74`, 13/13 Phase 3 Benchmarks, `main` @ `774413e`)
 
 Recorded `2026-12-31T09:26:32Z` (`PR #2`, `Ubuntu clang 22.1.2`, `blood 0.0.28 #de7e0ab5`, `samples = 20`, `-O3`, peak RSS `2.36–2.40 MiB`):
 
@@ -120,12 +186,11 @@ Recorded `2026-12-31T09:26:32Z` (`PR #2`, `Ubuntu clang 22.1.2`, `blood 0.0.28 #
 
 ---
 
-## 6. Explicit Disclosure — What Is NOT Yet Measured
+## 8. Explicit Disclosure — What Is NOT Yet Measured
 
 To keep performance reporting completely honest, the following dimensions have **not yet** been captured on clean-Clang Linux CI:
 
-1. **Phase 6 Packages (`heme.macrophage`, `heme.complement`, `heme.memory`, `heme.agent`):** Zero-allocation hot paths (`is_quarantined`, `tenant_stats`, etc.) are verified statically via `@budget(max_heap_allocs: 0)` in unit tests; dedicated `blood bench` microbenchmarks for Phase 6 packages are scheduled for a future benchmark suite.
-2. **`heme.lifecycle` Microbenchmarks:** `DrainCoordinator.enter_work`/`leave_work` and `LifecycleGraph.plan` are not yet included in `benchmarks/phase3_bench` or `benchmarks/phase4_bench`.
-3. **Multi-Threaded Contention Benchmarks:** All 31 Run `52951840503` microbenchmarks measure single-threaded / uncontended hot paths (`blood bench` functions cannot declare `needs { std.tasks.Tasks }`). Contended `Shared<Mutex<CircuitBreaker>>`, multi-core `Bulkhead` (`Channel<()>`), `TopicBus` fan-out, and `ToolBudget` CAS contention remain to be measured in dedicated multi-threaded harnesses.
-4. **Cold Startup Time, Stripped Binary & Wasm32 Size Tracking:** Release binary sizes (`--opt 3` / `--opt z`) and freestanding `wasm32-unknown-unknown` gzipped sizes for pure `caps: []` packages are planned for future CI tracking.
-5. **Networked Socket/TLS Throughput:** `examples/event_pipeline`, `examples/http_service`, and `examples/sandboxed_agent` execute deterministically in-process without opening live sockets; full networked HTTP/TLS/MCP load-test throughput deltas await dedicated integration load benches.
+1. **`heme.lifecycle` & `heme.capillary` Microbenchmarks:** `19` of `21` HEME library packages have dedicated `blood bench` coverage across `phase3_bench`, `phase4_bench`, and `phase6_bench`; `heme.lifecycle` (`DrainCoordinator` / `LifecycleGraph`) and `heme.capillary` (`pkg/http` middleware adapter) are not yet included in the microbenchmark suites.
+2. **Multi-Threaded Contention Benchmarks:** All 43 Run `52994651378` microbenchmarks measure single-threaded / uncontended hot paths (`blood bench` functions cannot declare `needs { std.tasks.Tasks }`). Contended `Shared<Mutex<CircuitBreaker>>`, multi-core `Bulkhead` (`Channel<()>`), `TopicBus` fan-out, and `ToolBudget` CAS contention remain to be measured in dedicated multi-threaded harnesses.
+3. **Stripped Binary, Gzipped Freestanding Wasm32 & Cold Startup Benchmarks:** §5.2 captures unstripped Linux `--release` ELF sizes for all 5 examples and `wasm32-wasip1` size for `hello_heme`; stripped (`strip` / `--opt z`) sizes, freestanding `wasm32-unknown-unknown` gzipped sizes for all 17 pure `caps: []` libraries, and cold-process startup latency remain to be measured.
+4. **Networked Socket/TLS Throughput:** `examples/event_pipeline`, `examples/http_service`, and `examples/sandboxed_agent` execute deterministically in-process without opening live sockets; full networked HTTP/TLS/MCP load-test throughput deltas await dedicated integration load benches.
