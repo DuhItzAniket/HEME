@@ -224,7 +224,10 @@ pub fn send_correlated(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Benchmarks:** Phase 4 microbenchmarks for `heme.rbc` are **pending** clean-Clang Linux CI integration (see [docs/performance/RESULTS.md](../performance/RESULTS.md) for current Phase 3 clean-Clang Linux baselines). No unmeasured numbers are reported here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503), `main` @ `cfc1f8c`, `AMD EPYC 9V45 96-Core Processor`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 31-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_rbc_peek_header` (22-byte `HME1` header validation): **5.46 ns** median (`5.79 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_rbc_encode_decode_frame` (64-byte payload `encode_frame` + `decode_frame` round-trip incl. 2× IEEE CRC-32): **891.53 ns** median (`892.71 ns` p95, `2.0` allocs/iter, `176.0` heap B/iter, `0.0` buffer copies/iter).
+  - `bench_rbc_crc32_ieee_1kb` (pure-Blood bitwise IEEE 802.3 CRC-32 over 1,024 bytes): **5,516.36 ns** median (`5,526.14 ns` p95, `0.0` allocs/iter, `~177.0 MiB/s` / `5.39 ns/byte`; a 256-entry lookup-table or slicing-by-8 pure-Blood optimization is an explicit future candidate for multi-gigabit streaming workloads).
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `crc32_ieee` and `peek_header` (both valid headers and `FrameTooLarge` rejections) are verified at `0` heap allocations in `packages/rbc/src/rbc_tests.blood`.
 - **Fail-Before-Allocate Decoding:** `decode_frame` and `FrameDecoder.next_frame` validate magic, version, flags, `max_frame_bytes`, payload length, and IEEE CRC-32 **before** allocating any decoded payload `Vec<u8>`.
 
