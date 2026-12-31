@@ -1,0 +1,65 @@
+/// Unit and property tests for `heme.hello_heme`.
+namespace heme.hello_heme
+
+/// Deterministic test layer replacing `Greeter.Plain` without touching I/O.
+priv layer Greeter.Stub: Greeter {
+    fn format(target: str) -> str {
+        "[stub:$target]"
+    }
+}
+
+test "greet formats with default plain layer" {
+    provide { Greeter.Plain } {
+        let out = greet("Blood")?
+        assert out == "HEME ready: hello, Blood!\n"
+    }
+}
+
+test "greet swaps compile-time service layer cleanly" {
+    provide { Greeter.Stub } {
+        let out = greet("world")?
+        assert out == "[stub:world]"
+    }
+}
+
+test "greet rejects empty target" {
+    provide { Greeter.Stub } {
+        let failed = try {
+            let _ = greet("")?
+            false
+        } catch {
+            GreetError.EmptyTarget => true
+            GreetError.TooLong { .. } => false
+        }
+        assert failed
+    }
+}
+
+test "greet rejects target exceeding max length" {
+    provide { Greeter.Stub } {
+        let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let got_max: u64 = try {
+            let _ = greet(long_name)?
+            0u64
+        } catch {
+            GreetError.TooLong { max, .. } => max
+            GreetError.EmptyTarget => 0u64
+        }
+        assert got_max == MAX_TARGET_BYTES
+    }
+}
+
+test "greet property: any non-empty ASCII length within cap succeeds" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n: u64 = tape.pick(MAX_TARGET_BYTES) + 1u64
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        buf.push_byte('a')
+    }
+    let name = buf.to_str()?
+    provide { Greeter.Stub } {
+        let out = greet(name)?
+        assert out.starts_with("[stub:")
+        assert out.ends_with("]")
+    }
+}

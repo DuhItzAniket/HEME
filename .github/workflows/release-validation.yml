@@ -1,0 +1,147 @@
+name: Release Validation (Dry Run)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+# Strictly read-only: this workflow validates release readiness and NEVER publishes automatically.
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  validate-release:
+    name: Pre-Release Dry-Run Validation Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify required governance and documentation files exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          REQUIRED=(
+            "README.md"
+            "LICENSE"
+            "SECURITY.md"
+            "CONTRIBUTING.md"
+            "CODE_OF_CONDUCT.md"
+            "CHANGELOG.md"
+            "VISION.md"
+            "ARCHITECTURE.md"
+            "ROADMAP.md"
+            "workspace.blood"
+            "docs/decisions/README.md"
+          )
+          for f in "${REQUIRED[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required release file missing or empty: $f"
+              exit 1
+            fi
+          done
+          echo "All ${#REQUIRED[@]} required release governance files are present."
+
+      - name: Select and verify clean Clang driver (BLK-001 guard) and lld
+        shell: bash
+        run: |
+          set -euo pipefail
+          is_clean_clang() {
+            local bin="$1"
+            command -v "$bin" >/dev/null 2>&1 || return 1
+            local ver major minor patch
+            ver="$("$bin" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+            [ -n "$ver" ] || return 1
+            IFS='.' read -r major minor patch <<< "$ver"
+            [ "$major" -ge 16 ] && ! { [ "$major" -eq 23 ] && [ "$minor" -eq 1 ] && [ "$patch" -le 6 ]; }
+          }
+          CHOSEN=""
+          for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+            if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+          done
+          if [ -z "$CHOSEN" ] || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld
+            for cand in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+              if is_clean_clang "$cand"; then CHOSEN="$(command -v "$cand")"; break; fi
+            done
+          fi
+          [ -n "$CHOSEN" ] || { echo "::error::No clean Clang driver available (BLK-001)"; exit 1; }
+          echo "BLOOD_CC=$CHOSEN" >> "$GITHUB_ENV"
+          "$CHOSEN" --version | head -n 1
+          wasm-ld --version | head -n 1
+
+      - name: Download, SHA-256 verify, and install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          STAGE="${RUNNER_TEMP}/blood-relval"
+          INSTALL_DIR="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+
+          mkdir -p "$STAGE" "$INSTALL_DIR"
+          curl -fsSL -o "${STAGE}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+          curl -fsSL -o "${STAGE}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+
+          EXPECTED="$(grep -E "  (\./)?${ARCHIVE}$" "${STAGE}/SHA256SUMS.txt" | awk '{print $1}')"
+          [ -n "$EXPECTED" ] || { echo "::error::Missing checksum for ${ARCHIVE}"; exit 1; }
+          echo "${EXPECTED}  ${STAGE}/${ARCHIVE}" | sha256sum -c -
+
+          tar -xzf "${STAGE}/${ARCHIVE}" -C "$INSTALL_DIR"
+          echo "${INSTALL_DIR}/bin" >> "$GITHUB_PATH"
+          "${INSTALL_DIR}/bin/blood" --version
+
+      - name: Run strict security, manifest, DAG, and link verification
+        shell: bash
+        run: python3 tools/verify_workspace.py --strict-security
+
+      - name: Run full Blood validation suite (check, lint, test, release, wasm)
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood check
+          blood lint
+          blood test --engine vm
+          blood test --engine native
+          blood map
+
+          mkdir -p target/release-val
+          REL_LOG="${RUNNER_TEMP}/release-val-build.log"
+          blood build --release heme.hello_heme.main -o target/release-val/hello_heme 2>&1 | tee "$REL_LOG"
+          if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
+            echo "::error::Clang BLK-001 miscompile warning emitted during release validation!"
+            exit 1
+          fi
+          ./target/release-val/hello_heme
+
+          blood build --target wasm32-wasip1 heme.hello_heme.main -o target/release-val/hello_heme.wasm
+          ls -la target/release-val/hello_heme.wasm
+
+      - name: Verify clean working tree and record dry-run summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Working tree is dirty after release validation!"
+            git status --short
+            exit 1
+          fi
+          {
+            echo "## HEME Release Validation Summary (Dry Run Only)"
+            echo ""
+            echo "- **Ref:** \`${GITHUB_REF}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+            echo "- **Blood Toolchain:** \`v${BLOOD_VERSION}\` (SHA-256 verified)"
+            echo "- **Security & Workspace Gate:** Passed (\`verify_workspace.py --strict-security\`)"
+            echo "- **Automatic Publishing:** **Disabled** — manual maintainer sign-off and release publishing required."
+          } >> "$GITHUB_STEP_SUMMARY"

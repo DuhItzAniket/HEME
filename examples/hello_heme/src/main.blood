@@ -1,0 +1,63 @@
+/// Starter HEME example demonstrating idiomatic Blood v0.0.28 syntax:
+/// - Dotted namespace with zero `import`/`use` statements
+/// - Compile-time `service` / `layer` / `needs` / `provide` wiring
+/// - Typed failure row (`fails`) with explicit error handling
+/// - Minimal capability ceiling (`caps: [.Stdio]`)
+namespace heme.hello_heme
+
+/// Typed validation failure for empty or oversized targets.
+@derive(Copy, Eq, Show)
+pub enum GreetError {
+    EmptyTarget
+    TooLong { max: u64, actual: u64 }
+}
+
+pub const MAX_TARGET_BYTES: u64 = 64
+
+/// Pure domain service defining greeting formatting (swappable at compile time in tests).
+pub service Greeter default Greeter.Plain {
+    fn format(target: str) -> str
+}
+
+/// Default production layer formatting a concise HEME greeting.
+pub layer Greeter.Plain: Greeter {
+    fn format(target: str) -> str {
+        "HEME ready: hello, $target!\n"
+    }
+}
+
+/// Validates `target` and formats a greeting using the ambient `Greeter` service.
+pub fn greet(target: str) -> str needs { Greeter } fails { GreetError } {
+    if target.is_empty() {
+        fail GreetError.EmptyTarget
+    }
+    if target.len() > MAX_TARGET_BYTES {
+        fail GreetError.TooLong { max: MAX_TARGET_BYTES, actual: target.len() }
+    }
+    Greeter.format(target)
+}
+
+/// Program entry point wiring `Greeter.Plain` and writing via `std.sys.Stdio`.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Greeter.Plain } {
+        try {
+            let line = greet("Blood")?
+            std.sys.Stdio.write_out(line)?
+            0u8
+        } catch {
+            GreetError.EmptyTarget => {
+                std.sys.Stdio.eprintln("hello_heme: empty target")
+                1u8
+            }
+            GreetError.TooLong { max, actual } => {
+                std.sys.Stdio.eprintln("hello_heme: target length $actual exceeds $max")
+                1u8
+            }
+            std.sys.IoError { kind, .. } => {
+                let msg = std.sys.IoKind.message(kind)
+                std.sys.Stdio.eprintln("hello_heme: stdio error: $msg")
+                2u8
+            }
+        }
+    }
+}

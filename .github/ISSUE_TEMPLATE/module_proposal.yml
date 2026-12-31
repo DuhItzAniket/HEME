@@ -1,0 +1,83 @@
+name: Module Proposal (New HEME Package)
+description: Propose a new HEME package — requires ADR-0004 Build-vs-Integrate Gap Analysis and ADR-0005 5-Gate Biological Naming verification.
+title: "[module]: heme."
+labels: ["module-proposal", "architecture", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every new package in Project HEME must pass both the **Build-vs-Integrate Gap Rubric (`ADR-0004`)** and the **5-Gate Naming Rubric (`ADR-0005`, `docs/biology/NAMING_RATIONALE.md`)**. Plain technical names are always preferred unless a biological name passes all five gates.
+  - type: input
+    id: module_name
+    attributes:
+      label: Proposed Dotted Package Name & Directory
+      description: Must match `heme.<leaf>` (`[a-z][a-z0-9_]*`, <=128 ASCII chars) and NOT use any of the 20 rejected biological identifiers (`wbc`, `hemostasis`, `hemoglobin`, `plasma_cell`, `marrow`, `arteries`, `veins`, etc.).
+      placeholder: "e.g., heme.homeostasis (packages/homeostasis)"
+    validations:
+      required: true
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Target Ecosystem Domain
+      options:
+        - "Domain A: Core Foundation (Plain Technical)"
+        - "Domain B: Transport & Communication"
+        - "Domain C: Immunity & Security"
+        - "Domain D: Coordination & Governance"
+        - "Domain E: Resilience"
+        - "Domain F: Intelligence & Integrations (Plain Technical)"
+    validations:
+      required: true
+  - type: textarea
+    id: plain_summary
+    attributes:
+      label: One-Sentence Plain-English Engineering Role
+      description: Required by ADR-0005 (Plain-English-First Documentation Rule).
+    validations:
+      required: true
+  - type: textarea
+    id: gap_analysis
+    attributes:
+      label: ADR-0004 Build-vs-Integrate Gap Analysis (All 6 Questions)
+      description: |
+        Answer rigorously against the pinned Blood `std/` + `pkg/*` catalog:
+        1. Does Blood `std/` or first-party `pkg/` already provide this? (Cite exact modules.)
+        2. Is the existing implementation sufficient?
+        3. Does a third-party Blood package exist?
+        4. What specific functionality is missing?
+        5. How does HEME uniquely improve it using Blood's `service`/`layer`, `linear` types, ownership, or deterministic testing?
+        6. Proposed decision: Build in HEME vs. Integrate/Extend Blood `std`/`pkg`.
+    validations:
+      required: true
+  - type: textarea
+    id: biological_rubric
+    attributes:
+      label: ADR-0005 Naming Justification & 5-Gate Biological Rubric
+      description: |
+        If proposing a **plain technical name**, state why plain naming is clearest.
+        If proposing a **biological name**, demonstrate all 5 gates explicitly:
+        - **G1 (Biological Fidelity):** Primary physiological mechanism with scientific source.
+        - **G2 (Intuitive Transfer):** One-sentence clarity test.
+        - **G3 (Architectural Non-Redundancy):** Distinct boundary from existing modules.
+        - **G4 (Developer Ergonomics):** Spelling, conciseness, zero look-alike collisions.
+        - **G5 (Metaphor Safety & Limits):** Be brutally honest about where the metaphor breaks down!
+    validations:
+      required: true
+  - type: textarea
+    id: dag_and_caps
+    attributes:
+      label: Proposed Dependencies, `caps` Ceiling, FFI & Threat Model
+      description: "List proposed `.Path` and `.Blood` deps (proving zero cycles and monotonic `caps`), explicit `caps: [...]` ceiling (`caps: []` for pure libraries), confirmation of `allow_ffi: false`, and any security/threat-model requirements."
+    validations:
+      required: true
+  - type: checkboxes
+    id: governance_checks
+    attributes:
+      label: Governance Pre-Checks
+      options:
+        - label: Verified Blood `std/` and all first-party `pkg/*` packages do not already cover this cleanly (ADR-0004).
+          required: true
+        - label: Verified proposed identifier is not on the 20-entity rejected list in `docs/biology/NAMING_RATIONALE.md` §3.3 (ADR-0005).
+          required: true
+        - label: Confirmed design uses zero `dyn Trait`, pure `trait`/`impl`, zero Rule 15 stored closures, zero `std.Unsafe`, and zero custom cryptography (ADR-0002, ADR-0006).
+          required: true
