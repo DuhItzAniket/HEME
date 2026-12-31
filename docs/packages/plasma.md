@@ -82,6 +82,8 @@ All public symbols below match live `blood map --docs packages/plasma` output on
 | `MAX_BAGGAGE_BYTES` | `u64` | `4096` | Default maximum total `key.len() + val.len()` bytes per `Baggage` map. |
 | `MAX_BAGGAGE_KEY_BYTES` | `u64` | `64` | Maximum byte length of a single baggage key. |
 | `MAX_BAGGAGE_VALUE_BYTES` | `u64` | `512` | Maximum byte length of a single baggage value. |
+| `MAX_BAGGAGE_HEADER_BYTES` | `u64` | `8_192` | Hard W3C byte ceiling enforced by `parse_baggage_header`. |
+| `MAX_BAGGAGE_HEADER_MEMBERS` | `u64` | `180` | Hard W3C member count ceiling enforced by `parse_baggage_header`. |
 | `MAX_PRINCIPAL_FIELD_BYTES` | `u64` | `128` | Maximum byte length of `PrincipalRef` fields (`subject`, `tenant`, `auth_scheme`). |
 
 ### 5.2 Errors & Baggage (`packages/plasma/src/baggage.blood`)
@@ -111,7 +113,7 @@ All public symbols below match live `blood map --docs packages/plasma` output on
 
 ### 5.3 PrincipalRef, RequestContext & Trace Context (`packages/plasma/src/context.blood`)
 
-- **`pub struct PrincipalRef`** (`@derive(Eq, Hash, Show, std.Json)`):
+- **`pub struct PrincipalRef`** (`@derive(Eq, Hash, Show)`, custom validating `impl std.Json` enforcing `PrincipalRef.validate` at decode time):
   - Fields: `pub subject: str`, `pub tenant: Option<str> = .None`, `pub auth_scheme: str = ""`.
   - Methods: `PrincipalRef.new(subject: str, tenant: Option<str>, auth_scheme: str) -> PrincipalRef fails { PlasmaError }`, `PrincipalRef.validate(p: PrincipalRef) fails { PlasmaError }`.
 - **`pub struct RequestContext`** (strictly `Shareable + Portable + Clone`):
@@ -295,11 +297,11 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 
 - **HashDoS Immunity:** `Baggage` stores entries exclusively in `std.SecureMap` (SipHash-1-3) bounded to `<= 32` entries and `<= 4096` bytes. In production, ALWAYS generate `SipKey` from `std.sys.Random` or audited `crypto.Crypto` per process/session—never a fixed key literal.
 - **Credential Leak Prevention:**
-  - Plaintext `Baggage.put` and `parse_baggage_header` reject credential-like key names (`authorization`, `cookie`, `token`, `secret`, `password`, `passwd`, `api-key`, `api_key`, `apikey`, `credential`, `private-key`, `private_key`, `session`, case-insensitive) with `PlasmaError.SensitiveKeyRejected`.
-  - Sensitive values stored intentionally via `Baggage.put_redacted` wrap `std.Redacted<str>`, always format as `<REDACTED>` in `Show`, are invisible to `get_view`/`get_cloned`, and are excluded from `format_baggage_header`.
-- **Header & Log Injection Defense:** Baggage keys (`[A-Za-z0-9._-]`), baggage values (strict W3C `baggage-octet` subset excluding whitespace, `,`, `;`, `"`, `\`, `=`), `PrincipalRef` fields (`0x21..=0x7E`), and W3C `traceparent` headers reject CR, LF, NUL, control chars, and non-ASCII bytes before storage.
+  - Plaintext `Baggage.put` and `parse_baggage_header` reject credential-like key names (`authorization`, `cookie`, `token`, `secret`, `password`, `passwd`, `api-key`, `api_key`, `apikey`, `credential`, `private-key`, `private_key`, `session`, `bearer`, `jwt`, case-insensitive) with `PlasmaError.SensitiveKeyRejected`.
+  - Sensitive values stored intentionally via `Baggage.put_redacted` wrap `std.Redacted<str>`, permit realistic token/header characters (spaces, `=`, `;`, `,`, `"`, `\`) up to `b.max_bytes` while still rejecting control bytes (`< 0x20`, `0x7F`), always format as `<REDACTED>` in `Show`, are invisible to `get_view`/`get_cloned`, and are excluded from `format_baggage_header`.
+- **Header & Log Injection Defense:** Baggage keys (`[A-Za-z0-9._-]`), baggage values (strict W3C `baggage-octet` subset permitting `=` inside values while rejecting malformed `;` properties and enforcing `8_192`-byte / `180`-member header caps), `PrincipalRef` fields (`0x21..=0x7E`), and W3C `traceparent` headers (exact 55-byte `00-...` rejecting leading/trailing spaces, `\t`, control, and non-ASCII bytes) reject injection before storage.
 - **Monotonic Deadline Enforcement:** Downstream callers cannot extend an upstream timeout (`with_tighter_deadline` clamps; `with_narrowed_deadline` fails `PlasmaError.DeadlineWidened`).
-- **`PrincipalRef` JSON Hygiene:** Always call `PrincipalRef.validate` after `std.json.decode<PrincipalRef>` on untrusted inputs.
+- **`PrincipalRef` JSON Hygiene:** Custom `impl std.Json for PrincipalRef` enforces `PrincipalRef.validate` automatically during `std.json.decode<PrincipalRef>` so empty, overlong, or CRLF-tainted payloads fail closed on decode.
 
 ---
 

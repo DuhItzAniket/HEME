@@ -93,7 +93,7 @@ All public symbols below match live `blood map --docs packages/coagulation` outp
 - **`pub enum PriorityTier`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Critical`, `High`, `Normal`, `BestEffort`.
   - `rank(p) -> u8` (`0 = Critical` .. `3 = BestEffort`), `is_at_least(p, min_tier) -> bool`.
 - **`pub enum CoagulationError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`):
-  - Variants: `InvalidConfig`, `ShedByPriority { stage: ContainmentStage, priority: PriorityTier }`, `Isolated`, `FallbackFailed`, `StageTransitionBlocked`, `InvalidSignal`.
+  - Variants: `InvalidConfig`, `ShedByPriority { stage: ContainmentStage, priority: PriorityTier }`, `Isolated`, `PrimaryRejected { class: heme.core.ErrorClass }` (`"COAG_PRIMARY_REJECTED"`, preserving exact non-retryable primary `ErrorClass` instead of reclassifying as retryable `.Transient`), `FallbackFailed`, `StageTransitionBlocked`, `InvalidSignal`.
   - Methods: `CoagulationError.code(e) -> str`, `CoagulationError.to_heme_error(e, move detail: str) -> heme.core.HemeError`.
 
 ### 5.3 Telemetry Signals (`packages/coagulation/src/signal.blood`)
@@ -151,7 +151,7 @@ stateDiagram-v2
 | `Degraded` | Admit | Admit | Admit | **Shed** | `Degraded` | `Ready` |
 | `Shedding` | Admit | Admit | **Shed** | **Shed** | `Draining` | `Draining` |
 | `Isolated` | Optional (`allow_critical_when_isolated`) | **Isolated** | **Isolated** | **Isolated** | `Unhealthy` | `NotReady` |
-| `Recovering` | Admit | Admit | Canary (`slot < canary_bps`) | Canary (`slot < canary_bps`) | `Degraded` | `Ready` |
+| `Recovering` | Admit | Admit | Admit (`100%` when recovering from `Degraded`) / Canary (`slot < canary_bps` from `Shedding`/`Isolated`) | Canary (`slot < canary_bps`) | `Degraded` | `Ready` |
 
 ---
 

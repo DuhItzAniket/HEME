@@ -115,7 +115,7 @@ All public symbols below match live `blood map heme.immune` output on `blood 0.0
   - Fields: `rule_id: str`, `role: str`, `action: str`, `resource: str`.
 - **`pub struct PolicyRule`** (`@derive(Eq, Show)`):
   - Fields: `rule_id: str`, `effect: PolicyEffect`, `matcher: SubjectMatcher`, `action: ActionPattern`, `resource: ResourcePattern`, `require_same_tenant: bool = true`.
-  - Constructors: `PolicyRule.new(...)`, `PolicyRule.allow_role(spec: RoleRuleSpec)`, `PolicyRule.deny_role(spec: RoleRuleSpec)`.
+  - Constructors: `PolicyRule.new(...)` (rejects `.Deny` with `require_same_tenant: true` — explicit deny always applies across tenants), `PolicyRule.allow_role(spec: RoleRuleSpec)`, `PolicyRule.deny_role(spec: RoleRuleSpec)`.
 - **`pub struct AuthzRequest`** (`@derive(Eq, Show)`):
   - Fields: `principal: heme.plasma.PrincipalRef`, `roles: Vec<str>`, `action: str`, `resource: str`, `target_tenant: Option<str> = .None`.
   - Constructor: `AuthzRequest.new(move principal, move roles, action, resource, move target_tenant) -> AuthzRequest fails { ImmuneError }`.
@@ -133,7 +133,7 @@ All public symbols below match live `blood map heme.immune` output on `blood 0.0
 - **`pub struct PolicyEngine`**:
   - Constructors: `PolicyEngine.new(key: std.crypto.SipKey, cfg: EngineConfig)`, `PolicyEngine.with_defaults(key: std.crypto.SipKey)`.
   - Accessors: `rule_count`, `role_count`, `config`, `rule_id_at(engine, idx) -> Option<view str> from { engine }`.
-  - Rule management: `add_rule(mut engine, move rule)`.
+  - Rule management: `add_rule(mut engine, move rule)` (re-validates all `PolicyRule` fields including struct literals, rejecting `.Deny` with `require_same_tenant: true` and malformed/undelimited `Prefix` patterns).
   - Evaluation & enforcement: `evaluate_verdict(engine, req) -> EvalVerdict` (`0` heap allocs), `evaluate(engine, req) -> AuthzDecision`, `authorize(engine, req) -> AuditRecord fails { ImmuneError }`, `authorize_with_correlation(engine, req, move correlation_id) -> AuditRecord fails { ImmuneError }`.
 - **Context Integration:** `authorize_in_ctx(engine, move roles, action, resource, move target_tenant) -> AuditRecord needs { heme.plasma.Ctx } fails { ImmuneError }`.
 - **Ambient Service & Layers:**
@@ -163,7 +163,7 @@ flowchart TD
 ```
 
 - **Zero `dyn Trait` & Zero Stored Closures ([ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)):** Every policy matcher (`SubjectMatcher`, `ActionPattern`, `ResourcePattern`) is a closed Blood `enum` dispatched via exhaustive `match`.
-- **Fail-Closed Capability Gating:** `authorize_fs_read`, `authorize_fs_write`, `authorize_net_url`, and `authorize_with_lease` enforce `PolicyEngine.authorize` *before* resolving paths, checking URLs, or debiting `ToolBudget` leases—ensuring unauthorized callers never exhaust rate/byte budgets or mint capability witnesses.
+- **Fail-Closed Capability Gating:** `authorize_fs_read` and `authorize_fs_write` resolve `SafePath` first and verify `req.resource == safe_path.relative()` (blocking `/./` or trailing-`/` alias bypasses against deny rules) before authorizing; `authorize_net_url` and `authorize_with_lease` enforce `PolicyEngine.authorize` *before* checking URLs or debiting `ToolBudget` leases—ensuring unauthorized callers never exhaust rate/byte budgets or mint capability witnesses.
 
 ---
 

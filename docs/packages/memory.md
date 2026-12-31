@@ -100,13 +100,13 @@ All public symbols below match live `blood map packages/memory` output on `blood
 - **`pub enum MemoryKind`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Working`, `Episodic`, `Summary`; method `MemoryKind.priority_rank(kind) -> u64` (`Summary = 3 > Working = 2 > Episodic = 1`).
 - **`pub enum EvictionPolicy`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Fifo`, `Lru`, `LowestImportance`.
 - **`pub struct MemoryConfig`** (`@derive(Copy, Eq, Show)`): fields `max_tenants`, `max_entries_per_tenant`, `max_bytes_per_tenant`, `max_tokens_per_tenant`, `max_entry_bytes`, `eviction_policy`; constructors/validators `MemoryConfig.new(...)`, `MemoryConfig.validate(cfg)`.
-- **Validators:** `validate_tenant_id(tenant_id: str) fails { MemoryError }`, `validate_memory_key(key: str) fails { MemoryError }`.
+- **Validators:** `validate_tenant_id(tenant_id: str) fails { MemoryError }`, `validate_memory_key(key: str) fails { MemoryError }`, `is_sensitive_memory_key(key: str) -> bool` (blocks credential keys on plaintext `put`/`put_strict`/`put_from_ctx` — requiring `put_redacted`).
 
 ### 5.3 Values, Entries, Options & Stats (`packages/memory/src/entry.blood`)
 
 - **`pub enum MemoryValue`** (`@derive(Show)`): `Plain(str)` | `Redacted(std.Redacted<str>)`; methods `is_redacted`, `byte_len`, `as_plain_view`, `as_redacted_view`, `clone_value`.
 - **Helpers:** `estimate_tokens_bytes(byte_len: u64) -> u64`, `estimate_tokens(text: str) -> u64`, `importance_bps(bps: u64) -> heme.core.BasisPoints fails { MemoryError }`.
-- **`pub struct PutOptions`** (`@derive(Show)`): fields `kind`, `token_estimate: Option<u64>`, `importance_bps: heme.core.BasisPoints`, `expires_at_ns: Option<u64>`, `correlation_id: Option<heme.core.CorrelationId>`; builders `PutOptions.new(kind, importance_raw_bps)`, `PutOptions.working()`, `with_tokens`, `with_ttl`, `with_expires_at`, `with_correlation`.
+- **`pub struct PutOptions`** (`@derive(Show)`): fields `kind`, `token_estimate: Option<u64>`, `importance_bps: heme.core.BasisPoints`, `expires_at_ns: Option<u64>`, `correlation_id: Option<heme.core.CorrelationId>`; builders `PutOptions.new(kind, importance_raw_bps) fails { MemoryError }`, `PutOptions.working() fails { MemoryError }`, `with_tokens`, `with_ttl`, `with_expires_at`, `with_correlation`.
 - **`pub struct MemoryEntry`** (`@derive(Show)`): fields `key`, `tenant_id`, `kind`, `value`, `token_estimate`, `importance_bps`, `created_at_ns`, `last_accessed_ns`, `expires_at_ns`, `correlation_id`; methods `byte_footprint`, `is_expired_at`, `is_redacted`, `clone_entry`.
 - **`pub struct TenantMemoryStats`** (`@derive(Copy, Eq, Show)`): `entry_count`, `redacted_count`, `total_bytes`, `total_tokens`, `total_evictions`, `total_expirations`.
 - **`pub struct StoreMemoryStats`** (`@derive(Copy, Eq, Show)`): `tenant_count`, `max_tenants`, `total_entries`, `total_bytes`, `total_tokens`, `total_evictions`, `total_expirations`.
@@ -117,8 +117,8 @@ All public symbols below match live `blood map packages/memory` output on `blood
 
 - **`pub struct MemoryStore`:**
   - Constructors & metadata: `MemoryStore.new(sip_key, cfg)`, `MemoryStore.with_defaults(sip_key)`, `config`, `tenant_count`, `has_tenant`, `tenant_stats`, `store_stats`.
-  - Writes: `put`, `put_strict`, `put_redacted`, `put_from_ctx`, `put_redacted_from_ctx`, `put_in_ctx` (`needs { heme.plasma.Ctx }`).
-  - Reads & lifecycle: `get_view` (zero-allocation read-only borrow), `get` (updates `last_accessed_ns` / LRU sequence, eagerly reclaims expired), `get_from_ctx`, `delete`, `clear_tenant`, `sweep_expired(now_ns) -> u64`.
+  - Writes: `put` / `put_strict` / `put_from_ctx` (enforce byte-derived token floor `tokens >= estimate_tokens_bytes(entry_bytes)` and reject sensitive keys with `InvalidKey`), `put_redacted`, `put_redacted_from_ctx`, `put_in_ctx` (`needs { heme.plasma.Ctx }`).
+  - Reads & lifecycle: `get_view` (zero-allocation read-only borrow), `get` (updates `last_accessed_ns` / LRU sequence, eagerly reclaims expired & prunes empty partitions), `get_from_ctx`, `delete`, `delete_from_ctx`, `clear_tenant`, `clear_tenant_from_ctx`, `sweep_expired(now_ns) -> u64` (prunes empty zombie tenant partitions).
 - **Window assembly (`window.blood`):**
   - `assemble_context_window(store, tenant_id, max_tokens, now_ns) -> ContextWindow fails { MemoryError }`
   - `assemble_context_window_from_ctx(store, ctx, tenant_id, max_tokens, now_ns) -> ContextWindow fails { MemoryError }`
@@ -245,7 +245,7 @@ Verified structural and allocation properties (enforced by tests in `packages/me
 - **Time complexity:**
   - `get_view`, `get`, `delete`, `tenant_stats`: $O(1)$ expected keyed SipHash-1-3 lookup.
   - `put` / `put_redacted`: $O(1)$ fast path when within bounds and no expired entries; $O(E)$ deterministic scan over the single tenant partition ($E \le \text{max\_entries\_per\_tenant} \le 4{,}096$) for expired sweep and victim selection.
-  - `assemble_context_window`: $O(E^2)$ worst-case / $O(E \log E)$ typical insertion sort over a single tenant's bounded live plaintext entries ($E \le 4{,}096$), strictly isolated from all other tenants.
+  - `assemble_context_window`: $O(E \log E)$ worst-case deterministic bottom-up merge sort over a single tenant's bounded live plaintext entries ($E \le 4{,}096$), strictly isolated from all other tenants.
 - **Overflow safety:** Every byte, token, eviction, expiration, sequence, and deadline calculation uses `heme.core.saturating_add_u64`, `heme.core.saturating_sub_u64`, and `heme.core.deadline_at`, guaranteeing zero integer-overflow traps.
 
 ---

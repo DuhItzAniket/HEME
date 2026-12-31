@@ -152,7 +152,8 @@ stateDiagram-v2
     Running --> Compensating: execute_step (.Err) -> StepFailed
     Compensating --> Compensating: compensate_lifo (.Ok) -> CompensationCompleted (LIFO)
     Compensating --> Compensated: all steps compensated -> Finished(Compensated)
-    Compensating --> Failed: compensator (.Err) -> CompensationFailed + Finished(Failed)
+    Compensating --> Compensating: compensator (.Err retryable) -> CompensationFailed (retryable)
+    Compensating --> Failed: compensator (.Err non-retryable) -> CompensationFailed + Finished(Failed)
     Running --> Failed: mark_failed() -> Finished(Failed)
     Completed --> [*]
     Compensated --> [*]
@@ -306,7 +307,7 @@ try {
 ## 12. Security Considerations
 
 - **HashDoS & Memory-Exhaustion Bounds:** Both `WorkflowRun.outputs` (bounded by `MAX_STEPS = 256` and `MAX_OUTPUT_BYTES = 64 KiB`) and `InMemoryJournalStore` (bounded by `MAX_STORE_WORKFLOWS = 4_096`) use keyed `std.SecureMap` (SipHash-1-3). Production callers MUST generate `std.crypto.SipKey` from a CSPRNG (`std.sys.Random` or audited `crypto.Crypto` per [ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
-- **Fail-Closed Corrupt-Journal Rejection:** `fold_journal` and `WorkflowRun.resume` reject truncated starts, non-monotonic sequences, duplicate step names, oversized outputs, duplicate compensations, and post-terminal events with `WorkflowError.JournalCorrupt` before executing any step or compensator.
+- **Fail-Closed Corrupt-Journal Rejection:** `fold_journal` returns `Ok(status: .Pending)` on an empty event slice `[]` (representing an unstarted log), while `WorkflowRun.resume` rejects `.Pending` empty journals with `WorkflowError.JournalCorrupt { event_index: 0 }` before executing any step; both reject non-`Started` first events, non-monotonic sequences, duplicate step names, oversized outputs, invalid terminal `Finished` transitions, duplicate or out-of-LIFO compensations, and post-terminal events with `WorkflowError.JournalCorrupt`.
 - **Secret-Free Journals & Errors:** `WorkflowError` is `Copy` with scalar payloads only, and `StepFailed`/`CompensationFailed` journal records store only canonical `ErrorClass` codes (`ERR_TRANSIENT`, etc.)—never arbitrary raw exception messages. Callers MUST NOT return raw secrets inside step `output: str` values.
 - **Header/Log Injection Filtering:** `validate_workflow_id` and `validate_step_name` enforce `[A-Za-z0-9._:-]`, rejecting CR/LF, NUL, whitespace, and non-ASCII bytes with zero heap allocation.
 - **Admission Lease Conservation:** `SagaRunner.start_with_aimd` and `SagaRunner.start_with_quota` statically guarantee `heme.t_reg` leases are returned/cancelled even when workflow creation fails.
@@ -319,7 +320,7 @@ try {
 |---|---|
 | `WorkflowError.NonDeterminismDetected { seq }` on resume | Resumed workflow code called a different `step_name` than the journal recorded at sequence `seq`, or called `complete()` before replaying all committed steps. Keep workflow step order deterministic across deployments (version workflow types for breaking order changes). |
 | `WorkflowError.JournalCorrupt { event_index }` from `fold_journal` or `WorkflowRun.resume` | The persisted journal violated event invariants at `event_index` (missing `Started`, out-of-order `seq`, duplicate step or compensation, or events after `Finished`). Inspect the stored journal before replaying. |
-| `WorkflowError.CompensationFailed { seq, compensated, failed_remaining }` | A compensator callback returned `.Err(...)` during `compensate_lifo`. The workflow transitioned to `.Failed` and recorded `CompensationFailed` + `Finished(.Failed)` in the journal for manual/DLQ reconciliation. |
+| `WorkflowError.CompensationFailed { seq, compensated, failed_remaining }` | A compensator callback returned `.Err(...)` during `compensate_lifo`. Retryable errors (`class.is_retryable()`) keep the workflow in `.Compensating` (without `Finished(.Failed)`) so callers can retry `compensate_lifo`; non-retryable errors transition to `.Failed` with `Finished(.Failed)` for operator/DLQ reconciliation. |
 | `WorkflowError.DeadlineExceeded` on a step | `now_ns` reached or exceeded the workflow deadline (or a tighter `heme.plasma.RequestContext` / `Ctx` deadline). Increase the upstream deadline or shorten step durations; already-committed steps remain safely journaled. |
 | `trailing brace closure cannot be written unparenthesized in a match header` | In Blood `v0.0.28`, bind `let res = execute_step<E>(mut run, name, now_ns) { ... }` on its own statement, then `match res { ... }`. |
 | `host effects require native execution` under `blood test --engine vm` | Parameterized layers (`JournalStore.InMemory(move store)`, `heme.plasma.Ctx.Scoped(move ctx)`) route to native execution in Blood `0.0.28`. Use `InMemoryJournalStore` directly, `JournalStore.Empty`, and `execute_step_with_ctx` in pure VM test suites. |

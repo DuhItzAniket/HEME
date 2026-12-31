@@ -114,7 +114,7 @@ All public symbols below match live `blood check` / `blood map packages/macropha
 
 ### 5.4 Subject Quarantine Table (`packages/macrophage/src/quarantine.blood`)
 
-- **`pub struct QuarantineConfig`** (`@derive(Copy, Eq, Show)`): `max_subjects`, `strike_threshold`, `base_duration_ns`, `max_duration_ns`, `backoff_factor` + `QuarantineConfig.validate(cfg)`.
+- **`pub struct QuarantineConfig`** (`@derive(Copy, Eq, Show)`): `max_subjects`, `strike_threshold`, `base_duration_ns`, `max_duration_ns`, `backoff_factor`, `strike_ttl_ns` (`DEFAULT_STRIKE_TTL_NS = 300_000_000_000`, 5 min), `history_ttl_ns` (`DEFAULT_HISTORY_TTL_NS = 86_400_000_000_000`, 24 h) + `QuarantineConfig.validate(cfg)`. Sub-threshold strikes expire after `strike_ttl_ns`, backoff history persists until `history_ttl_ns`, and `record_violation`/`quarantine_immediately` auto-sweep expired records before failing `QuarantineTableFull`.
 - **`pub enum QuarantineStatus`** (`@derive(Copy, Eq, Show)`): `Clear { strikes: u64 }` | `Quarantined { strikes: u64, quarantine_count: u64, expires_at_ns: u64 }` + `is_quarantined(s)`.
 - **`pub struct QuarantineRecord`** (`@derive(Eq, Show)`): `strikes`, `quarantine_count`, `quarantined_until_ns`, `last_violation_ns`, `last_reason`.
 - **`pub struct QuarantineTable`**:

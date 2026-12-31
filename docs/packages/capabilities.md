@@ -53,7 +53,7 @@ Package {
 
 ### From an External Blood Workspace
 
-Reference `packages/capabilities` (and `packages/core`) via `.Path` or a pinned `.Git` dependency with `caps: []` and `allow_ffi: false` (default). Reference all symbols by dot-qualified path (`heme.capabilities.FsScope`, `heme.capabilities.NetScope`, `heme.capabilities.ToolBudget`, `heme.capabilities.CapabilityLease`).
+In Blood `v0.0.28`, `.Path` dependencies must share a common ancestor `Workspace` (pointing `.Path` across unrelated workspace roots is rejected by the compiler). External workspaces should reference `heme.capabilities` and `heme.core` via pinned `.Git` dependencies (`source: .Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit-sha>" }`) with `caps: []` and `allow_ffi: false` (default). Reference all symbols by dot-qualified path (`heme.capabilities.FsScope`, `heme.capabilities.NetScope`, `heme.capabilities.ToolBudget`, `heme.capabilities.CapabilityLease`).
 
 ---
 
@@ -123,6 +123,8 @@ All public symbols below match live `blood map --docs packages/capabilities` out
   - `SafeTarget.host(t: SafeTarget) -> view str from { t }`
   - `SafeTarget.port(t: SafeTarget) -> u16`
   - `SafeTarget.path(t: SafeTarget) -> view str from { t }`
+  - `SafeTarget.query(t: SafeTarget) -> Option<view str> from { t }`
+  - `SafeTarget.canonical_url(t: SafeTarget) -> str` (canonical normalized serialization preserving query so callers never forward raw untrusted URLs)
   - `SafeTarget.is_ip_literal(t: SafeTarget) -> bool`
 - **`pub struct NetScope`** (`@derive(Eq, Show)`):
   - `NetScope.https_only(move allowed_hosts: Vec<str>) -> NetScope fails { CapError }`
@@ -146,25 +148,26 @@ All public symbols below match live `blood map --docs packages/capabilities` out
 
 ### 5.5 Atomic Quotas & Linear Leases (`packages/capabilities/src/budget.blood`)
 
-- **`pub struct ToolBudget`** (lock-free atomic CAS tracker):
+- **`pub struct ToolBudget`** (lock-free atomic CAS tracker tagged with unique `budget_id` so cross-budget lease refunds/releases cannot inflate another budget):
   - `ToolBudget.new(max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget`
-  - `ToolBudget.max_calls(b: ToolBudget) -> u64`, `max_bytes(b: ToolBudget) -> u64`
+  - `ToolBudget.budget_id(b: ToolBudget) -> u64`, `max_calls(b: ToolBudget) -> u64`, `max_bytes(b: ToolBudget) -> u64`
   - `ToolBudget.remaining_calls(b: ToolBudget) -> u64`, `remaining_bytes(b: ToolBudget) -> u64`
   - `ToolBudget.deadline_ns(b: ToolBudget) -> Option<i64>`
   - `ToolBudget.is_revoked(b: ToolBudget) -> bool`, `ToolBudget.revoke(b: ToolBudget)`
   - `ToolBudget.is_expired(b: ToolBudget, now_ns: i64) -> bool`
-  - `ToolBudget.narrow(parent: ToolBudget, max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }`
-  - `ToolBudget.carve(parent: ToolBudget, calls: u64, bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }`
+  - `ToolBudget.narrow(parent: ToolBudget, max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned child copy)*
+  - `ToolBudget.carve(parent: ToolBudget, calls: u64, bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned carved copy)*
+  - **`pub struct ScopedToolBudget`** (zero-alloc origin-borrowed child budget via `ToolBudget.carve_scoped` / `ToolBudget.narrow_scoped` borrowing `parent` `from { parent }` so `parent.revoke()` cascades immediately to all scoped children!)
   - `ToolBudget.acquire_lease(b: ToolBudget, scope_id: u64, bytes: u64, now_ns: i64) -> CapabilityLease fails { CapError }`
-- **`pub linear struct CapabilityLease`** (compiler-enforced linear handle — cannot be dropped):
-  - `CapabilityLease.scope_id(lease: CapabilityLease) -> u64`
+- **`pub linear struct CapabilityLease`** (compiler-enforced linear handle — cannot be dropped; carries `budget_id` checked on refund/release):
+  - `CapabilityLease.scope_id(lease: CapabilityLease) -> u64`, `CapabilityLease.budget_id(lease: CapabilityLease) -> u64`
   - `CapabilityLease.reserved_bytes(lease: CapabilityLease) -> u64`
   - `CapabilityLease.expires_ns(lease: CapabilityLease) -> Option<i64>`
   - `CapabilityLease.is_expired(lease: CapabilityLease, now_ns: i64) -> bool`
   - `CapabilityLease.commit(move lease: CapabilityLease, actual_bytes: u64) -> u64`
-  - `CapabilityLease.commit_and_refund(move lease: CapabilityLease, b: ToolBudget, actual_bytes: u64) -> u64`
-  - `CapabilityLease.release(move lease: CapabilityLease, b: ToolBudget)`
-  - `CapabilityLease.revoke(move lease: CapabilityLease, b: ToolBudget)`
+  - `CapabilityLease.commit_and_refund(move lease: CapabilityLease, b: ToolBudget, actual_bytes: u64) -> u64` / `commit_and_refund_scoped`
+  - `CapabilityLease.release(move lease: CapabilityLease, b: ToolBudget)` / `release_scoped`
+  - `CapabilityLease.revoke(move lease: CapabilityLease, b: ToolBudget)` / `revoke_scoped`
 
 ---
 

@@ -72,8 +72,8 @@ All public symbols below match live `blood map packages/observability` output on
 
 ### 5.1 Constants & Errors (`packages/observability/src/error.blood`)
 
-- **Constants:** `CONTENT_TYPE_PROMETHEUS` (`"text/plain; version=0.0.4; charset=utf-8"`), `CONTENT_TYPE_OPENMETRICS` (`"application/openmetrics-text; version=1.0.0; charset=utf-8"`), `MAX_EVENT_FIELDS = 64`, `MAX_FIELD_KEY_BYTES = 64`, `MAX_FIELD_VALUE_BYTES = 512`, `MAX_LABEL_VALUE_BYTES = 128`, `MAX_EVENT_NAME_BYTES = 128`, `MAX_METRIC_PREFIX_BYTES = 64`.
-- **`pub enum ObsError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`): `InvalidConfig`, `InvalidMetricName`, `InvalidLabelName`, `InvalidLabelValue`, `InvalidFieldKey`, `FieldValueTooLong { max, actual }`, `FieldLimitExceeded { max }`, `MetricsBackendError`; methods `.code`, `.to_heme_error`, plus `map_metrics_error(e: metrics.Error) -> ObsError`.
+- **Constants:** `CONTENT_TYPE_PROMETHEUS` (`"text/plain; version=0.0.4; charset=utf-8"`), `CONTENT_TYPE_OPENMETRICS` (`"application/openmetrics-text; version=1.0.0; charset=utf-8"`), `MAX_EVENT_FIELDS = 64`, `MAX_FIELD_KEY_BYTES = 64`, `MAX_FIELD_VALUE_BYTES = 512`, `MAX_LABEL_VALUE_BYTES = 128`, `MAX_EVENT_NAME_BYTES = 128`, `MAX_METRIC_PREFIX_BYTES = 64`, `MAX_SECURITY_STAGES = 64`.
+- **`pub enum ObsError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`): `InvalidConfig`, `InvalidMetricName`, `InvalidLabelName`, `InvalidLabelValue`, `InvalidFieldKey`, `FieldValueTooLong { max, actual }`, `FieldLimitExceeded { max }`, `StageLimitExceeded { max }` (`"OBS_STAGE_LIMIT_EXCEEDED"`, `.BudgetExceeded`), `MetricsBackendError`; methods `.code`, `.to_heme_error`, plus `map_metrics_error(e: metrics.Error) -> ObsError`.
 - **`pub enum LogLevel`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Trace`, `Debug`, `Info`, `Warn`, `Error`; method `.as_str`.
 - **Validators:** `validate_field_key`, `validate_event_name`, `validate_label_value`.
 
@@ -83,7 +83,7 @@ All public symbols below match live `blood map packages/observability` output on
 - **`pub struct LogField`** (`@derive(Show)`): `key: str`, `value: FieldValue`.
 - **`pub struct StructuredEvent`** (`@derive(Show)`): fields `level`, `event`, `timestamp_ns`, `correlation_id`, `request_id`, `trace_id`, `span_id`, `tenant_id`, `principal_subject`, `fields`, `redacted_field_count`.
   - Constructors: `StructuredEvent.new`, `StructuredEvent.from_request_ctx` (pure & VM-compatible), `StructuredEvent.from_ctx` (`needs { heme.plasma.Ctx }`).
-  - Builders & getters: `with_field` (auto-redacts sensitive keys), `with_redacted`, `with_u64`, `with_i64`, `with_bool`, `field_count`, `redacted_count`, `get_field_view`, `render_logfmt`.
+  - Builders & getters: `with_field` (auto-redacts sensitive keys including `"bearer"`/`"jwt"`, deduplicates/overwrites duplicate keys in place updating `redacted_field_count`), `with_redacted`, `with_u64`, `with_i64`, `with_bool`, `field_count`, `redacted_count`, `get_field_view`, `render_logfmt` (UTF-8 multi-byte safe via `Builder.push_str` slices, escapes `U+2028`/`U+2029` and quotes unsafe identity/event fields).
 
 ### 5.3 Pre-Wired Prometheus Metrics (`packages/observability/src/metrics.blood`)
 
@@ -91,8 +91,8 @@ All public symbols below match live `blood map packages/observability` output on
 - **`pub struct MetricsSnapshot`** (`@derive(Copy, Eq, Show)`): `requests_total`, `errors_total`, `latency_count`, `breaker_trips_total`, `bulkhead_active`, `security_denials_total`, `agent_turns_total`, `agent_tokens_total`.
 - **`pub struct HemeMetrics`:**
   - Lifecycle: `HemeMetrics.new(cfg)`, `HemeMetrics.with_defaults()`, `HemeMetrics.close(move m)`.
-  - Zero-allocation updates: `inc_requests`, `add_requests`, `inc_errors`, `observe_latency_ns`, `observe_latency_seconds`, `record_request`, `inc_breaker_trip`, `inc_bulkhead_active`, `dec_bulkhead_active`, `set_bulkhead_active`, `inc_security_denial`, `record_agent_turn`, `inc_agent_turns`, `add_agent_tokens`.
-  - Labeled security counter: `record_security_denial(m, stage: str) fails { ObsError }`.
+  - Zero-allocation updates: `inc_requests`, `add_requests`, `inc_errors`, `observe_latency_ns`, `observe_latency_seconds` (silently ignores non-finite `NaN`/`+/-Inf` and negative durations), `record_request`, `inc_breaker_trip`, `inc_bulkhead_active`, `dec_bulkhead_active`, `set_bulkhead_active`, `inc_security_denial`, `record_agent_turn`, `inc_agent_turns`, `add_agent_tokens`.
+  - Labeled security counter: `record_security_denial(m, stage: str) fails { ObsError }` (capped at `MAX_SECURITY_STAGES = 64` distinct stage labels; fails `StageLimitExceeded` beyond cap).
   - Inspection & export: `family_count`, `snapshot`, `render_prometheus`, `render_prometheus_into`, `render_openmetrics`.
 
 ---

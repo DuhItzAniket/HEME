@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Wave 5 Complete & Merged (PR #6 `3940618`) + Benchmark Publication (`docs/wave5-bench-results`, PR #7) — 31 workspace packages, `268/268` tests, `118/118` 11-pkg pure VM, `0` lint findings, **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (Run `52994651378`)
+> **Current Phase:** Wave 6B — **Independent Red-Team Audit Remediation (`fix/wave6-independent-review`, PR #8 Gate Next)** — 32 workspace packages, `311/311` tests, `135/135` 11-pkg pure VM, `0` lint findings, `23` resolved bugs (`0` open), **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (`main` @ `a47c957` PR #7)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -162,10 +162,27 @@
    - [x] Author `docs/security/THREAT_MODEL_AUTH_MCP.md` (`INV-AB-01..06`, `INV-MCP-01..06`, `ADV-AB-01..06`, `ADV-MCP-01..06`) & update `docs/security/README.md` (5 formal threat models).
    - [x] Create Blood-palette `docs/assets/heme-banner.svg` (`1280×320`, valid XML) and complete zero-slop `README.md` overhaul with 5 restrained badges, official `blood-lang.org` links, 21-library Blood-palette Mermaid diagram, verified `v0.0.28` code snippet, and clean-Clang Linux benchmarks.
    - [x] Sync all 31-package living docs (`docs/packages/README.md` 21 libs, `DEPENDENCY_GRAPH.md` 17 pure `caps: []` subgraph, `TEST_REPORTS.md` `268/268` & `118/118` 11-pkg pure VM, `CHANGELOG.md`, `ROADMAP.md`, `docs/project/*`).
-3. **PR #6 Merge & Clean-Clang Linux 43-Benchmark + Binary-Size Publication (Complete — PR #7 Next to Merge):**
+3. **PR #6 Merge & Clean-Clang Linux 43-Benchmark + Binary-Size Publication (Complete — PR #7 Merged `a47c957`):**
    - [x] Updated `scripts/check_all.{ps1,sh}` and `.github/workflows/{ci,release-validation,benchmarks}.yml` (11 pure-VM packages = `118/118` + `wasm-ld` guard + release ELF/`wasm32-wasip1` binary-size capture), passed `@verifier` Wave 5 gate (`#210`), and merged PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) cleanly to `main` (`3940618`) with 100% green CI (`Security` `52993860148`, `CI` `52993860191`).
-   - [x] Executed `.github/workflows/benchmarks.yml` on merged `main` (`3940618`, Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378)) capturing all **43/43** clean-Clang Linux benchmarks (**2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` numbers) + **6** release binary sizes, and published verbatim results in `docs/performance/RESULTS.md`, `README.md`, and all 8 package §9 guides (`rbc`, `macrophage`, `complement`, `memory`, `agent`, `observability`, `mcp`, `antibody`).
-   - [ ] Pass `@verifier` audit and merge docs-only **PR #7** (`docs/wave5-bench-results`) into `main`.
-4. **Future Follow-On Roadmap (Post-PR #7):**
+   - [x] Executed `.github/workflows/benchmarks.yml` on merged `main` (`3940618`, Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378)) capturing all **43/43** clean-Clang Linux benchmarks (**2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` numbers) + **6** release binary sizes, passed `@verifier` (`#219`), and merged PR [`#7`](https://github.com/DuhItzAniket/HEME/pull/7) into `main` (`a47c957`, CI `52996061024` / `52996061005`).
+
+---
+
+## Wave 6 — Independent Red-Team Security, Systems & Black-Box Audit Remediation (`fix/wave6-independent-review` — Pre-Gate)
+
+1. **Cold-Start Independent Read-Only Audits (Complete):**
+   - [x] `core-reviewer` (`#227`): audited all 12 core/resilience/runtime/transport/edge packages -> 31 concrete findings + 4 design criticisms.
+   - [x] `sec-reviewer` (`#228`): audited all security, capability, auth, MCP, agent, memory & policy-checker code -> 24 concrete findings + 5 design criticisms.
+   - [x] `blackbox-tester` (`#229`): authored & ran 49 live compiled black-box adversarial tests in isolated scratch across all 21 libraries -> caught 17 live crashes/bypasses/defects (`BB-01`–`BB-15`).
+2. **Wave 6B Remediation Across All 21 Libraries, Policy Gate & Permanent Black-Box Suite (Complete):**
+   - [x] Overhauled `tools/verify_workspace.py` (`SEC-03` / `BUG-0007`: stateful Blood lexer, `grants:` audit, strict `allow_ffi`, `.Blood`/`.Git`/`test_deps` cap monotonicity, structural `LockedDep`, all-UTF-8 secret scan, `24/24` self-tests).
+   - [x] Remediated all confirmed `core-eng` (#241: 110/110 tests), `caps-eng` (#242: 100/100 tests), and `treg-eng` (#243: 80/80 tests) defects (`BUG-0004`–`BUG-0023`) across all 21 libraries + `examples/{http_service,sandboxed_agent}` + `tests/phase5_e2e` + `benchmarks/phase{4,6}_bench`.
+   - [x] Created permanent `tests/blackbox_audit` (`heme.blackbox_audit`, 10/10 tests across all 21 libraries) & updated `tests/README.md`.
+   - [x] Synced all affected `docs/packages/*.md` guides, logged `BUG-0004`–`BUG-0023` in `docs/quality/BUG_REGISTER.md`, and updated `TEST_REPORTS.md` (**32 packages, `311/311` tests, `135/135` 11-pkg pure VM**), `CHANGELOG.md`, and `docs/project/*`.
+3. **Final PR #8 Verification Gate & Merge (Next):**
+   - [ ] Run unified 32-package workspace suite (`scripts/check_all.ps1`, `blood test` auto/native/`--guard` 311/311, 11-pkg pure VM 135/135) and commit atomically on `fix/wave6-independent-review`.
+   - [ ] Independent `blackbox-tester` live re-run of `scratch/blackbox-qa` verifying 0/17 failures remaining, followed by `@verifier` Wave 6B gate.
+   - [ ] Push `fix/wave6-independent-review`, open **PR #8**, verify 100% green Linux + Windows + Security CI, and merge **PR #8** cleanly into `main`.
+4. **Future Follow-On Roadmap (Post-PR #8):**
    - [ ] Remaining Wave 4D packages: `heme.vascular`, `heme.ai` (networked LLM provider clients), `heme.config`, and `heme.test`.
    - [ ] Deferred adaptive/multi-node Phase 6 modules (`homeostasis`, `spleen`, `dendritic`, `nk` gated on mTLS, `rag`) & upstream Blood `1.0` readiness.

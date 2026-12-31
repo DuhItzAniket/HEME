@@ -92,7 +92,8 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 | `MAX_TOOLS` | `u64` | `256` | Hard ceiling on declared tools in a `ToolRegistry`. |
 | `MAX_TURNS_CEILING` | `u64` | `128` | Hard ceiling on `AgentConfig.max_turns`. |
 | `DEFAULT_MAX_TURNS` | `u64` | `16` | Default maximum turns per agent loop invocation. |
-| `DEFAULT_MAX_IDENTICAL_CALLS` | `u64` | `2` | Default identical `(tool_name, args_json)` invocations permitted before `LoopDetected`. |
+| `DEFAULT_MAX_IDENTICAL_CALLS` | `u64` | `2` | Default identical `(tool_name, canonical_args)` invocations permitted before `LoopDetected`. |
+| `DEFAULT_MAX_CALLS_PER_TOOL` | `u64` | `16` | Default maximum total invocations of any single tool per loop run before `LoopDetected`. |
 | `MAX_IDENTICAL_CALLS_CEILING` | `u64` | `16` | Hard ceiling on `AgentConfig.max_identical_calls`. |
 | `MAX_TOOL_NAME_BYTES` | `u64` | `64` | Maximum allowed tool name byte length (`[a-z][a-z0-9._-]*`). |
 | `MAX_TOOL_ARG_BYTES` | `u64` | `65_536` | Maximum allowed `args_json` byte length per tool invocation. |
@@ -100,7 +101,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 ### 5.2 Errors (`packages/agent/src/error.blood`)
 
 - **`pub enum AgentError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`):
-  - Variants: `InvalidConfig`, `MaxTurnsExceeded { max_turns: u64 }`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `ToolNotRegistered`, `ToolAuthDenied`, `ToolInputUnsafe`, `ToolCapabilityDenied`, `ToolExecutionFailed`, `ModelFailed`, `CompensatedAfterFailure { compensated_steps: u64 }`, `LoopDetected { repeated_count: u64 }`.
+  - Variants: `InvalidConfig`, `MaxTurnsExceeded { max_turns: u64 }`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `ToolNotRegistered`, `ToolAuthDenied`, `ToolInputUnsafe`, `ToolCapabilityDenied`, `ToolExecutionFailed`, `ModelFailed`, `CompensatedAfterFailure { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `CompensationFailed { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `LoopDetected { repeated_count: u64 }`.
   - Methods: `AgentError.code(e) -> str`, `AgentError.to_heme_error(e, move detail: str) -> heme.core.HemeError`.
 
 ### 5.3 Tool Declarations & Registry (`packages/agent/src/tools.blood`)
@@ -121,15 +122,19 @@ All public symbols below match live `blood map --docs packages/agent` output on 
   - `FinalAnswer { text: str, tokens_used: u64 }`
   - `InvokeTool { call_id: str, tool_name: str, args_json: str, target_path: Option<str>, target_url: Option<str>, tokens_used: u64 }`
 - **`pub enum TranscriptEntry`** (`@derive(Eq, Show)`): `ToolObserved { turn, call_id, tool_name, output, replayed }`, `FinalResponse { turn, text }`.
-- **`pub struct AgentConfig`** (`@derive(Eq, Show)`): `max_turns = 16`, `max_identical_calls = 2`, `token_budget_capacity = 16_384`, `json_guard = JsonGuardConfig {}`, `compensate_on_fatal = true`; `AgentConfig.validate(cfg) fails { AgentError }`.
+- **`pub struct AgentConfig`** (`@derive(Eq, Show)`): `max_turns = 16`, `max_identical_calls = 2`, `max_calls_per_tool = 16`, `token_budget_capacity = 16_384`, `json_guard = JsonGuardConfig {}`, `compensate_on_fatal = true`; `AgentConfig.validate(cfg) fails { AgentError }`.
 - **`pub struct AgentSandbox`**: `{ principal, roles, target_tenant, deadline_ns, fs_scope, net_scope, tool_budget, sip_key }`; `AgentSandbox.from_request_ctx(...) -> AgentSandbox fails { AgentError }`.
+- **`pub struct ToolExecutionWitness`**: `{ safe_path: Option<heme.capabilities.SafePath>, safe_target: Option<heme.capabilities.SafeTarget>, audit: heme.immune.AuditRecord }` — typed capability witnesses handed to witnessed tool executors.
 - **`pub struct AgentStepResult`** (`@derive(Eq, Show)`): `{ final_answer, turns_executed, tool_calls_executed, tool_calls_replayed, tokens_spent, tokens_remaining, transcript, workflow_status }`.
 - **Admission & Precondition Helpers:**
   - `start_agent_workflow_aimd(runner, mut limiter, workflow_id, started_at_ns) -> (heme.workflow.WorkflowRun, heme.t_reg.ConcurrencyLease) fails { AgentError }`
   - `start_agent_workflow_quota(runner, mut governor, tenant_id, cost, workflow_id, started_at_ns) -> (heme.workflow.WorkflowRun, heme.t_reg.TenantLease) fails { AgentError }`
   - `check_tool_preconditions(spec, args_json, target_path, target_url, json_guard, policy, sandbox) fails { AgentError }`
-- **Execution Kernel:**
-  - `@inline run_agent_loop<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(cfg, tools, policy, sandbox, mut workflow_run, now_ns, next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>, exec_tool: (str, str) -> Result<str, TE>, compensate_tool: (str, str) -> Result<(), TE>) -> Result<AgentStepResult, AgentError>`
+  - `check_tool_preconditions_witnessed(spec, args_json, target_path, target_url, json_guard, policy, sandbox) -> ToolExecutionWitness fails { AgentError }`
+- **Execution Kernels:**
+  - `@inline run_agent_loop<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(cfg, tools, policy, sandbox, mut workflow_run, now_ns, next_directive, exec_tool, compensate_tool) -> Result<AgentStepResult, AgentError>`
+  - `@inline run_agent_loop_with_clock<ME, TE>(cfg, tools, policy, sandbox, mut workflow_run, clock_ns: () -> u64, next_directive, exec_tool, compensate_tool) -> Result<AgentStepResult, AgentError>` *(samples per-turn `clock_ns()` for live deadline & `ToolBudget` enforcement)*
+  - `@inline run_agent_loop_witnessed<ME, TE>(cfg, tools, policy, sandbox, mut workflow_run, clock_ns: () -> u64, next_directive, exec_tool: (str, str, ToolExecutionWitness) -> Result<str, TE>, compensate_tool) -> Result<AgentStepResult, AgentError>` *(delivers validated `SafePath`/`SafeTarget` witnesses directly to tool handlers)*
 
 ---
 
@@ -231,7 +236,8 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 | `LoopDetected { repeated_count }` | `AGENT_LOOP_DETECTED` | `BudgetExceeded` | `429` | Identical `(tool_name, args_json)` exceeded `max_identical_calls` |
 | `ToolExecutionFailed` | `AGENT_TOOL_EXECUTION_FAILED` | `Transient` | `503` | `exec_tool` failed (with no compensatable steps to roll back or `compensate_on_fatal == false`) |
 | `ModelFailed` | `AGENT_MODEL_FAILED` | `Transient` | `503` | `next_directive` model callback returned `.Err` |
-| `CompensatedAfterFailure { compensated_steps }` | `AGENT_COMPENSATED_AFTER_FAILURE` | `Transient` | `503` | Fatal turn error triggered strict LIFO rollback of `compensated_steps` committed compensatable tools |
+| `CompensatedAfterFailure { compensated_steps, cause_class }` | `AGENT_COMPENSATED_AFTER_FAILURE` | *(preserved `cause_class`)* | *(per `cause_class`)* | Fatal turn error triggered strict LIFO rollback of `compensated_steps` committed compensatable tools while preserving original security/caller fault classification |
+| `CompensationFailed { compensated_steps, cause_class }` | `AGENT_COMPENSATION_FAILED` | `Internal` | `500` | A LIFO `compensate_tool` rollback handler failed during fatal-error recovery |
 
 ---
 
