@@ -1,0 +1,14 @@
+/// Bounded resource reclamation pool (`ReclamationPool`) and escalating subject quarantine table
+/// (`QuarantineTable`) for Project HEME (`namespace heme.macrophage`).
+/// Pure, zero-capability (`caps: []`), zero-FFI, zero-`std.Unsafe`, deterministic execution.
+Package {
+    name: "heme.macrophage"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+    ]
+    test_deps: []
+}

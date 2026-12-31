@@ -1,0 +1,103 @@
+/// Fail-closed multi-stage security orchestration bridging innate ingress defense
+/// (`heme.neutrophil`), adaptive policy authorization (`heme.immune`), phagocytic subject
+/// quarantine (`heme.macrophage`), and request correlation (`heme.plasma`) for Project HEME
+/// (`namespace heme.complement`).
+///
+/// Plain-English engineering summary: provides `SecurityGate`, a deterministic zero-capability
+/// (`caps: []`) security pipeline that enforces five strict fail-closed stages in order:
+/// 1. `QuarantineCheck` — rejects already-quarantined subjects in O(1) with zero downstream work.
+/// 2. `IngressSanitize` — validates RFC 9110 headers and zero-alloc JSON complexity (`neutrophil`).
+/// 3. `RateLimit` — enforces HashDoS-safe per-client token-bucket limits (`neutrophil`).
+/// 4. `Authorization` — enforces default-deny, explicit-deny-wins, tenant-isolated RBAC (`immune`).
+/// 5. `QuarantineEscalation` — records strikes on repeat violations into `QuarantineTable`
+///    (`macrophage`), automatically isolating persistent attackers while emitting secret-free
+///    `SecurityTrace` audit records carrying `heme.plasma` correlation IDs.
+///
+/// Biological basis (`NAMING_RATIONALE.md` `#30`): the vertebrate complement system is a cascade
+/// amplifier that bridges frontline innate defenses (`neutrophil`), adaptive target recognition
+/// (`immune`), and phagocytic clearance (`macrophage`). Metaphor boundary: every stage order,
+/// strike threshold, and quarantine timeout is strictly deterministic and bounded—never
+/// self-amplifying or uncontrolled.
+namespace heme.complement
+
+/// Hard upper bound on headers accepted per `GateRequest`.
+pub const MAX_GATE_HEADERS: u64 = 256u64
+
+/// Default maximum header count per `GateRequest`.
+pub const DEFAULT_MAX_GATE_HEADERS: u64 = 64u64
+
+/// Hard upper bound on any single header value length (`64 KiB`).
+pub const MAX_HEADER_VALUE_BYTES: u64 = 65_536u64
+
+/// Default maximum header value length (`4 KiB`).
+pub const DEFAULT_MAX_HEADER_VALUE_BYTES: u64 = 4_096u64
+
+/// Ordered stages of the `SecurityGate` fail-closed security cascade.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SecurityStage {
+    QuarantineCheck
+    IngressSanitize
+    RateLimit
+    Authorization
+    QuarantineEscalation
+}
+
+/// Compact outcome verdict produced by `SecurityGate.evaluate`.
+@derive(Copy, Eq, Show)
+pub enum SecurityVerdict {
+    Allowed
+    DeniedQuarantined { expires_at_ns: u64, strikes: u64 }
+    DeniedIngress
+    DeniedRateLimited { retry_after_ns: u64 }
+    DeniedAuthz
+}
+
+/// Returns `true` iff `v` is `SecurityVerdict.Allowed`.
+pub fn SecurityVerdict.is_allowed(v: SecurityVerdict) -> bool {
+    match v {
+        .Allowed => true
+        .DeniedQuarantined { .. } | .DeniedIngress | .DeniedRateLimited { .. } | .DeniedAuthz => false
+    }
+}
+
+/// Typed, secret-free error taxonomy surfaced by `SecurityGate.new` and `SecurityGate.enforce`.
+@derive(Eq, Show)
+pub enum ComplementError {
+    InvalidConfig { reason: str }
+    SubjectQuarantined { expires_at_ns: u64, strikes: u64 }
+    IngressRejected { code: str, class: heme.core.ErrorClass }
+    RateLimited { retry_after_ns: u64 }
+    AuthzDenied { code: str, class: heme.core.ErrorClass }
+    QuarantineTableFull { max: u64 }
+}
+
+impl heme.core.ClassifyError for ComplementError {
+    fn error_class(e: ComplementError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig { .. } => .InvalidInput
+            .SubjectQuarantined { .. } => .Forbidden
+            .IngressRejected { class, .. } => class
+            .RateLimited { .. } => .Overloaded
+            .AuthzDenied { class, .. } => class
+            .QuarantineTableFull { .. } => .Overloaded
+        }
+    }
+}
+
+/// Stable machine-readable error code for `ComplementError`.
+pub fn ComplementError.code(e: ComplementError) -> str {
+    match e {
+        .InvalidConfig { .. } => "COMPLEMENT_INVALID_CONFIG"
+        .SubjectQuarantined { .. } => "COMPLEMENT_SUBJECT_QUARANTINED"
+        .IngressRejected { .. } => "COMPLEMENT_INGRESS_REJECTED"
+        .RateLimited { .. } => "COMPLEMENT_RATE_LIMITED"
+        .AuthzDenied { .. } => "COMPLEMENT_AUTHZ_DENIED"
+        .QuarantineTableFull { .. } => "COMPLEMENT_QUARANTINE_FULL"
+    }
+}
+
+/// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
+pub fn ComplementError.to_heme_error(e: ComplementError, move detail: str) -> heme.core.HemeError {
+    let cls = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.new(cls, ComplementError.code(e), move detail)
+}

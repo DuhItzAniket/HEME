@@ -1,0 +1,19 @@
+/// Fail-closed multi-stage security cascade (`SecurityGate`) composing `heme.macrophage`
+/// quarantine, `heme.neutrophil` ingress/rate defense, `heme.immune` default-deny authorization,
+/// and `heme.plasma` correlation propagation (`namespace heme.complement`).
+/// Pure, zero-capability (`caps: []`), zero-FFI, zero-`std.Unsafe`, deterministic execution.
+Package {
+    name: "heme.complement"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.immune", source: .Path { path: "../immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
+        Dep { name: "heme.macrophage", source: .Path { path: "../macrophage" } }
+    ]
+    test_deps: []
+}
