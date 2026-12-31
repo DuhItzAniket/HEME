@@ -502,3 +502,35 @@ test "prop: arbitrary random bytes fed to peek_header and decode_frame never pan
     // Arbitrary random bytes almost never have valid magic + version + CRC, and never trap
     assert decoded_ok || !decoded_ok
 }
+
+priv fn crc32_bit_oracle(data: [u8]) -> u32 {
+    let crc = 0xFFFF_FFFFu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0u64..8u64 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB8_8320u32 } else { 0u32 }
+            crc = (crc >> 1u32) ^ mask
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+test "prop: 256-entry IEEE CRC-32 LUT matches bit-by-bit oracle across arbitrary payloads and splits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(257u64)
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        buf.push(t.pick(256u64).to_u8())
+    }
+    let oracle = crc32_bit_oracle(buf)
+    let lut = crc32_ieee(buf)
+    assert lut == oracle
+
+    // Also verify streaming split `crc32_ieee_range` matches single-pass `oracle`
+    if n > 0u64 {
+        let split = t.pick(n + 1u64)
+        let part1 = crc32_ieee_range(0u32, buf, 0u64, split)
+        let part2 = crc32_ieee_range(part1, buf, split, n - split)
+        assert part2 == oracle
+    }
+}
