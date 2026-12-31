@@ -1,0 +1,17 @@
+/// Unified, pure-Blood (`caps: []`) structured logging enrichment and Prometheus 0.0.4
+/// metrics bundle (`namespace heme.observability`) wrapping Blood's official `pkg/metrics`
+/// and `heme.plasma` request context with automatic secret-key redaction (`std.Redacted<str>`).
+/// Zero host capabilities (`caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.observability"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "metrics", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

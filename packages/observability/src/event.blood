@@ -1,0 +1,301 @@
+/// Secret-safe structured log record builder (`StructuredEvent`, `LogField`, `FieldValue`)
+/// automatically enriched from `heme.plasma.RequestContext` / `heme.plasma.Ctx` with mandatory
+/// masking of sensitive credential keys via `heme.plasma.is_sensitive_baggage_key` and
+/// `std.Redacted<str>`.
+namespace heme.observability
+
+/// Typed value carried by a `LogField`.
+///
+/// Security invariant: `.Redacted(r)` always renders as `"<REDACTED>"` under both `Show` and
+/// `render_logfmt`, and is invisible to `as_plain_text`.
+@derive(Show)
+pub enum FieldValue {
+    Text(str)
+    Int(i64)
+    Uint(u64)
+    Bool(bool)
+    Redacted(std.Redacted<str>)
+}
+
+/// Returns `true` iff `v` wraps a `std.Redacted<str>` secret.
+pub fn FieldValue.is_redacted(v: FieldValue) -> bool {
+    v is .Redacted(_)
+}
+
+/// Borrows plaintext string value without allocating (returns `.None` for non-text or `.Redacted`).
+pub fn FieldValue.as_plain_text(v: FieldValue) -> Option<view str> from { v } {
+    match v {
+        .Text(s) => .Some(s)
+        .Int(_) | .Uint(_) | .Bool(_) | .Redacted(_) => .None
+    }
+}
+
+/// Single key-value field attached to a `StructuredEvent`.
+@derive(Show)
+pub struct LogField {
+    pub key: str
+    pub value: FieldValue
+}
+
+/// Bounded, secret-safe structured log event carrying correlation, W3C trace/span, tenant,
+/// principal subject, and up to `MAX_EVENT_FIELDS` typed fields.
+@derive(Show)
+pub struct StructuredEvent {
+    pub level: LogLevel
+    pub event: str
+    pub timestamp_ns: u64
+    pub correlation_id: Option<heme.core.CorrelationId> = .None
+    pub request_id: Option<heme.core.RequestId> = .None
+    pub trace_id: Option<str> = .None
+    pub span_id: Option<str> = .None
+    pub tenant_id: Option<str> = .None
+    pub principal_subject: Option<str> = .None
+    pub fields: Vec<LogField>
+    pub redacted_field_count: u64 = 0
+}
+
+/// Constructs an empty validated `StructuredEvent`.
+pub fn StructuredEvent.new(
+    level: LogLevel,
+    event: str,
+    timestamp_ns: u64,
+) -> StructuredEvent fails { ObsError } {
+    validate_event_name(event)?
+    StructuredEvent {
+        level,
+        event: event.clone(),
+        timestamp_ns,
+        correlation_id: .None,
+        request_id: .None,
+        trace_id: .None,
+        span_id: .None,
+        tenant_id: .None,
+        principal_subject: .None,
+        fields: Vec.new<LogField>(),
+        redacted_field_count: 0u64,
+    }
+}
+
+/// Constructs a `StructuredEvent` automatically enriched with `ctx`'s `correlation_id`,
+/// `request_id`, W3C `trace_id`/`span_id`, `tenant_id`, and `principal_subject` (never copies
+/// credentials or redacted baggage). Pure and 100% `--engine vm` compatible.
+pub fn StructuredEvent.from_request_ctx(
+    level: LogLevel,
+    event: str,
+    timestamp_ns: u64,
+    ctx: heme.plasma.RequestContext,
+) -> StructuredEvent fails { ObsError } {
+    let ev = StructuredEvent.new(level, event, timestamp_ns)?
+    ev.correlation_id = .Some(ctx.correlation_id.clone())
+    ev.request_id = ctx.request_id.clone()
+    match ctx.span {
+        .Some(sp) => {
+            let tp = heme.plasma.format_traceparent(sp)
+            if tp.len() >= 52u64 {
+                ev.trace_id = .Some(tp[3u64..35u64].clone())
+                ev.span_id = .Some(tp[36u64..52u64].clone())
+            }
+        }
+        .None => ()
+    }
+    match ctx.principal {
+        .Some(p) => {
+            ev.principal_subject = .Some(p.subject.clone())
+            ev.tenant_id = p.tenant.clone()
+        }
+        .None => ()
+    }
+    ev
+}
+
+/// Constructs a `StructuredEvent` enriched from the ambient `heme.plasma.Ctx` service.
+pub fn StructuredEvent.from_ctx(
+    level: LogLevel,
+    event: str,
+    timestamp_ns: u64,
+) -> StructuredEvent needs { heme.plasma.Ctx } fails { ObsError } {
+    let ctx = heme.plasma.Ctx.current()
+    StructuredEvent.from_request_ctx(level, event, timestamp_ns, ctx)?
+}
+
+priv fn push_field_checked(
+    mut ev: StructuredEvent,
+    key: str,
+    move value: FieldValue,
+) fails { ObsError } {
+    validate_field_key(key)?
+    if ev.fields.len() >= MAX_EVENT_FIELDS {
+        fail ObsError.FieldLimitExceeded { max: MAX_EVENT_FIELDS }
+    }
+    let is_red = value.is_redacted()
+    ev.fields.push(LogField { key: key.clone(), value: move value })
+    if is_red {
+        ev.redacted_field_count = heme.core.saturating_add_u64(ev.redacted_field_count, 1u64)
+    }
+}
+
+/// Attaches a text field `(key, value)` to `ev`.
+///
+/// Fail-safe secret defense: if `heme.plasma.is_sensitive_baggage_key(key)` matches common
+/// credential names (`authorization`, `token`, `secret`, `password`, `api_key`, `cookie`, etc.),
+/// `value` is automatically wrapped in `FieldValue.Redacted(std.Redacted.new(...))` so plaintext
+/// credentials can never leak into `Show` or `render_logfmt`.
+pub fn StructuredEvent.with_field(
+    mut ev: StructuredEvent,
+    key: str,
+    value: str,
+) fails { ObsError } {
+    validate_field_key(key)?
+    if value.len() > MAX_FIELD_VALUE_BYTES {
+        fail ObsError.FieldValueTooLong { max: MAX_FIELD_VALUE_BYTES, actual: value.len() }
+    }
+    if heme.plasma.is_sensitive_baggage_key(key) {
+        push_field_checked(mut ev, key, .Redacted(std.Redacted.new(value.clone())))?
+    } else {
+        push_field_checked(mut ev, key, .Text(value.clone()))?
+    }
+}
+
+/// Attaches an explicitly redacted secret field `(key, secret)` to `ev`.
+pub fn StructuredEvent.with_redacted(
+    mut ev: StructuredEvent,
+    key: str,
+    move secret: std.Redacted<str>,
+) fails { ObsError } {
+    validate_field_key(key)?
+    let n = secret.expose().len()
+    if n > MAX_FIELD_VALUE_BYTES {
+        fail ObsError.FieldValueTooLong { max: MAX_FIELD_VALUE_BYTES, actual: n }
+    }
+    push_field_checked(mut ev, key, .Redacted(move secret))?
+}
+
+/// Attaches an unsigned `u64` field to `ev`.
+pub fn StructuredEvent.with_u64(mut ev: StructuredEvent, key: str, value: u64) fails { ObsError } {
+    push_field_checked(mut ev, key, .Uint(value))?
+}
+
+/// Attaches a signed `i64` field to `ev`.
+pub fn StructuredEvent.with_i64(mut ev: StructuredEvent, key: str, value: i64) fails { ObsError } {
+    push_field_checked(mut ev, key, .Int(value))?
+}
+
+/// Attaches a boolean field to `ev`.
+pub fn StructuredEvent.with_bool(mut ev: StructuredEvent, key: str, value: bool) fails { ObsError } {
+    push_field_checked(mut ev, key, .Bool(value))?
+}
+
+/// Returns the number of custom fields attached to `ev`.
+pub fn StructuredEvent.field_count(ev: StructuredEvent) -> u64 {
+    ev.fields.len()
+}
+
+/// Returns the number of redacted fields carried by `ev`.
+pub fn StructuredEvent.redacted_count(ev: StructuredEvent) -> u64 {
+    ev.redacted_field_count
+}
+
+/// Zero-allocation lookup borrowing the first `LogField` matching `key`, or `.None`.
+pub fn StructuredEvent.get_field_view(ev: StructuredEvent, key: str) -> Option<view LogField> from { ev } {
+    let n = ev.fields.len()
+    for i in 0u64..n {
+        if ev.fields[i].key == key {
+            return .Some(ev.fields[i])
+        }
+    }
+    .None
+}
+
+priv fn push_quoted_safe(mut b: std.text.Builder, s: str) {
+    b.push_byte('"')
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else if ch < 0x20u8 || ch == 0x7Fu8 {
+            b.push_byte('?')
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte('"')
+}
+
+/// Renders `ev` as a single-line, CRLF-injection-safe logfmt record.
+/// Any `.Redacted` field unconditionally renders as `"<REDACTED>"`.
+pub fn StructuredEvent.render_logfmt(ev: StructuredEvent) -> str {
+    let b = std.text.Builder.with_capacity(256u64)
+    b.push_str("ts_ns=")
+    b.push_show(ev.timestamp_ns)
+    b.push_str(" level=")
+    b.push_str(ev.level.as_str())
+    b.push_str(" event=")
+    b.push_str(ev.event)
+
+    match ev.correlation_id {
+        .Some(cid) => {
+            b.push_str(" correlation_id=")
+            b.push_str(cid.as_str())
+        }
+        .None => ()
+    }
+    match ev.request_id {
+        .Some(rid) => {
+            b.push_str(" request_id=")
+            b.push_str(rid.as_str())
+        }
+        .None => ()
+    }
+    match ev.trace_id {
+        .Some(tid) => {
+            b.push_str(" trace_id=")
+            b.push_str(tid)
+        }
+        .None => ()
+    }
+    match ev.span_id {
+        .Some(sid) => {
+            b.push_str(" span_id=")
+            b.push_str(sid)
+        }
+        .None => ()
+    }
+    match ev.tenant_id {
+        .Some(t) => {
+            b.push_str(" tenant_id=")
+            b.push_str(t)
+        }
+        .None => ()
+    }
+    match ev.principal_subject {
+        .Some(sub) => {
+            b.push_str(" principal=")
+            b.push_str(sub)
+        }
+        .None => ()
+    }
+
+    let n = ev.fields.len()
+    for i in 0u64..n {
+        b.push_byte(' ')
+        b.push_str(ev.fields[i].key)
+        b.push_byte('=')
+        match ev.fields[i].value {
+            .Text(s) => push_quoted_safe(mut b, s)
+            .Int(v) => b.push_show(v)
+            .Uint(v) => b.push_show(v)
+            .Bool(v) => b.push_show(v)
+            .Redacted(_) => b.push_str("\"<REDACTED>\"")
+        }
+    }
+    b.finish()
+}

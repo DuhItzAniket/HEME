@@ -1,0 +1,368 @@
+/// Exhaustive unit, Prometheus 0.0.4 / OpenMetrics 1.0.0 format, secret-key redaction,
+/// `heme.plasma` enrichment, `@budget(max_heap_allocs: 0)` hot-path, and `std.Tape` monotonic
+/// property tests for `heme.observability` (zero `sleep()`).
+namespace heme.observability
+
+priv fn obs_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6fu8, 0x62u8, 0x73u8, 0x65u8, 0x72u8, 0x76u8, 0x65u8, 0x01u8,
+        0x68u8, 0x65u8, 0x6du8, 0x65u8, 0x20u8, 0x26u8, 0x00u8, 0x09u8,
+    ])
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let ok = for j in 0u64..nn {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if ok { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_metric_updates(m: HemeMetrics) -> MetricsSnapshot {
+    m.inc_requests()
+    m.inc_errors()
+    m.observe_latency_ns(12_500_000u64)
+    m.inc_breaker_trip()
+    m.inc_bulkhead_active()
+    m.dec_bulkhead_active()
+    m.inc_security_denial()
+    m.record_agent_turn(42u64)
+    m.snapshot()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Config, Label/Field Hygiene & Error Classification
+// ---------------------------------------------------------------------------
+
+test "config validation, label hygiene, and error classification" {
+    assert CONTENT_TYPE_PROMETHEUS == metrics.CONTENT_TYPE_PROMETHEUS
+    assert CONTENT_TYPE_OPENMETRICS == metrics.CONTENT_TYPE_OPENMETRICS
+
+    // Invalid metric prefix rejected
+    let bad_prefix = try {
+        let _ = MetricsConfig.new("9invalid-prefix", "svc", "prod")?
+        false
+    } catch {
+        ObsError.InvalidMetricName => true
+        _ => ?
+    }
+    assert bad_prefix
+
+    // Empty prefix rejected
+    let empty_prefix = try {
+        let _ = MetricsConfig.new("", "svc", "prod")?
+        false
+    } catch {
+        ObsError.InvalidConfig => true
+        _ => ?
+    }
+    assert empty_prefix
+
+    // CRLF control injection in label value rejected with zero allocations
+    let bad_lbl = try {
+        let _ = MetricsConfig.new("heme", "svc\r\ninject", "prod")?
+        false
+    } catch {
+        ObsError.InvalidLabelValue => true
+        _ => ?
+    }
+    assert bad_lbl
+
+    // Field key & event name validation
+    let bad_key = try {
+        validate_field_key("bad key!")?
+        false
+    } catch {
+        ObsError.InvalidFieldKey => true
+        _ => ?
+    }
+    assert bad_key
+
+    assert heme.core.ClassifyError.error_class(ObsError.FieldLimitExceeded { max: 64u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(ObsError.InvalidLabelValue) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ObsError.MetricsBackendError) == .Internal
+    assert ObsError.InvalidLabelValue.code() == "OBS_INVALID_LABEL_VALUE"
+    let he = ObsError.InvalidMetricName.to_heme_error("bad metric")
+    assert he.class == .InvalidInput && he.code == "OBS_INVALID_METRIC_NAME"
+    assert map_metrics_error(.InvalidMetricName) == .InvalidMetricName
+    assert map_metrics_error(.ReservedLabelName) == .InvalidLabelName
+}
+
+// ---------------------------------------------------------------------------
+// 2. StructuredEvent Secret-Key Auto-Redaction & heme.plasma Context Enrichment
+// ---------------------------------------------------------------------------
+
+test "StructuredEvent enriches from heme.plasma.RequestContext and auto-redacts sensitive keys" {
+    let key = obs_sip_key()
+    let cid = heme.core.CorrelationId.parse("corr-obs-42")?
+    let rid = heme.core.RequestId.parse("req-hop-7")?
+    let span = heme.plasma.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+    let principal = heme.plasma.PrincipalRef.new("svc-gateway", .Some("tenant-acme"), "mtls")?
+    let ctx = heme.plasma.RequestContext.new(move cid, key)
+        .with_request_id(move rid)
+        .with_span(span)
+        .with_principal(move principal)
+
+    let ev = StructuredEvent.from_request_ctx(.Info, "http.request.completed", 1_700_000_000u64, ctx)?
+    ev.with_field("route", "/api/v1/orders")?
+    ev.with_u64("status", 200u64)?
+    ev.with_bool("cached", false)?
+    ev.with_i64("delta", -3i64)?
+
+    // Sensitive keys passed through plain with_field MUST auto-redact!
+    let secret_bearer = "Bearer_SUPER_SECRET_TOKEN_XYZ"
+    let secret_api = "sk_live_NEVER_LOG_THIS_KEY"
+    ev.with_field("authorization", secret_bearer)?
+    ev.with_field("X-API-Key", secret_api)?
+    ev.with_redacted("custom_secret", std.Redacted.new("MANUAL_SECRET_999"))?
+
+    assert ev.field_count() == 7u64
+    assert ev.redacted_count() == 3u64
+    assert ev.correlation_id == .Some(heme.core.CorrelationId.parse("corr-obs-42")?)
+    assert ev.request_id == .Some(heme.core.RequestId.parse("req-hop-7")?)
+    assert ev.trace_id == .Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    assert ev.span_id == .Some("00f067aa0ba902b7")
+    assert ev.tenant_id == .Some("tenant-acme")
+    assert ev.principal_subject == .Some("svc-gateway")
+
+    // Verify redacted fields are hidden from as_plain_text, Show, AND render_logfmt!
+    match ev.get_field_view("authorization") {
+        .Some(f) => assert f.value.is_redacted() && (f.value.as_plain_text() is .None)
+        .None => assert false
+    }
+    let line = ev.render_logfmt()
+    assert str_contains(line, "level=info")
+    assert str_contains(line, "event=http.request.completed")
+    assert str_contains(line, "correlation_id=corr-obs-42")
+    assert str_contains(line, "trace_id=4bf92f3577b34da6a3ce929d0e0e4736")
+    assert str_contains(line, "span_id=00f067aa0ba902b7")
+    assert str_contains(line, "tenant_id=tenant-acme")
+    assert str_contains(line, "authorization=\"<REDACTED>\"")
+    assert str_contains(line, "X-API-Key=\"<REDACTED>\"")
+    assert str_contains(line, "custom_secret=\"<REDACTED>\"")
+    assert !str_contains(line, secret_bearer)
+    assert !str_contains(line, secret_api)
+    assert !str_contains(line, "MANUAL_SECRET_999")
+
+    let shown = ""
+    std.Show.show(ev, mut shown)
+    assert !str_contains(shown, secret_bearer)
+    assert !str_contains(shown, secret_api)
+    assert !str_contains(shown, "MANUAL_SECRET_999")
+}
+
+test "StructuredEvent enforces MAX_EVENT_FIELDS, MAX_FIELD_VALUE_BYTES, and escapes CRLF in logfmt" {
+    let ev = StructuredEvent.new(.Warn, "security.audit", 42u64)?
+    ev.with_field("note", "line1\r\nfake=injected")?
+    let line = ev.render_logfmt()
+    assert !str_contains(line, "\n") && !str_contains(line, "\r")
+    assert str_contains(line, "note=\"line1\\r\\nfake=injected\"")
+
+    // Oversized value (> 512 bytes) rejected
+    let big = std.text.Builder.with_capacity(600u64)
+    for _ in 0u64..520u64 { big.push_byte('x') }
+    let big_str = big.finish()
+    let val_too_long = try {
+        ev.with_field("blob", big_str)?
+        false
+    } catch {
+        ObsError.FieldValueTooLong { max, actual } => max == MAX_FIELD_VALUE_BYTES && actual == 520u64
+        _ => ?
+    }
+    assert val_too_long
+
+    // Field count cap (MAX_EVENT_FIELDS = 64) enforced
+    for i in 1u64..MAX_EVENT_FIELDS {
+        ev.with_u64("f$i", i)?
+    }
+    assert ev.field_count() == MAX_EVENT_FIELDS
+    let cap_hit = try {
+        ev.with_u64("overflow", 1u64)?
+        false
+    } catch {
+        ObsError.FieldLimitExceeded { max } => max == MAX_EVENT_FIELDS
+        _ => ?
+    }
+    assert cap_hit
+}
+
+// ---------------------------------------------------------------------------
+// 3. HemeMetrics Prometheus 0.0.4 & OpenMetrics 1.0.0 Exposition
+// ---------------------------------------------------------------------------
+
+test "HemeMetrics exports compliant Prometheus 0.0.4 and OpenMetrics 1.0.0 text" {
+    let cfg = MetricsConfig.new("heme_edge", "checkout", "staging")?
+    let m = HemeMetrics.new(cfg)?
+    defer m.close()
+
+    assert m.family_count() == 9u64
+
+    m.record_request(25_000_000u64, false)
+    m.record_request(150_000_000u64, true)
+    m.inc_breaker_trip()
+    m.set_bulkhead_active(3i64)
+    m.inc_bulkhead_active()
+    m.dec_bulkhead_active()
+    m.record_security_denial("ingress_json_bomb")?
+    m.record_security_denial("authz_cross_tenant")?
+    m.record_agent_turn(128u64)
+    m.record_agent_turn(64u64)
+
+    let snap = m.snapshot()
+    assert snap.requests_total == 2u64
+    assert snap.errors_total == 1u64
+    assert snap.latency_count == 2u64
+    assert snap.breaker_trips_total == 1u64
+    assert snap.bulkhead_active == 3i64
+    assert snap.security_denials_total == 2u64
+    assert snap.agent_turns_total == 2u64
+    assert snap.agent_tokens_total == 192u64
+
+    // Reject control-byte injection in stage label
+    let bad_stage = try {
+        m.record_security_denial("bad\nstage")?
+        false
+    } catch {
+        ObsError.InvalidLabelValue => true
+        _ => ?
+    }
+    assert bad_stage
+
+    let prom = m.render_prometheus()
+    assert str_contains(prom, "# TYPE heme_edge_requests_total counter")
+    assert str_contains(prom, "heme_edge_requests_total{env=\"staging\",service=\"checkout\"} 2")
+    assert str_contains(prom, "heme_edge_errors_total{env=\"staging\",service=\"checkout\"} 1")
+    assert str_contains(prom, "# TYPE heme_edge_request_duration_seconds histogram")
+    assert str_contains(prom, "heme_edge_request_duration_seconds_count{env=\"staging\",service=\"checkout\"} 2")
+    assert str_contains(prom, "heme_edge_circuit_breaker_trips_total{env=\"staging\",service=\"checkout\"} 1")
+    assert str_contains(prom, "heme_edge_bulkhead_active{env=\"staging\",service=\"checkout\"} 3")
+    assert str_contains(prom, "heme_edge_security_denials_by_stage_total{env=\"staging\",service=\"checkout\",stage=\"ingress_json_bomb\"} 1")
+    assert str_contains(prom, "heme_edge_agent_turns_total{env=\"staging\",service=\"checkout\"} 2")
+    assert str_contains(prom, "heme_edge_agent_tokens_total{env=\"staging\",service=\"checkout\"} 192")
+
+    let om = m.render_openmetrics()
+    assert str_contains(om, "# EOF\n")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Allocation Hot-Path Verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot path for counter, gauge, histogram, and snapshot (@budget)" {
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+
+    let snap = hot_metric_updates(m)
+    assert snap.requests_total == 1u64
+    assert snap.errors_total == 1u64
+    assert snap.latency_count == 1u64
+    assert snap.breaker_trips_total == 1u64
+    assert snap.bulkhead_active == 0i64
+    assert snap.security_denials_total == 1u64
+    assert snap.agent_turns_total == 1u64
+    assert snap.agent_tokens_total == 42u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Property-Based Monotonicity & Conservation Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+test "property: counters and histogram count are strictly monotonic and exact across arbitrary ops" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+
+    let steps = tape.pick(32u64) + 4u64
+    let exp_reqs = 0u64
+    let exp_errs = 0u64
+    let exp_lat = 0u64
+    let exp_trips = 0u64
+    let exp_bh = 0i64
+    let exp_turns = 0u64
+    let exp_toks = 0u64
+
+    for _ in 0u64..steps {
+        let prev = m.snapshot()
+        let op = tape.pick(6u64)
+        if op == 0u64 {
+            let is_err = tape.pick(2u64) == 1u64
+            let dur = (tape.pick(500u64) + 1u64) * 1_000_000u64
+            m.record_request(dur, is_err)
+            exp_reqs = exp_reqs + 1u64
+            if is_err { exp_errs = exp_errs + 1u64 }
+            exp_lat = exp_lat + 1u64
+        } else if op == 1u64 {
+            m.inc_breaker_trip()
+            exp_trips = exp_trips + 1u64
+        } else if op == 2u64 {
+            m.inc_bulkhead_active()
+            exp_bh = exp_bh + 1i64
+        } else if op == 3u64 {
+            m.dec_bulkhead_active()
+            exp_bh = exp_bh - 1i64
+        } else if op == 4u64 {
+            let toks = tape.pick(256u64) + 1u64
+            m.record_agent_turn(toks)
+            exp_turns = exp_turns + 1u64
+            exp_toks = exp_toks + toks
+        } else {
+            m.inc_security_denial()
+        }
+
+        let cur = m.snapshot()
+        assert cur.requests_total >= prev.requests_total
+        assert cur.errors_total >= prev.errors_total
+        assert cur.latency_count >= prev.latency_count
+        assert cur.breaker_trips_total >= prev.breaker_trips_total
+        assert cur.security_denials_total >= prev.security_denials_total
+        assert cur.agent_turns_total >= prev.agent_turns_total
+        assert cur.agent_tokens_total >= prev.agent_tokens_total
+        assert cur.requests_total == exp_reqs
+        assert cur.errors_total == exp_errs
+        assert cur.latency_count == exp_lat
+        assert cur.breaker_trips_total == exp_trips
+        assert cur.bulkhead_active == exp_bh
+        assert cur.agent_turns_total == exp_turns
+        assert cur.agent_tokens_total == exp_toks
+    }
+}
+
+test "property: StructuredEvent never leaks sensitive field values in render_logfmt" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let ev = StructuredEvent.new(.Info, "prop.audit", 100u64)?
+    let n_fields = tape.pick(12u64) + 2u64
+    let expected_redacted = 0u64
+
+    for i in 0u64..n_fields {
+        let secret_mode = tape.pick(3u64)
+        if secret_mode == 0u64 {
+            let k = match tape.pick(4u64) {
+                0u64 => "authorization"
+                1u64 => "api_key"
+                2u64 => "user_token"
+                _ => "db_password"
+            }
+            ev.with_field(k, "LEAK_CANARY_9911")?
+            expected_redacted = expected_redacted + 1u64
+        } else if secret_mode == 1u64 {
+            ev.with_redacted("r$i", std.Redacted.new("LEAK_CANARY_9911"))?
+            expected_redacted = expected_redacted + 1u64
+        } else {
+            ev.with_field("safe_$i", "ok_val_$i")?
+        }
+    }
+
+    assert ev.redacted_count() == expected_redacted
+    let rendered = ev.render_logfmt()
+    assert !str_contains(rendered, "LEAK_CANARY_9911")
+}

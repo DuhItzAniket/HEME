@@ -1,0 +1,173 @@
+/// Error taxonomy, cardinality bounds, log levels, and zero-allocation identifier/label
+/// validators for Project HEME's unified metrics and structured-logging library
+/// (`namespace heme.observability`).
+///
+/// Plain-English engineering summary: wraps Blood's official pure-Blood `pkg/metrics`
+/// (`Registry`, `Counter`, `Gauge`, `Histogram`, `CounterVec`, Prometheus `0.0.4` and
+/// OpenMetrics `1.0.0` text exposition) alongside secret-safe `StructuredEvent` log builders
+/// enriched from `heme.plasma.RequestContext` / `heme.plasma.Ctx`, with zero host capabilities
+/// (`caps: []`), zero FFI, and zero `std.Unsafe`.
+namespace heme.observability
+
+/// Official Prometheus text exposition format `0.0.4` MIME type.
+pub const CONTENT_TYPE_PROMETHEUS: str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// Official OpenMetrics text exposition format `1.0.0` MIME type.
+pub const CONTENT_TYPE_OPENMETRICS: str = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+
+/// Maximum structured fields allowed on a single `StructuredEvent`.
+pub const MAX_EVENT_FIELDS: u64 = 64
+
+/// Maximum byte length of a structured log field key.
+pub const MAX_FIELD_KEY_BYTES: u64 = 64
+
+/// Maximum byte length of a structured log field value.
+pub const MAX_FIELD_VALUE_BYTES: u64 = 512
+
+/// Maximum byte length of a Prometheus label value validated by `heme.observability`.
+pub const MAX_LABEL_VALUE_BYTES: u64 = 128
+
+/// Maximum byte length of an event name (`StructuredEvent.event`).
+pub const MAX_EVENT_NAME_BYTES: u64 = 128
+
+/// Maximum byte length of a metric namespace prefix (`MetricsConfig.prefix`).
+pub const MAX_METRIC_PREFIX_BYTES: u64 = 64
+
+/// Zero-allocation, secret-free failure taxonomy returned by `heme.observability`.
+@derive(Copy, Eq, Show)
+pub enum ObsError {
+    /// Invalid configuration (empty/overlong prefix, empty service/env, invalid buckets).
+    InvalidConfig
+    /// Prometheus metric name failed `[a-zA-Z_:][a-zA-Z0-9_:]*` validation.
+    InvalidMetricName
+    /// Prometheus label name failed `[a-zA-Z_][a-zA-Z0-9_]*` or reserved `__*`/`le` check.
+    InvalidLabelName
+    /// Label value is empty, exceeds `MAX_LABEL_VALUE_BYTES`, or contains control characters.
+    InvalidLabelValue
+    /// Structured event name or field key failed ASCII grammar validation.
+    InvalidFieldKey
+    /// Structured log field value exceeded `MAX_FIELD_VALUE_BYTES`.
+    FieldValueTooLong { max: u64, actual: u64 }
+    /// Structured event exceeded `MAX_EVENT_FIELDS`.
+    FieldLimitExceeded { max: u64 }
+    /// Underlying `pkg/metrics` registry or metric operation reported an error.
+    MetricsBackendError
+}
+
+impl heme.core.ClassifyError for ObsError {
+    fn error_class(e: ObsError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidMetricName | .InvalidLabelName | .InvalidLabelValue | .InvalidFieldKey => .InvalidInput
+            .FieldValueTooLong { .. } | .FieldLimitExceeded { .. } => .BudgetExceeded
+            .MetricsBackendError => .Internal
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn ObsError.code(e: ObsError) -> str {
+    match e {
+        .InvalidConfig => "OBS_INVALID_CONFIG"
+        .InvalidMetricName => "OBS_INVALID_METRIC_NAME"
+        .InvalidLabelName => "OBS_INVALID_LABEL_NAME"
+        .InvalidLabelValue => "OBS_INVALID_LABEL_VALUE"
+        .InvalidFieldKey => "OBS_INVALID_FIELD_KEY"
+        .FieldValueTooLong { .. } => "OBS_FIELD_VALUE_TOO_LONG"
+        .FieldLimitExceeded { .. } => "OBS_FIELD_LIMIT_EXCEEDED"
+        .MetricsBackendError => "OBS_METRICS_BACKEND_ERROR"
+    }
+}
+
+/// Converts an `ObsError` into a cross-module `heme.core.HemeError`.
+pub fn ObsError.to_heme_error(e: ObsError, move detail: str) -> heme.core.HemeError {
+    let code = ObsError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Maps an official `metrics.Error` into an `ObsError`.
+pub fn map_metrics_error(e: metrics.Error) -> ObsError {
+    match e {
+        .InvalidMetricName => .InvalidMetricName
+        .InvalidLabelName | .ReservedLabelName | .DuplicateLabelName | .LabelCountMismatch => .InvalidLabelName
+        .InvalidBuckets | .NegativeCounterDelta | .InvalidCounterDelta => .InvalidConfig
+        .DuplicateMetric | .MetricNotFound => .MetricsBackendError
+    }
+}
+
+/// Structured event severity level.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// Returns the lowercase canonical severity label (`"trace"`..`"error"`).
+pub fn LogLevel.as_str(level: LogLevel) -> str {
+    match level {
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+priv fn is_field_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_event_name_byte(b: u8) -> bool {
+    is_field_key_byte(b) || b == ':'
+}
+
+/// Validates a structured log field key (`1..=MAX_FIELD_KEY_BYTES` ASCII `[A-Za-z0-9._-]`).
+/// Performs zero heap allocations.
+pub fn validate_field_key(key: str) fails { ObsError } {
+    let n = key.len()
+    if n == 0u64 || n > MAX_FIELD_KEY_BYTES {
+        fail ObsError.InvalidFieldKey
+    }
+    for i in 0u64..n {
+        if !is_field_key_byte(key.byte(i)) {
+            fail ObsError.InvalidFieldKey
+        }
+    }
+}
+
+/// Validates a structured event name (`1..=MAX_EVENT_NAME_BYTES` ASCII `[A-Za-z0-9._:-]`).
+/// Performs zero heap allocations.
+pub fn validate_event_name(name: str) fails { ObsError } {
+    let n = name.len()
+    if n == 0u64 || n > MAX_EVENT_NAME_BYTES {
+        fail ObsError.InvalidFieldKey
+    }
+    for i in 0u64..n {
+        if !is_event_name_byte(name.byte(i)) {
+            fail ObsError.InvalidFieldKey
+        }
+    }
+}
+
+/// Validates a Prometheus label value (`1..=MAX_LABEL_VALUE_BYTES` printable UTF-8 bytes with
+/// zero ASCII control characters `< 0x20` or `0x7F`, preventing log/exposition injection).
+/// Performs zero heap allocations.
+pub fn validate_label_value(val: str) fails { ObsError } {
+    let n = val.len()
+    if n == 0u64 || n > MAX_LABEL_VALUE_BYTES {
+        fail ObsError.InvalidLabelValue
+    }
+    for i in 0u64..n {
+        let b = val.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail ObsError.InvalidLabelValue
+        }
+    }
+}
