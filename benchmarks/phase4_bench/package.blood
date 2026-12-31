@@ -1,0 +1,25 @@
+/// Reproducible Phase 4 `blood bench` microbenchmark suite for Project HEME
+/// (`namespace heme.phase4_bench`): hot-path benchmarks for `heme.chemokine`, `heme.t_reg`,
+/// `heme.immune`, `heme.neutrophil` (paired against direct `ratelimit.Limiter`),
+/// `heme.workflow`, and `heme.cytokine`.
+/// Zero host capabilities (`caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.phase4_bench"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" } }
+        Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.workflow", source: .Path { path: "../../packages/workflow" } }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

@@ -1,0 +1,519 @@
+/// Reproducible Phase 4 microbenchmarks for Project HEME (`namespace heme.phase4_bench`).
+///
+/// Plain-English summary: measures hot-path latency and allocation behavior across Phase 4
+/// packages (`heme.chemokine`, `heme.t_reg`, `heme.immune`, `heme.neutrophil` paired against
+/// direct `ratelimit.Limiter`, `heme.workflow`, and `heme.cytokine`) using the live
+/// `blood bench` contract (`pub fn bench_*(mut b: std.perf.Bencher) -> u64`, zero
+/// `needs`/`fails`/`requires`, loop via `while b.step()`, keep live via `.black_box()`).
+///
+/// Authoritative `--release` numbers MUST be gathered on clean-Clang Linux CI (`benchmarks.yml`,
+/// Clang `<=22.x` or `>=23.1.8`) per `docs/project/BLOCKERS.md` (`BLK-001`).
+namespace heme.phase4_bench
+
+priv fn bench_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x13u8, 0x27u8, 0x3bu8, 0x4fu8, 0x63u8, 0x77u8, 0x8bu8, 0x9fu8,
+        0xa1u8, 0xb5u8, 0xc9u8, 0xddu8, 0xe2u8, 0xf6u8, 0x0au8, 0x1eu8,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Fixture builders & single-step helpers (shared with bench_tests.blood)
+// ---------------------------------------------------------------------------
+
+priv fn build_bench_chemokine_registry() -> Option<heme.chemokine.EndpointRegistry> {
+    let reg = heme.chemokine.EndpointRegistry.with_defaults(bench_sip_key())
+    let ids: [str; 8] = ["ep.a1", "ep.a2", "ep.a3", "ep.a4", "ep.b1", "ep.b2", "ep.b3", "ep.b4"]
+    let addrs: [str; 8] = [
+        "10.0.1.1:8080", "10.0.1.2:8080", "10.0.1.3:8080", "10.0.1.4:8080",
+        "10.0.2.1:8080", "10.0.2.2:8080", "10.0.2.3:8080", "10.0.2.4:8080",
+    ]
+    let zones: [str; 8] = [
+        "us-east-1a", "us-east-1a", "us-east-1a", "us-east-1a",
+        "us-east-1b", "us-east-1b", "us-east-1b", "us-east-1b",
+    ]
+    let weights: [u64; 8] = [5u64, 3u64, 2u64, 1u64, 4u64, 2u64, 2u64, 1u64]
+    let rtts: [u64; 8] = [
+        5_000_000u64, 8_000_000u64, 12_000_000u64, 20_000_000u64,
+        6_000_000u64, 10_000_000u64, 15_000_000u64, 25_000_000u64,
+    ]
+    try {
+        for i in 0u64..8u64 {
+            let cfg = heme.chemokine.EndpointConfig.new(ids[i], addrs[i], zones[i], weights[i])?
+                .with_initial_rtt(rtts[i])
+            reg.register(move cfg)?
+        }
+        .Some(reg)
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig | heme.chemokine.ChemokineError.InvalidEndpoint | heme.chemokine.ChemokineError.NoHealthyEndpoints | heme.chemokine.ChemokineError.RegistryFull { .. } | heme.chemokine.ChemokineError.EndpointNotFound | heme.chemokine.ChemokineError.DuplicateEndpoint => .None
+    }
+}
+
+priv fn step_chemokine_p2c(reg: heme.chemokine.EndpointRegistry, seed: u64) -> u64 {
+    try {
+        let ep = heme.chemokine.select_p2c_ewma(reg, "us-east-1a", seed)?
+        ep.weight
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig | heme.chemokine.ChemokineError.InvalidEndpoint | heme.chemokine.ChemokineError.NoHealthyEndpoints | heme.chemokine.ChemokineError.RegistryFull { .. } | heme.chemokine.ChemokineError.EndpointNotFound | heme.chemokine.ChemokineError.DuplicateEndpoint => 0u64
+    }
+}
+
+priv fn step_chemokine_wrr(reg: heme.chemokine.EndpointRegistry, mut cursor: heme.chemokine.WrrCursor) -> u64 {
+    try {
+        let ep = heme.chemokine.select_weighted_round_robin(reg, mut cursor)?
+        ep.weight
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig | heme.chemokine.ChemokineError.InvalidEndpoint | heme.chemokine.ChemokineError.NoHealthyEndpoints | heme.chemokine.ChemokineError.RegistryFull { .. } | heme.chemokine.ChemokineError.EndpointNotFound | heme.chemokine.ChemokineError.DuplicateEndpoint => 0u64
+    }
+}
+
+priv fn step_chemokine_hrw(reg: heme.chemokine.EndpointRegistry, key: std.crypto.SipKey, routing_key: str) -> u64 {
+    try {
+        let ep = heme.chemokine.select_rendezvous_hash(reg, key, routing_key)?
+        ep.weight
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig | heme.chemokine.ChemokineError.InvalidEndpoint | heme.chemokine.ChemokineError.NoHealthyEndpoints | heme.chemokine.ChemokineError.RegistryFull { .. } | heme.chemokine.ChemokineError.EndpointNotFound | heme.chemokine.ChemokineError.DuplicateEndpoint => 0u64
+    }
+}
+
+priv fn build_bench_aimd() -> Option<heme.t_reg.AimdLimiter> {
+    try {
+        let bp = heme.core.BasisPoints.new(8_000u64)?
+        let cfg = heme.t_reg.AimdConfig.new(4u64, 32u64, 128u64, bp, 50_000_000u64)?
+        .Some(heme.t_reg.AimdLimiter.new(cfg)?)
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => .None
+        heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => .None
+    }
+}
+
+priv fn step_treg_aimd(mut lim: heme.t_reg.AimdLimiter, rtt_ns: u64) -> u64 {
+    match lim.try_acquire() {
+        .Ok(lease) => try {
+            lim.complete_ok(move lease, rtt_ns)?
+            lim.limit()
+        } catch {
+            heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => 0u64
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn build_bench_vegas() -> Option<heme.t_reg.VegasLimiter> {
+    try {
+        let drop_bp = heme.core.BasisPoints.new(7_500u64)?
+        let decay_bp = heme.core.BasisPoints.new(5_000u64)?
+        let cfg = heme.t_reg.VegasConfig.new(4u64, 32u64, 128u64, 2u64, 6u64, 100u64, drop_bp, decay_bp)?
+        .Some(heme.t_reg.VegasLimiter.new(cfg)?)
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => .None
+        heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => .None
+    }
+}
+
+priv fn step_treg_vegas(mut lim: heme.t_reg.VegasLimiter, rtt_ns: u64) -> u64 {
+    match lim.try_acquire() {
+        .Ok(lease) => try {
+            lim.complete_ok(move lease, rtt_ns)?
+            lim.limit()
+        } catch {
+            heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => 0u64
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn build_bench_quota_governor() -> Option<heme.t_reg.QuotaGovernor> {
+    try {
+        let gov = heme.t_reg.QuotaGovernor.new(bench_sip_key(), 64u64, 128u64)?
+        let pol = heme.t_reg.TenantPolicy.new(32u64, 1_000_000u64)?
+        gov.register_tenant("tenant-a", pol)?
+        gov.register_tenant("tenant-b", pol)?
+        gov.register_tenant("tenant-c", pol)?
+        gov.register_tenant("tenant-d", pol)?
+        .Some(gov)
+    } catch {
+        heme.t_reg.TregError.InvalidConfig | heme.t_reg.TregError.InvalidTenantId | heme.t_reg.TregError.LimitReached { .. } | heme.t_reg.TregError.QuotaExceeded { .. } | heme.t_reg.TregError.TenantRegistryFull { .. } | heme.t_reg.TregError.UnknownTenant | heme.t_reg.TregError.DuplicateTenant | heme.t_reg.TregError.InvalidSample | heme.t_reg.TregError.AttenuationWidening => .None
+    }
+}
+
+/// Admits 10 cost units and settles `actual = 0` so both `try_spend` and `refund` run on every
+/// iteration without exhausting the budget or performing heap allocations (SSO tenant IDs).
+priv fn step_treg_quota(mut gov: heme.t_reg.QuotaGovernor, tenant_id: str) -> u64 {
+    match gov.try_admit(tenant_id, 10u64) {
+        .Ok(lease) => {
+            let reserved = lease.reserved_cost()
+            let _ = gov.complete_with_actual(move lease, 0u64)
+            reserved
+        }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn build_bench_immune_engine() -> Option<heme.immune.PolicyEngine> {
+    let eng = heme.immune.PolicyEngine.with_defaults(bench_sip_key())
+    try {
+        eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-analyst-reports",
+            role: "analyst",
+            action: "reports.read",
+            resource: "reports/*",
+        })?)?
+        eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-analyst-metrics",
+            role: "analyst",
+            action: "metrics.read",
+            resource: "metrics/*",
+        })?)?
+        eng.add_rule(heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+            rule_id: "deny-analyst-secrets",
+            role: "analyst",
+            action: "*",
+            resource: "reports/secrets/*",
+        })?)?
+        eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-operator-deploy",
+            role: "operator",
+            action: "deploy.run",
+            resource: "clusters/*",
+        })?)?
+        eng.add_rule(heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+            rule_id: "deny-guest-all",
+            role: "guest",
+            action: "*",
+            resource: "*",
+        })?)?
+        .Some(eng)
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig | heme.immune.ImmuneError.InvalidPolicy | heme.immune.ImmuneError.RuleLimitExceeded { .. } | heme.immune.ImmuneError.RoleLimitExceeded { .. } | heme.immune.ImmuneError.AccessDenied | heme.immune.ImmuneError.TenantMismatch | heme.immune.ImmuneError.PrincipalMissing | heme.immune.ImmuneError.ResourceInvalid => .None
+    }
+}
+
+priv fn build_bench_authz_request(resource: str) -> Option<heme.immune.AuthzRequest> {
+    try {
+        let p = heme.plasma.PrincipalRef.new("alice", .Some("acme"), "jwt")?
+        let roles: Vec<str> = Vec.new()
+        roles.push("analyst")
+        .Some(heme.immune.AuthzRequest.new(move p, move roles, "reports.read", resource, .Some("acme"))?)
+    } catch {
+        heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. } | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. } | heme.plasma.PlasmaError.KeyTooLong { .. } | heme.plasma.PlasmaError.ValueTooLong { .. } | heme.plasma.PlasmaError.InvalidKey | heme.plasma.PlasmaError.SensitiveKeyRejected | heme.plasma.PlasmaError.InvalidValue | heme.plasma.PlasmaError.InvalidTraceparent | heme.plasma.PlasmaError.InvalidBaggageHeader | heme.plasma.PlasmaError.InvalidPrincipal | heme.plasma.PlasmaError.DeadlineWidened { .. } => .None
+        heme.immune.ImmuneError.InvalidConfig | heme.immune.ImmuneError.InvalidPolicy | heme.immune.ImmuneError.RuleLimitExceeded { .. } | heme.immune.ImmuneError.RoleLimitExceeded { .. } | heme.immune.ImmuneError.AccessDenied | heme.immune.ImmuneError.TenantMismatch | heme.immune.ImmuneError.PrincipalMissing | heme.immune.ImmuneError.ResourceInvalid => .None
+    }
+}
+
+priv fn step_immune_verdict(eng: heme.immune.PolicyEngine, req: heme.immune.AuthzRequest) -> u64 {
+    if eng.evaluate_verdict(req).is_allowed() { 1u64 } else { 0u64 }
+}
+
+priv fn build_json_bomb_128() -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for _ in 0u64..128u64 { buf.push_byte('[') }
+    for _ in 0u64..128u64 { buf.push_byte(']') }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => "[[[]]]"
+    }
+}
+
+priv fn step_neutrophil_json_guard(payload: str, cfg: heme.neutrophil.JsonGuardConfig) -> u64 {
+    try {
+        let stats = heme.neutrophil.validate_json_complexity(payload, cfg)?
+        stats.tokens_seen
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. } | heme.neutrophil.NeutrophilError.HeaderInjection { .. } | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. } | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. } | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. } | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. } | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. } | heme.neutrophil.NeutrophilError.JsonMalformed { .. } | heme.neutrophil.NeutrophilError.RateLimited { .. } | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => 0u64
+    }
+}
+
+priv fn build_bench_rate_guard() -> Option<heme.neutrophil.BoundaryRateGuard> {
+    try {
+        let g = heme.neutrophil.BoundaryRateGuard.per_second(bench_sip_key(), 1_000_000u64, 1_000u64, 64u64)?
+        let clients: [str; 4] = ["client-0", "client-1", "client-2", "client-3"]
+        for i in 0u64..4u64 {
+            let _ = g.check_client(clients[i], 1_000u64)?
+        }
+        .Some(g)
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. } | heme.neutrophil.NeutrophilError.HeaderInjection { .. } | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. } | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. } | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. } | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. } | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. } | heme.neutrophil.NeutrophilError.JsonMalformed { .. } | heme.neutrophil.NeutrophilError.RateLimited { .. } | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => .None
+    }
+}
+
+priv fn step_neutrophil_rate_guard(mut g: heme.neutrophil.BoundaryRateGuard, client: str, now_ns: u64) -> u64 {
+    try {
+        if g.check_client(client, now_ns)?.is_allowed() { 1u64 } else { 0u64 }
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. } | heme.neutrophil.NeutrophilError.HeaderInjection { .. } | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. } | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. } | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. } | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. } | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. } | heme.neutrophil.NeutrophilError.JsonMalformed { .. } | heme.neutrophil.NeutrophilError.RateLimited { .. } | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => 0u64
+    }
+}
+
+priv fn step_baseline_ratelimit_direct(mut lim: ratelimit.Limiter, now_ns: u64) -> u64 {
+    match lim.check_n(now_ns, 1u64).retry_after_ns() {
+        .None => 1u64
+        .Some(_) => 0u64
+    }
+}
+
+priv fn build_bench_workflow_journal() -> Option<heme.workflow.WorkflowJournal> {
+    try {
+        let j = heme.workflow.WorkflowJournal.new("wf-bench-01", 1_000u64)?
+        j.append(.StepCompleted { seq: 1u64, step_name: "step_1", output: "out-1" })?
+        j.append(.StepCompleted { seq: 2u64, step_name: "step_2", output: "out-2" })?
+        j.append(.StepCompleted { seq: 3u64, step_name: "step_3", output: "out-3" })?
+        j.append(.StepCompleted { seq: 4u64, step_name: "step_4", output: "out-4" })?
+        .Some(j)
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => .None
+    }
+}
+
+/// Resumes a 4-step committed journal and replays all 4 cached steps (0 side-effect executions).
+priv fn step_workflow_replay_4(
+    journal: heme.workflow.WorkflowJournal,
+    cfg: heme.workflow.WorkflowConfig,
+    key: std.crypto.SipKey,
+) -> u64 {
+    let run = try {
+        heme.workflow.WorkflowRun.resume(journal.clone(), cfg, key)?
+    } catch {
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => return 0u64
+    }
+    let names: [str; 4] = ["step_1", "step_2", "step_3", "step_4"]
+    let total_len: u64 = 0u64
+    for i in 0u64..4u64 {
+        let res = heme.workflow.execute_step<heme.core.CoreError>(mut run, names[i], 2_000u64) {
+            Result<str, heme.core.CoreError>.Ok("never-executed")
+        }
+        match res {
+            .Ok(out) => { total_len = total_len + out.len() }
+            .Err(_) => return 0u64
+        }
+    }
+    total_len
+}
+
+priv fn step_cytokine_publish_recv(
+    bus: heme.cytokine.TopicBus<u64>,
+    sub: heme.cytokine.Subscription<u64>,
+    payload: u64,
+    ts: u64,
+) -> u64 {
+    try {
+        let _ = bus.publish(payload, ts)?
+        match sub.try_recv()? {
+            .Some(env) => env.payload
+            .None => 0u64
+        }
+    } catch {
+        heme.cytokine.CytokineError.InvalidConfig { .. } | heme.cytokine.CytokineError.TopicFull { .. } | heme.cytokine.CytokineError.SubscriberClosed { .. } | heme.cytokine.CytokineError.BusClosed | heme.cytokine.CytokineError.MaxSubscribersReached { .. } | heme.cytokine.CytokineError.SendTimedOut { .. } | heme.cytokine.CytokineError.Cancelled => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. heme.chemokine: P2C+EWMA, Smooth WRR & Rendezvous Consistent Hash
+// ---------------------------------------------------------------------------
+
+/// Benchmarks zero-allocation `heme.chemokine.select_p2c_ewma` across 8 weighted endpoints.
+pub fn bench_chemokine_p2c_ewma_select(mut b: std.perf.Bencher) -> u64 {
+    let .Some(reg) = build_bench_chemokine_registry() else { return 0u64 }
+    let acc: u64 = 0u64
+    let seed: u64 = 1u64
+    while b.step() {
+        acc = acc.wrapping_add(step_chemokine_p2c(reg, seed.black_box()).black_box())
+        seed = seed.wrapping_add(0x9e3779b97f4a7c15u64)
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation `heme.chemokine.select_weighted_round_robin` across 8 endpoints.
+pub fn bench_chemokine_wrr_select(mut b: std.perf.Bencher) -> u64 {
+    let .Some(reg) = build_bench_chemokine_registry() else { return 0u64 }
+    let cursor = heme.chemokine.WrrCursor.with_capacity(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_chemokine_wrr(reg, mut cursor).black_box())
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation keyed SipHash-1-3 `heme.chemokine.select_rendezvous_hash`.
+pub fn bench_chemokine_rendezvous_hash(mut b: std.perf.Bencher) -> u64 {
+    let .Some(reg) = build_bench_chemokine_registry() else { return 0u64 }
+    let key = bench_sip_key()
+    let rkeys: [str; 4] = ["user:1001", "user:2048", "order:9912", "session:abcd"]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let rk = rkeys[(i & 3u64).black_box()]
+        acc = acc.wrapping_add(step_chemokine_hrw(reg, key, rk).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 2. heme.t_reg: AIMD, Vegas & Multi-Tenant QuotaGovernor
+// ---------------------------------------------------------------------------
+
+/// Benchmarks zero-allocation `AimdLimiter.try_acquire` + `complete_ok` (linear `ConcurrencyLease`).
+pub fn bench_treg_aimd_acquire_complete(mut b: std.perf.Bencher) -> u64 {
+    let .Some(lim) = build_bench_aimd() else { return 0u64 }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let rtt = if (i & 7u64) == 0u64 { 80_000_000u64 } else { 15_000_000u64 }
+        acc = acc.wrapping_add(step_treg_aimd(mut lim, rtt.black_box()).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation `VegasLimiter.try_acquire` + `complete_ok` (integer queue math).
+pub fn bench_treg_vegas_acquire_complete(mut b: std.perf.Bencher) -> u64 {
+    let .Some(lim) = build_bench_vegas() else { return 0u64 }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let rtt = 10_000_000u64 + ((i & 7u64) * 2_000_000u64)
+        acc = acc.wrapping_add(step_treg_vegas(mut lim, rtt.black_box()).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation `QuotaGovernor.try_admit` + `complete_with_actual` across 4 tenants.
+pub fn bench_treg_quota_admit_complete(mut b: std.perf.Bencher) -> u64 {
+    let .Some(gov) = build_bench_quota_governor() else { return 0u64 }
+    let tenants: [str; 4] = ["tenant-a", "tenant-b", "tenant-c", "tenant-d"]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        let tid = tenants[(i & 3u64).black_box()]
+        acc = acc.wrapping_add(step_treg_quota(mut gov, tid).black_box())
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 3. heme.immune: Zero-Alloc PolicyEngine.evaluate_verdict (Allow & Deny)
+// ---------------------------------------------------------------------------
+
+/// Benchmarks zero-allocation `PolicyEngine.evaluate_verdict` on an allowed tenant-scoped request.
+pub fn bench_immune_evaluate_verdict_allow(mut b: std.perf.Bencher) -> u64 {
+    let .Some(eng) = build_bench_immune_engine() else { return 0u64 }
+    let .Some(req) = build_bench_authz_request("reports/q4-summary") else { return 0u64 }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_immune_verdict(eng, req).black_box())
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation `PolicyEngine.evaluate_verdict` on an explicit-deny-wins request.
+pub fn bench_immune_evaluate_verdict_deny(mut b: std.perf.Bencher) -> u64 {
+    let .Some(eng) = build_bench_immune_engine() else { return 0u64 }
+    let .Some(req) = build_bench_authz_request("reports/secrets/payroll") else { return 0u64 }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_immune_verdict(eng, req).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 4. heme.neutrophil: Streaming JSON Guard & BoundaryRateGuard vs direct ratelimit
+// ---------------------------------------------------------------------------
+
+/// Benchmarks zero-allocation O(n) `validate_json_complexity` on a realistic nested JSON object.
+pub fn bench_neutrophil_json_guard_valid(mut b: std.perf.Bencher) -> u64 {
+    let cfg = heme.neutrophil.JsonGuardConfig {}
+    let payload = "{\"id\":\"req-42\",\"tenant\":\"acme\",\"items\":[{\"sku\":\"a1\",\"qty\":2},{\"sku\":\"b2\",\"qty\":5}],\"ok\":true}"
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_neutrophil_json_guard(payload, cfg).black_box())
+    }
+    acc
+}
+
+/// Benchmarks zero-allocation fail-fast rejection of a 128-deep JSON nesting bomb (`max_depth = 64`).
+pub fn bench_neutrophil_json_guard_bomb_reject(mut b: std.perf.Bencher) -> u64 {
+    let cfg = heme.neutrophil.JsonGuardConfig {}
+    let bomb = build_json_bomb_128()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_neutrophil_json_guard(bomb, cfg).black_box())
+    }
+    acc
+}
+
+/// Benchmarks HashDoS-safe `BoundaryRateGuard.check_client` (`std.SecureMap` + `ratelimit.Limiter`).
+pub fn bench_neutrophil_rate_guard_check(mut b: std.perf.Bencher) -> u64 {
+    let .Some(g) = build_bench_rate_guard() else { return 0u64 }
+    let clients: [str; 4] = ["client-0", "client-1", "client-2", "client-3"]
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    let ts: u64 = 10_000u64
+    while b.step() {
+        let client = clients[(i & 3u64).black_box()]
+        acc = acc.wrapping_add(step_neutrophil_rate_guard(mut g, client, ts.black_box()).black_box())
+        i = i.wrapping_add(1u64)
+        ts = ts.wrapping_add(1_000u64)
+    }
+    acc
+}
+
+/// Paired baseline: direct single-bucket `ratelimit.Limiter.check_n` (measures SecureMap/validation overhead).
+pub fn bench_baseline_ratelimit_direct(mut b: std.perf.Bencher) -> u64 {
+    let lim = ratelimit.Limiter.new(ratelimit.Config.per_second(1_000_000u64, 1_000u64))
+    let acc: u64 = 0u64
+    let ts: u64 = 10_000u64
+    while b.step() {
+        acc = acc.wrapping_add(step_baseline_ratelimit_direct(mut lim, ts.black_box()).black_box())
+        ts = ts.wrapping_add(1_000u64)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 5. heme.workflow: Deterministic Crash-Recovery Cached Step Replay
+// ---------------------------------------------------------------------------
+
+/// Benchmarks `WorkflowRun.resume` + 4x cached `execute_step` replays (0 callback executions).
+pub fn bench_workflow_replay_cached_step(mut b: std.perf.Bencher) -> u64 {
+    let .Some(journal) = build_bench_workflow_journal() else { return 0u64 }
+    let cfg = heme.workflow.WorkflowConfig {}
+    let key = bench_sip_key()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(step_workflow_replay_4(journal, cfg, key).black_box())
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 6. heme.cytokine: Bounded Typed Pub/Sub Publish + Non-Blocking Try-Recv
+// ---------------------------------------------------------------------------
+
+/// Benchmarks `TopicBus<u64>.publish` + `Subscription<u64>.try_recv` round-trip (1 subscriber).
+pub fn bench_cytokine_publish_try_recv(mut b: std.perf.Bencher) -> u64 {
+    let bus = try {
+        heme.cytokine.TopicBus.new<u64>("bench.events", heme.cytokine.TopicConfig {})?
+    } catch {
+        heme.cytokine.CytokineError.InvalidConfig { .. } | heme.cytokine.CytokineError.TopicFull { .. } | heme.cytokine.CytokineError.SubscriberClosed { .. } | heme.cytokine.CytokineError.BusClosed | heme.cytokine.CytokineError.MaxSubscribersReached { .. } | heme.cytokine.CytokineError.SendTimedOut { .. } | heme.cytokine.CytokineError.Cancelled => return 0u64
+    }
+    defer heme.cytokine.TopicBus.close(move bus)
+    let sub = try {
+        bus.subscribe()?
+    } catch {
+        heme.cytokine.CytokineError.InvalidConfig { .. } | heme.cytokine.CytokineError.TopicFull { .. } | heme.cytokine.CytokineError.SubscriberClosed { .. } | heme.cytokine.CytokineError.BusClosed | heme.cytokine.CytokineError.MaxSubscribersReached { .. } | heme.cytokine.CytokineError.SendTimedOut { .. } | heme.cytokine.CytokineError.Cancelled => return 0u64
+    }
+    defer heme.cytokine.Subscription.close(move sub)
+
+    let acc: u64 = 0u64
+    let seq: u64 = 1u64
+    while b.step() {
+        acc = acc.wrapping_add(step_cytokine_publish_recv(bus, sub, seq.black_box(), seq).black_box())
+        seq = seq.wrapping_add(1u64)
+    }
+    acc
+}

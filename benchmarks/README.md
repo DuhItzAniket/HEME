@@ -1,14 +1,16 @@
 # Project HEME Benchmarks
 
-This directory houses reproducible Blood microbenchmarks (`blood bench`) and macrobenchmarks for Project HEME packages, starting with the Phase 3 suite [`benchmarks/phase3_bench`](./phase3_bench/package.blood) (`namespace heme.phase3_bench`).
+This directory houses reproducible Blood microbenchmarks (`blood bench`) and macrobenchmarks for Project HEME packages:
+- **Phase 3 suite:** [`benchmarks/phase3_bench`](./phase3_bench/package.blood) (`namespace heme.phase3_bench`, 13 benchmarks)
+- **Phase 4 suite:** [`benchmarks/phase4_bench`](./phase4_bench/package.blood) (`namespace heme.phase4_bench`, 14 benchmarks)
 
 ## Governance & `BLK-001` Clean-Clang Rule
 - Every benchmark follows [docs/performance/BENCHMARK_METHODOLOGY.md](../docs/performance/BENCHMARK_METHODOLOGY.md) and [ADR-0008](../docs/decisions/ADR-0008-testing-verification-and-benchmarking.md).
 - **Authoritative `--release` numbers MUST come from clean-Clang Linux CI ([`.github/workflows/benchmarks.yml`](../.github/workflows/benchmarks.yml)):** `blood bench` compiles at `-O3`, which triggers Clang `23.1.0..=23.1.6`'s known loop-vectorization miscompile ([BLOCKERS.md](../docs/project/BLOCKERS.md) `BLK-001`). Local Windows hosts with Clang `23.1.2` may run short smoke checks solely to validate harness compilation/execution, never as published baselines in [docs/performance/RESULTS.md](../docs/performance/RESULTS.md).
 
-## Phase 3 Benchmark Catalog (`benchmarks/phase3_bench/src/bench.blood`)
+All benchmark functions use Blood `v0.0.28`'s verified signature (`pub fn bench_<name>(mut b: std.perf.Bencher) -> u64`, zero `needs`/`fails`/`requires`, detected by `.github/workflows/benchmarks.yml` via `^[[:space:]]*pub[[:space:]]+fn[[:space:]]+bench_`).
 
-All benchmark functions use Blood `v0.0.28`'s verified signature (`pub fn bench_<name>(mut b: std.perf.Bencher) -> u64`, zero `needs`/`fails`/`requires`, detected by `.github/workflows/benchmarks.yml` via `^[[:space:]]*pub[[:space:]]+fn[[:space:]]+bench_`):
+## Phase 3 Benchmark Catalog (`benchmarks/phase3_bench/src/bench.blood`)
 
 | Benchmark Function | Paired Baseline / Purpose | Package |
 |---|---|---|
@@ -23,22 +25,41 @@ All benchmark functions use Blood `v0.0.28`'s verified signature (`pub fn bench_
 | `bench_platelets_breaker_allow_record_closed` | Zero-allocation `Closed` `CircuitBreaker.allow` + `record_success` | `heme.platelets` |
 | `bench_platelets_bulkhead_try_acquire_release` | Zero-allocation uncontended `Bulkhead.try_acquire` + `release` | `heme.platelets` |
 
+## Phase 4 Benchmark Catalog (`benchmarks/phase4_bench/src/bench.blood`)
+
+| Benchmark Function | Paired Baseline / Purpose | Package |
+|---|---|---|
+| `bench_chemokine_p2c_ewma_select` | Zero-allocation Power-of-Two-Choices + EWMA selection over 8 endpoints | `heme.chemokine` |
+| `bench_chemokine_wrr_select` | Zero-allocation Nginx-style Smooth Weighted Round-Robin selection | `heme.chemokine` |
+| `bench_chemokine_rendezvous_hash` | Zero-allocation keyed SipHash-1-3 weighted Rendezvous (HRW) selection | `heme.chemokine` |
+| `bench_treg_aimd_acquire_complete` | Zero-allocation `AimdLimiter.try_acquire` + `complete_ok` (`linear ConcurrencyLease`) | `heme.t_reg` |
+| `bench_treg_vegas_acquire_complete` | Zero-allocation `VegasLimiter.try_acquire` + `complete_ok` (integer queue math) | `heme.t_reg` |
+| `bench_treg_quota_admit_complete` | Zero-allocation `QuotaGovernor.try_admit` + `complete_with_actual` across 4 tenants | `heme.t_reg` |
+| `bench_immune_evaluate_verdict_allow` | Zero-allocation `PolicyEngine.evaluate_verdict` on allowed tenant-scoped request | `heme.immune` |
+| `bench_immune_evaluate_verdict_deny` | Zero-allocation `PolicyEngine.evaluate_verdict` on explicit-deny-wins request | `heme.immune` |
+| `bench_neutrophil_json_guard_valid` | Zero-allocation O(n) streaming JSON guard on realistic nested payload | `heme.neutrophil` |
+| `bench_neutrophil_json_guard_bomb_reject` | Zero-allocation fail-fast rejection of a 128-deep JSON nesting bomb (`max_depth = 64`) | `heme.neutrophil` |
+| `bench_neutrophil_rate_guard_check` | Paired with `bench_baseline_ratelimit_direct` (`std.SecureMap` + validation overhead vs raw `ratelimit.Limiter`) | `heme.neutrophil` |
+| `bench_baseline_ratelimit_direct` | Direct single-bucket `ratelimit.Limiter.check_n` paired baseline | `ratelimit` |
+| `bench_workflow_replay_cached_step` | Deterministic `WorkflowRun.resume` + 4x cached `execute_step` replays (`0` side effects) | `heme.workflow` |
+| `bench_cytokine_publish_try_recv` | Bounded typed `TopicBus<u64>.publish` + `Subscription<u64>.try_recv` round-trip | `heme.cytokine` |
+
 ## Reproducible Commands
 
 ```bash
 # Functional correctness & @budget(max_heap_allocs: 0) validation
-blood check benchmarks/phase3_bench
-blood lint benchmarks/phase3_bench
-blood test benchmarks/phase3_bench
-blood test --engine native benchmarks/phase3_bench
-blood test --guard benchmarks/phase3_bench
+blood check benchmarks/phase3_bench benchmarks/phase4_bench
+blood lint benchmarks/phase3_bench benchmarks/phase4_bench
+blood test benchmarks/phase3_bench benchmarks/phase4_bench
+blood test --engine native benchmarks/phase3_bench benchmarks/phase4_bench
+blood test --guard benchmarks/phase3_bench benchmarks/phase4_bench
 
 # Authoritative benchmark run (clean-Clang Linux CI: Clang <=22.x or >=23.1.8)
-blood bench benchmarks/phase3_bench --samples 20 --warmup-ms 100 --min-ms 100 --json
+blood bench --samples 20 --warmup-ms 100 --min-ms 100 --json
 
 # Quick local smoke check (non-authoritative on Clang 23.1.0..=23.1.6 per BLK-001)
-blood bench benchmarks/phase3_bench --samples 3 --warmup-ms 10 --min-ms 10
+blood bench benchmarks/phase4_bench --samples 3 --warmup-ms 10 --min-ms 10
 ```
 
-## Planned Suites (Phases 4–5)
-- **Phase 4–5:** `heme.rbc` framing, `heme.cytokine` channel fan-out, `heme.chemokine` P2C/EWMA routing, `heme.neutrophil` perimeter validation, and Phase 5 reference service throughput/p95/p99 latency baselines.
+## Planned Suites (Phase 5)
+- **Phase 5:** `heme.rbc` wire framing & CRC-32 throughput, `heme.coagulation` cascade stage evaluation, and end-to-end reference service throughput / p95 / p99 latency under multi-threaded contention.

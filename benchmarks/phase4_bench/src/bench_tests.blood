@@ -1,0 +1,120 @@
+/// Functional correctness and `@budget(max_heap_allocs: 0)` verification tests for
+/// `heme.phase4_bench` (zero `sleep()` calls).
+namespace heme.phase4_bench
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_phase4_hot_paths(
+    reg: heme.chemokine.EndpointRegistry,
+    mut cursor: heme.chemokine.WrrCursor,
+    mut aimd: heme.t_reg.AimdLimiter,
+    mut vegas: heme.t_reg.VegasLimiter,
+    mut gov: heme.t_reg.QuotaGovernor,
+    eng: heme.immune.PolicyEngine,
+    allow_req: heme.immune.AuthzRequest,
+    deny_req: heme.immune.AuthzRequest,
+    json_valid: str,
+    json_bomb: str,
+    mut rate_guard: heme.neutrophil.BoundaryRateGuard,
+    mut direct_lim: ratelimit.Limiter,
+) -> bool {
+    let key = bench_sip_key()
+    let jcfg = heme.neutrophil.JsonGuardConfig {}
+    let r_p2c = step_chemokine_p2c(reg, 42u64) > 0u64
+    let r_wrr = step_chemokine_wrr(reg, mut cursor) > 0u64
+    let r_hrw = step_chemokine_hrw(reg, key, "user:1001") > 0u64
+    let r_aimd = step_treg_aimd(mut aimd, 15_000_000u64) > 0u64
+    let r_vegas = step_treg_vegas(mut vegas, 10_000_000u64) > 0u64
+    let r_quota = step_treg_quota(mut gov, "tenant-a") == 10u64
+    let r_allow = step_immune_verdict(eng, allow_req) == 1u64
+    let r_deny = step_immune_verdict(eng, deny_req) == 0u64
+    let r_jok = step_neutrophil_json_guard(json_valid, jcfg) > 0u64
+    let r_jbomb = step_neutrophil_json_guard(json_bomb, jcfg) == 0u64
+    let r_rg = step_neutrophil_rate_guard(mut rate_guard, "client-0", 10_000u64) == 1u64
+    let r_dir = step_baseline_ratelimit_direct(mut direct_lim, 10_000u64) == 1u64
+    r_p2c && r_wrr && r_hrw && r_aimd && r_vegas && r_quota && r_allow && r_deny && r_jok && r_jbomb && r_rg && r_dir
+}
+
+test "phase4_bench chemokine selectors return valid weighted endpoints" {
+    let .Some(reg) = build_bench_chemokine_registry() else {
+        assert false
+        return
+    }
+    let cursor = heme.chemokine.WrrCursor.with_capacity(8u64)
+    assert reg.len() == 8u64
+    assert step_chemokine_p2c(reg, 1u64) > 0u64
+    assert step_chemokine_wrr(reg, mut cursor) > 0u64
+    assert step_chemokine_hrw(reg, bench_sip_key(), "order:9912") > 0u64
+}
+
+test "phase4_bench t_reg AIMD, Vegas, and QuotaGovernor conserve leases across iterations" {
+    let .Some(aimd) = build_bench_aimd() else { assert false; return }
+    let .Some(vegas) = build_bench_vegas() else { assert false; return }
+    let .Some(gov) = build_bench_quota_governor() else { assert false; return }
+
+    for i in 0u64..16u64 {
+        assert step_treg_aimd(mut aimd, 15_000_000u64) > 0u64
+        assert step_treg_vegas(mut vegas, 10_000_000u64 + i * 1_000_000u64) > 0u64
+        assert step_treg_quota(mut gov, "tenant-a") == 10u64
+    }
+    assert aimd.in_flight() == 0u64
+    assert vegas.in_flight() == 0u64
+    assert gov.global_in_flight() == 0u64
+}
+
+test "phase4_bench immune verdicts, neutrophil JSON/rate guards, workflow replay, and cytokine bus" {
+    let .Some(eng) = build_bench_immune_engine() else { assert false; return }
+    let .Some(allow_req) = build_bench_authz_request("reports/q4-summary") else { assert false; return }
+    let .Some(deny_req) = build_bench_authz_request("reports/secrets/payroll") else { assert false; return }
+    assert step_immune_verdict(eng, allow_req) == 1u64
+    assert step_immune_verdict(eng, deny_req) == 0u64
+
+    let jcfg = heme.neutrophil.JsonGuardConfig {}
+    let valid_json = "{\"id\":\"req-42\",\"tenant\":\"acme\",\"items\":[{\"sku\":\"a1\",\"qty\":2},{\"sku\":\"b2\",\"qty\":5}],\"ok\":true}"
+    let bomb = build_json_bomb_128()
+    assert step_neutrophil_json_guard(valid_json, jcfg) > 0u64
+    assert step_neutrophil_json_guard(bomb, jcfg) == 0u64
+
+    let .Some(rg) = build_bench_rate_guard() else { assert false; return }
+    let direct = ratelimit.Limiter.new(ratelimit.Config.per_second(1_000_000u64, 1_000u64))
+    assert step_neutrophil_rate_guard(mut rg, "client-0", 10_000u64) == 1u64
+    assert step_baseline_ratelimit_direct(mut direct, 10_000u64) == 1u64
+
+    let .Some(journal) = build_bench_workflow_journal() else { assert false; return }
+    assert step_workflow_replay_4(journal, heme.workflow.WorkflowConfig {}, bench_sip_key()) == 20u64
+
+    let bus = heme.cytokine.TopicBus.new<u64>("bench.events", heme.cytokine.TopicConfig {})?
+    defer heme.cytokine.TopicBus.close(move bus)
+    let sub = bus.subscribe()?
+    defer heme.cytokine.Subscription.close(move sub)
+    assert step_cytokine_publish_recv(bus, sub, 77u64, 100u64) == 77u64
+}
+
+test "phase4_bench zero-allocation hot paths hold (@budget max_heap_allocs: 0)" {
+    let .Some(reg) = build_bench_chemokine_registry() else { assert false; return }
+    let cursor = heme.chemokine.WrrCursor.with_capacity(8u64)
+    let .Some(aimd) = build_bench_aimd() else { assert false; return }
+    let .Some(vegas) = build_bench_vegas() else { assert false; return }
+    let .Some(gov) = build_bench_quota_governor() else { assert false; return }
+    let .Some(eng) = build_bench_immune_engine() else { assert false; return }
+    let .Some(allow_req) = build_bench_authz_request("reports/q4-summary") else { assert false; return }
+    let .Some(deny_req) = build_bench_authz_request("reports/secrets/payroll") else { assert false; return }
+    let valid_json = "{\"id\":\"req-42\",\"tenant\":\"acme\",\"items\":[{\"sku\":\"a1\",\"qty\":2},{\"sku\":\"b2\",\"qty\":5}],\"ok\":true}"
+    let bomb = build_json_bomb_128()
+    let .Some(rg) = build_bench_rate_guard() else { assert false; return }
+    let direct = ratelimit.Limiter.new(ratelimit.Config.per_second(1_000_000u64, 1_000u64))
+
+    assert check_zero_alloc_phase4_hot_paths(
+        reg,
+        mut cursor,
+        mut aimd,
+        mut vegas,
+        mut gov,
+        eng,
+        allow_req,
+        deny_req,
+        valid_json,
+        bomb,
+        mut rg,
+        mut direct,
+    )
+}
