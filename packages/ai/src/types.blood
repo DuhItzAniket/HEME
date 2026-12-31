@@ -25,6 +25,13 @@ priv fn validate_model_name(model: str) fails { AiError } {
 }
 
 priv fn check_text_safe(text: str, allow_multiline: bool) fails { AiError } {
+    // BB-W7-06: Reject bare CR (`\r`, 0x0D) unconditionally so only `\n` and `\t` are permitted in
+    // multiline prompt/stream text (matching `docs/packages/ai.md` §13 and blocking CR smuggling).
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x0Du8 {
+            fail AiError.UnsafeInput
+        }
+    }
     let ok = try {
         heme.neutrophil.reject_control_chars(text, allow_multiline)?
         true
@@ -310,6 +317,12 @@ pub fn ChatRequest.validate(req: ChatRequest) -> u64 fails { AiError } {
     }
     for i in 0u64..req.tools.len() {
         ToolSchemaSpec.validate(req.tools[i])?
+        // BB-W7-07: Reject duplicate tool names fail-closed (prevents ambiguous tool dispatch).
+        for j in 0u64..i {
+            if req.tools[j].name == req.tools[i].name {
+                fail AiError.InvalidRequest
+            }
+        }
         let tbytes = heme.core.saturating_add_u64(
             req.tools[i].description.len(),
             req.tools[i].parameters_json.len(),
@@ -506,15 +519,21 @@ pub fn ChatResponse.validate(resp: ChatResponse) fails { AiError } {
     }
 }
 
-/// Converts a validated `ChatResponse` into a `heme.agent.ModelDirective` ready for
-/// `heme.agent.run_agent_loop` / `run_agent_loop_witnessed`:
-/// - If `resp.tool_calls` is non-empty, validates `tool_calls[0]` and emits `.InvokeTool`.
-/// - Otherwise emits `.FinalAnswer` carrying `resp.content` and conservative `tokens_used`.
+/// Converts a validated single-action `ChatResponse` into one `heme.agent.ModelDirective` ready
+/// for `heme.agent.run_agent_loop` / `run_agent_loop_witnessed`:
+/// - If `resp.tool_calls.len() == 1`, validates `tool_calls[0]` and emits `.InvokeTool`.
+/// - If `resp.tool_calls.len() > 1`, fails closed with `AiError.InvalidRequest` so additional
+///   tool calls are never silently dropped (use `ChatResponse.to_agent_directives` for batches).
+/// - If `resp.tool_calls.len() == 0`, emits `.FinalAnswer` (or fails `InvalidRequest` if
+///   `finish_reason == .ToolCalls`).
 pub fn ChatResponse.to_agent_directive(
     resp: ChatResponse,
 ) -> heme.agent.ModelDirective fails { AiError } {
     ChatResponse.validate(resp)?
-    if resp.tool_calls.len() > 0u64 {
+    if resp.tool_calls.len() > 1u64 {
+        fail AiError.InvalidRequest
+    }
+    if resp.tool_calls.len() == 1u64 {
         let tc = resp.tool_calls[0u64]
         let min_toks = estimate_min_tokens(tc.arguments_json.len())
         let billed = TokenUsage.effective_total(resp.usage, min_toks)
@@ -537,6 +556,47 @@ pub fn ChatResponse.to_agent_directive(
             tokens_used: billed,
         }
     }
+}
+
+/// Converts a validated `ChatResponse` into all corresponding `heme.agent.ModelDirective` items
+/// (1 `.InvokeTool` per entry in `resp.tool_calls`, or 1 `.FinalAnswer` when `tool_calls` is empty),
+/// charging the full response token cost on the first directive and a byte-derived floor on any
+/// subsequent directives so no tool calls are silently dropped (`BB-W7-07`).
+pub fn ChatResponse.to_agent_directives(
+    resp: ChatResponse,
+) -> Vec<heme.agent.ModelDirective> fails { AiError } {
+    ChatResponse.validate(resp)?
+    let out: Vec<heme.agent.ModelDirective> = Vec.new()
+    if resp.tool_calls.len() > 0u64 {
+        for i in 0u64..resp.tool_calls.len() {
+            let tc = resp.tool_calls[i]
+            let min_toks = estimate_min_tokens(tc.arguments_json.len())
+            let billed = if i == 0u64 {
+                TokenUsage.effective_total(resp.usage, min_toks)
+            } else {
+                min_toks
+            }
+            out.push(.InvokeTool {
+                call_id: tc.call_id.clone(),
+                tool_name: tc.tool_name.clone(),
+                args_json: tc.arguments_json.clone(),
+                target_path: tc.target_path.clone(),
+                target_url: tc.target_url.clone(),
+                tokens_used: billed,
+            })
+        }
+    } else {
+        if resp.finish_reason == .ToolCalls {
+            fail AiError.InvalidRequest
+        }
+        let min_toks = estimate_min_tokens(resp.content.len())
+        let billed = TokenUsage.effective_total(resp.usage, min_toks)
+        out.push(.FinalAnswer {
+            text: resp.content.clone(),
+            tokens_used: billed,
+        })
+    }
+    out
 }
 
 /// Single incremental delta frame received from a streaming LLM completion.

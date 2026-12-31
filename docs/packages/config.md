@@ -196,7 +196,7 @@ Verified on **`anomalyco/blood` `v0.0.28`** (`x86_64-pc-windows-msvc` and `x86_6
 ## 12. Security Considerations
 
 - **No implicit printing:** Both `ConfigLayer` and `ConfigStore` intentionally omit `std.Show` so raw credentials cannot be accidentally formatted.
-- **Fail-closed plaintext denial:** Calling `get_str`, `require_str`, `get_u64_in_range`, `get_bool`, or `get_duration_ns` on a sensitive key fails immediately with `ConfigError.SecretKeyPlaintextDenied`.
+- **Fail-closed plaintext denial:** Calling `get_str`, `require_str`, `get_u64_in_range`, `get_bool`, or `get_duration_ns` on a sensitive key (including `passphrase`, `access_key`, `encryption_key`, `private_pem`/`private`, `hmac`, `token`, `secret`, `password`, `api_key`, `credential`, `jwt`, `dsn`) fails immediately with `ConfigError.SecretKeyPlaintextDenied`. `require_secret` and `validate_required_secret` reject both empty and whitespace-only values.
 - **UTF-8 & log-injection safe summary:** `render_redacted_summary` builds output over `std.bytes.Bytes` (never trapping on multi-byte UTF-8) and escapes CR, LF, TAB, and ASCII control bytes.
 - **Zero `$VAR` shell expansion:** Delegating `.env` parsing to Blood's `config.dotenv.parse` guarantees zero shell execution or implicit environment interpolation.
 

@@ -189,9 +189,12 @@ pub fn RouterConfig.validate(cfg: RouterConfig) fails { AiError } {
         || cfg.max_providers > MAX_PROVIDERS
         || cfg.max_failover_attempts == 0u64
         || cfg.max_failover_attempts > MAX_FAILOVER_ATTEMPTS_CEILING
+        || cfg.rate_per_sec == 0u64
         || cfg.rate_burst == 0u64
         || cfg.token_budget_capacity == 0u64
         || cfg.failover_budget_capacity == 0u64
+        || cfg.failover_cost == 0u64
+        || cfg.failover_cost > cfg.failover_budget_capacity
     {
         fail AiError.InvalidConfig
     }

@@ -433,3 +433,98 @@ test "prop: vascular stats and pool/limiter invariants conserve across arbitrary
     assert client.limiter.in_flight() == 0u64
     let _ = client.close_pool()
 }
+
+test "regression BB-W7-01/02/03: strict outbound header hygiene, build_http_client_request guards, and anti-spoofing" {
+    // BB-W7-01: Reject leading/trailing OWS, non-ASCII UTF-8, U+2028/U+2029, bidi overrides, CR/LF, NUL
+    let hostile: [str; 8] = [
+        " leading-space",
+        "trailing-space ",
+        "café",
+        "line\u{2028}sep",
+        "para\u{2029}sep",
+        "bidi\u{202E}rlo",
+        "bad\r\nX-Inject: 1",
+        "bad\0nul",
+    ]
+    for i in 0u64..8u64 {
+        let rej = try {
+            OutboundRequest.get("/v1/ok").with_header("X-Custom", hostile[i]).validate()?
+            false
+        } catch {
+            VascularError.InvalidRequest { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // BB-W7-02: Direct `build_http_client_request` rejects Host framing header, bidi, timeout_ns=0, max_response_bytes=0
+    let host_hdr = Vec.new<(str, str)>()
+    host_hdr.push(("Host", "evil.com"))
+    let rej_host = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", host_hdr, [], 1_000_000u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_host
+
+    let bidi_hdr = Vec.new<(str, str)>()
+    bidi_hdr.push(("X-Test", "bidi\u{202E}rlo"))
+    let rej_bidi = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", bidi_hdr, [], 1_000_000u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_bidi
+
+    let rej_to = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", [], [], 0u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_to
+
+    let rej_max = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", [], [], 1_000_000u64, 0u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_max
+
+    // BB-W7-03: `build_outbound_headers` strips spoofed context-owned headers case-insensitively
+    let cid = heme.core.CorrelationId.parse("corr-real-77")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+        .with_baggage("tenant", "real-acme")?
+    let spoofed_req = OutboundRequest.get("/v1/ok")
+        .with_header("X-Correlation-Id", "SPOOFED")
+        .with_header("x-correlation-id", "SPOOFED2")
+        .with_header("baggage", "tenant=spoofed")
+        .with_header("TRACEPARENT", "00-11111111111111111111111111111111-2222222222222222-01")
+        .with_header("X-Keep", "safe")
+    let hs = build_outbound_headers(spoofed_req, .Some(ctx), 100u64, true)
+    let corr_count = 0u64
+    let bag_count = 0u64
+    let tp_count = 0u64
+    for i in 0u64..hs.len() {
+        if hs[i].0 == "X-Correlation-Id" || hs[i].0 == "x-correlation-id" {
+            corr_count = corr_count + 1u64
+            assert hs[i].1 == "corr-real-77"
+        }
+        if hs[i].0 == "baggage" {
+            bag_count = bag_count + 1u64
+            assert hs[i].1 == "tenant=real-acme"
+        }
+        if hs[i].0 == "traceparent" || hs[i].0 == "TRACEPARENT" {
+            tp_count = tp_count + 1u64
+        }
+    }
+    assert corr_count == 1u64 && bag_count == 1u64 && tp_count == 0u64
+    assert find_header(hs, "X-Keep") == .Some("safe")
+}

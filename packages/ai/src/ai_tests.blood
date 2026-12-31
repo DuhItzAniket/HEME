@@ -520,3 +520,64 @@ test "property (std.Tape): ProviderRouter conserves TokenBudget, AIMD in_flight,
         assert router.tokens_spent() + router.tokens_remaining() == tok_cap
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8. Wave 7 Black-Box Regression Tests (BB-W7-05, BB-W7-06, BB-W7-07)
+// ---------------------------------------------------------------------------
+
+test "BB-W7-05, BB-W7-06, BB-W7-07: RouterConfig rejects zero rate/failover_cost, bare CR rejected, duplicate tools and multi-tool drop prevented" {
+    // (a) BB-W7-05: rate_per_sec == 0, failover_cost == 0, and failover_cost > failover_budget_capacity rejected!
+    let cfg_zero_rate = RouterConfig.with_defaults()?
+    cfg_zero_rate.rate_per_sec = 0u64
+    assert (try RouterConfig.validate(cfg_zero_rate)) is .Err(.InvalidConfig)
+    assert match try ProviderRouter.new(ai_test_key(), cfg_zero_rate) {
+        .Ok(_) => false
+        .Err(e) => e == .InvalidConfig
+    }
+
+    let cfg_zero_cost = RouterConfig.with_defaults()?
+    cfg_zero_cost.failover_cost = 0u64
+    assert (try RouterConfig.validate(cfg_zero_cost)) is .Err(.InvalidConfig)
+
+    let cfg_over_cost = RouterConfig.with_defaults()?
+    cfg_over_cost.failover_budget_capacity = 10u64
+    cfg_over_cost.failover_cost = 11u64
+    assert (try RouterConfig.validate(cfg_over_cost)) is .Err(.InvalidConfig)
+
+    // (b) BB-W7-06: Bare CR (`\r`, 0x0D) rejected as UnsafeInput in ChatMessage AND StreamAccumulator!
+    assert (try ChatMessage.user("bad\rcr")) is .Err(.UnsafeInput)
+    assert (try ChatMessage.system("line1\r\nline2")) is .Err(.UnsafeInput)
+    let acc = StreamAccumulator.new(64u64, 8u64)?
+    assert (try acc.push(StreamChunk { delta_text: "bad\rcr" })) is .Err(.UnsafeInput)
+    // Standard `\n` and `\t` continue to pass cleanly
+    acc.push(StreamChunk { delta_text: "ok\n\tline2", finish_reason: .Some(.Stop) })?
+    assert acc.is_finished()
+
+    // (c) BB-W7-07: Duplicate tool names in ChatRequest.with_tools rejected with InvalidRequest!
+    let base_req = make_simple_req("Pick a tool.")?
+    let dup_tools: Vec<ToolSchemaSpec> = [
+        ToolSchemaSpec.new("search", "Search docs A", "{\"type\":\"object\"}")?,
+        ToolSchemaSpec.new("search", "Search docs B", "{\"type\":\"object\"}")?,
+    ]
+    assert (try base_req.with_tools(move dup_tools)) is .Err(.InvalidRequest)
+
+    // (d) BB-W7-07: ChatResponse.to_agent_directive rejects tool_calls.len() > 1 (never silently drops!),
+    //     while ChatResponse.to_agent_directives preserves all tool calls cleanly!
+    let multi_tc: Vec<ToolCallRequest> = [
+        ToolCallRequest { call_id: "c1", tool_name: "read_doc", arguments_json: "{\"p\":\"a\"}", target_path: .None, target_url: .None },
+        ToolCallRequest { call_id: "c2", tool_name: "read_doc", arguments_json: "{\"p\":\"b\"}", target_path: .None, target_url: .None },
+    ]
+    let multi_resp = ChatResponse {
+        provider_id: "primary-us",
+        model: "gpt-5-mini",
+        content: "",
+        tool_calls: multi_tc,
+        finish_reason: .ToolCalls,
+        usage: TokenUsage.new(20u64, 10u64),
+        latency_ns: 1_000_000u64,
+        attempts: 1u64,
+    }
+    assert (try multi_resp.to_agent_directive()) is .Err(.InvalidRequest)
+    let all_dirs = multi_resp.to_agent_directives()?
+    assert all_dirs.len() == 2u64
+}

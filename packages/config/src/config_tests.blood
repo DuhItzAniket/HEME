@@ -320,3 +320,53 @@ test "prop: layered precedence and secret redaction hold across arbitrary overri
     assert !str_contains(summary, "TOP_SECRET_9911")
     assert str_contains(summary, "auth.secret_token = <REDACTED>")
 }
+
+test "regression BB-W7-04: expanded sensitive-key coverage and whitespace-only secret rejection" {
+    let extra_keys: [str; 6] = [
+        "auth.passphrase",
+        "ssh.passphrase",
+        "aws.access_key",
+        "kms.encryption_key",
+        "tls.private_pem",
+        "webhook.hmac_key",
+    ]
+    let pairs = Vec.new<(str, str)>()
+    for i in 0u64..6u64 {
+        assert is_sensitive_config_key(extra_keys[i])
+        pairs.push((extra_keys[i].clone(), "SENSITIVE_VAL_$i"))
+    }
+    pairs.push(("auth.blank_secret", "   \t  "))
+
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move pairs))
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+
+    for i in 0u64..6u64 {
+        let denied = try {
+            let _ = store.get_str(extra_keys[i])?
+            false
+        } catch {
+            ConfigError.SecretKeyPlaintextDenied { .. } => true
+            _ => ?
+        }
+        assert denied
+    }
+    let summary = store.render_redacted_summary()
+    for i in 0u64..6u64 {
+        assert !str_contains(summary, "SENSITIVE_VAL_$i")
+    }
+
+    // Whitespace-only secret rejected by both `require_secret` and `validate_required_secret`
+    let ws_err = try {
+        let _ = store.require_secret("auth.blank_secret")?
+        false
+    } catch {
+        ConfigError.InvalidValue { key, .. } => key == "auth.blank_secret"
+        _ => ?
+    }
+    assert ws_err
+
+    let report = ConfigValidationReport.new()
+    let got = store.validate_required_secret("auth.blank_secret", mut report)
+    assert got is .None && report.len() == 1u64
+}

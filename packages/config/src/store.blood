@@ -133,12 +133,22 @@ pub fn is_sensitive_config_key(key: str) -> bool {
     contains_ci_ascii(key, "secret")
         || contains_ci_ascii(key, "password")
         || contains_ci_ascii(key, "passwd")
+        || contains_ci_ascii(key, "passphrase")
         || contains_ci_ascii(key, "token")
         || contains_ci_ascii(key, "api_key")
         || contains_ci_ascii(key, "apikey")
         || contains_ci_ascii(key, "api-key")
+        || contains_ci_ascii(key, "access_key")
+        || contains_ci_ascii(key, "access-key")
+        || contains_ci_ascii(key, "encryption_key")
+        || contains_ci_ascii(key, "encryption-key")
         || contains_ci_ascii(key, "private_key")
         || contains_ci_ascii(key, "private-key")
+        || contains_ci_ascii(key, "private_pem")
+        || contains_ci_ascii(key, "private")
+        || contains_ci_ascii(key, "hmac")
+        || contains_ci_ascii(key, "auth_key")
+        || contains_ci_ascii(key, "auth-key")
         || contains_ci_ascii(key, "credential")
         || contains_ci_ascii(key, "authorization")
         || contains_ci_ascii(key, "bearer")
@@ -148,6 +158,17 @@ pub fn is_sensitive_config_key(key: str) -> bool {
         || contains_ci_ascii(key, "signing_key")
         || contains_ci_ascii(key, "master_key")
         || contains_ci_ascii(key, "dsn")
+}
+
+priv fn is_blank_str(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
 }
 
 priv fn is_valid_config_key(key: str) -> bool {
@@ -727,14 +748,14 @@ pub fn ConfigStore.get_secret(store: ConfigStore, key: str) -> Option<std.Redact
     }
 }
 
-/// Reads a required non-empty secret configuration value wrapped in `std.Redacted<str>`.
+/// Reads a required non-empty, non-whitespace secret configuration value wrapped in `std.Redacted<str>`.
 pub fn ConfigStore.require_secret(
     store: ConfigStore,
     key: str,
 ) -> std.Redacted<str> fails { ConfigError } {
     match store.entries.get_view_str(key) {
         .Some(entry) => {
-            if entry.value.len() == 0u64 {
+            if is_blank_str(entry.value) {
                 fail ConfigError.InvalidValue { key: key.clone(), expected: "non-empty secret" }
             }
             std.Redacted.new(entry.value.clone())

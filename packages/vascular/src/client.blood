@@ -31,6 +31,9 @@ pub const DEFAULT_POOL_MAX_LIFETIME_NS: u64 = 300_000_000_000u64
 /// Maximum custom headers accepted on a single `OutboundRequest`.
 pub const MAX_OUTBOUND_HEADERS: u64 = 64u64
 
+/// Maximum permitted byte length of a single outbound HTTP header value (matches `heme.neutrophil`).
+pub const MAX_OUTBOUND_HEADER_VALUE_BYTES: u64 = 8_192u64
+
 /// Maximum outbound request body size in bytes (8 MiB).
 pub const MAX_OUTBOUND_BODY_BYTES: u64 = 8_388_608u64
 
@@ -158,6 +161,37 @@ priv fn validate_query_str(query: str) fails { VascularError } {
     }
 }
 
+/// Enforces strict RFC 9110 printable-ASCII header value hygiene (matching `heme.neutrophil`):
+/// rejects leading/trailing OWS, control bytes (other than interior HTAB), DEL, non-ASCII UTF-8
+/// (including `U+2028`/`U+2029` and bidi overrides), and values exceeding `MAX_OUTBOUND_HEADER_VALUE_BYTES`.
+priv fn is_strict_outbound_header_value(val: str) -> bool {
+    let n = val.len()
+    if n > MAX_OUTBOUND_HEADER_VALUE_BYTES {
+        return false
+    }
+    if n > 0u64 {
+        let first = val.byte(0u64)
+        let last = val.byte(n - 1u64)
+        if first == ' ' || first == '\t' || last == ' ' || last == '\t' {
+            return false
+        }
+    }
+    for i in 0u64..n {
+        let b = val.byte(i)
+        let ok = (b >= 0x20u8 && b <= 0x7Eu8) || b == '\t'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_outbound_header(name: str, value: str) fails { VascularError } {
+    if !http.is_valid_request_header(name, value) || !is_strict_outbound_header_value(value) {
+        fail VascularError.InvalidRequest { reason: "invalid or forbidden outbound HTTP header" }
+    }
+}
+
 /// Validates path, query, headers, and body size of `req`.
 pub fn OutboundRequest.validate(req: OutboundRequest) fails { VascularError } {
     validate_path_str(req.path)?
@@ -169,9 +203,7 @@ pub fn OutboundRequest.validate(req: OutboundRequest) fails { VascularError } {
         fail VascularError.InvalidRequest { reason: "outbound request header count exceeds MAX_OUTBOUND_HEADERS" }
     }
     for i in 0u64..req.headers.len() {
-        if !http.is_valid_request_header(req.headers[i].0, req.headers[i].1) {
-            fail VascularError.InvalidRequest { reason: "invalid or forbidden outbound HTTP header" }
-        }
+        validate_outbound_header(req.headers[i].0, req.headers[i].1)?
     }
     if req.body.len() > MAX_OUTBOUND_BODY_BYTES {
         fail VascularError.InvalidRequest { reason: "outbound request body exceeds MAX_OUTBOUND_BODY_BYTES" }
@@ -482,10 +514,38 @@ pub fn VascularClient.close_pool(mut client: VascularClient) -> u64 {
 // Plasma Context Propagation & `http.ClientRequest` Assembly
 // ---------------------------------------------------------------------------
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ci_ascii(a: str, lower_b: str) -> bool {
+    let n = a.len()
+    if n != lower_b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if ascii_lower_byte(a.byte(i)) != lower_b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_context_owned_header(name: str) -> bool {
+    eq_ci_ascii(name, "x-correlation-id")
+        || eq_ci_ascii(name, "x-request-id")
+        || eq_ci_ascii(name, "traceparent")
+        || eq_ci_ascii(name, "baggage")
+        || eq_ci_ascii(name, "x-timeout-ms")
+}
+
 /// Builds the full outbound HTTP header list by combining `req.headers` with propagated
 /// `heme.plasma.RequestContext` headers (`X-Correlation-Id`, `X-Request-Id`, W3C `traceparent`,
 /// plaintext-only `baggage`, and remaining monotonic `X-Timeout-Ms`).
 ///
+/// When `ctx_opt` is `.Some(_)`, any caller-supplied headers matching context-owned names are
+/// stripped case-insensitively before emitting authoritative `RequestContext` values so callers
+/// cannot spoof or shadow trace, correlation, timeout, or baggage headers (`BB-W7-03`).
 /// Redacted secrets inside `RequestContext.baggage` are NEVER emitted (`format_baggage_header`
 /// excludes all redacted entries by construction).
 pub fn build_outbound_headers(
@@ -494,8 +554,12 @@ pub fn build_outbound_headers(
     now_ns: u64,
     propagate_baggage: bool,
 ) -> Vec<(str, str)> {
+    let has_ctx = ctx_opt is .Some(_)
     let out = Vec.with_capacity<(str, str)>(req.headers.len() + 6u64)
     for i in 0u64..req.headers.len() {
+        if has_ctx && is_context_owned_header(req.headers[i].0) {
+            continue
+        }
         out.push((req.headers[i].0.clone(), req.headers[i].1.clone()))
     }
     match ctx_opt {
@@ -512,7 +576,7 @@ pub fn build_outbound_headers(
             }
             if propagate_baggage && !ctx.baggage.is_empty() {
                 let bg_hdr = heme.plasma.format_baggage_header(ctx.baggage)
-                if bg_hdr.len() > 0u64 && http.is_valid_request_header("baggage", bg_hdr) {
+                if bg_hdr.len() > 0u64 && http.is_valid_request_header("baggage", bg_hdr) && is_strict_outbound_header_value(bg_hdr) {
                     out.push(("baggage", bg_hdr))
                 }
             }
@@ -532,6 +596,8 @@ pub fn build_outbound_headers(
 
 /// Converts a verified `canonical_url`, headers, body, and timeout into an official
 /// `http.ClientRequest` ready for `http.Client.execute`.
+/// Enforces `timeout_ns > 0`, `max_response_bytes > 0`, bounded header/body counts, forbidden
+/// framing headers (`Host`/`Content-Length`/`Transfer-Encoding`), and strict ASCII header hygiene.
 pub fn build_http_client_request(
     method: http.Method,
     canonical_url: str,
@@ -540,12 +606,27 @@ pub fn build_http_client_request(
     timeout_ns: u64,
     max_response_bytes: u64,
 ) -> http.ClientRequest fails { VascularError } {
-    let total_ms = if timeout_ns == 0u64 {
-        1u64
-    } else {
-        let ms = (timeout_ns + 999_999u64) / 1_000_000u64
-        if ms == 0u64 { 1u64 } else { ms }
+    if canonical_url.len() == 0u64 {
+        fail VascularError.InvalidRequest { reason: "canonical_url must not be empty" }
     }
+    if timeout_ns == 0u64 {
+        fail VascularError.InvalidRequest { reason: "timeout_ns must be > 0" }
+    }
+    if max_response_bytes == 0u64 {
+        fail VascularError.InvalidRequest { reason: "max_response_bytes must be > 0" }
+    }
+    if headers.len() > MAX_OUTBOUND_HEADERS + 6u64 {
+        fail VascularError.InvalidRequest { reason: "outbound header count exceeds limit" }
+    }
+    if body.len() > MAX_OUTBOUND_BODY_BYTES {
+        fail VascularError.InvalidRequest { reason: "outbound body exceeds MAX_OUTBOUND_BODY_BYTES" }
+    }
+    for i in 0u64..headers.len() {
+        validate_outbound_header(headers[i].0, headers[i].1)?
+    }
+
+    let ms = (timeout_ns + 999_999u64) / 1_000_000u64
+    let total_ms = if ms == 0u64 { 1u64 } else { ms }
     let connect_ms = if total_ms < 10_000u64 { total_ms } else { 10_000u64 }
     let headers_ms = if total_ms < 30_000u64 { total_ms } else { 30_000u64 }
     let idle_ms = if total_ms < 30_000u64 { total_ms } else { 30_000u64 }

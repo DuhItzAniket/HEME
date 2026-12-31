@@ -114,7 +114,7 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 - **`pub struct TokenUsage`**: `{ prompt_tokens, completion_tokens, total_tokens }` with `TokenUsage.{new, effective_total}`.
 - **`pub enum FinishReason`**: `Stop | ToolCalls | Length | ContentFilter`.
 - **`pub struct ToolCallRequest`**: `{ call_id, tool_name, arguments_json, target_path = .None, target_url = .None }` with `ToolCallRequest.validate`.
-- **`pub struct ChatResponse`**: `{ provider_id, model, content, tool_calls, finish_reason, usage, latency_ns, attempts }` with `ChatResponse.{validate, to_agent_directive}`.
+- **`pub struct ChatResponse`**: `{ provider_id, model, content, tool_calls, finish_reason, usage, latency_ns, attempts }` with `ChatResponse.{validate, to_agent_directive, to_agent_directives}` (`to_agent_directive` fails closed with `InvalidRequest` if `tool_calls.len() > 1` so extra tool calls are never silently dropped; use `to_agent_directives` for multi-tool batches).
 - **`pub struct StreamChunk`** (`{ delta_text, finish_reason = .None, usage = .None }`) & **`pub struct StreamAccumulator`**: `StreamAccumulator.{new, with_defaults, bytes_len, chunks_received, is_finished, push, finish}`.
 - **`parse_structured_output<T: std.Json>(raw_json: str, cfg: heme.neutrophil.JsonGuardConfig) -> T fails { AiError }`**.
 
@@ -216,8 +216,8 @@ Every failure returns a `Copy`, secret-free `AiError` mapped onto `heme.core.Cla
 
 | `AiError` Variant | `code()` | `ErrorClass` | HTTP Status | When Raised |
 |---|---|---|---|---|
-| `InvalidConfig` | `AI_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `RouterConfig`, `ProviderEndpoint`, duplicate provider ID, or invalid `StreamAccumulator` caps |
-| `InvalidRequest` | `AI_INVALID_REQUEST` | `InvalidInput` | `400` | Empty messages, invalid model/tool name, missing `tool_call_id` on `.Tool` role, or push after stream finish |
+| `InvalidConfig` | `AI_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `RouterConfig` (incl. `rate_per_sec == 0`, `failover_cost == 0`, or `failover_cost > failover_budget_capacity`), `ProviderEndpoint`, duplicate provider ID, or invalid `StreamAccumulator` caps |
+| `InvalidRequest` | `AI_INVALID_REQUEST` | `InvalidInput` | `400` | Empty messages, duplicate `ChatRequest.tools` names, invalid model/tool name, missing `tool_call_id` on `.Tool` role, `to_agent_directive` on `tool_calls.len() > 1`, or push after stream finish |
 | `PromptTooLarge { max_bytes, actual_bytes }` | `AI_PROMPT_TOO_LARGE` | `InvalidInput` | `400` | Message, cumulative prompt, response, or stream chunk exceeded configured ceilings |
 | `UnsafeInput` | `AI_UNSAFE_INPUT` | `InvalidInput` | `400` | Forbidden NUL, control, bidi override (`U+202E`), `U+2028`/`U+2029`, duplicate-key schema, or SSRF provider URL |
 | `StructuredOutputInvalid` | `AI_STRUCTURED_OUTPUT_INVALID` | `InvalidInput` | `400` | Model JSON failed RFC 8259 object, duplicate-key, lone-surrogate, complexity, or `std.json.decode<T>` validation |
@@ -249,7 +249,7 @@ Every failure returns a `Copy`, secret-free `AiError` mapped onto `heme.core.Cla
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check --all-errors packages/ai`), `0` lint findings (`ok: 0 lint findings`), and **7/7** tests passing (`0` failed, `0` skipped, `0` refused) across `blood test` (auto, with `std.Tape` property test executing on `vm`), `blood test --engine native`, and `blood test --guard`.
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check --all-errors packages/ai`), `0` lint findings (`ok: 0 lint findings`), and **8/8** tests passing (`0` failed, `0` skipped, `0` refused) across `blood test` (auto, with `std.Tape` property test executing on `vm`), `blood test --engine native`, and `blood test --guard`.
 - **Native Execution Note:** Because `ProviderRouter` embeds `schedule.RetryBudget` (which uses `std.sync.Atomic<u64>`), tests exercising `ProviderRouter` execute on the native/guarded backend while the `std.Tape` property test exercises randomized failure trajectories cleanly under auto/native/guard.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.ai` is `0.1.0`; signatures may evolve prior to `1.0`.
 

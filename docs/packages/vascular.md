@@ -70,6 +70,7 @@ Dep {
 | `DEFAULT_POOL_IDLE_TTL_NS` | `60_000_000_000u64` | Default idle slot TTL (60 s) |
 | `DEFAULT_POOL_MAX_LIFETIME_NS` | `300_000_000_000u64` | Default max slot lifetime (5 min) |
 | `MAX_OUTBOUND_HEADERS` | `64u64` | Maximum custom headers per `OutboundRequest` |
+| `MAX_OUTBOUND_HEADER_VALUE_BYTES` | `8_192u64` | Maximum byte length per outbound HTTP header value (printable ASCII only) |
 | `MAX_OUTBOUND_BODY_BYTES` | `8_388_608u64` | Maximum outbound request body size (8 MiB) |
 
 ### 5.2 Errors (`src/error.blood`)
@@ -175,7 +176,7 @@ Verified on **`anomalyco/blood` `v0.0.28`** (`x86_64-pc-windows-msvc` and `x86_6
 ## 12. Security Considerations
 
 - **Mandatory SSRF enforcement:** Neither `register_endpoint` nor `execute_with_transport` trusts raw caller URLs; both verify against `NetScope.check_url` and emit `SafeTarget.canonical_url()`.
-- **Header injection defense:** Every caller header is validated with `http.is_valid_request_header`, rejecting CR/LF/NUL/control bytes and writer-owned framing headers (`Host`, `Content-Length`, `Transfer-Encoding`).
+- **Header injection & anti-spoofing defense:** Every caller header (in both `OutboundRequest.validate` and `build_http_client_request`) is validated for strict printable ASCII (`0x20..=0x7E` + interior HTAB, `<= 8_192` bytes, no leading/trailing OWS, no non-ASCII UTF-8 / `U+2028` / `U+2029` / bidi overrides, no CR/LF/NUL, and no framing headers `Host` / `Content-Length` / `Transfer-Encoding`). When `RequestContext` is supplied, `build_outbound_headers` strips any caller-supplied context-owned headers (`X-Correlation-Id`, `X-Request-Id`, `traceparent`, `baggage`, `X-Timeout-Ms`) case-insensitively before emitting authoritative context values.
 - **Zero secret leakage in baggage:** Outbound `baggage` propagation calls `heme.plasma.format_baggage_header`, which structurally omits all `std.Redacted<str>` entries.
 - **Production TLS provenance (`ADR-0006`):** `heme.vascular` declares `allow_ffi: false` and never wires `tls.Unaudited`; production binaries provide `tls.awslc.Sys, tls.awslc.Live` at `main`.
 
