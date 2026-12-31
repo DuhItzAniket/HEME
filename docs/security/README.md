@@ -1,6 +1,6 @@
 # Project HEME — Security Engineering & Threat Modeling
 
-> **Status:** Phase 3 Security Architecture Baseline (`2026-12-31`)  
+> **Status:** Phase 6 Security Architecture Baseline (`2026-12-31`)  
 > **Governing Policies:** [SECURITY.md](../../SECURITY.md) · [ADR-0003 (Capability Attenuation & Security Model)](../decisions/ADR-0003-capability-attenuation-and-security-model.md) · [ADR-0006 (Cryptography, TLS & FFI Provenance)](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md) · [DEPENDENCY_AUDIT.md](../research/DEPENDENCY_AUDIT.md)
 
 ---
@@ -11,7 +11,7 @@ Project HEME treats security as a **structural architectural invariant**, never 
 
 HEME's security model is built around four layered controls tailored to `anomalyco/blood` `v0.0.28`:
 
-1. **Supply-Chain Capability Ceiling (`package.blood` + `tools/verify_workspace.py --strict-security`):** Explicit minimal `caps: [...]` on every local workspace member (`caps: []` on all 11 pure library packages), `allow_ffi: false` on all 24 HEME library packages, zero `std.Unsafe`, and fail-closed SHA-256/BLAKE3 lockfiles.
+1. **Supply-Chain Capability Ceiling (`package.blood` + `tools/verify_workspace.py --strict-security`):** Explicit minimal `caps: [...]` on every local workspace member (`caps: []` on all pure library packages), `allow_ffi: false` on all HEME library packages, zero `std.Unsafe`, and fail-closed SHA-256/BLAKE3 lockfiles.
 2. **Runtime Object-Capability Attenuation (`heme.capabilities`):** Narrowing coarse `.Fs` and `.Net` authority into canonicalized, unforgeable witness tokens (`SafePath`, `SafeTarget`) and compile-time non-leakable `linear CapabilityLease` budgets.
 3. **Resilience Against Abuse & Self-Amplification (`heme.platelets`, `heme.t_reg`):** Preventing retry storms, speculative hedge amplification, bulkhead starvation, HashDoS on keyed state (`std.SecureMap`), and overflow-induced fail-open bypasses.
 4. **Honest Pre-Alpha Boundary Disclosure (`SECURITY.md` §3):** Explicitly accounting for Blood `v0.0.28`'s pre-alpha ownership checker caveats (`BLK-002`), banning `std.crypto`/`*.Unaudited` in production (`BLK-003`), mandating clean-Clang `--release` builds for production (`BLK-001`), and keeping OS-level isolation complementary to in-process controls.
@@ -47,8 +47,8 @@ Every threat identified in a package's threat model MUST map to:
 | **`heme.capabilities`** | [THREAT_MODEL_CAPABILITIES.md](./THREAT_MODEL_CAPABILITIES.md) | `FsScope`/`SafePath` path jails, `NetScope`/`SafeTarget` SSRF & DNS rebinding, `ToolBudget`, `linear CapabilityLease`, TOCTOU symlink race boundaries | **Phase 3 — Wave 3B** |
 | **`heme.platelets`** | [THREAT_MODEL_PLATELETS.md](./THREAT_MODEL_PLATELETS.md) | `CircuitBreaker` (`linear BreakerTicket`), `Channel`-backed `linear Bulkhead`, `execute_hedged`, `execute_resilient`, amplification DoS, overflow & HashDoS | **Phase 3 — Wave 3C** |
 | **`heme.immune` & `heme.neutrophil`** | [THREAT_MODEL_IMMUNE.md](./THREAT_MODEL_IMMUNE.md) | Default-deny / explicit-deny-wins RBAC/ABAC `PolicyEngine`, tenant isolation, CRLF/bidi/SQL-ident sanitizers, O(n) zero-alloc JSON-bomb guard, `std.SecureMap` boundary rate limiter (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`) | **Phase 4 — Wave 4B** |
-| **`heme.macrophage` / `antibody` / `complement`** | *(Planned for Phase 4B+)* | JWT/JWKS/Ed25519 verification (`crypto.awslc`), multi-stage security cascade, blast-radius caps, PII scrubbing & DLQ quarantine | **Phase 4 — Wave 4B+** |
-| **`heme.mcp` / `heme.agent`** | *(Planned for Phase 4D)* | Prompt-injected confused-deputy tool execution, cross-tool privilege escalation, budget bypass, OAuth 2.1 token binding | **Phase 4 — Wave 4D** |
+| **`heme.agent`, `heme.memory`, `heme.macrophage` & `heme.complement`** | [THREAT_MODEL_AGENT.md](./THREAT_MODEL_AGENT.md) | Prompt-injection tool containment (`FsScope`/`NetScope`/JSON-bomb/AuthZ/loop/token/lease/LIFO rollback), strict multi-tenant memory isolation & secret redaction (`MemoryValue.Redacted`), bounded reclamation/quarantine & fail-closed multi-stage security gate (`INV-AGT-01..08`, `INV-MEM-01..06`, `INV-MAC-01..05`, `INV-CMP-01..05`) | **Phase 6** |
+| **`heme.antibody` / `heme.mcp` (Future Extensions)** | *(Planned for Wave 4D+)* | Strict JWT/JWKS/Ed25519 verification (`crypto.awslc`), OAuth 2.1 token binding & hardened MCP transport wrappers over Blood's `pkg/mcp*` | **Future** |
 
 ---
 
