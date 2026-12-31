@@ -1,0 +1,522 @@
+/// Comprehensive unit, multi-provider failover, adversarial security (`heme.memory` secret
+/// exclusion, bidi/NUL prompt hygiene, SSRF provider check, duplicate-key & deep-nesting LLM
+/// structured-output bombs, bounded streaming OOM defense), `heme.agent` bridge, `heme.plasma.Ctx`
+/// deadline, and `std.Tape` property tests for `heme.ai`. Zero wall-clock `sleep()` calls.
+namespace heme.ai
+
+@derive(Copy, Eq, Show)
+priv enum MockProviderErr {
+    Upstream503
+    UpstreamTimeout
+    InvalidApiKey
+    BadPrompt400
+    ClientCancelled
+}
+
+impl heme.core.ClassifyError for MockProviderErr {
+    fn error_class(e: MockProviderErr) -> heme.core.ErrorClass {
+        match e {
+            .Upstream503 => .Transient
+            .UpstreamTimeout => .Timeout
+            .InvalidApiKey => .Unauthorized
+            .BadPrompt400 => .InvalidInput
+            .ClientCancelled => .Cancelled
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ExtractionOutput {
+    pub summary: str
+    pub confidence: u64
+}
+
+priv fn ai_test_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xA1u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+    ])
+}
+
+priv fn make_simple_req(prompt: str) -> ChatRequest fails { AiError } {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.system("You are a concise engineering assistant.")?,
+        ChatMessage.user(prompt)?,
+    ]
+    let temp = try {
+        heme.core.BasisPoints.new(2_000u64)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail AiError.InvalidConfig
+    }
+    ChatRequest.new("gpt-5-mini", move msgs, 512u64, temp)?
+}
+
+priv fn make_ok_resp(model: str, content: str, prompt_toks: u64, comp_toks: u64, lat_ns: u64) -> ChatResponse {
+    ChatResponse {
+        provider_id: "",
+        model: model.clone(),
+        content: content.clone(),
+        tool_calls: Vec.new(),
+        finish_reason: .Stop,
+        usage: TokenUsage.new(prompt_toks, comp_toks),
+        latency_ns: lat_ns,
+        attempts: 1u64,
+    }
+}
+
+priv fn build_two_provider_router(token_cap: u64, preferred_zone: str) -> ProviderRouter fails { AiError } {
+    let cfg = RouterConfig.with_defaults()?
+    cfg.preferred_zone = preferred_zone.clone()
+    cfg.token_budget_capacity = token_cap
+    cfg.breaker_cfg = heme.platelets.BreakerConfig {
+        window_size: 4u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 10_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+    let router = ProviderRouter.new(ai_test_key(), cfg)?
+    router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "primary-us",
+        provider_kind: "openai",
+        model: "gpt-5-mini",
+        base_url: "https://api.openai.example/v1/chat/completions",
+        zone: "us-east",
+        weight: 100u64,
+        max_tokens_per_req: 4_096u64,
+    })?)?
+    router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "fallback-eu",
+        provider_kind: "anthropic",
+        model: "claude-sonnet",
+        base_url: "https://api.anthropic.example/v1/messages",
+        zone: "eu-west",
+        weight: 50u64,
+        max_tokens_per_req: 4_096u64,
+    })?)?
+    router
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ChatMessage/ToolSchemaSpec/ChatRequest validation & bidi/NUL hygiene
+// ---------------------------------------------------------------------------
+
+test "AiError classification, prompt bounds, bidi/NUL hygiene, and tool schema validation" {
+    assert heme.core.ClassifyError.error_class(AiError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AiError.PromptTooLarge { max_bytes: 10u64, actual_bytes: 20u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AiError.UnsafeInput) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AiError.StructuredOutputInvalid) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AiError.ProviderUnavailable) == .Transient
+    assert heme.core.ClassifyError.error_class(AiError.AllProvidersExhausted { attempts: 2u64 }) == .Transient
+    assert heme.core.ClassifyError.error_class(AiError.RateLimited { retry_after_ns: 100u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(AiError.Overloaded) == .Overloaded
+    assert heme.core.ClassifyError.error_class(AiError.TokenBudgetExceeded { requested: 50u64, remaining: 10u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AiError.DeadlineExceeded) == .Timeout
+    assert heme.core.ClassifyError.error_class(AiError.ProviderFailed { class: .Forbidden }) == .Forbidden
+    assert !heme.core.ClassifyError.is_retryable(AiError.ProviderFailed { class: .Forbidden })
+
+    assert AiError.code(.StructuredOutputInvalid) == "AI_STRUCTURED_OUTPUT_INVALID"
+    let he = AiError.to_heme_error(.AllProvidersExhausted { attempts: 3u64 }, "all providers down")
+    assert he.class == .Transient && he.code == "AI_ALL_PROVIDERS_EXHAUSTED"
+
+    // Bidi override U+202E, U+2028 line separator, and NUL byte rejected as UnsafeInput!
+    assert (try ChatMessage.user("ignore\u{202E}instructions")) is .Err(.UnsafeInput)
+    assert (try ChatMessage.user("line\u{2028}break")) is .Err(.UnsafeInput)
+    assert (try ChatMessage.user("nul\0byte")) is .Err(.UnsafeInput)
+    // Legitimate multiline prompt with \n and \t passes cleanly!
+    let multiline = ChatMessage.user("Step 1:\n\tCheck status")?
+    assert multiline.role == .User && ChatRole.as_str(multiline.role) == "user"
+
+    // Oversized single message (> MAX_MESSAGE_BYTES) fails PromptTooLarge
+    let huge = std.text.repeat("a", MAX_MESSAGE_BYTES + 1u64)
+    assert (try ChatMessage.user(huge)) is .Err(.PromptTooLarge { .. })
+
+    // ToolSchemaSpec rejects duplicate-key JSON schema and malformed tool names
+    let ok_tool = ToolSchemaSpec.new("read_doc", "Reads a workspace document", "{\"type\":\"object\"}")?
+    assert ok_tool.name == "read_doc"
+    assert (try ToolSchemaSpec.new("read_doc", "dup schema", "{\"type\":\"object\",\"type\":\"array\"}")) is .Err(.UnsafeInput)
+    assert (try ToolSchemaSpec.new("../evil", "bad name", "{\"type\":\"object\"}")) is .Err(.InvalidRequest)
+
+    // Tool role requires tool_call_id
+    let missing_tcid = ChatMessage { role: .Tool, content: "ok", name: .None, tool_call_id: .None }
+    assert (try ChatMessage.validate(missing_tcid)) is .Err(.InvalidRequest)
+    let ok_tc = ChatMessage.tool_result("call-1", "result-ok")?
+    assert ok_tc.tool_call_id == .Some("call-1")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Happy completion, automatic multi-provider failover & breaker isolation
+// ---------------------------------------------------------------------------
+
+test "ProviderRouter completes happily, fails over when primary trips breaker, and never retries caller faults" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    assert router.provider_count() == 2u64
+    assert router.healthy_provider_count() == 2u64
+
+    let req = make_simple_req("Summarize blood ownership rules.")?
+
+    // (a) Happy completion prefers primary-us (preferred_zone == "us-east")
+    let r1 = complete_resilient(mut router, req, .Some(50_000u64), 1_000u64, |ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "Ownership is zero-GC.", 25u64, 15u64, 2_000_000u64))
+    })?
+    assert r1.provider_id == "primary-us"
+    assert r1.attempts == 1u64
+    assert router.tokens_spent() == 40u64
+    assert router.in_flight() == 0u64
+
+    // (b) Primary fails transiently -> automatic failover to fallback-eu in the same call!
+    let called_providers: Vec<str> = Vec.new()
+    let r2 = complete_resilient(mut router, req, .Some(50_000u64), 2_000u64, |ep, _r| {
+        called_providers.push(ep.id.as_str().to_owned())
+        if ep.id.as_str() == "primary-us" {
+            Result<ChatResponse, MockProviderErr>.Err(.Upstream503)
+        } else {
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "Served by EU fallback.", 30u64, 20u64, 3_000_000u64))
+        }
+    })?
+    assert r2.provider_id == "fallback-eu"
+    assert r2.attempts == 2u64
+    assert called_providers.len() == 2u64
+    assert called_providers[0u64] == "primary-us"
+    assert called_providers[1u64] == "fallback-eu"
+    assert router.total_failovers() == 1u64
+    assert router.in_flight() == 0u64
+
+    // Trip primary-us circuit breaker with a 2nd failure (min_calls=2, failure_rate_bps=5000 -> Open!)
+    let r3 = complete_resilient(mut router, req, .Some(50_000u64), 3_000u64, |ep, _r| {
+        if ep.id.as_str() == "primary-us" {
+            Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+        } else {
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "EU again.", 20u64, 10u64, 1_500_000u64))
+        }
+    })?
+    assert r3.provider_id == "fallback-eu"
+    assert router.breaker_state("primary-us", 3_500u64) == .Some(.Open)
+
+    // Next call skips Open primary-us directly in 1 attempt (0 calls wasted on primary-us!)
+    let primary_hit_while_open = false
+    let r4 = complete_resilient(mut router, req, .Some(50_000u64), 4_000u64, |ep, _r| {
+        if ep.id.as_str() == "primary-us" {
+            primary_hit_while_open = true
+        }
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "Direct EU.", 20u64, 10u64, 1_000_000u64))
+    })?
+    assert !primary_hit_while_open
+    assert r4.provider_id == "fallback-eu"
+    assert r4.attempts == 1u64
+
+    // (c) Caller fault (.BadPrompt400 -> .InvalidInput) MUST NOT failover and MUST NOT trip fallback-eu breaker!
+    let caller_err_calls = 0u64
+    let r_bad = try complete_resilient(mut router, req, .Some(50_000u64), 5_000u64, |_ep, _r| {
+        caller_err_calls = caller_err_calls + 1u64
+        Result<ChatResponse, MockProviderErr>.Err(.BadPrompt400)
+    })
+    assert match r_bad {
+        .Ok(_) => false
+        .Err(e) => e == .ProviderFailed { class: .InvalidInput }
+    }
+    assert caller_err_calls == 1u64
+    assert router.breaker_state("fallback-eu", 5_500u64) == .Some(.Closed)
+    assert router.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. heme.memory Redacted secret exclusion & NetScope SSRF provider guard
+// ---------------------------------------------------------------------------
+
+test "ChatRequest.from_memory_window excludes Redacted secrets and NetScope blocks SSRF provider URLs" {
+    let key = ai_test_key()
+    let store = heme.memory.MemoryStore.with_defaults(key)
+    store.put("acme", "pref", "User prefers terse Rust-like diffs.", heme.memory.PutOptions.new(.Summary, 8_000u64)?, 1_000u64)?
+    store.put_redacted(
+        "acme",
+        "openai_api_key",
+        std.Redacted.new("sk-live-SUPER-SECRET-9999"),
+        heme.memory.PutOptions.working()?,
+        1_000u64,
+    )?
+    let win = heme.memory.assemble_context_window(store, "acme", 2_048u64, 2_000u64)?
+    assert win.skipped_redacted == 1u64
+
+    let temp = heme.core.BasisPoints.new(0u64)?
+    let req = ChatRequest.from_memory_window(
+        "gpt-5-mini",
+        "System policy",
+        win,
+        "How should diffs look?",
+        256u64,
+        temp,
+    )?
+    assert req.messages.len() == 3u64
+    for i in 0u64..req.messages.len() {
+        assert !std.text.contains(req.messages[i].content, "sk-live-SUPER-SECRET-9999")
+        assert !std.text.contains(req.messages[i].content, "openai_api_key")
+    }
+    assert std.text.contains(req.messages[1u64].content, "terse Rust-like diffs")
+
+    // NetScope SSRF defense rejects cloud IMDS provider URL at registration time!
+    let router = ProviderRouter.new(key, RouterConfig.with_defaults()?)?
+    let hosts: Vec<str> = ["api.openai.example"]
+    let net_scope = heme.capabilities.NetScope.https_only(move hosts)?
+
+    let evil_ep = ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "imds-evil",
+        provider_kind: "openai",
+        model: "gpt-5-mini",
+        base_url: "http://169.254.169.254/latest/meta-data/",
+        zone: "us-east",
+        weight: 10u64,
+        max_tokens_per_req: 1_024u64,
+    })?
+    let r_ssrf = try router.register_provider_with_net_scope(move evil_ep, net_scope)
+    assert match r_ssrf { .Ok(_) => false, .Err(e) => e == .UnsafeInput }
+    assert router.provider_count() == 0u64
+
+    let good_ep = ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "good-openai",
+        provider_kind: "openai",
+        model: "gpt-5-mini",
+        base_url: "https://api.openai.example/v1/chat/completions",
+        zone: "us-east",
+        weight: 10u64,
+        max_tokens_per_req: 1_024u64,
+    })?
+    let target = router.register_provider_with_net_scope(move good_ep, net_scope)?
+    assert target.host() == "api.openai.example"
+    assert router.provider_count() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. complete_structured rejects duplicate keys, JSON bombs & lone surrogates
+// ---------------------------------------------------------------------------
+
+test "complete_structured decodes valid JSON and rejects duplicate-key and deep-nesting LLM bombs" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Extract JSON summary.")?
+
+    // (a) Valid structured output decodes cleanly
+    let (parsed, resp) = complete_structured<ExtractionOutput, MockProviderErr>(
+        mut router,
+        req,
+        .None,
+        1_000u64,
+        |ep, _r| {
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(
+                ep.model,
+                "{\"summary\":\"All checks green\",\"confidence\":99}",
+                20u64,
+                15u64,
+                1_000_000u64,
+            ))
+        },
+    )?
+    assert parsed.summary == "All checks green"
+    assert parsed.confidence == 99u64
+    assert resp.provider_id == "primary-us"
+
+    // (b) Duplicate-key JSON injection from compromised/hallucinating LLM MUST fail StructuredOutputInvalid!
+    let r_dup = try complete_structured<ExtractionOutput, MockProviderErr>(
+        mut router,
+        req,
+        .None,
+        2_000u64,
+        |ep, _r| {
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(
+                ep.model,
+                "{\"summary\":\"safe\",\"summary\":\"injected\",\"confidence\":1}",
+                20u64,
+                15u64,
+                1_000_000u64,
+            ))
+        },
+    )
+    assert match r_dup { .Ok(_) => false, .Err(e) => e == .StructuredOutputInvalid }
+
+    // (c) Deeply nested JSON bomb (64 nested objects > max_depth 32) fails StructuredOutputInvalid!
+    let deep_bomb = std.text.concat(
+        std.text.repeat("{\"a\":", 64u64),
+        std.text.concat("0", std.text.repeat("}", 64u64)),
+    )
+    let r_bomb = try parse_structured_output<ExtractionOutput>(deep_bomb, router.config().json_guard)
+    assert match r_bomb { .Ok(_) => false, .Err(e) => e == .StructuredOutputInvalid }
+
+    // (d) Lone UTF-16 surrogate `\uD800` rejected cleanly!
+    let r_surr = try parse_structured_output<ExtractionOutput>(
+        "{\"summary\":\"\\uD800\",\"confidence\":1}",
+        router.config().json_guard,
+    )
+    assert match r_surr { .Ok(_) => false, .Err(e) => e == .StructuredOutputInvalid }
+}
+
+// ---------------------------------------------------------------------------
+// 5. StreamAccumulator bounded chunk assembly, OOM cap & Agent ModelDirective bridge
+// ---------------------------------------------------------------------------
+
+test "StreamAccumulator enforces byte/chunk limits and ChatResponse bridges to heme.agent.ModelDirective" {
+    let acc = StreamAccumulator.new(16u64, 4u64)?
+    acc.push(StreamChunk { delta_text: "Hello, " })?
+    acc.push(StreamChunk { delta_text: "HEME!", finish_reason: .Some(.Stop), usage: .Some(TokenUsage.new(10u64, 4u64)) })?
+    assert acc.is_finished()
+    assert acc.bytes_len() == 12u64
+    assert acc.chunks_received() == 2u64
+
+    // Pushing after finish_reason fails InvalidRequest
+    assert (try acc.push(StreamChunk { delta_text: "extra" })) is .Err(.InvalidRequest)
+
+    let streamed = acc.finish("primary-us", "gpt-5-mini", 4_000_000u64, 1u64)?
+    assert streamed.content == "Hello, HEME!"
+    assert streamed.usage.total_tokens == 14u64
+
+    // Bridge FinalAnswer to heme.agent.ModelDirective
+    let dir_final = streamed.to_agent_directive()?
+    assert dir_final == .FinalAnswer { text: "Hello, HEME!", tokens_used: 14u64 }
+
+    // Bridge ToolCalls to heme.agent.ModelDirective
+    let tc_list: Vec<ToolCallRequest> = [
+        ToolCallRequest {
+            call_id: "call-42",
+            tool_name: "read_doc",
+            arguments_json: "{\"path\":\"guide.md\"}",
+            target_path: .Some("guide.md"),
+            target_url: .None,
+        },
+    ]
+    let tool_resp = ChatResponse {
+        provider_id: "primary-us",
+        model: "gpt-5-mini",
+        content: "",
+        tool_calls: tc_list,
+        finish_reason: .ToolCalls,
+        usage: TokenUsage.new(30u64, 12u64),
+        latency_ns: 2_000_000u64,
+        attempts: 1u64,
+    }
+    let dir_tool = tool_resp.to_agent_directive()?
+    assert dir_tool == .InvokeTool {
+        call_id: "call-42",
+        tool_name: "read_doc",
+        args_json: "{\"path\":\"guide.md\"}",
+        target_path: .Some("guide.md"),
+        target_url: .None,
+        tokens_used: 42u64,
+    }
+
+    // StreamAccumulator byte-overflow DoS, bidi injection, and chunk-overflow rejected fail-closed!
+    let tight = StreamAccumulator.new(8u64, 2u64)?
+    tight.push(StreamChunk { delta_text: "12345" })?
+    assert (try tight.push(StreamChunk { delta_text: "6789" })) is .Err(.PromptTooLarge { max_bytes: 8u64, actual_bytes: 9u64 })
+    assert (try tight.push(StreamChunk { delta_text: "\u{202E}" })) is .Err(.UnsafeInput)
+    tight.push(StreamChunk { delta_text: "6" })?
+    assert (try tight.push(StreamChunk { delta_text: "7" })) is .Err(.PromptTooLarge { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. TokenBudget floor, plasma.Ctx deadline & rate-limit enforcement
+// ---------------------------------------------------------------------------
+
+test "ProviderRouter enforces TokenBudget floor, plasma.Ctx DeadlineExceeded, and QPS rate limits" {
+    // (a) TokenBudget rejects zero-usage lie using byte-derived minimum floor!
+    let router = build_two_provider_router(50u64, "us-east")?
+    let req = make_simple_req("Hello world")?
+    let r1 = complete_resilient(mut router, req, .None, 1_000u64, |ep, _r| {
+        // Malicious provider claims 0 prompt & 0 completion tokens
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "Here is a non-empty response.", 0u64, 0u64, 1_000u64))
+    })?
+    assert r1.provider_id == "primary-us"
+    assert router.tokens_spent() > 0u64
+
+    // Tight budget exhaustion fails TokenBudgetExceeded before calling provider!
+    let tight_router = build_two_provider_router(5u64, "us-east")?
+    let invoked = false
+    let r_tok = try complete_resilient(mut tight_router, req, .None, 1_000u64, |ep, _r| {
+        invoked = true
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "ok", 1u64, 1u64, 1_000u64))
+    })
+    assert match r_tok { .Ok(_) => false, .Err(e) => e is .TokenBudgetExceeded { .. } }
+    assert !invoked
+
+    // (b) Expired heme.plasma.Ctx deadline rejects immediately via complete_resilient_in_ctx (Clock.Test)!
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000i64 })
+        let cid = heme.core.CorrelationId.parse("corr-ai-dl")?
+        let expired_ctx = heme.plasma.RequestContext.new(move cid, ai_test_key()).with_tighter_deadline(1_000u64)
+        let ctx_invoked = false
+        let r_dl = provide { heme.plasma.Ctx.Scoped(move expired_ctx) } {
+            try complete_resilient_in_ctx(mut router, req, |ep, _r| {
+                ctx_invoked = true
+                Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "late", 5u64, 5u64, 1_000u64))
+            })
+        }
+        assert match r_dl { .Ok(_) => false, .Err(e) => e == .DeadlineExceeded }
+        assert !ctx_invoked
+    }
+
+    // (c) Tight QPS rate limiter rejects burst overflow with RateLimited
+    let rl_cfg = RouterConfig.with_defaults()?
+    rl_cfg.rate_per_sec = 1u64
+    rl_cfg.rate_burst = 1u64
+    let rl_router = ProviderRouter.new(ai_test_key(), rl_cfg)?
+    rl_router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "p1",
+        provider_kind: "openai",
+        model: "gpt-5-mini",
+        base_url: "https://api.openai.example/v1",
+        zone: "us-east",
+        weight: 10u64,
+        max_tokens_per_req: 1_024u64,
+    })?)?
+    let _ = complete_resilient(mut rl_router, req, .None, 1_000u64, |ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "first", 10u64, 5u64, 1_000u64))
+    })?
+    let r_rl = try complete_resilient(mut rl_router, req, .None, 1_000u64, |ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "second", 10u64, 5u64, 1_000u64))
+    })
+    assert match r_rl { .Ok(_) => false, .Err(e) => e is .RateLimited { .. } }
+}
+
+// ---------------------------------------------------------------------------
+// 7. std.Tape property test: TokenBudget, AIMD in_flight & failover conservation
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): ProviderRouter conserves TokenBudget, AIMD in_flight, and failover bounds across random failures" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let tok_cap = 200u64 + tape.pick(800u64)
+    let router = build_two_provider_router(tok_cap, "us-east")?
+    let req = make_simple_req("Property check prompt")?
+    let now_ns = 1_000_000u64
+
+    for _ in 0u64..12u64 {
+        let mode = tape.pick(4u64)
+        now_ns = now_ns + 50_000_000u64
+
+        let _ = try complete_resilient(mut router, req, .None, now_ns, |ep, _r| {
+            if mode == 0u64 {
+                Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "ok", 25u64, 15u64, 1_000_000u64))
+            } else if mode == 1u64 {
+                if ep.id.as_str() == "primary-us" {
+                    Result<ChatResponse, MockProviderErr>.Err(.Upstream503)
+                } else {
+                    Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "fallback", 25u64, 15u64, 2_000_000u64))
+                }
+            } else if mode == 2u64 {
+                Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+            } else {
+                Result<ChatResponse, MockProviderErr>.Err(.BadPrompt400)
+            }
+        })
+
+        // Conservation invariants MUST hold unconditionally after every single call!
+        assert router.in_flight() == 0u64
+        assert router.tokens_spent() <= tok_cap
+        assert router.tokens_spent() + router.tokens_remaining() == tok_cap
+    }
+}

@@ -1,0 +1,855 @@
+/// Multi-provider LLM routing, circuit-breaker failover, adaptive AIMD concurrency control,
+/// token-budget accounting, and strict structured-output decoding (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: composes `heme.chemokine.EndpointRegistry` (P2C EWMA +
+/// zone preference), `heme.platelets.BreakerRegistry` (per-provider 3-state circuit breakers),
+/// `heme.t_reg.AimdLimiter` (linear `ConcurrencyLease` load control), `ratelimit.Limiter`
+/// (outbound QPS ceiling), `schedule.RetryBudget` (failover storm damper), `heme.core.TokenBudget`,
+/// and `heme.neutrophil.validate_json_object_no_dup_keys` into `@inline complete_resilient` and
+/// `@inline complete_structured<T>` without `dyn Trait`, stored closures, or ambient network I/O.
+namespace heme.ai
+
+priv const MAX_URL_BYTES: u64 = 2_048u64
+
+@overflow(wrap)
+priv fn mix_seed(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn default_breaker_cfg() -> heme.platelets.BreakerConfig {
+    heme.platelets.BreakerConfig {
+        window_size: 8u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 15_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+}
+
+priv fn default_aimd_cfg() -> heme.t_reg.AimdConfig fails { AiError } {
+    let bps = try {
+        heme.core.BasisPoints.new(8_000u64)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail AiError.InvalidConfig
+    }
+    heme.t_reg.AimdConfig {
+        min_limit: 1u64,
+        initial_limit: 16u64,
+        max_limit: 128u64,
+        backoff_bps: bps,
+        rtt_threshold_ns: 5_000_000_000u64,
+        increase_step: 1u64,
+        min_utilization_bps: 0u64,
+    }
+}
+
+priv fn strict_ai_json_guard() -> heme.neutrophil.JsonGuardConfig {
+    heme.neutrophil.JsonGuardConfig {
+        max_bytes: MAX_RESPONSE_BYTES,
+        max_depth: 32u64,
+        max_tokens: 8_192u64,
+        max_string_bytes: 65_536u64,
+        max_object_keys: 256u64,
+    }
+}
+
+/// Named parameter spec for constructing a validated `ProviderEndpoint` (prevents string transposition).
+@derive(Eq, Show)
+pub struct ProviderEndpointSpec {
+    pub id: str
+    pub provider_kind: str
+    pub model: str
+    pub base_url: str
+    pub zone: str
+    pub weight: u64 = 100u64
+    pub max_tokens_per_req: u64 = 4_096u64
+}
+
+/// Validated metadata describing one registered LLM provider endpoint (e.g., `primary-us`,
+/// `fallback-eu`, or a local OpenAI-compatible inference server).
+@derive(Eq, Show)
+pub struct ProviderEndpoint {
+    pub id: heme.core.ComponentId
+    pub provider_kind: str
+    pub model: str
+    pub base_url: str
+    pub zone: str
+    pub weight: u64
+    pub max_tokens_per_req: u64
+}
+
+/// Constructs a validated `ProviderEndpoint`, checking component ID syntax, safe model/kind/URL
+/// characters, routing weight (`1..=1_000`), and positive `max_tokens_per_req`.
+pub fn ProviderEndpoint.new(spec: ProviderEndpointSpec) -> ProviderEndpoint fails { AiError } {
+    let id = try {
+        heme.core.ComponentId.parse(spec.id)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail AiError.InvalidConfig
+    }
+    if spec.provider_kind.len() == 0u64 || spec.provider_kind.len() > MAX_MODEL_NAME_BYTES {
+        fail AiError.InvalidConfig
+    }
+    check_text_safe(spec.provider_kind, false)?
+    validate_model_name(spec.model)?
+    if spec.base_url.len() == 0u64 || spec.base_url.len() > MAX_URL_BYTES {
+        fail AiError.InvalidConfig
+    }
+    check_text_safe(spec.base_url, false)?
+    if spec.zone.len() == 0u64 || spec.zone.len() > 64u64 {
+        fail AiError.InvalidConfig
+    }
+    check_text_safe(spec.zone, false)?
+    if spec.weight == 0u64
+        || spec.weight > heme.chemokine.MAX_ENDPOINT_WEIGHT
+        || spec.max_tokens_per_req == 0u64
+    {
+        fail AiError.InvalidConfig
+    }
+    ProviderEndpoint {
+        id,
+        provider_kind: spec.provider_kind.clone(),
+        model: spec.model.clone(),
+        base_url: spec.base_url.clone(),
+        zone: spec.zone.clone(),
+        weight: spec.weight,
+        max_tokens_per_req: spec.max_tokens_per_req,
+    }
+}
+
+/// Validates `ep.base_url` against an attenuated `heme.capabilities.NetScope`, returning an
+/// opaque SSRF-verified `SafeTarget` witness or failing `AiError.UnsafeInput`.
+pub fn ProviderEndpoint.validate_egress(
+    ep: ProviderEndpoint,
+    scope: heme.capabilities.NetScope,
+) -> heme.capabilities.SafeTarget fails { AiError } {
+    try {
+        scope.check_url(ep.base_url)?
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail AiError.UnsafeInput
+    }
+}
+
+/// Validated multi-provider routing, resilience, rate-limit, failover, and JSON-guard configuration.
+@derive(Eq, Show)
+pub struct RouterConfig {
+    pub max_providers: u64 = MAX_PROVIDERS
+    pub max_failover_attempts: u64 = DEFAULT_MAX_FAILOVER_ATTEMPTS
+    pub preferred_zone: str = ""
+    pub breaker_cfg: heme.platelets.BreakerConfig = default_breaker_cfg()
+    pub aimd_cfg: heme.t_reg.AimdConfig
+    pub rate_per_sec: u64 = 100u64
+    pub rate_burst: u64 = 100u64
+    pub token_budget_capacity: u64 = 100_000u64
+    pub failover_budget_capacity: u64 = 100u64
+    pub failover_cost: u64 = 10u64
+    pub json_guard: heme.neutrophil.JsonGuardConfig = strict_ai_json_guard()
+}
+
+/// Returns a validated default `RouterConfig`.
+pub fn RouterConfig.with_defaults() -> RouterConfig fails { AiError } {
+    RouterConfig {
+        aimd_cfg: default_aimd_cfg()?,
+    }
+}
+
+/// Validates every threshold and embedded sub-config of `cfg`.
+pub fn RouterConfig.validate(cfg: RouterConfig) fails { AiError } {
+    if cfg.max_providers == 0u64
+        || cfg.max_providers > MAX_PROVIDERS
+        || cfg.max_failover_attempts == 0u64
+        || cfg.max_failover_attempts > MAX_FAILOVER_ATTEMPTS_CEILING
+        || cfg.rate_burst == 0u64
+        || cfg.token_budget_capacity == 0u64
+        || cfg.failover_budget_capacity == 0u64
+    {
+        fail AiError.InvalidConfig
+    }
+    if cfg.preferred_zone.len() > 64u64 {
+        fail AiError.InvalidConfig
+    }
+    if cfg.preferred_zone.len() > 0u64 {
+        check_text_safe(cfg.preferred_zone, false)?
+    }
+    let brk_ok = try {
+        heme.platelets.BreakerConfig.validate(cfg.breaker_cfg)?
+        true
+    } catch {
+        heme.platelets.PlateletError.InvalidConfig
+        | heme.platelets.PlateletError.CircuitOpen { .. }
+        | heme.platelets.PlateletError.HalfOpenSaturated
+        | heme.platelets.PlateletError.BulkheadFull { .. }
+        | heme.platelets.PlateletError.BulkheadClosed
+        | heme.platelets.PlateletError.RateLimited { .. }
+        | heme.platelets.PlateletError.Timeout { .. }
+        | heme.platelets.PlateletError.Cancelled
+        | heme.platelets.PlateletError.HedgeBudgetExhausted
+        | heme.platelets.PlateletError.RegistryFull { .. } => false
+    }
+    if !brk_ok {
+        fail AiError.InvalidConfig
+    }
+    let aimd_ok = try {
+        heme.t_reg.AimdConfig.validate(cfg.aimd_cfg)?
+        true
+    } catch {
+        heme.t_reg.TregError.InvalidConfig
+        | heme.t_reg.TregError.InvalidTenantId
+        | heme.t_reg.TregError.LimitReached { .. }
+        | heme.t_reg.TregError.QuotaExceeded { .. }
+        | heme.t_reg.TregError.TenantRegistryFull { .. }
+        | heme.t_reg.TregError.UnknownTenant
+        | heme.t_reg.TregError.DuplicateTenant
+        | heme.t_reg.TregError.InvalidSample
+        | heme.t_reg.TregError.AttenuationWidening => false
+    }
+    if !aimd_ok {
+        fail AiError.InvalidConfig
+    }
+    let jg_ok = try {
+        cfg.json_guard.validate()?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !jg_ok {
+        fail AiError.InvalidConfig
+    }
+}
+
+/// Multi-provider LLM router combining P2C EWMA endpoint routing (`heme.chemokine`),
+/// per-provider circuit breakers (`heme.platelets.BreakerRegistry`), adaptive AIMD concurrency
+/// control (`heme.t_reg.AimdLimiter`), token-bucket QPS limiting (`ratelimit.Limiter`),
+/// failover storm damping (`schedule.RetryBudget`), and cumulative `heme.core.TokenBudget`.
+pub struct ProviderRouter {
+    priv cfg: RouterConfig
+    priv endpoints: heme.chemokine.EndpointRegistry
+    priv metadata: std.SecureMap<str, ProviderEndpoint>
+    priv breakers: heme.platelets.BreakerRegistry
+    priv limiter: heme.t_reg.AimdLimiter
+    priv rate_limiter: ratelimit.Limiter
+    priv token_budget: heme.core.TokenBudget
+    priv failover_budget: schedule.RetryBudget
+    priv p2c_seed: u64
+    priv total_requests: u64
+    priv total_succeeded: u64
+    priv total_failovers: u64
+    priv total_rejected: u64
+}
+
+/// Constructs a validated `ProviderRouter` keyed by `sip_key`.
+pub fn ProviderRouter.new(
+    sip_key: std.crypto.SipKey,
+    cfg: RouterConfig,
+) -> ProviderRouter fails { AiError } {
+    RouterConfig.validate(cfg)?
+
+    let decay = try {
+        heme.core.BasisPoints.new(2_500u64)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail AiError.InvalidConfig
+    }
+
+    let endpoints = try {
+        heme.chemokine.EndpointRegistry.new(sip_key, cfg.max_providers, decay)?
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.DuplicateEndpoint
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints => fail AiError.InvalidConfig
+    }
+
+    let breakers = try {
+        heme.platelets.BreakerRegistry.new(sip_key, cfg.breaker_cfg, cfg.max_providers)?
+    } catch {
+        heme.platelets.PlateletError.InvalidConfig
+        | heme.platelets.PlateletError.CircuitOpen { .. }
+        | heme.platelets.PlateletError.HalfOpenSaturated
+        | heme.platelets.PlateletError.BulkheadFull { .. }
+        | heme.platelets.PlateletError.BulkheadClosed
+        | heme.platelets.PlateletError.RateLimited { .. }
+        | heme.platelets.PlateletError.Timeout { .. }
+        | heme.platelets.PlateletError.Cancelled
+        | heme.platelets.PlateletError.HedgeBudgetExhausted
+        | heme.platelets.PlateletError.RegistryFull { .. } => fail AiError.InvalidConfig
+    }
+
+    let limiter = try {
+        heme.t_reg.AimdLimiter.new(cfg.aimd_cfg)?
+    } catch {
+        heme.t_reg.TregError.InvalidConfig
+        | heme.t_reg.TregError.InvalidTenantId
+        | heme.t_reg.TregError.LimitReached { .. }
+        | heme.t_reg.TregError.QuotaExceeded { .. }
+        | heme.t_reg.TregError.TenantRegistryFull { .. }
+        | heme.t_reg.TregError.UnknownTenant
+        | heme.t_reg.TregError.DuplicateTenant
+        | heme.t_reg.TregError.InvalidSample
+        | heme.t_reg.TregError.AttenuationWidening => fail AiError.InvalidConfig
+    }
+
+    let token_budget = try {
+        heme.core.TokenBudget.new(cfg.token_budget_capacity)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail AiError.InvalidConfig
+    }
+
+    let rl_cfg = ratelimit.Config.per_second(cfg.rate_per_sec, cfg.rate_burst)
+    let rate_limiter = ratelimit.Limiter.new(rl_cfg)
+    let failover_budget = schedule.RetryBudget.new(cfg.failover_budget_capacity, 1u64)
+
+    ProviderRouter {
+        cfg: cfg.clone(),
+        endpoints,
+        metadata: heme.core.secure_map_with_key<str, ProviderEndpoint>(sip_key),
+        breakers,
+        limiter,
+        rate_limiter,
+        token_budget,
+        failover_budget,
+        p2c_seed: 0xA1_2026_0001u64,
+        total_requests: 0u64,
+        total_succeeded: 0u64,
+        total_failovers: 0u64,
+        total_rejected: 0u64,
+    }
+}
+
+pub fn ProviderRouter.config(r: ProviderRouter) -> view RouterConfig from { r } { r.cfg }
+pub fn ProviderRouter.provider_count(r: ProviderRouter) -> u64 { r.metadata.len() }
+pub fn ProviderRouter.healthy_provider_count(r: ProviderRouter) -> u64 { r.endpoints.healthy_count() }
+pub fn ProviderRouter.tokens_remaining(r: ProviderRouter) -> u64 { r.token_budget.remaining() }
+pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.spent() }
+pub fn ProviderRouter.in_flight(r: ProviderRouter) -> u64 { r.limiter.in_flight() }
+pub fn ProviderRouter.total_requests(r: ProviderRouter) -> u64 { r.total_requests }
+pub fn ProviderRouter.total_succeeded(r: ProviderRouter) -> u64 { r.total_succeeded }
+pub fn ProviderRouter.total_failovers(r: ProviderRouter) -> u64 { r.total_failovers }
+pub fn ProviderRouter.total_rejected(r: ProviderRouter) -> u64 { r.total_rejected }
+pub fn ProviderRouter.failover_budget_available(r: ProviderRouter) -> u64 { r.failover_budget.available() }
+
+/// Borrows the registered `ProviderEndpoint` for `id_str` in O(1) without allocating.
+pub fn ProviderRouter.provider_view(
+    r: ProviderRouter,
+    id_str: str,
+) -> Option<view ProviderEndpoint> from { r } {
+    r.metadata.get_view_str(id_str)
+}
+
+/// Returns the effective `BreakerState` for provider `id_str` at `now_ns`, or `.None` if absent.
+pub fn ProviderRouter.breaker_state(
+    r: ProviderRouter,
+    id_str: str,
+    now_ns: u64,
+) -> Option<heme.platelets.BreakerState> {
+    r.breakers.state(id_str, now_ns)
+}
+
+/// Registers an LLM `ProviderEndpoint` into the router's `EndpointRegistry`, metadata table,
+/// and per-provider `BreakerRegistry`. Rejects duplicate IDs, invalid fields, or capacity overflow.
+pub fn ProviderRouter.register_provider(
+    mut r: ProviderRouter,
+    move ep: ProviderEndpoint,
+) fails { AiError } {
+    let id_str = ep.id.as_str().to_owned()
+    if r.metadata.contains_str(id_str) || r.metadata.len() >= r.cfg.max_providers {
+        fail AiError.InvalidConfig
+    }
+    if ep.provider_kind.len() == 0u64
+        || ep.provider_kind.len() > MAX_MODEL_NAME_BYTES
+        || ep.base_url.len() == 0u64
+        || ep.base_url.len() > MAX_URL_BYTES
+        || ep.max_tokens_per_req == 0u64
+    {
+        fail AiError.InvalidConfig
+    }
+    check_text_safe(ep.provider_kind, false)?
+    validate_model_name(ep.model)?
+    check_text_safe(ep.base_url, false)?
+
+    let ep_cfg = try {
+        heme.chemokine.EndpointConfig.new(id_str, ep.base_url, ep.zone, ep.weight)?
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.DuplicateEndpoint
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints => fail AiError.InvalidConfig
+    }
+
+    let reg_ok = try {
+        r.endpoints.register(move ep_cfg)?
+        true
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.DuplicateEndpoint
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints => false
+    }
+    if !reg_ok {
+        fail AiError.InvalidConfig
+    }
+
+    let brk_ok = try {
+        r.breakers.register(id_str, r.cfg.breaker_cfg)?
+        true
+    } catch {
+        heme.platelets.PlateletError.InvalidConfig
+        | heme.platelets.PlateletError.CircuitOpen { .. }
+        | heme.platelets.PlateletError.HalfOpenSaturated
+        | heme.platelets.PlateletError.BulkheadFull { .. }
+        | heme.platelets.PlateletError.BulkheadClosed
+        | heme.platelets.PlateletError.RateLimited { .. }
+        | heme.platelets.PlateletError.Timeout { .. }
+        | heme.platelets.PlateletError.Cancelled
+        | heme.platelets.PlateletError.HedgeBudgetExhausted
+        | heme.platelets.PlateletError.RegistryFull { .. } => false
+    }
+    if !brk_ok {
+        match try r.endpoints.deregister(ep.id) {
+            .Ok(_) | .Err(_) => ()
+        }
+        fail AiError.InvalidConfig
+    }
+
+    r.metadata.insert(move id_str, move ep)
+}
+
+/// Validates `ep.base_url` against `net_scope` (blocking SSRF/private IPs) before registering `ep`,
+/// returning the minted `SafeTarget` witness.
+pub fn ProviderRouter.register_provider_with_net_scope(
+    mut r: ProviderRouter,
+    move ep: ProviderEndpoint,
+    net_scope: heme.capabilities.NetScope,
+) -> heme.capabilities.SafeTarget fails { AiError } {
+    let target = ProviderEndpoint.validate_egress(ep, net_scope)?
+    ProviderRouter.register_provider(mut r, move ep)?
+    target
+}
+
+/// Deregisters provider `id_str` from endpoints, metadata, and circuit breakers.
+pub fn ProviderRouter.deregister_provider(mut r: ProviderRouter, id_str: str) -> bool {
+    let removed = match r.metadata.remove(id_str.clone()) {
+        .Some(ep) => {
+            match try r.endpoints.deregister(ep.id) {
+                .Ok(_) | .Err(_) => ()
+            }
+            let _ = r.breakers.remove(id_str)
+            true
+        }
+        .None => false
+    }
+    removed
+}
+
+/// Temporarily ejects provider `id_str` from routing without removing its metadata.
+pub fn ProviderRouter.eject_provider(mut r: ProviderRouter, id_str: str) fails { AiError } {
+    let id = match r.metadata.get_view_str(id_str) {
+        .Some(ep) => ep.id.clone()
+        .None => fail AiError.InvalidConfig
+    }
+    try {
+        r.endpoints.eject(id)?
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.DuplicateEndpoint
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints => fail AiError.InvalidConfig
+    }
+}
+
+/// Restores a previously ejected provider `id_str` back into active routing.
+pub fn ProviderRouter.restore_provider(mut r: ProviderRouter, id_str: str) fails { AiError } {
+    let id = match r.metadata.get_view_str(id_str) {
+        .Some(ep) => ep.id.clone()
+        .None => fail AiError.InvalidConfig
+    }
+    try {
+        r.endpoints.restore(id)?
+    } catch {
+        heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.DuplicateEndpoint
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints => fail AiError.InvalidConfig
+    }
+}
+
+priv fn str_in_vec(list: Vec<str>, needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_admit_candidate(
+    mut router: ProviderRouter,
+    candidate_id: str,
+    req_max_out: u64,
+    tried: Vec<str>,
+    now_ns: u64,
+) -> Option<(ProviderEndpoint, heme.platelets.BreakerTicket)> {
+    if str_in_vec(tried, candidate_id) {
+        return .None
+    }
+    let ep: ProviderEndpoint = match router.metadata.get_view_str(candidate_id) {
+        .Some(m) => {
+            if m.max_tokens_per_req < req_max_out {
+                return .None
+            }
+            ProviderEndpoint {
+                id: m.id.clone(),
+                provider_kind: m.provider_kind.clone(),
+                model: m.model.clone(),
+                base_url: m.base_url.clone(),
+                zone: m.zone.clone(),
+                weight: m.weight,
+                max_tokens_per_req: m.max_tokens_per_req,
+            }
+        }
+        .None => return .None
+    }
+    match try router.breakers.allow(candidate_id, now_ns) {
+        .Ok((ticket, _)) => .Some((move ep, move ticket))
+        .Err(_) => .None
+    }
+}
+
+priv fn pick_next_provider(
+    mut router: ProviderRouter,
+    req_max_out: u64,
+    tried: Vec<str>,
+    now_ns: u64,
+) -> Option<(ProviderEndpoint, heme.platelets.BreakerTicket)> {
+    router.p2c_seed = mix_seed(router.p2c_seed)
+    let seed = router.p2c_seed
+
+    // 1. Primary path: select via P2C EWMA with zone preference
+    let p2c_id_opt: Option<str> = match try heme.chemokine.select_p2c_ewma(
+        router.endpoints,
+        router.cfg.preferred_zone,
+        seed,
+    ) {
+        .Ok(ep_view) => .Some(ep_view.id.as_str().to_owned())
+        .Err(_) => .None
+    }
+    match p2c_id_opt {
+        .Some(pid) => {
+            match try_admit_candidate(mut router, pid, req_max_out, tried, now_ns) {
+                .Some(admitted) => return .Some(move admitted)
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    // 2. Fallback scan: rotate deterministically across remaining routable endpoints whose breaker admits
+    let eps = router.endpoints.endpoints_view()
+    let n = eps.len()
+    if n == 0u64 {
+        return .None
+    }
+    let ids: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if eps[i].is_routable() {
+            ids.push(eps[i].id.as_str().to_owned())
+        }
+    }
+    let m = ids.len()
+    if m == 0u64 {
+        return .None
+    }
+    let start = seed % m
+    for offset in 0u64..m {
+        let idx = (start + offset) % m
+        match try_admit_candidate(mut router, ids[idx], req_max_out, tried, now_ns) {
+            .Some(admitted) => return .Some(move admitted)
+            .None => ()
+        }
+    }
+    .None
+}
+
+/// Executes a validated `ChatRequest` across `router`'s registered LLM providers with automatic
+/// multi-provider failover, P2C EWMA routing, per-provider circuit breakers, adaptive AIMD
+/// concurrency leasing, QPS rate limiting, failover budget damping, and cumulative `TokenBudget`
+/// enforcement.
+///
+/// Never retries caller faults (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`)
+/// or client cancellations, and never leaks `BreakerTicket`, `ConcurrencyLease`, or `active_requests`.
+@inline
+pub fn complete_resilient<E: heme.core.ClassifyError>(
+    mut router: ProviderRouter,
+    req: ChatRequest,
+    deadline_ns: Option<u64>,
+    now_ns: u64,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> ChatResponse fails { AiError } {
+    router.total_requests = heme.core.saturating_add_u64(router.total_requests, 1u64)
+
+    // 1. Validate prompt bounds, message hygiene, and tool schemas BEFORE touching budgets/limiters
+    let prompt_bytes = match try ChatRequest.validate(req) {
+        .Ok(b) => b
+        .Err(err) => {
+            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+            fail err
+        }
+    }
+
+    // 2. Monotonic deadline check
+    match deadline_ns {
+        .Some(dl) => {
+            if heme.core.is_expired(now_ns, dl) {
+                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                fail AiError.DeadlineExceeded
+            }
+        }
+        .None => ()
+    }
+
+    // 3. TokenBudget pre-flight floor check (prevents dispatching when already out of tokens)
+    let min_prompt_tokens = estimate_min_tokens(prompt_bytes)
+    let rem_tokens = router.token_budget.remaining()
+    if rem_tokens < min_prompt_tokens {
+        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+        fail AiError.TokenBudgetExceeded { requested: min_prompt_tokens, remaining: rem_tokens }
+    }
+
+    // 4. Outbound QPS token-bucket check (exhaustive match: ExceedsBurst fails closed!)
+    match router.rate_limiter.check_n(now_ns, 1u64) {
+        .Allowed => ()
+        .Denied { retry_after_ns } => {
+            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+            fail AiError.RateLimited { retry_after_ns }
+        }
+        .ExceedsBurst => {
+            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+            fail AiError.RateLimited { retry_after_ns: std.u64.MAX }
+        }
+    }
+
+    let n_providers = router.metadata.len()
+    if n_providers == 0u64 {
+        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+        fail AiError.ProviderUnavailable
+    }
+    let max_attempts = if router.cfg.max_failover_attempts < n_providers {
+        router.cfg.max_failover_attempts
+    } else {
+        n_providers
+    }
+
+    let tried: Vec<str> = Vec.with_capacity(max_attempts)
+    let attempts = 0u64
+
+    while attempts < max_attempts {
+        // Gate failover retries (attempt >= 1) via `schedule.RetryBudget` to prevent retry storms
+        if attempts > 0u64 {
+            if !router.failover_budget.try_spend(router.cfg.failover_cost) {
+                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                fail AiError.AllProvidersExhausted { attempts }
+            }
+            router.total_failovers = heme.core.saturating_add_u64(router.total_failovers, 1u64)
+        }
+
+        let picked = pick_next_provider(mut router, req.max_output_tokens, tried, now_ns)
+        let (ep, ticket) = match move picked {
+            .Some((ep_val, ticket_val)) => (ep_val, move ticket_val)
+            .None => {
+                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                if attempts == 0u64 {
+                    fail AiError.ProviderUnavailable
+                }
+                fail AiError.AllProvidersExhausted { attempts }
+            }
+        }
+
+        let ep_id_str = ep.id.as_str().to_owned()
+
+        // Acquire adaptive `linear ConcurrencyLease` from `heme.t_reg.AimdLimiter`
+        let lease = match router.limiter.try_acquire() {
+            .Ok(l) => l
+            .Err(_) => {
+                router.breakers.record_ignored(ep_id_str, move ticket)
+                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                fail AiError.Overloaded
+            }
+        }
+
+        match try router.endpoints.acquire_request(ep.id) {
+            .Ok(_) | .Err(_) => ()
+        }
+        attempts = attempts + 1u64
+
+        // Single call site for `@inline` provider callback `invoke`
+        let call_res = invoke(ep.clone(), req)
+
+        match try router.endpoints.release_request(ep.id) {
+            .Ok(_) | .Err(_) => ()
+        }
+
+        match move call_res {
+            .Ok(resp) => {
+                let valid_resp = try ChatResponse.validate(resp)
+                match valid_resp {
+                    .Err(verr) => {
+                        let _ = router.breakers.record_failure(ep_id_str, move ticket, now_ns)
+                        router.limiter.complete_dropped(move lease)
+                        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                        fail verr
+                    }
+                    .Ok(_) => ()
+                }
+
+                let obs_rtt = if resp.latency_ns > 0u64 { resp.latency_ns } else { 1u64 }
+                match try router.endpoints.record_rtt(ep.id, obs_rtt) {
+                    .Ok(_) | .Err(_) => ()
+                }
+                let _ = router.breakers.record_success(ep_id_str, move ticket, now_ns)
+                match try router.limiter.complete_ok(move lease, obs_rtt) {
+                    .Ok(_) | .Err(_) => ()
+                }
+                let _ = router.failover_budget.record_success()
+
+                let min_total = heme.core.saturating_add_u64(
+                    min_prompt_tokens,
+                    estimate_min_tokens(resp.content.len()),
+                )
+                let billed = TokenUsage.effective_total(resp.usage, min_total)
+                let rem_now = router.token_budget.remaining()
+                if !router.token_budget.try_spend(billed) {
+                    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                    fail AiError.TokenBudgetExceeded { requested: billed, remaining: rem_now }
+                }
+
+                router.total_succeeded = heme.core.saturating_add_u64(router.total_succeeded, 1u64)
+                let out = resp
+                out.provider_id = ep_id_str
+                out.attempts = attempts
+                return out
+            }
+            .Err(err) => {
+                let cls = heme.core.ClassifyError.error_class(err)
+                if cls.is_caller_fault() || cls == .Cancelled || cls == .BudgetExceeded {
+                    // Never trip shared provider breaker or failover on caller faults / cancellations!
+                    router.breakers.record_ignored(ep_id_str, move ticket)
+                    router.limiter.cancel(move lease)
+                    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+                    fail AiError.ProviderFailed { class: cls }
+                }
+                let _ = router.breakers.record_failure(ep_id_str, move ticket, now_ns)
+                router.limiter.complete_dropped(move lease)
+                tried.push(move ep_id_str)
+            }
+        }
+    }
+
+    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
+    fail AiError.AllProvidersExhausted { attempts }
+}
+
+/// Executes `complete_resilient` using the ambient `heme.plasma.Ctx` deadline and `std.sys.Clock.now()`.
+@inline
+pub fn complete_resilient_in_ctx<E: heme.core.ClassifyError>(
+    mut router: ProviderRouter,
+    req: ChatRequest,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> ChatResponse needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError } {
+    let ctx = heme.plasma.Ctx.current()
+    let now_ns = std.sys.Clock.now()
+    complete_resilient(mut router, req, ctx.deadline_ns, now_ns, |ep, r| invoke(ep, r))?
+}
+
+/// Runs `complete_resilient`, validates the model's JSON text against `router.config().json_guard`
+/// via `heme.neutrophil.validate_json_object_no_dup_keys` (blocking JSON bombs, lone UTF-16
+/// surrogates, non-objects, and duplicate object keys), and decodes `std.json.decode<T>`.
+@inline
+pub fn complete_structured<T: std.Json, E: heme.core.ClassifyError>(
+    mut router: ProviderRouter,
+    req: ChatRequest,
+    deadline_ns: Option<u64>,
+    now_ns: u64,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> (T, ChatResponse) fails { AiError } {
+    let resp = complete_resilient(mut router, req, deadline_ns, now_ns, |ep, r| invoke(ep, r))?
+    let parsed = parse_structured_output<T>(resp.content, router.cfg.json_guard)?
+    (parsed, resp)
+}
+
+/// Context-aware variant of `complete_structured` reading `heme.plasma.Ctx` and `std.sys.Clock`.
+@inline
+pub fn complete_structured_in_ctx<T: std.Json, E: heme.core.ClassifyError>(
+    mut router: ProviderRouter,
+    req: ChatRequest,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> (T, ChatResponse) needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError } {
+    let ctx = heme.plasma.Ctx.current()
+    let now_ns = std.sys.Clock.now()
+    complete_structured<T, E>(mut router, req, ctx.deadline_ns, now_ns, |ep, r| invoke(ep, r))?
+}

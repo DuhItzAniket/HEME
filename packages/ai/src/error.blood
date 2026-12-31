@@ -1,0 +1,116 @@
+/// Provider-agnostic LLM inference, multi-provider failover, bounded streaming, and strict
+/// structured-output engine for Project HEME (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: defines the secret-free `AiError` taxonomy mapped onto
+/// `heme.core.ClassifyError` and hard prompt, message, tool-schema, provider-cardinality, and
+/// streaming byte ceilings defending LLM-backed services against prompt bombs, bidi/control-char
+/// injection, duplicate-key structured-output exploits, runaway token consumption, and cascading
+/// provider outages. Plain technical name per `NAMING_RATIONALE.md` §2.
+namespace heme.ai
+
+/// Maximum number of LLM providers registered in a single `ProviderRouter` (HashDoS / OOM ceiling).
+pub const MAX_PROVIDERS: u64 = 64u64
+
+/// Maximum number of chat messages permitted in a single `ChatRequest`.
+pub const MAX_MESSAGES: u64 = 256u64
+
+/// Maximum UTF-8 byte length permitted for any single `ChatMessage.content` (`64 KiB`).
+pub const MAX_MESSAGE_BYTES: u64 = 65_536u64
+
+/// Maximum cumulative UTF-8 byte length across all messages and tool schemas in a `ChatRequest` (`512 KiB`).
+pub const MAX_TOTAL_PROMPT_BYTES: u64 = 524_288u64
+
+/// Maximum number of tool schemas declared on a single `ChatRequest`.
+pub const MAX_TOOLS_PER_REQUEST: u64 = 64u64
+
+/// Maximum UTF-8 byte length permitted for an LLM completion or accumulated stream (`256 KiB`).
+pub const MAX_RESPONSE_BYTES: u64 = 262_144u64
+
+/// Maximum UTF-8 byte length permitted for a model identifier or provider kind string.
+pub const MAX_MODEL_NAME_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length permitted for a `ToolSchemaSpec.description`.
+pub const MAX_TOOL_DESC_BYTES: u64 = 1_024u64
+
+/// Maximum number of incremental `StreamChunk` frames accepted by a `StreamAccumulator`.
+pub const MAX_STREAM_CHUNKS: u64 = 4_096u64
+
+/// Maximum number of tool calls permitted inside a single `ChatResponse`.
+pub const MAX_TOOL_CALLS_PER_RESPONSE: u64 = 32u64
+
+/// Default maximum provider attempts (initial attempt + failovers) per `complete_resilient` call.
+pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: u64 = 3u64
+
+/// Hard ceiling on `RouterConfig.max_failover_attempts`.
+pub const MAX_FAILOVER_ATTEMPTS_CEILING: u64 = 16u64
+
+/// Secret-free, `Copy` error taxonomy returned by `heme.ai` request validation, streaming,
+/// provider routing, failover, and structured-output decoding. Never embeds prompt or secret text.
+@derive(Copy, Eq, Show)
+pub enum AiError {
+    /// Invalid router, provider endpoint, rate-limit, breaker, AIMD, or accumulator configuration.
+    InvalidConfig
+    /// Request or response violated structural bounds (empty messages, invalid model, closed stream).
+    InvalidRequest
+    /// Message, prompt, or response exceeded configured byte or chunk ceilings.
+    PromptTooLarge { max_bytes: u64, actual_bytes: u64 }
+    /// Prompt, tool schema, stream chunk, or URL contained forbidden NUL/control/bidi characters.
+    UnsafeInput
+    /// No healthy provider endpoint was registered or admissible by circuit breakers.
+    ProviderUnavailable
+    /// Outbound LLM request rate limiter rejected the call.
+    RateLimited { retry_after_ns: u64 }
+    /// Adaptive `heme.t_reg.AimdLimiter` concurrency ceiling rejected the call.
+    Overloaded
+    /// Cumulative `heme.core.TokenBudget` lacked headroom for the request or billed completion.
+    TokenBudgetExceeded { requested: u64, remaining: u64 }
+    /// Monotonic `heme.plasma` request deadline already expired before or during dispatch.
+    DeadlineExceeded
+    /// Model structured JSON output failed strict object, duplicate-key, complexity, or `std.Json` decoding.
+    StructuredOutputInvalid
+    /// Provider returned a non-retryable or classified fault (preserving exact `ErrorClass`).
+    ProviderFailed { class: heme.core.ErrorClass }
+    /// All eligible failover providers failed or exhausted failover budget after `attempts` tries.
+    AllProvidersExhausted { attempts: u64 }
+}
+
+impl heme.core.ClassifyError for AiError {
+    fn error_class(e: AiError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig
+            | .InvalidRequest
+            | .PromptTooLarge { .. }
+            | .UnsafeInput
+            | .StructuredOutputInvalid => .InvalidInput
+            .ProviderUnavailable | .AllProvidersExhausted { .. } => .Transient
+            .RateLimited { .. } | .Overloaded => .Overloaded
+            .TokenBudgetExceeded { .. } => .BudgetExceeded
+            .DeadlineExceeded => .Timeout
+            .ProviderFailed { class } => class
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn AiError.code(e: AiError) -> str {
+    match e {
+        .InvalidConfig => "AI_INVALID_CONFIG"
+        .InvalidRequest => "AI_INVALID_REQUEST"
+        .PromptTooLarge { .. } => "AI_PROMPT_TOO_LARGE"
+        .UnsafeInput => "AI_UNSAFE_INPUT"
+        .ProviderUnavailable => "AI_PROVIDER_UNAVAILABLE"
+        .RateLimited { .. } => "AI_RATE_LIMITED"
+        .Overloaded => "AI_OVERLOADED"
+        .TokenBudgetExceeded { .. } => "AI_TOKEN_BUDGET_EXCEEDED"
+        .DeadlineExceeded => "AI_DEADLINE_EXCEEDED"
+        .StructuredOutputInvalid => "AI_STRUCTURED_OUTPUT_INVALID"
+        .ProviderFailed { .. } => "AI_PROVIDER_FAILED"
+        .AllProvidersExhausted { .. } => "AI_ALL_PROVIDERS_EXHAUSTED"
+    }
+}
+
+/// Converts `e` into a secret-free cross-module `heme.core.HemeError`.
+pub fn AiError.to_heme_error(e: AiError, move detail: str) -> heme.core.HemeError {
+    let code = AiError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}

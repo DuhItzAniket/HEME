@@ -1,0 +1,24 @@
+/// Provider-agnostic LLM inference, multi-provider failover, bounded streaming, and strict
+/// structured-output engine for Project HEME (`namespace heme.ai`).
+/// Pure Blood (zero FFI, zero `std.Unsafe`) with minimal capabilities (`caps: [.Clock, .Scheduler]`).
+Package {
+    name: "heme.ai"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+        Dep { name: "heme.platelets", source: .Path { path: "../platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.chemokine", source: .Path { path: "../chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
+        Dep { name: "heme.memory", source: .Path { path: "../memory" } }
+        Dep { name: "heme.agent", source: .Path { path: "../agent" } }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}
