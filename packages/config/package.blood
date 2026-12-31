@@ -1,0 +1,16 @@
+/// Typed layered configuration and secret-safe startup validation facade over Blood's official
+/// `pkg/config` and `pkg/toml` (`namespace heme.config`).
+/// Pure Blood (zero FFI, zero `std.Unsafe`) with explicit least-privilege capabilities.
+Package {
+    name: "heme.config"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

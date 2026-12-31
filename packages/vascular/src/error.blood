@@ -1,0 +1,108 @@
+/// Outbound SSRF-guarded, load-balanced, pooled, and resilient transport client errors
+/// (`namespace heme.vascular`).
+///
+/// Engineering summary: wraps outbound URL SSRF enforcement, graceful-drain rejection, cascade
+/// priority shedding, AIMD concurrency limits, circuit-breaker/bulkhead/pool saturation, and
+/// upstream HTTP transport failures into a single classified `VascularError`.
+namespace heme.vascular
+
+/// Typed error returned by `heme.vascular` outbound transport configuration and execution.
+@derive(Eq, Show)
+pub enum VascularError {
+    InvalidConfig { reason: str }
+    InvalidRequest { reason: str }
+    SsrfBlocked { reason: str }
+    Draining
+    DeadlineExceeded
+    ShedByCascade { priority: str }
+    ConcurrencyLimited
+    BulkheadRejected { code: str }
+    PoolExhausted { endpoint: str }
+    NoHealthyEndpoints
+    CircuitOpen { endpoint: str }
+    UpstreamFailed { endpoint: str, status: u16, class: heme.core.ErrorClass, message: str }
+    TransportFailed { endpoint: str, class: heme.core.ErrorClass, message: str }
+    AllAttemptsExhausted { attempts: u64, last_class: heme.core.ErrorClass, last_message: str }
+}
+
+/// Stable machine-readable error code for structured telemetry and HTTP/RPC error mapping.
+pub fn VascularError.code(err: VascularError) -> str {
+    match err {
+        .InvalidConfig { .. } => "VASC_INVALID_CONFIG"
+        .InvalidRequest { .. } => "VASC_INVALID_REQUEST"
+        .SsrfBlocked { .. } => "VASC_SSRF_BLOCKED"
+        .Draining => "VASC_DRAINING"
+        .DeadlineExceeded => "VASC_DEADLINE_EXCEEDED"
+        .ShedByCascade { .. } => "VASC_SHED_BY_CASCADE"
+        .ConcurrencyLimited => "VASC_CONCURRENCY_LIMITED"
+        .BulkheadRejected { code } => code.clone()
+        .PoolExhausted { .. } => "VASC_POOL_EXHAUSTED"
+        .NoHealthyEndpoints => "VASC_NO_HEALTHY_ENDPOINTS"
+        .CircuitOpen { .. } => "VASC_CIRCUIT_OPEN"
+        .UpstreamFailed { .. } => "VASC_UPSTREAM_FAILED"
+        .TransportFailed { .. } => "VASC_TRANSPORT_FAILED"
+        .AllAttemptsExhausted { .. } => "VASC_ALL_ATTEMPTS_EXHAUSTED"
+    }
+}
+
+impl heme.core.ClassifyError for VascularError {
+    fn error_class(err: Self) -> heme.core.ErrorClass {
+        match err {
+            .InvalidConfig { .. } => .Internal
+            .InvalidRequest { .. } => .InvalidInput
+            .SsrfBlocked { .. } => .Forbidden
+            .ShedByCascade { .. }
+            | .ConcurrencyLimited
+            | .BulkheadRejected { .. }
+            | .PoolExhausted { .. } => .Overloaded
+            .Draining
+            | .NoHealthyEndpoints
+            | .CircuitOpen { .. } => .Transient
+            .DeadlineExceeded => .Timeout
+            .UpstreamFailed { class, .. } => class
+            .TransportFailed { class, .. } => class
+            .AllAttemptsExhausted { last_class, .. } => last_class
+        }
+    }
+
+    fn fault_origin(err: Self) -> heme.core.FaultOrigin {
+        match err {
+            .SsrfBlocked { .. } => .Security
+            .InvalidRequest { .. } => .Caller
+            .InvalidConfig { .. }
+            | .Draining
+            | .ShedByCascade { .. }
+            | .ConcurrencyLimited
+            | .BulkheadRejected { .. }
+            | .PoolExhausted { .. } => .Local
+            .DeadlineExceeded
+            | .NoHealthyEndpoints
+            | .CircuitOpen { .. }
+            | .UpstreamFailed { .. }
+            | .TransportFailed { .. }
+            | .AllAttemptsExhausted { .. } => .Downstream
+        }
+    }
+}
+
+/// Converts `err` into a canonical `heme.core.HemeError`.
+pub fn VascularError.to_heme_error(err: VascularError) -> heme.core.HemeError {
+    let code = VascularError.code(err)
+    let msg = match err {
+        .InvalidConfig { reason } => reason.clone()
+        .InvalidRequest { reason } => reason.clone()
+        .SsrfBlocked { reason } => reason.clone()
+        .Draining => "outbound client is draining; new requests rejected"
+        .DeadlineExceeded => "outbound request deadline already exceeded"
+        .ShedByCascade { priority } => "outbound request shed by cascade containment (priority=$priority)"
+        .ConcurrencyLimited => "outbound AIMD concurrency limit reached"
+        .BulkheadRejected { code: c } => "outbound bulkhead rejected request ($c)"
+        .PoolExhausted { endpoint } => "outbound connection pool exhausted for endpoint $endpoint"
+        .NoHealthyEndpoints => "no healthy outbound endpoints available"
+        .CircuitOpen { endpoint } => "circuit breaker open for endpoint $endpoint"
+        .UpstreamFailed { endpoint, status, message, .. } => "upstream $endpoint returned status $status: $message"
+        .TransportFailed { endpoint, message, .. } => "transport failure on endpoint $endpoint: $message"
+        .AllAttemptsExhausted { attempts, last_message, .. } => "all $attempts outbound attempts failed: $last_message"
+    }
+    heme.core.HemeError.from_classified(err, code, msg)
+}

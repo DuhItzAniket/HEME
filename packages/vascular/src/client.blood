@@ -1,0 +1,1293 @@
+/// Outbound SSRF-guarded, load-balanced, pooled, and resilient HTTP/service transport client
+/// (`VascularClient`) integrating Blood's `pkg/http` and `pkg/pool` with HEME's capability
+/// attenuation, graceful drain, cascade load shedding, adaptive concurrency, EWMA P2C routing,
+/// per-endpoint circuit breaking, bulkhead isolation, and W3C trace/baggage propagation.
+///
+/// Engineering summary: every outbound call passes fail-closed `NetScope.check_url` SSRF
+/// verification (emitting `SafeTarget.canonical_url()`), enforces `DrainCoordinator` +
+/// `CascadeCoordinator` + `AimdLimiter` + `Bulkhead` + `pool.KeyedPool` + per-endpoint
+/// `CircuitBreaker` + `chemokine.select_p2c_ewma` failover, and propagates `heme.plasma.Ctx`
+/// (`X-Correlation-Id`, `traceparent`, plaintext-only `baggage`, and monotonic `X-Timeout-Ms`).
+namespace heme.vascular
+
+/// Default maximum failover attempts across distinct healthy endpoints for idempotent requests.
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 3u64
+
+/// Hard upper bound on `VascularConfig.max_attempts` preventing retry amplification storms.
+pub const MAX_ATTEMPTS_CEILING: u64 = 8u64
+
+/// Default total pooled connection slots across all endpoints in `pool.KeyedPool`.
+pub const DEFAULT_POOL_MAX_SIZE: u64 = 64u64
+
+/// Default maximum concurrent/idle pooled connection slots per endpoint.
+pub const DEFAULT_POOL_MAX_PER_ENDPOINT: u64 = 16u64
+
+/// Default idle connection TTL in nanoseconds (60 seconds).
+pub const DEFAULT_POOL_IDLE_TTL_NS: u64 = 60_000_000_000u64
+
+/// Default maximum connection slot lifetime in nanoseconds (5 minutes).
+pub const DEFAULT_POOL_MAX_LIFETIME_NS: u64 = 300_000_000_000u64
+
+/// Maximum custom headers accepted on a single `OutboundRequest`.
+pub const MAX_OUTBOUND_HEADERS: u64 = 64u64
+
+/// Maximum outbound request body size in bytes (8 MiB).
+pub const MAX_OUTBOUND_BODY_BYTES: u64 = 8_388_608u64
+
+/// Validated configuration for `VascularClient`.
+@derive(Eq, Show)
+pub struct VascularConfig {
+    pub max_attempts: u64 = DEFAULT_MAX_ATTEMPTS
+    pub preferred_zone: str = ""
+    pub pool_max_size: u64 = DEFAULT_POOL_MAX_SIZE
+    pub pool_max_per_endpoint: u64 = DEFAULT_POOL_MAX_PER_ENDPOINT
+    pub pool_idle_ttl_ns: u64 = DEFAULT_POOL_IDLE_TTL_NS
+    pub pool_max_lifetime_ns: u64 = DEFAULT_POOL_MAX_LIFETIME_NS
+    pub default_timeout_ns: u64 = 10_000_000_000u64
+    pub propagate_baggage: bool = true
+    pub max_response_bytes: u64 = http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+}
+
+/// Validates `cfg`, rejecting zero/out-of-range attempt limits, pool capacities, or timeouts.
+pub fn VascularConfig.validate(cfg: VascularConfig) fails { VascularError } {
+    if cfg.max_attempts == 0u64 || cfg.max_attempts > MAX_ATTEMPTS_CEILING {
+        fail VascularError.InvalidConfig { reason: "max_attempts must be in 1..=8" }
+    }
+    if cfg.pool_max_size == 0u64 || cfg.pool_max_per_endpoint == 0u64 || cfg.pool_max_per_endpoint > cfg.pool_max_size {
+        fail VascularError.InvalidConfig { reason: "pool_max_per_endpoint must be in 1..=pool_max_size" }
+    }
+    if cfg.default_timeout_ns == 0u64 {
+        fail VascularError.InvalidConfig { reason: "default_timeout_ns must be > 0" }
+    }
+    if cfg.max_response_bytes == 0u64 {
+        fail VascularError.InvalidConfig { reason: "max_response_bytes must be > 0" }
+    }
+}
+
+/// Validated outbound request descriptor sent through `VascularClient`.
+@derive(Eq)
+pub struct OutboundRequest {
+    pub method: http.Method
+    pub path: str
+    pub query: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub priority: heme.coagulation.PriorityTier = .Normal
+    /// Non-idempotent methods (`POST`, `PATCH`, `CONNECT`) default to at most 1 attempt unless
+    /// the caller explicitly opts in with an idempotency key.
+    pub retry_non_idempotent: bool = false
+}
+
+/// Builds a `GET` `OutboundRequest` for `path`.
+pub fn OutboundRequest.get(path: str) -> OutboundRequest {
+    OutboundRequest { method: .Get, path: path.clone() }
+}
+
+/// Builds a `POST` `OutboundRequest` for `path` carrying `body`.
+pub fn OutboundRequest.post(path: str, move body: Vec<u8>) -> OutboundRequest {
+    OutboundRequest { method: .Post, path: path.clone(), body }
+}
+
+/// Builds a `PUT` `OutboundRequest` for `path` carrying `body`.
+pub fn OutboundRequest.put(path: str, move body: Vec<u8>) -> OutboundRequest {
+    OutboundRequest { method: .Put, path: path.clone(), body }
+}
+
+/// Builds a `DELETE` `OutboundRequest` for `path`.
+pub fn OutboundRequest.delete(path: str) -> OutboundRequest {
+    OutboundRequest { method: .Delete, path: path.clone() }
+}
+
+/// Returns a copy of `req` with explicit query string (without leading `'?'`).
+pub fn OutboundRequest.with_query(move req: OutboundRequest, query: str) -> OutboundRequest {
+    let OutboundRequest { method, path, query: _, headers, body, priority, retry_non_idempotent } = move req
+    OutboundRequest { method, path, query: .Some(query.clone()), headers, body, priority, retry_non_idempotent }
+}
+
+/// Appends header `(name, value)` to `req`.
+pub fn OutboundRequest.with_header(move req: OutboundRequest, name: str, value: str) -> OutboundRequest {
+    let OutboundRequest { method, path, query, headers, body, priority, retry_non_idempotent } = move req
+    headers.push((name.clone(), value.clone()))
+    OutboundRequest { method, path, query, headers, body, priority, retry_non_idempotent }
+}
+
+/// Sets the cascade priority tier of `req`.
+pub fn OutboundRequest.with_priority(
+    move req: OutboundRequest,
+    priority: heme.coagulation.PriorityTier,
+) -> OutboundRequest {
+    let OutboundRequest { method, path, query, headers, body, priority: _, retry_non_idempotent } = move req
+    OutboundRequest { method, path, query, headers, body, priority, retry_non_idempotent }
+}
+
+/// Explicitly enables or disables failover retries on non-idempotent methods (`POST`/`PATCH`).
+pub fn OutboundRequest.with_retry_non_idempotent(
+    move req: OutboundRequest,
+    allow: bool,
+) -> OutboundRequest {
+    let OutboundRequest { method, path, query, headers, body, priority, retry_non_idempotent: _ } = move req
+    OutboundRequest { method, path, query, headers, body, priority, retry_non_idempotent: allow }
+}
+
+priv fn validate_path_str(path: str) fails { VascularError } {
+    let n = path.len()
+    if n == 0u64 || path.byte(0u64) != '/' {
+        fail VascularError.InvalidRequest { reason: "outbound request path must start with '/'" }
+    }
+    if n > heme.capabilities.MAX_URL_BYTES {
+        fail VascularError.InvalidRequest { reason: "outbound request path exceeds MAX_URL_BYTES" }
+    }
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '\\' || b == '?' || b == '#' || b == '@' {
+            fail VascularError.InvalidRequest { reason: "outbound request path contains forbidden character" }
+        }
+    }
+}
+
+priv fn validate_query_str(query: str) fails { VascularError } {
+    let n = query.len()
+    if n > heme.capabilities.MAX_URL_BYTES {
+        fail VascularError.InvalidRequest { reason: "outbound request query exceeds MAX_URL_BYTES" }
+    }
+    for i in 0u64..n {
+        let b = query.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '\\' || b == '#' {
+            fail VascularError.InvalidRequest { reason: "outbound request query contains forbidden character" }
+        }
+    }
+}
+
+/// Validates path, query, headers, and body size of `req`.
+pub fn OutboundRequest.validate(req: OutboundRequest) fails { VascularError } {
+    validate_path_str(req.path)?
+    match req.query {
+        .Some(q) => validate_query_str(q)?
+        .None => ()
+    }
+    if req.headers.len() > MAX_OUTBOUND_HEADERS {
+        fail VascularError.InvalidRequest { reason: "outbound request header count exceeds MAX_OUTBOUND_HEADERS" }
+    }
+    for i in 0u64..req.headers.len() {
+        if !http.is_valid_request_header(req.headers[i].0, req.headers[i].1) {
+            fail VascularError.InvalidRequest { reason: "invalid or forbidden outbound HTTP header" }
+        }
+    }
+    if req.body.len() > MAX_OUTBOUND_BODY_BYTES {
+        fail VascularError.InvalidRequest { reason: "outbound request body exceeds MAX_OUTBOUND_BODY_BYTES" }
+    }
+}
+
+/// Successful (or non-transient 4xx) response returned by `VascularClient`.
+@derive(Eq, Show)
+pub struct OutboundResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub endpoint_id: str
+    pub canonical_url: str
+    pub attempts: u64
+    pub elapsed_ns: u64
+    pub pool_reused: bool
+}
+
+/// Returns `true` iff `r.status` is 2xx (`200..=299`).
+pub fn OutboundResponse.is_ok(r: OutboundResponse) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+/// Decodes `r.body` as UTF-8 text.
+pub fn OutboundResponse.text(r: OutboundResponse) -> str fails { VascularError } {
+    try {
+        std.text.from_utf8_slice(r.body.view_of())?
+    } catch {
+        std.Malformed { .. } => fail VascularError.TransportFailed {
+            endpoint: r.endpoint_id.clone(),
+            class: .InvalidInput,
+            message: "response body is not valid UTF-8",
+        }
+    }
+}
+
+/// Result returned by an inline transport callback supplied to `VascularClient.execute_with_transport`.
+@derive(Eq)
+pub struct TransportOutput {
+    pub status: u16
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub latency_ns: u64 = 0u64
+}
+
+/// Failure returned by an inline transport callback supplied to `VascularClient.execute_with_transport`.
+@derive(Eq, Show)
+pub struct TransportError {
+    pub class: heme.core.ErrorClass
+    pub message: str
+    pub latency_ns: u64 = 0u64
+}
+
+/// Constructs a retryable `Timeout` `TransportError`.
+pub fn TransportError.timeout(message: str, latency_ns: u64) -> TransportError {
+    TransportError { class: .Timeout, message: message.clone(), latency_ns }
+}
+
+/// Constructs a retryable `Transient` `TransportError`.
+pub fn TransportError.unavailable(message: str, latency_ns: u64) -> TransportError {
+    TransportError { class: .Transient, message: message.clone(), latency_ns }
+}
+
+/// Constructs a non-retryable `InvalidInput` `TransportError`.
+pub fn TransportError.invalid_input(message: str) -> TransportError {
+    TransportError { class: .InvalidInput, message: message.clone(), latency_ns: 0u64 }
+}
+
+/// Point-in-time metrics and connection-pool statistics for `VascularClient`.
+@derive(Eq, Show)
+pub struct VascularStats {
+    pub total_requests: u64
+    pub total_succeeded: u64
+    pub total_failed: u64
+    pub total_failovers: u64
+    pub total_ssrf_blocked: u64
+    pub total_drain_rejected: u64
+    pub total_cascade_shed: u64
+    pub pool_hits: u64
+    pub pool_misses: u64
+    pub pool_in_use: u64
+    pub pool_idle: u64
+}
+
+/// Stateful outbound SSRF-guarded, load-balanced, pooled, and resilient transport client.
+pub struct VascularClient {
+    pub cfg: VascularConfig
+    pub net_scope: heme.capabilities.NetScope
+    pub endpoints: heme.chemokine.EndpointRegistry
+    pub breakers: heme.platelets.BreakerRegistry
+    pub limiter: heme.t_reg.AimdLimiter
+    pub cascade: heme.coagulation.CascadeCoordinator
+    priv base_urls: std.SecureMap<str, str>
+    priv conn_pool: pool.KeyedPool<str, u64>
+    priv next_slot_id: u64
+    priv p2c_seed: u64
+    priv total_requests: u64
+    priv total_succeeded: u64
+    priv total_failed: u64
+    priv total_failovers: u64
+    priv total_ssrf_blocked: u64
+    priv total_drain_rejected: u64
+    priv total_cascade_shed: u64
+}
+
+/// Constructs a validated `VascularClient` backed by `pool.KeyedPool`, `NetScope`,
+/// `EndpointRegistry`, `BreakerRegistry`, `AimdLimiter`, and `CascadeCoordinator`.
+pub fn VascularClient.new(
+    sip_key: std.crypto.SipKey,
+    cfg: VascularConfig,
+    move net_scope: heme.capabilities.NetScope,
+    move endpoints: heme.chemokine.EndpointRegistry,
+    move breakers: heme.platelets.BreakerRegistry,
+    move limiter: heme.t_reg.AimdLimiter,
+    move cascade: heme.coagulation.CascadeCoordinator,
+) -> VascularClient fails { VascularError } {
+    cfg.validate()?
+    let pcfg = pool.Config {
+        max_size: cfg.pool_max_size,
+        min_idle: 0u64,
+        idle_ttl_ns: cfg.pool_idle_ttl_ns,
+        max_lifetime_ns: cfg.pool_max_lifetime_ns,
+        max_keys: heme.chemokine.MAX_ENDPOINTS,
+    }
+    let conn_pool = try {
+        pool.KeyedPool.new<str, u64>(pcfg, cfg.pool_max_per_endpoint)?
+    } catch {
+        pool.Error.InvalidConfig | pool.Error.Full | pool.Error.Closed | pool.Error.KeyLimitReached => {
+            fail VascularError.InvalidConfig { reason: "invalid connection pool configuration" }
+        }
+    }
+    VascularClient {
+        cfg: VascularConfig {
+            max_attempts: cfg.max_attempts,
+            preferred_zone: cfg.preferred_zone.clone(),
+            pool_max_size: cfg.pool_max_size,
+            pool_max_per_endpoint: cfg.pool_max_per_endpoint,
+            pool_idle_ttl_ns: cfg.pool_idle_ttl_ns,
+            pool_max_lifetime_ns: cfg.pool_max_lifetime_ns,
+            default_timeout_ns: cfg.default_timeout_ns,
+            propagate_baggage: cfg.propagate_baggage,
+            max_response_bytes: cfg.max_response_bytes,
+        },
+        net_scope: move net_scope,
+        endpoints: move endpoints,
+        breakers: move breakers,
+        limiter: move limiter,
+        cascade: move cascade,
+        base_urls: heme.core.secure_map_with_key<str, str>(sip_key),
+        conn_pool: move conn_pool,
+        next_slot_id: 1u64,
+        p2c_seed: 1u64,
+        total_requests: 0u64,
+        total_succeeded: 0u64,
+        total_failed: 0u64,
+        total_failovers: 0u64,
+        total_ssrf_blocked: 0u64,
+        total_drain_rejected: 0u64,
+        total_cascade_shed: 0u64,
+    }
+}
+
+priv fn safe_origin_url(target: heme.capabilities.SafeTarget) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(target.scheme())
+    out.push_str("://")
+    let host = target.host()
+    let is_v6 = target.is_ip_literal() && std.text.contains(host, ":")
+    if is_v6 {
+        out.push_byte('[')
+        out.push_str(host)
+        out.push_byte(']')
+    } else {
+        out.push_str(host)
+    }
+    let port = target.port()
+    let is_def = (target.scheme() == "https" && port == 443u16) || (target.scheme() == "http" && port == 80u16)
+    if !is_def {
+        out.push_byte(':')
+        let ptxt = ""
+        port.show(mut ptxt)
+        out.push_str(ptxt)
+    }
+    out.into_str_lossy()
+}
+
+priv fn map_cap_ssrf_error(err: heme.capabilities.CapError) -> VascularError {
+    match err {
+        .HostDenied { host } => .SsrfBlocked { reason: "outbound host denied by NetScope: $host" }
+        .PrivateIpBlocked { ip } => .SsrfBlocked { reason: "non-global IP blocked by NetScope: $ip" }
+        .SchemeDenied { scheme } => .SsrfBlocked { reason: "URL scheme denied by NetScope: $scheme" }
+        .PortDenied { port } => .SsrfBlocked { reason: "destination port denied by NetScope: $port" }
+        .InvalidUrl { reason } => .SsrfBlocked { reason: reason.clone() }
+        _ => .SsrfBlocked { reason: "outbound target denied by capability scope" }
+    }
+}
+
+/// Verifies `raw_url` against `client.net_scope`, incrementing `total_ssrf_blocked` and failing
+/// `VascularError.SsrfBlocked` on any scheme/host/port/private-IP/authority-differential violation.
+pub fn VascularClient.verify_url(
+    mut client: VascularClient,
+    raw_url: str,
+) -> heme.capabilities.SafeTarget fails { VascularError } {
+    try {
+        client.net_scope.check_url(raw_url)?
+    } catch {
+        err => {
+            client.total_ssrf_blocked = heme.core.saturating_add_u64(client.total_ssrf_blocked, 1u64)
+            fail map_cap_ssrf_error(err)
+        }
+    }
+}
+
+/// Registers an outbound upstream endpoint after validating `base_url` against `client.net_scope`.
+/// Stores only the canonicalized origin (`scheme://host[:port]`) and adds the endpoint to
+/// `client.endpoints`.
+pub fn VascularClient.register_endpoint(
+    mut client: VascularClient,
+    id_str: str,
+    base_url: str,
+    zone: str,
+    weight: u64,
+) fails { VascularError } {
+    let target = client.verify_url(base_url)?
+    let origin = safe_origin_url(target)
+    let ep_cfg = try {
+        heme.chemokine.EndpointConfig.new(id_str, origin, zone, weight)?
+    } catch {
+        heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => {
+            fail VascularError.InvalidConfig { reason: "invalid endpoint id, zone, or weight" }
+        }
+    }
+    try {
+        client.endpoints.register(ep_cfg)?
+    } catch {
+        heme.chemokine.ChemokineError.RegistryFull { .. } => {
+            fail VascularError.InvalidConfig { reason: "endpoint registry full" }
+        }
+        heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => {
+            fail VascularError.InvalidConfig { reason: "endpoint registration failed" }
+        }
+    }
+    client.base_urls.insert(id_str.clone(), origin)
+}
+
+/// Removes endpoint `id_str` from routing and origin lookup.
+pub fn VascularClient.deregister_endpoint(mut client: VascularClient, id_str: str) -> bool {
+    let _ = client.base_urls.remove(id_str)
+    let _ = client.breakers.remove(id_str)
+    match try heme.core.ComponentId.parse(id_str) {
+        .Ok(cid) => try {
+            client.endpoints.deregister(cid)?
+            true
+        } catch {
+            heme.chemokine.ChemokineError.InvalidConfig
+            | heme.chemokine.ChemokineError.InvalidEndpoint
+            | heme.chemokine.ChemokineError.NoHealthyEndpoints
+            | heme.chemokine.ChemokineError.RegistryFull { .. }
+            | heme.chemokine.ChemokineError.EndpointNotFound
+            | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+        }
+        .Err(_) => false
+    }
+}
+
+/// Returns a point-in-time snapshot of client dispatch and connection-pool statistics.
+pub fn VascularClient.stats(client: VascularClient) -> VascularStats {
+    let pstats = client.conn_pool.stats()
+    VascularStats {
+        total_requests: client.total_requests,
+        total_succeeded: client.total_succeeded,
+        total_failed: client.total_failed,
+        total_failovers: client.total_failovers,
+        total_ssrf_blocked: client.total_ssrf_blocked,
+        total_drain_rejected: client.total_drain_rejected,
+        total_cascade_shed: client.total_cascade_shed,
+        pool_hits: pstats.hits,
+        pool_misses: pstats.misses,
+        pool_in_use: pstats.in_use,
+        pool_idle: pstats.idle,
+    }
+}
+
+/// Evicts idle/lifetime-expired slots from `client`'s `KeyedPool` as of `now_ns`, returning the
+/// count of evicted slots.
+pub fn VascularClient.evict_expired_pool_slots(mut client: VascularClient, now_ns: u64) -> u64 {
+    let evicted = client.conn_pool.evict_expired(now_ns)
+    evicted.len()
+}
+
+/// Closes `client`'s underlying connection pool and returns the number of drained idle slots.
+pub fn VascularClient.close_pool(mut client: VascularClient) -> u64 {
+    let drained = client.conn_pool.close()
+    drained.len()
+}
+
+// ---------------------------------------------------------------------------
+// Plasma Context Propagation & `http.ClientRequest` Assembly
+// ---------------------------------------------------------------------------
+
+/// Builds the full outbound HTTP header list by combining `req.headers` with propagated
+/// `heme.plasma.RequestContext` headers (`X-Correlation-Id`, `X-Request-Id`, W3C `traceparent`,
+/// plaintext-only `baggage`, and remaining monotonic `X-Timeout-Ms`).
+///
+/// Redacted secrets inside `RequestContext.baggage` are NEVER emitted (`format_baggage_header`
+/// excludes all redacted entries by construction).
+pub fn build_outbound_headers(
+    req: OutboundRequest,
+    ctx_opt: Option<heme.plasma.RequestContext>,
+    now_ns: u64,
+    propagate_baggage: bool,
+) -> Vec<(str, str)> {
+    let out = Vec.with_capacity<(str, str)>(req.headers.len() + 6u64)
+    for i in 0u64..req.headers.len() {
+        out.push((req.headers[i].0.clone(), req.headers[i].1.clone()))
+    }
+    match ctx_opt {
+        .None => ()
+        .Some(ctx) => {
+            out.push(("X-Correlation-Id", ctx.correlation_id.as_str().to_owned()))
+            match ctx.request_id {
+                .Some(rid) => out.push(("X-Request-Id", rid.as_str().to_owned()))
+                .None => ()
+            }
+            match ctx.span {
+                .Some(sc) => out.push(("traceparent", heme.plasma.format_traceparent(sc)))
+                .None => ()
+            }
+            if propagate_baggage && !ctx.baggage.is_empty() {
+                let bg_hdr = heme.plasma.format_baggage_header(ctx.baggage)
+                if bg_hdr.len() > 0u64 && http.is_valid_request_header("baggage", bg_hdr) {
+                    out.push(("baggage", bg_hdr))
+                }
+            }
+            match ctx.remaining_ns(now_ns) {
+                .Some(rem_ns) => {
+                    let rem_ms = if rem_ns == 0u64 { 1u64 } else { (rem_ns + 999_999u64) / 1_000_000u64 }
+                    let ms_txt = ""
+                    rem_ms.show(mut ms_txt)
+                    out.push(("X-Timeout-Ms", ms_txt))
+                }
+                .None => ()
+            }
+        }
+    }
+    out
+}
+
+/// Converts a verified `canonical_url`, headers, body, and timeout into an official
+/// `http.ClientRequest` ready for `http.Client.execute`.
+pub fn build_http_client_request(
+    method: http.Method,
+    canonical_url: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    timeout_ns: u64,
+    max_response_bytes: u64,
+) -> http.ClientRequest fails { VascularError } {
+    let total_ms = if timeout_ns == 0u64 {
+        1u64
+    } else {
+        let ms = (timeout_ns + 999_999u64) / 1_000_000u64
+        if ms == 0u64 { 1u64 } else { ms }
+    }
+    let connect_ms = if total_ms < 10_000u64 { total_ms } else { 10_000u64 }
+    let headers_ms = if total_ms < 30_000u64 { total_ms } else { 30_000u64 }
+    let idle_ms = if total_ms < 30_000u64 { total_ms } else { 30_000u64 }
+
+    let hreq = http.ClientRequest.new(method, canonical_url)
+        .with_timeout(http.ClientTimeout { connect_ms, headers_ms, total_ms, idle_ms })
+        .with_max_response_bytes(max_response_bytes)
+    if body.len() > 0u64 {
+        hreq = hreq.with_bytes_body(body.clone())
+    }
+    for i in 0u64..headers.len() {
+        hreq = try {
+            hreq.with_header(headers[i].0, headers[i].1)?
+        } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => {
+                fail VascularError.InvalidRequest { reason: "invalid outbound HTTP header rejected by http.ClientRequest" }
+            }
+        }
+    }
+    hreq
+}
+
+// ---------------------------------------------------------------------------
+// Internal Selection, Mixing & Error Classification Helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn mix_seed_u64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn priority_label(p: heme.coagulation.PriorityTier) -> str {
+    match p {
+        .Critical => "critical"
+        .High => "high"
+        .Normal => "normal"
+        .BestEffort => "best_effort"
+    }
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_transient_http_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16
+}
+
+priv fn classify_http_status(status: u16) -> heme.core.ErrorClass {
+    if status == 408u16 || status == 504u16 {
+        .Timeout
+    } else if status == 429u16 {
+        .Overloaded
+    } else if status == 401u16 {
+        .Unauthorized
+    } else if status == 403u16 {
+        .Forbidden
+    } else if status == 404u16 {
+        .NotFound
+    } else if status == 409u16 {
+        .Conflict
+    } else if status >= 400u16 && status < 500u16 {
+        .InvalidInput
+    } else if status == 502u16 || status == 503u16 {
+        .Transient
+    } else {
+        .Internal
+    }
+}
+
+priv fn select_candidate_endpoint(
+    mut client: VascularClient,
+    tried: Vec<str>,
+    now_ns: u64,
+) -> Result<str, VascularError> {
+    let seed = client.p2c_seed
+    client.p2c_seed = heme.core.saturating_add_u64(client.p2c_seed, 1u64)
+
+    // Fast path: P2C+EWMA selection when the chosen endpoint is untried and its circuit is not Open.
+    if tried.len() == 0u64 {
+        let p2c: Option<str> = try {
+            let ep = heme.chemokine.select_p2c_ewma(client.endpoints, client.cfg.preferred_zone, seed)?
+            .Some(ep.id.as_str().to_owned())
+        } catch {
+            heme.chemokine.ChemokineError.NoHealthyEndpoints
+            | heme.chemokine.ChemokineError.InvalidConfig
+            | heme.chemokine.ChemokineError.InvalidEndpoint
+            | heme.chemokine.ChemokineError.RegistryFull { .. }
+            | heme.chemokine.ChemokineError.EndpointNotFound
+            | heme.chemokine.ChemokineError.DuplicateEndpoint => .None
+        }
+        match p2c {
+            .Some(name) => {
+                let is_open = match client.breakers.state(name, now_ns) {
+                    .Some(.Open) => true
+                    _ => false
+                }
+                if !is_open {
+                    return .Ok(name)
+                }
+            }
+            .None => return .Err(VascularError.NoHealthyEndpoints)
+        }
+    }
+
+    // Failover path: pick the lowest load-score routable endpoint not in `tried` whose breaker is not Open,
+    // preferring `preferred_zone` whenever an eligible endpoint exists there.
+    let vals = client.endpoints.endpoints_view()
+    let has_pref = client.cfg.preferred_zone.len() > 0u64
+    let best_zone_name = ""
+    let best_zone_score = std.u64.MAX
+    let best_any_name = ""
+    let best_any_score = std.u64.MAX
+    let saw_routable = false
+    let open_ep_name = ""
+
+    for i in 0u64..vals.len() {
+        let ep = vals[i]
+        if !ep.is_routable() {
+            continue
+        }
+        saw_routable = true
+        let name = ep.id.as_str()
+        if str_vec_contains(tried, name) {
+            continue
+        }
+        let is_open = match client.breakers.state(name, now_ns) {
+            .Some(.Open) => true
+            _ => false
+        }
+        if is_open {
+            if open_ep_name.len() == 0u64 {
+                open_ep_name = name.to_owned()
+            }
+            continue
+        }
+        let score = ep.load_score()
+        if has_pref && ep.zone == client.cfg.preferred_zone {
+            if best_zone_name.len() == 0u64 || score < best_zone_score {
+                best_zone_name = name.to_owned()
+                best_zone_score = score
+            }
+        }
+        if best_any_name.len() == 0u64 || score < best_any_score {
+            best_any_name = name.to_owned()
+            best_any_score = score
+        }
+    }
+
+    if best_zone_name.len() > 0u64 {
+        return .Ok(best_zone_name)
+    }
+    if best_any_name.len() > 0u64 {
+        return .Ok(best_any_name)
+    }
+    if open_ep_name.len() > 0u64 {
+        return .Err(VascularError.CircuitOpen { endpoint: open_ep_name })
+    }
+    if !saw_routable {
+        return .Err(VascularError.NoHealthyEndpoints)
+    }
+    .Err(VascularError.NoHealthyEndpoints)
+}
+
+priv fn assemble_raw_url(origin: str, req: OutboundRequest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(origin)
+    out.push_str(req.path)
+    match req.query {
+        .Some(q) => {
+            if q.len() > 0u64 {
+                out.push_byte('?')
+                out.push_str(q)
+            }
+        }
+        .None => ()
+    }
+    out.into_str_lossy()
+}
+
+priv fn try_endpoint_acquire(mut endpoints: heme.chemokine.EndpointRegistry, cid: heme.core.ComponentId) -> bool {
+    try {
+        endpoints.acquire_request(cid)?
+        true
+    } catch {
+        heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+    }
+}
+
+priv fn try_endpoint_release_and_rtt(
+    mut endpoints: heme.chemokine.EndpointRegistry,
+    cid: heme.core.ComponentId,
+    rtt_ns: u64,
+    record_rtt: bool,
+) -> bool {
+    try {
+        endpoints.release_request(cid)?
+        if record_rtt {
+            endpoints.record_rtt(cid, rtt_ns)?
+        }
+        true
+    } catch {
+        heme.chemokine.ChemokineError.EndpointNotFound
+        | heme.chemokine.ChemokineError.InvalidConfig
+        | heme.chemokine.ChemokineError.InvalidEndpoint
+        | heme.chemokine.ChemokineError.NoHealthyEndpoints
+        | heme.chemokine.ChemokineError.RegistryFull { .. }
+        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
+    }
+}
+
+priv fn complete_aimd_ok_safe(
+    mut limiter: heme.t_reg.AimdLimiter,
+    move lease: heme.t_reg.ConcurrencyLease,
+    rtt_ns: u64,
+) -> bool {
+    let eff = if rtt_ns == 0u64 { 1u64 } else { rtt_ns }
+    try {
+        limiter.complete_ok(move lease, eff)?
+        true
+    } catch {
+        heme.t_reg.TregError.InvalidSample
+        | heme.t_reg.TregError.InvalidConfig
+        | heme.t_reg.TregError.InvalidTenantId
+        | heme.t_reg.TregError.LimitReached { .. }
+        | heme.t_reg.TregError.QuotaExceeded { .. }
+        | heme.t_reg.TregError.TenantRegistryFull { .. }
+        | heme.t_reg.TregError.UnknownTenant
+        | heme.t_reg.TregError.DuplicateTenant
+        | heme.t_reg.TregError.AttenuationWidening => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core `@inline` Transport Execution Engine (zero stored closures, zero sockets)
+// ---------------------------------------------------------------------------
+
+/// Executes `req` through the full HEME outbound resilience, SSRF, pooling, load-balancing,
+/// and failover pipeline using an `@inline` transport callback:
+///
+/// 1. Request lexical validation + `DrainCoordinator` admission (`DrainGuard`).
+/// 2. Monotonic deadline check (`RequestContext.remaining_ns`).
+/// 3. `CascadeCoordinator` priority load shedding (with unconditional mixed seed).
+/// 4. `AimdLimiter` adaptive concurrency lease + optional `Bulkhead` permit.
+/// 5. Bounded failover loop (`1` for non-idempotent methods unless opted in, up to `max_attempts`):
+///    - `chemokine.select_p2c_ewma` (with zone preference & failover exclusion)
+///    - Mandatory fail-closed `NetScope.check_url` -> `SafeTarget.canonical_url()`
+///    - Per-endpoint `BreakerRegistry.allow` (`BreakerTicket`)
+///    - Per-endpoint `pool.KeyedPool.acquire` (`KeyedTicket`)
+///    - `EndpointRegistry.acquire_request` / `release_request` + `record_rtt`
+///    - `heme.plasma` header propagation (`X-Correlation-Id`, `traceparent`, plaintext `baggage`, `X-Timeout-Ms`)
+///    - Invokes `transport(endpoint_id, canonical_url, headers, body, timeout_ns)`
+///
+/// All linear handles (`DrainGuard`, `ConcurrencyLease`, `BulkheadPermit`, `BreakerTicket`,
+/// `pool.KeyedTicket`) are guaranteed to be consumed on every normal and error exit path.
+@inline
+pub fn VascularClient.execute_with_transport(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    ctx_opt: Option<heme.plasma.RequestContext>,
+    drain_opt: Option<view heme.lifecycle.DrainCoordinator>,
+    bulkhead_opt: Option<heme.platelets.BulkheadHandle>,
+    now_ns: u64,
+    transport: (str, str, Vec<(str, str)>, Vec<u8>, u64) -> Result<TransportOutput, TransportError> from { transport },
+) -> OutboundResponse fails { VascularError } {
+    client.total_requests = heme.core.saturating_add_u64(client.total_requests, 1u64)
+
+    // 1. Validate request lexically before consuming any resources.
+    try {
+        req.validate()?
+    } catch {
+        err => {
+            client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+            fail err
+        }
+    }
+
+    // 2. Enforce graceful shutdown drain guard if supplied.
+    match drain_opt {
+        .Some(dc) => match dc.enter_work() {
+            .Some(guard) => {
+                defer dc.finish_work(move guard)
+                execute_with_bulkhead(mut client, req, ctx_opt, bulkhead_opt, now_ns, transport)?
+            }
+            .None => {
+                client.total_drain_rejected = heme.core.saturating_add_u64(client.total_drain_rejected, 1u64)
+                client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+                fail VascularError.Draining
+            }
+        }
+        .None => execute_with_bulkhead(mut client, req, ctx_opt, bulkhead_opt, now_ns, transport)?
+    }
+}
+
+@inline
+priv fn execute_with_bulkhead(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    ctx_opt: Option<heme.plasma.RequestContext>,
+    bulkhead_opt: Option<heme.platelets.BulkheadHandle>,
+    now_ns: u64,
+    transport: (str, str, Vec<(str, str)>, Vec<u8>, u64) -> Result<TransportOutput, TransportError> from { transport },
+) -> OutboundResponse fails { VascularError } {
+    match bulkhead_opt {
+        .Some(bh) => {
+            let permit = try {
+                bh.try_acquire()?
+            } catch {
+                heme.platelets.PlateletError.BulkheadClosed => {
+                    client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+                    fail VascularError.BulkheadRejected { code: "PLT_BULKHEAD_CLOSED" }
+                }
+                heme.platelets.PlateletError.BulkheadFull { .. }
+                | heme.platelets.PlateletError.InvalidConfig
+                | heme.platelets.PlateletError.CircuitOpen { .. }
+                | heme.platelets.PlateletError.HalfOpenSaturated
+                | heme.platelets.PlateletError.RateLimited { .. }
+                | heme.platelets.PlateletError.Timeout { .. }
+                | heme.platelets.PlateletError.Cancelled
+                | heme.platelets.PlateletError.HedgeBudgetExhausted
+                | heme.platelets.PlateletError.RegistryFull { .. } => {
+                    client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+                    fail VascularError.BulkheadRejected { code: "PLT_BULKHEAD_FULL" }
+                }
+            }
+            defer heme.platelets.BulkheadHandle.release(bh, move permit)
+            execute_with_transport_admitted(mut client, req, ctx_opt, now_ns, transport)?
+        }
+        .None => execute_with_transport_admitted(mut client, req, ctx_opt, now_ns, transport)?
+    }
+}
+
+@inline
+priv fn execute_with_transport_admitted(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    ctx_opt: Option<heme.plasma.RequestContext>,
+    now_ns: u64,
+    transport: (str, str, Vec<(str, str)>, Vec<u8>, u64) -> Result<TransportOutput, TransportError> from { transport },
+) -> OutboundResponse fails { VascularError } {
+    // 3. Enforce monotonic deadline ceiling.
+    let timeout_ns = match ctx_opt {
+        .Some(ctx) => {
+            if ctx.is_expired(now_ns) {
+                client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+                fail VascularError.DeadlineExceeded
+            }
+            match ctx.remaining_ns(now_ns) {
+                .Some(rem) => {
+                    if rem == 0u64 {
+                        client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+                        fail VascularError.DeadlineExceeded
+                    }
+                    if rem < client.cfg.default_timeout_ns { rem } else { client.cfg.default_timeout_ns }
+                }
+                .None => client.cfg.default_timeout_ns
+            }
+        }
+        .None => client.cfg.default_timeout_ns
+    }
+
+    // 4. Cascade priority load shedding with unconditional mixed seed (no Recovering starvation).
+    let cascade_seed = mix_seed_u64(client.p2c_seed)
+    client.p2c_seed = heme.core.saturating_add_u64(client.p2c_seed, 1u64)
+    let cascade_slot = cascade_seed % 10_000u64
+    match client.cascade.admit(req.priority, cascade_slot) {
+        .Ok(_) => ()
+        .Err(_) => {
+            client.total_cascade_shed = heme.core.saturating_add_u64(client.total_cascade_shed, 1u64)
+            client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+            fail VascularError.ShedByCascade { priority: priority_label(req.priority) }
+        }
+    }
+
+    // 6. Acquire AIMD adaptive concurrency lease (consumed cleanly right after the attempt loop).
+    let aimd_lease = match client.limiter.try_acquire() {
+        .Ok(l) => move l
+        .Err(_) => {
+            client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+            fail VascularError.ConcurrencyLimited
+        }
+    }
+
+    // 7. Build propagated outbound headers once (never emits Redacted secrets).
+    let out_headers = build_outbound_headers(req, ctx_opt, now_ns, client.cfg.propagate_baggage)
+
+    let allow_failover = req.method.is_idempotent() || req.retry_non_idempotent
+    let max_tries = if allow_failover { client.cfg.max_attempts } else { 1u64 }
+    let tried = Vec.with_capacity<str>(max_tries)
+    let attempts_done = 0u64
+    let total_elapsed = 0u64
+    let final_outcome: Result<OutboundResponse, VascularError> = .Err(VascularError.NoHealthyEndpoints)
+    let aimd_status = 0u8 // 0 = cancel, 1 = success, 2 = failure
+    let last_success_rtt = 1_000_000u64
+
+    while attempts_done < max_tries {
+        let ep_name = match select_candidate_endpoint(mut client, tried, now_ns) {
+            .Ok(name) => name
+            .Err(err) => {
+                if attempts_done == 0u64 {
+                    final_outcome = .Err(err)
+                }
+                break
+            }
+        }
+        tried.push(ep_name.clone())
+
+        // Look up endpoint origin URL and re-verify full assembled URL through NetScope (SSRF gate).
+        let origin_opt: Option<str> = match client.base_urls.get_view_str(ep_name) {
+            .Some(u) => .Some(u.to_owned())
+            .None => .None
+        }
+        let origin = match origin_opt {
+            .Some(u) => u
+            .None => {
+                final_outcome = .Err(VascularError.NoHealthyEndpoints)
+                break
+            }
+        }
+        let raw_url = assemble_raw_url(origin, req)
+        let target_res = try client.verify_url(raw_url)
+        let canonical_url = match target_res {
+            .Ok(t) => t.canonical_url()
+            .Err(err) => {
+                aimd_status = 0u8
+                final_outcome = .Err(err)
+                break
+            }
+        }
+
+        // Per-endpoint circuit breaker admission.
+        let brk_res = try client.breakers.allow(ep_name, now_ns)
+        let breaker_ticket = match move brk_res {
+            .Ok((tkt, _)) => move tkt
+            .Err(_) => {
+                final_outcome = .Err(VascularError.CircuitOpen { endpoint: ep_name.clone() })
+                attempts_done = heme.core.saturating_add_u64(attempts_done, 1u64)
+                if attempts_done < max_tries {
+                    client.total_failovers = heme.core.saturating_add_u64(client.total_failovers, 1u64)
+                }
+                continue
+            }
+        }
+
+        // Per-endpoint keyed connection pool checkout (`pkg/pool`).
+        let pool_res = try client.conn_pool.acquire(ep_name, now_ns)
+        let (pool_slot_id, pool_reused, pool_ticket) = match move pool_res {
+            .Ok(pool.KeyedAcquireOutcome.Reused { value, ticket }) => (value, true, move ticket)
+            .Ok(pool.KeyedAcquireOutcome.Create { ticket }) => {
+                let sid = client.next_slot_id
+                client.next_slot_id = heme.core.saturating_add_u64(client.next_slot_id, 1u64)
+                (sid, false, move ticket)
+            }
+            .Err(_) => {
+                client.breakers.record_ignored(ep_name, move breaker_ticket)
+                final_outcome = .Err(VascularError.PoolExhausted { endpoint: ep_name.clone() })
+                attempts_done = heme.core.saturating_add_u64(attempts_done, 1u64)
+                if attempts_done < max_tries {
+                    client.total_failovers = heme.core.saturating_add_u64(client.total_failovers, 1u64)
+                }
+                continue
+            }
+        }
+
+        attempts_done = heme.core.saturating_add_u64(attempts_done, 1u64)
+
+        // Track live active request on `chemokine.EndpointRegistry`.
+        let ep_cid_res = try heme.core.ComponentId.parse(ep_name)
+        match ep_cid_res {
+            .Ok(cid) => { let _ = try_endpoint_acquire(mut client.endpoints, cid) }
+            .Err(_) => ()
+        }
+
+        // Execute transport hop (zero Vec clones in loop — passes borrows directly).
+        let hop_res = transport(
+            ep_name,
+            canonical_url,
+            out_headers,
+            req.body,
+            timeout_ns,
+        )
+
+        match move hop_res {
+            .Ok(out) => {
+                let rtt = if out.latency_ns == 0u64 { 1_000_000u64 } else { out.latency_ns }
+                total_elapsed = heme.core.saturating_add_u64(total_elapsed, out.latency_ns)
+                match ep_cid_res {
+                    .Ok(cid) => { let _ = try_endpoint_release_and_rtt(mut client.endpoints, cid, rtt, true) }
+                    .Err(_) => ()
+                }
+
+                if is_transient_http_status(out.status) {
+                    // Transient upstream failure (5xx / 429 / 408 / 425): discard slot & record breaker failure.
+                    let _ = client.conn_pool.release_if_healthy(move pool_ticket, pool_slot_id, false, now_ns)
+                    let _ = client.breakers.record_failure(ep_name, move breaker_ticket, now_ns)
+                    let cls = classify_http_status(out.status)
+                    aimd_status = 2u8
+                    if attempts_done < max_tries {
+                        client.total_failovers = heme.core.saturating_add_u64(client.total_failovers, 1u64)
+                        final_outcome = .Err(VascularError.AllAttemptsExhausted {
+                            attempts: attempts_done,
+                            last_class: cls,
+                            last_message: "upstream $ep_name returned HTTP ${out.status}",
+                        })
+                    } else if attempts_done == 1u64 {
+                        final_outcome = .Err(VascularError.UpstreamFailed {
+                            endpoint: ep_name.clone(),
+                            status: out.status,
+                            class: cls,
+                            message: "upstream returned HTTP ${out.status}",
+                        })
+                    } else {
+                        final_outcome = .Err(VascularError.AllAttemptsExhausted {
+                            attempts: attempts_done,
+                            last_class: cls,
+                            last_message: "upstream $ep_name returned HTTP ${out.status}",
+                        })
+                    }
+                } else {
+                    // 2xx / 3xx or non-transient 4xx (caller fault): keep pool slot healthy; do NOT trip breaker on 4xx.
+                    let _ = client.conn_pool.release_if_healthy(move pool_ticket, pool_slot_id, true, now_ns)
+                    if out.status < 400u16 {
+                        let _ = client.breakers.record_success(ep_name, move breaker_ticket, now_ns)
+                        aimd_status = 1u8
+                        last_success_rtt = rtt
+                    } else {
+                        client.breakers.record_ignored(ep_name, move breaker_ticket)
+                        aimd_status = 0u8
+                    }
+                    final_outcome = .Ok(OutboundResponse {
+                        status: out.status,
+                        headers: move out.headers,
+                        body: move out.body,
+                        endpoint_id: ep_name.clone(),
+                        canonical_url,
+                        attempts: attempts_done,
+                        elapsed_ns: total_elapsed,
+                        pool_reused,
+                    })
+                    break
+                }
+            }
+            .Err(terr) => {
+                total_elapsed = heme.core.saturating_add_u64(total_elapsed, terr.latency_ns)
+                match ep_cid_res {
+                    .Ok(cid) => { let _ = try_endpoint_release_and_rtt(mut client.endpoints, cid, 0u64, false) }
+                    .Err(_) => ()
+                }
+                client.conn_pool.discard(move pool_ticket)
+
+                if terr.class.is_retryable() {
+                    let _ = client.breakers.record_failure(ep_name, move breaker_ticket, now_ns)
+                    aimd_status = 2u8
+                    if attempts_done < max_tries {
+                        client.total_failovers = heme.core.saturating_add_u64(client.total_failovers, 1u64)
+                        final_outcome = .Err(VascularError.AllAttemptsExhausted {
+                            attempts: attempts_done,
+                            last_class: terr.class,
+                            last_message: terr.message.clone(),
+                        })
+                    } else if attempts_done == 1u64 {
+                        final_outcome = .Err(VascularError.TransportFailed {
+                            endpoint: ep_name.clone(),
+                            class: terr.class,
+                            message: terr.message.clone(),
+                        })
+                    } else {
+                        final_outcome = .Err(VascularError.AllAttemptsExhausted {
+                            attempts: attempts_done,
+                            last_class: terr.class,
+                            last_message: terr.message.clone(),
+                        })
+                    }
+                } else {
+                    // Non-retryable caller/security/cancelled error: never trip breaker, never retry.
+                    client.breakers.record_ignored(ep_name, move breaker_ticket)
+                    aimd_status = 0u8
+                    final_outcome = .Err(VascularError.TransportFailed {
+                        endpoint: ep_name.clone(),
+                        class: terr.class,
+                        message: terr.message.clone(),
+                    })
+                    break
+                }
+            }
+        }
+    }
+
+    // Consume `aimd_lease` cleanly once.
+    if aimd_status == 1u8 {
+        let _ = complete_aimd_ok_safe(mut client.limiter, move aimd_lease, last_success_rtt)
+    } else if aimd_status == 2u8 {
+        client.limiter.complete_dropped(move aimd_lease)
+    } else {
+        client.limiter.cancel(move aimd_lease)
+    }
+
+    match move final_outcome {
+        .Ok(resp) => {
+            client.total_succeeded = heme.core.saturating_add_u64(client.total_succeeded, 1u64)
+            resp
+        }
+        .Err(err) => {
+            client.total_failed = heme.core.saturating_add_u64(client.total_failed, 1u64)
+            fail err
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ambient `heme.plasma.Ctx` & Official `pkg/http` (`http.Client`) Bridges
+// ---------------------------------------------------------------------------
+
+/// Convenience wrapper reading the ambient `heme.plasma.Ctx` automatically before invoking
+/// `execute_with_transport`.
+@inline
+pub fn VascularClient.execute_in_ctx_with_transport(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    drain_opt: Option<view heme.lifecycle.DrainCoordinator>,
+    bulkhead_opt: Option<heme.platelets.BulkheadHandle>,
+    now_ns: u64,
+    transport: (str, str, Vec<(str, str)>, Vec<u8>, u64) -> Result<TransportOutput, TransportError> from { transport },
+) -> OutboundResponse needs { heme.plasma.Ctx } fails { VascularError } {
+    let ctx = heme.plasma.Ctx.current()
+    client.execute_with_transport(req, .Some(ctx), drain_opt, bulkhead_opt, now_ns, transport)?
+}
+
+priv fn map_http_client_error(err: http.ClientError) -> TransportError {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => TransportError { class: .Timeout, message: "http client request timed out", latency_ns: 0u64 }
+            .Cancelled => TransportError { class: .Cancelled, message: "http client request cancelled", latency_ns: 0u64 }
+            .Connect { detail } => TransportError { class: .Transient, message: detail.clone(), latency_ns: 0u64 }
+            .Dns { detail, .. } => TransportError { class: .Transient, message: detail.clone(), latency_ns: 0u64 }
+            .Transport { detail } => TransportError { class: .Transient, message: detail.clone(), latency_ns: 0u64 }
+            .BodyRead { detail } => TransportError { class: .Transient, message: detail.clone(), latency_ns: 0u64 }
+            .PrivateAddress { .. } | .Insecure | .Downgrade { .. } => {
+                TransportError { class: .Forbidden, message: "http client blocked insecure or private target", latency_ns: 0u64 }
+            }
+            .InvalidUrl { detail } => TransportError { class: .InvalidInput, message: detail.clone(), latency_ns: 0u64 }
+            .InvalidHeader { .. } => TransportError { class: .InvalidInput, message: "invalid HTTP header", latency_ns: 0u64 }
+            .Tls { detail, .. } => TransportError { class: .Transient, message: detail.clone(), latency_ns: 0u64 }
+            .BadRedirect { detail } => TransportError { class: .InvalidInput, message: detail.clone(), latency_ns: 0u64 }
+            .TooManyRedirects { .. } => TransportError { class: .InvalidInput, message: "too many redirects", latency_ns: 0u64 }
+        }
+        .Response { status, .. } => {
+            TransportError {
+                class: classify_http_status(status),
+                message: "http client response error (status=$status)",
+                latency_ns: 0u64,
+            }
+        }
+    }
+}
+
+priv fn collect_response_headers(h: http.ClientHeaders) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let entries = h.entries()
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        match h.get(name) {
+            .Some(v) => out.push((name.clone(), v))
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Executes `req` over Blood's official `http.Client` service (`http.Client.Host`,
+/// `http.Client.Reactor`, or deterministic offline `http.Client.Stub` in tests), enforcing the
+/// full `VascularClient` SSRF, drain, cascade, AIMD, bulkhead, pool, breaker, and failover stack.
+pub fn VascularClient.execute_http(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    ctx_opt: Option<heme.plasma.RequestContext>,
+    drain_opt: Option<view heme.lifecycle.DrainCoordinator>,
+    bulkhead_opt: Option<heme.platelets.BulkheadHandle>,
+    now_ns: u64,
+) -> OutboundResponse needs { http.Client } fails { VascularError } {
+    let method = req.method
+    let max_resp_bytes = client.cfg.max_response_bytes
+    client.execute_with_transport(
+        req,
+        ctx_opt,
+        drain_opt,
+        bulkhead_opt,
+        now_ns,
+        |_ep, canonical_url, headers, body, timeout_ns| {
+            let hreq_res = try build_http_client_request(
+                method,
+                canonical_url,
+                headers,
+                body,
+                timeout_ns,
+                max_resp_bytes,
+            )
+            let hreq = match move hreq_res {
+                .Ok(r) => move r
+                .Err(_) => return .Err(TransportError.invalid_input("failed building http.ClientRequest"))
+            }
+            let exec_res = try http.Client.execute(hreq)
+            match move exec_res {
+                .Ok(resp) => {
+                    let resp_headers = collect_response_headers(resp.headers)
+                    .Ok(TransportOutput {
+                        status: resp.status,
+                        headers: move resp_headers,
+                        body: resp.body,
+                        latency_ns: 1_000_000u64,
+                    })
+                }
+                .Err(cerr) => .Err(map_http_client_error(cerr))
+            }
+        },
+    )?
+}
+
+/// Ambient-context variant of `execute_http` automatically reading `heme.plasma.Ctx`.
+pub fn VascularClient.execute_http_in_ctx(
+    mut client: VascularClient,
+    req: OutboundRequest,
+    drain_opt: Option<view heme.lifecycle.DrainCoordinator>,
+    bulkhead_opt: Option<heme.platelets.BulkheadHandle>,
+    now_ns: u64,
+) -> OutboundResponse needs { heme.plasma.Ctx, http.Client } fails { VascularError } {
+    let ctx = heme.plasma.Ctx.current()
+    client.execute_http(req, .Some(ctx), drain_opt, bulkhead_opt, now_ns)?
+}
