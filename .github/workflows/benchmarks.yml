@@ -137,12 +137,13 @@ jobs:
           fi
 
           blood bench "${ARGS[@]}" 2>&1 | tee -a "$OUT_FILE"
+          blood bench --json "${ARGS[@]}" > target/bench/benchmark-results.json
 
       - name: Upload benchmark report artifact
         uses: actions/upload-artifact@v4
         with:
           name: heme-benchmark-report
-          path: target/bench/benchmark-results.txt
+          path: target/bench/
           retention-days: 30
 
       - name: Write step summary

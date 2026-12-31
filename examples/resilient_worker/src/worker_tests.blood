@@ -1,0 +1,83 @@
+/// End-to-end tests for the `heme.resilient_worker` example verifying lifecycle DAG ordering,
+/// capability attenuation, secret-safe baggage redaction, retry recovery, fail-closed SSRF and
+/// path-traversal containment, and graceful drain with zero wall-clock `sleep()` calls.
+namespace heme.resilient_worker
+
+test "resilient_worker runs full five-package workflow deterministically with zero sleep" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let report = run_worker_scenario()?
+
+        assert report.service_name == "resilient-worker"
+        assert report.start_order.len() == 5u64
+        assert report.start_order[0u64] == "config"
+        assert report.start_order[4u64] == "worker"
+        assert report.shutdown_order.len() == 5u64
+        assert report.shutdown_order[0u64] == "worker"
+        assert report.shutdown_order[4u64] == "config"
+
+        assert report.correlation_id == "corr-worker-001"
+        assert report.tenant == "acme"
+        assert report.secret_hidden_from_plain_get
+        assert report.secret_hidden_from_header
+
+        assert report.ingest_attempts == 2u64
+        assert report.ingest_committed_bytes == 512u64
+        assert report.budget_remaining_calls == 3u64
+        assert report.budget_remaining_bytes == 7_680u64
+
+        assert report.ssrf_blocked_code == "CAP_PRIVATE_IP_BLOCKED"
+        assert report.ssrf_attempts == 1u64
+        assert report.traversal_blocked_code == "CAP_PATH_TRAVERSAL"
+        assert report.traversal_attempts == 1u64
+
+        assert report.breaker_state == .Closed
+        assert report.breaker_failures == 1u64
+        assert report.bulkhead_available == 2u64
+
+        assert report.rejected_after_drain
+        assert report.drained_cleanly
+        assert report.final_phase == .Stopped
+
+        let rendered = format_worker_report(report)
+        assert std.text.contains(rendered, "[heme.resilient_worker] service=resilient-worker")
+        assert std.text.contains(rendered, "job.ingest status=ok attempts=2 committed_bytes=512")
+        assert std.text.contains(rendered, "job.ssrf status=blocked code=CAP_PRIVATE_IP_BLOCKED attempts=1")
+        assert std.text.contains(rendered, "job.traversal status=blocked code=CAP_PATH_TRAVERSAL attempts=1")
+        assert std.text.contains(rendered, "phase=Stopped")
+        assert !std.text.contains(rendered, "demo-worker-credential-01")
+    }
+}
+
+test "resilient_worker classifies transient vs security capability errors via heme.core.ClassifyError" {
+    let transient = WorkerError.UpstreamTransient { attempt: 1u64 }
+    assert heme.core.ClassifyError.error_class(transient) == .Transient
+    assert heme.core.is_error_retryable(transient)
+
+    let ssrf = WorkerError.CapabilityDenied {
+        code: "CAP_PRIVATE_IP_BLOCKED",
+        class: .Forbidden,
+    }
+    assert heme.core.ClassifyError.error_class(ssrf) == .Forbidden
+    assert !heme.core.is_error_retryable(ssrf)
+
+    let herr = heme.core.HemeError.from_classified(
+        ssrf,
+        "CAP_PRIVATE_IP_BLOCKED",
+        "outbound IMDS target denied",
+    )
+    assert herr.http_status() == 403u16
+    assert !herr.is_retryable()
+
+    let invalid = WorkerError.InvalidJob { reason: "empty payload" }
+    assert heme.core.ClassifyError.error_class(invalid) == .InvalidInput
+    assert !heme.core.is_error_retryable(invalid)
+}
+
+test "resilient_worker scenario is repeatable across consecutive runs without leaking state" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let first = run_worker_scenario()?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000i64 })
+        let second = run_worker_scenario()?
+        assert first == second
+    }
+}

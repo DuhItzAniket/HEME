@@ -1,0 +1,22 @@
+/// Cross-package Phase 3 integration test suite exercising `heme.core`, `heme.plasma`,
+/// `heme.capabilities`, `heme.lifecycle`, and `heme.platelets` together under deterministic
+/// virtual clocks (`std.sys.Clock.Test`), `std.sys.Signals.Test`, and `std.tasks.PoolTasks`.
+/// Explicit least-privilege capabilities (`caps: [.Clock, .Process, .Scheduler]`), zero FFI,
+/// zero `std.Unsafe`, and zero wall-clock `sleep()` calls.
+Package {
+    name: "heme.phase3_integration"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Process, .Scheduler]
+    test_caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

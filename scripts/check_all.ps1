@@ -41,37 +41,58 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("heme-check-" + [System.
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
-    Write-Host "==> [1/6] Workspace & Security Verification (verify_workspace.py --strict-security)"
+    Write-Host "==> [1/9] Workspace & Security Verification (verify_workspace.py --strict-security)"
     & $Python (Join-Path $RepoRoot 'tools\verify_workspace.py') --strict-security
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [2/6] Blood Version"
+    Write-Host "==> [2/9] Blood Version"
     & $Blood --version
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [3/6] Blood Check (workspace)"
+    Write-Host "==> [3/9] Blood Check (workspace)"
     & $Blood check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [4/6] Blood Lint (workspace)"
+    Write-Host "==> [4/9] Blood Lint (workspace)"
     & $Blood lint
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [5/6] Blood Test (workspace)"
+    Write-Host "==> [5/9] Blood Test (auto-routed workspace)"
     & $Blood test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    Write-Host "==> [6/9] Blood Test (--engine native)"
+    & $Blood test --engine native
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "==> [7/9] Blood Test (--guard)"
+    & $Blood test --guard
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     $OutBin = Join-Path $TempDir 'hello_heme.exe'
+    $WorkerBin = Join-Path $TempDir 'resilient_worker.exe'
     if ($Release) {
-        Write-Host "==> [6/6] Blood Build (--release) & Smoke Run (heme.hello_heme.main)"
+        Write-Host "==> [8/9] Blood Build (--release) & Smoke Run (heme.hello_heme.main)"
         & $Blood build --release heme.hello_heme.main -o $OutBin
     } else {
-        Write-Host "==> [6/6] Blood Build (--dev) & Smoke Run (heme.hello_heme.main)"
+        Write-Host "==> [8/9] Blood Build (--dev) & Smoke Run (heme.hello_heme.main)"
         & $Blood build --dev heme.hello_heme.main -o $OutBin
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     & $OutBin
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($Release) {
+        Write-Host "==> [9/9] Blood Build (--release) & Smoke Run (heme.resilient_worker.main)"
+        & $Blood build --release heme.resilient_worker.main -o $WorkerBin
+    } else {
+        Write-Host "==> [9/9] Blood Build (--dev) & Smoke Run (heme.resilient_worker.main)"
+        & $Blood build --dev heme.resilient_worker.main -o $WorkerBin
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    & $WorkerBin
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "ALL CHECKS PASSED."

@@ -132,11 +132,13 @@ jobs:
           mkdir -p target/release-val
           REL_LOG="${RUNNER_TEMP}/release-val-build.log"
           blood build --release heme.hello_heme.main -o target/release-val/hello_heme 2>&1 | tee "$REL_LOG"
+          blood build --release heme.resilient_worker.main -o target/release-val/resilient_worker 2>&1 | tee -a "$REL_LOG"
           if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
             echo "::error::Clang BLK-001 miscompile warning emitted during release validation!"
             exit 1
           fi
           ./target/release-val/hello_heme
+          ./target/release-val/resilient_worker
 
           blood build --target wasm32-wasip1 heme.hello_heme.main -o target/release-val/hello_heme.wasm
           ls -la target/release-val/hello_heme.wasm
