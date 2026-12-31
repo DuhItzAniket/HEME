@@ -1,0 +1,242 @@
+/// Reproducible pure-Blood SplitMix64 PRNG (`DeterministicRng`) and pure sans-I/O monotonic
+/// virtual clock (`TestClock`) for deterministic VM & native test execution (`namespace heme.test`).
+namespace heme.test
+
+priv const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const SPLITMIX_MUL1: u64 = 0xBF58_476D_1CE4_E5B9u64
+priv const SPLITMIX_MUL2: u64 = 0x94D0_49BB_1331_11EBu64
+priv const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325u64
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
+
+priv fn splitmix64_mix(z0: u64) -> u64 {
+    let z1 = (z0 ^ (z0 >> 30u64)).wrapping_mul(SPLITMIX_MUL1)
+    let z2 = (z1 ^ (z1 >> 27u64)).wrapping_mul(SPLITMIX_MUL2)
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Deterministic, zero-allocation (`Copy`) SplitMix64 pseudo-random generator with full `2^64`
+/// state period across all seeds (including `0` and `u64.MAX`) and identical output on both
+/// Blood's VM and native backends.
+///
+/// NOTE: Strictly for deterministic test/simulation generation — NEVER for cryptographic keys,
+/// tokens, or security nonces (use `service crypto.Crypto` / `pkg/crypto/awslc` per `ADR-0006`).
+@derive(Copy, Eq, Show)
+pub struct DeterministicRng {
+    priv initial_seed: u64
+    priv state: u64
+    priv steps: u64
+}
+
+/// Constructs a `DeterministicRng` initialized from explicit `seed`.
+pub fn DeterministicRng.new(seed: u64) -> DeterministicRng {
+    DeterministicRng {
+        initial_seed: seed,
+        state: seed,
+        steps: 0u64,
+    }
+}
+
+/// Constructs a `DeterministicRng` seeded deterministically from a non-empty UTF-8 `label`
+/// (`1..=MAX_SEED_LABEL_BYTES` bytes) using FNV-1a 64-bit hashing.
+pub fn DeterministicRng.from_label(label: str) -> DeterministicRng fails { TestError } {
+    let n = label.len()
+    if n == 0u64 || n > MAX_SEED_LABEL_BYTES {
+        fail TestError.InvalidConfig
+    }
+    let h = FNV_OFFSET_BASIS
+    for i in 0u64..n {
+        h = (h ^ label.byte(i).to_u64()).wrapping_mul(FNV_PRIME)
+    }
+    DeterministicRng.new(h)
+}
+
+/// Returns the initial seed passed when constructing `rng`.
+pub fn DeterministicRng.seed(rng: DeterministicRng) -> u64 {
+    rng.initial_seed
+}
+
+/// Returns the total number of raw 64-bit draws performed on `rng`.
+pub fn DeterministicRng.steps(rng: DeterministicRng) -> u64 {
+    rng.steps
+}
+
+/// Advances `rng` one step and returns the next deterministic `u64` (zero heap allocations).
+pub fn DeterministicRng.next_u64(mut rng: DeterministicRng) -> u64 {
+    rng.state = rng.state.wrapping_add(SPLITMIX_GAMMA)
+    rng.steps = heme.core.saturating_add_u64(rng.steps, 1u64)
+    splitmix64_mix(rng.state)
+}
+
+/// Draws an unbiased uniform integer in `[0, bound)` using rejection sampling (`bound >= 1`).
+/// Fails `TestError.InvalidRange` when `bound == 0`.
+pub fn DeterministicRng.next_bounded(mut rng: DeterministicRng, bound: u64) -> u64 fails { TestError } {
+    if bound == 0u64 {
+        fail TestError.InvalidRange { min: 0u64, max: 0u64 }
+    }
+    if bound == 1u64 {
+        let _ = rng.next_u64()
+        return 0u64
+    }
+    // Reject values in the biased lower tail `[0, (2^64) % bound)` without `u128`.
+    let rem_threshold = (std.u64.MAX - bound + 1u64) % bound
+    loop {
+        let v = rng.next_u64()
+        if v >= rem_threshold {
+            break v % bound
+        }
+    }
+}
+
+/// Draws an unbiased uniform integer in `[min_inclusive, max_exclusive)` without overflow.
+/// Fails `TestError.InvalidRange` when `min_inclusive >= max_exclusive`.
+pub fn DeterministicRng.next_range(
+    mut rng: DeterministicRng,
+    min_inclusive: u64,
+    max_exclusive: u64,
+) -> u64 fails { TestError } {
+    if min_inclusive >= max_exclusive {
+        fail TestError.InvalidRange { min: min_inclusive, max: max_exclusive }
+    }
+    let span = max_exclusive - min_inclusive
+    let offset = rng.next_bounded(span)?
+    min_inclusive + offset
+}
+
+/// Draws `true` with exact probability `probability` in basis points (`0..=10_000`, zero allocs).
+/// `0 bps` ALWAYS returns `false`; `10_000 bps` ALWAYS returns `true`.
+pub fn DeterministicRng.next_bool_bps(
+    mut rng: DeterministicRng,
+    probability: heme.core.BasisPoints,
+) -> bool {
+    let raw = probability.raw()
+    if raw == 0u64 {
+        let _ = rng.next_u64()
+        return false
+    }
+    if raw >= heme.core.BPS_SCALE {
+        let _ = rng.next_u64()
+        return true
+    }
+    let threshold = (std.u64.MAX - heme.core.BPS_SCALE + 1u64) % heme.core.BPS_SCALE
+    loop {
+        let v = rng.next_u64()
+        if v >= threshold {
+            break (v % heme.core.BPS_SCALE) < raw
+        }
+    }
+}
+
+/// Derives a reproducible 128-bit `std.crypto.SipKey` for deterministic `std.SecureMap` tests.
+pub fn DeterministicRng.next_sip_key(mut rng: DeterministicRng) -> std.crypto.SipKey {
+    let lo = rng.next_u64()
+    let hi = rng.next_u64()
+    std.crypto.SipKey.from_bytes([
+        (lo & 0xFFu64).to_u8(),
+        ((lo >> 8u64) & 0xFFu64).to_u8(),
+        ((lo >> 16u64) & 0xFFu64).to_u8(),
+        ((lo >> 24u64) & 0xFFu64).to_u8(),
+        ((lo >> 32u64) & 0xFFu64).to_u8(),
+        ((lo >> 40u64) & 0xFFu64).to_u8(),
+        ((lo >> 48u64) & 0xFFu64).to_u8(),
+        ((lo >> 56u64) & 0xFFu64).to_u8(),
+        (hi & 0xFFu64).to_u8(),
+        ((hi >> 8u64) & 0xFFu64).to_u8(),
+        ((hi >> 16u64) & 0xFFu64).to_u8(),
+        ((hi >> 24u64) & 0xFFu64).to_u8(),
+        ((hi >> 32u64) & 0xFFu64).to_u8(),
+        ((hi >> 40u64) & 0xFFu64).to_u8(),
+        ((hi >> 48u64) & 0xFFu64).to_u8(),
+        ((hi >> 56u64) & 0xFFu64).to_u8(),
+    ])
+}
+
+/// Forks an independent child `DeterministicRng` seeded from `rng`'s next draw.
+pub fn DeterministicRng.fork(mut rng: DeterministicRng) -> DeterministicRng {
+    let child_seed = rng.next_u64()
+    DeterministicRng.new(child_seed)
+}
+
+/// Convenience helper deriving a reproducible `std.crypto.SipKey` directly from `seed`.
+pub fn deterministic_sip_key(seed: u64) -> std.crypto.SipKey {
+    let rng = DeterministicRng.new(seed)
+    rng.next_sip_key()
+}
+
+/// Pure, sans-I/O, zero-allocation (`Copy`) monotonic virtual clock value (`caps: []`, zero
+/// `Atomic`, 100% `--engine vm` compatible). Eliminates wall-clock `sleep()` from deterministic
+/// unit, replay, and property tests.
+@derive(Copy, Eq, Show)
+pub struct TestClock {
+    priv start: u64
+    priv now: u64
+    priv advances: u64
+}
+
+/// Constructs a `TestClock` starting at explicit monotonic timestamp `start_ns`.
+pub fn TestClock.new(start_ns: u64) -> TestClock {
+    TestClock {
+        start: start_ns,
+        now: start_ns,
+        advances: 0u64,
+    }
+}
+
+/// Constructs a `TestClock` starting at `DEFAULT_TEST_START_NS` (`1_000_000_000` ns = 1s).
+pub fn TestClock.with_default_start() -> TestClock {
+    TestClock.new(DEFAULT_TEST_START_NS)
+}
+
+/// Returns the current virtual monotonic timestamp in nanoseconds.
+pub fn TestClock.now_ns(c: TestClock) -> u64 {
+    c.now
+}
+
+/// Returns the initial start timestamp of `c`.
+pub fn TestClock.start_ns(c: TestClock) -> u64 {
+    c.start
+}
+
+/// Returns total elapsed virtual nanoseconds since `c.start_ns()` (saturating).
+pub fn TestClock.elapsed_since_start_ns(c: TestClock) -> u64 {
+    heme.core.elapsed_ns(c.start, c.now)
+}
+
+/// Returns the number of `advance`/`advance_ms`/`set` steps executed on `c`.
+pub fn TestClock.advances(c: TestClock) -> u64 {
+    c.advances
+}
+
+/// Advances `c` by `delta_ns` nanoseconds using overflow-free saturating arithmetic and returns
+/// the new `now_ns`.
+pub fn TestClock.advance(mut c: TestClock, delta_ns: u64) -> u64 {
+    c.now = heme.core.saturating_add_u64(c.now, delta_ns)
+    c.advances = heme.core.saturating_add_u64(c.advances, 1u64)
+    c.now
+}
+
+/// Advances `c` by `delta_ms` milliseconds using overflow-free saturating arithmetic and returns
+/// the new `now_ns`.
+pub fn TestClock.advance_ms(mut c: TestClock, delta_ms: u64) -> u64 {
+    let delta_ns = heme.core.saturating_mul_u64(delta_ms, 1_000_000u64)
+    c.advance(delta_ns)
+}
+
+/// Sets `c` to monotonic timestamp `ts_ns`, failing `TestError.ClockBackwards` if `ts_ns < c.now_ns()`.
+pub fn TestClock.set(mut c: TestClock, ts_ns: u64) -> u64 fails { TestError } {
+    if ts_ns < c.now {
+        fail TestError.ClockBackwards { current_ns: c.now, requested_ns: ts_ns }
+    }
+    c.now = ts_ns
+    c.advances = heme.core.saturating_add_u64(c.advances, 1u64)
+    c.now
+}
+
+/// Computes an absolute deadline `timeout_ns` ahead of `c.now_ns()` (saturating at `u64.MAX`).
+pub fn TestClock.deadline_after(c: TestClock, timeout_ns: u64) -> u64 {
+    heme.core.deadline_at(c.now, timeout_ns)
+}
+
+/// Returns `true` iff `deadline_ns` has expired at `c.now_ns()` (`c.now_ns() >= deadline_ns`).
+pub fn TestClock.is_expired(c: TestClock, deadline_ns: u64) -> bool {
+    heme.core.is_expired(c.now, deadline_ns)
+}

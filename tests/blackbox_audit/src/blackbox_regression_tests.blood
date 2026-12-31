@@ -1,10 +1,10 @@
 /// Permanent cross-ecosystem black-box regression suite (`heme.blackbox_audit`) covering all
-/// 21 HEME library packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`,
+/// 25 HEME library packages (`core`, `plasma`, `capabilities`, `config`, `lifecycle`, `platelets`,
 /// `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`,
-/// `macrophage`, `complement`, `memory`, `agent`, `observability`, `capillary`, `mcp`, and
-/// `antibody`). Encodes every confirmed Wave 6 independent-review defect (`BB-01`..`BB-15`,
-/// `SEC-01`..`SEC-24`, `CORE-01`..`CORE-31`) with zero FFI, zero `std.Unsafe`, zero
-/// `crypto.Unaudited`, and zero wall-clock `sleep()`.
+/// `macrophage`, `complement`, `memory`, `agent`, `observability`, `capillary`, `vascular`,
+/// `ai`, `test`, `mcp`, and `antibody`). Encodes every confirmed Wave 6 independent-review defect
+/// (`BB-01`..`BB-15`, `SEC-01`..`SEC-24`, `CORE-01`..`CORE-31`) plus Wave 7 adversarial defenses
+/// with zero FFI, zero `std.Unsafe`, zero `crypto.Unaudited`, and zero wall-clock `sleep()`.
 namespace heme.blackbox_audit
 
 priv fn audit_sip_key() -> std.crypto.SipKey {
@@ -994,4 +994,406 @@ test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/repla
         .Ok(_) => false
     }
     assert agent_ok && compensated == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 11. Wave 7: heme.config (layered precedence, secret redaction & multi-issue report)
+// ---------------------------------------------------------------------------
+
+test "Wave7-config: secret-key plaintext denial, redacted summary, precedence & multi-issue report" {
+    let key = audit_sip_key()
+    let secret_a = "demo-cfg-secret-val-alpha"
+    let secret_b = "demo-db-pass-val-beta"
+
+    let defaults: Vec<(str, str)> = Vec.new<(str, str)>()
+    defaults.push(("server.host", "127.0.0.1"))
+    defaults.push(("server.port", "8080"))
+    let toml_src = "[server]\nport = 9090\n[auth]\napi_key = \"demo-cfg-secret-val-alpha\"\n[db]\npassword = \"demo-db-pass-val-beta\"\n"
+    let overrides: Vec<(str, str)> = Vec.new<(str, str)>()
+    overrides.push(("server.port", "9443"))
+
+    let layers: Vec<heme.config.ConfigLayer> = Vec.new<heme.config.ConfigLayer>()
+    layers.push(heme.config.ConfigLayer.defaults(move defaults))
+    layers.push(heme.config.ConfigLayer.toml_text("app.toml", toml_src))
+    layers.push(heme.config.ConfigLayer.overrides(move overrides))
+
+    let store = heme.config.ConfigStore.from_layers(key, layers)?
+    assert store.require_str("server.host")? == "127.0.0.1"
+    assert store.require_u64_in_range("server.port", 1u64, 65_535u64)? == 9_443u64
+
+    // Secret keys MUST reject plaintext get_str / require_str and require std.Redacted<str>
+    let plain_denied = match try store.get_str("auth.api_key") {
+        .Ok(_) => false
+        .Err(heme.config.ConfigError.SecretKeyPlaintextDenied { .. }) => true
+        .Err(_) => false
+    }
+    let db_denied = match try store.require_str("db.password") {
+        .Ok(_) => false
+        .Err(heme.config.ConfigError.SecretKeyPlaintextDenied { .. }) => true
+        .Err(_) => false
+    }
+    assert plain_denied && db_denied
+
+    let red = store.require_secret("auth.api_key")?
+    assert red.expose() == secret_a
+    let summary = store.render_redacted_summary()
+    assert std.text.contains(summary, "auth.api_key = <REDACTED>")
+    assert !std.text.contains(summary, secret_a)
+    assert !std.text.contains(summary, secret_b)
+
+    // Multi-issue validation report accumulates ALL errors before failing ValidationFailed
+    let bad_pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    bad_pairs.push(("server.host", ""))
+    bad_pairs.push(("server.port", "70000"))
+    bad_pairs.push(("server.tls", "notabool"))
+    bad_pairs.push(("server.timeout", "99z"))
+    let bad_layers: Vec<heme.config.ConfigLayer> = Vec.new<heme.config.ConfigLayer>()
+    bad_layers.push(heme.config.ConfigLayer.defaults(move bad_pairs))
+    let bad_store = heme.config.ConfigStore.from_layers(key, bad_layers)?
+
+    let report = heme.config.ConfigValidationReport.new()
+    let _ = bad_store.validate_required_str("server.host", mut report)
+    let _ = bad_store.validate_required_u64_in_range("server.port", 1u64, 65_535u64, mut report)
+    let _ = bad_store.validate_required_bool("server.tls", mut report)
+    let _ = bad_store.validate_required_duration_ns("server.timeout", 1_000u64, 60_000_000_000u64, mut report)
+    let _ = bad_store.validate_required_secret("auth.token", mut report)
+    assert report.len() == 5u64
+    let report_failed = match try report.finish() {
+        .Ok(_) => false
+        .Err(heme.config.ConfigError.ValidationFailed { .. }) => true
+        .Err(_) => false
+    }
+    assert report_failed
+}
+
+// ---------------------------------------------------------------------------
+// 12. Wave 7: heme.vascular (full SSRF corpus blocking, failover & drain guard)
+// ---------------------------------------------------------------------------
+
+test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & refuses when draining" {
+    let key = audit_sip_key()
+    let hosts: Vec<str> = Vec.new<str>()
+    hosts.push("primary.orders.example")
+    hosts.push("backup.orders.example")
+    let net_scope = heme.capabilities.NetScope.https_only(move hosts)?
+    let endpoints = heme.chemokine.EndpointRegistry.new(key, 16u64, heme.core.BasisPoints.new(2_500u64)?)?
+    let breakers = heme.platelets.BreakerRegistry.new(
+        key,
+        heme.platelets.BreakerConfig {
+            window_size: 8u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5_000u64,
+            open_duration_ns: 10_000_000_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        },
+        16u64,
+    )?
+    let limiter = heme.t_reg.AimdLimiter.new(
+        heme.t_reg.AimdConfig.new(1u64, 4u64, 16u64, heme.core.BasisPoints.new(5_000u64)?, 50_000_000u64)?,
+    )?
+    let cascade = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
+    let cfg = heme.vascular.VascularConfig {
+        max_attempts: 3u64,
+        preferred_zone: "us-east",
+        pool_max_size: 16u64,
+        pool_max_per_endpoint: 4u64,
+        pool_idle_ttl_ns: 60_000_000_000u64,
+        pool_max_lifetime_ns: 300_000_000_000u64,
+        default_timeout_ns: 5_000_000_000u64,
+        propagate_baggage: true,
+        max_response_bytes: 65_536u64,
+    }
+    let client = heme.vascular.VascularClient.new(
+        key,
+        cfg,
+        move net_scope,
+        move endpoints,
+        move breakers,
+        move limiter,
+        move cascade,
+    )?
+
+    // EVERY URL in heme.test.SecurityVectors.ssrf_urls() (15/15) MUST fail closed with SsrfBlocked
+    let ssrf_urls = heme.test.SecurityVectors.ssrf_urls()
+    for i in 0u64..ssrf_urls.len() {
+        let blocked = match try client.register_endpoint("bad-ep", ssrf_urls[i], "us-east", 100u64) {
+            .Ok(_) => false
+            .Err(heme.vascular.VascularError.SsrfBlocked { .. }) => true
+            .Err(_) => false
+        }
+        assert blocked
+    }
+    assert client.stats().total_ssrf_blocked == ssrf_urls.len()
+
+    // Register primary + backup, verify CRLF request rejection and 503 failover to healthy backup
+    client.register_endpoint("primary-east", "https://primary.orders.example", "us-east", 100u64)?
+    client.register_endpoint("backup-west", "https://backup.orders.example", "us-west", 100u64)?
+
+    let crlf_blocked = match try client.execute_with_transport(
+        heme.vascular.OutboundRequest.get("/v1/orders\r\nX-Inject: 1"),
+        .None,
+        .None,
+        .None,
+        1_000u64,
+        |_ep, _u, _h, _b, _t| .Ok(heme.vascular.TransportOutput { status: 200u16 }),
+    ) {
+        .Ok(_) => false
+        .Err(heme.vascular.VascularError.InvalidRequest { .. }) => true
+        .Err(_) => false
+    }
+    assert crlf_blocked
+
+    let resp = client.execute_with_transport(
+        heme.vascular.OutboundRequest.get("/v1/orders").with_query("limit=5"),
+        .None,
+        .None,
+        .None,
+        2_000u64,
+        |ep, _u, _h, _b, _t| {
+            if ep == "primary-east" {
+                .Ok(heme.vascular.TransportOutput { status: 503u16, latency_ns: 1_000_000u64 })
+            } else {
+                .Ok(heme.vascular.TransportOutput {
+                    status: 200u16,
+                    body: std.bytes.of_str("backup-ok"),
+                    latency_ns: 1_000_000u64,
+                })
+            }
+        },
+    )?
+    assert resp.status == 200u16 && resp.endpoint_id == "backup-west" && resp.attempts == 2u64
+
+    // DrainCoordinator in Draining MUST reject outbound calls before touching transport
+    let drain = heme.lifecycle.DrainCoordinator.new()
+    drain.mark_starting()?
+    drain.mark_ready()?
+    drain.begin_drain()?
+    let transport_called = false
+    let drain_rejected = match try client.execute_with_transport(
+        heme.vascular.OutboundRequest.get("/v1/orders"),
+        .None,
+        .Some(drain),
+        .None,
+        3_000u64,
+        |_ep, _u, _h, _b, _t| {
+            transport_called = true
+            .Ok(heme.vascular.TransportOutput { status: 200u16 })
+        },
+    ) {
+        .Ok(_) => false
+        .Err(heme.vascular.VascularError.Draining) => true
+        .Err(_) => false
+    }
+    assert drain_rejected && !transport_called
+    let _ = client.close_pool()
+}
+
+// ---------------------------------------------------------------------------
+// 13. Wave 7: heme.ai (secret exclusion, LLM JSON-bomb defense & failover)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct AuditAiExtraction {
+    pub summary: str
+    pub confidence: u64
+}
+
+test "Wave7-ai: memory secret exclusion, bidi/NUL guard, structured JSON-bomb block & failover" {
+    let key = audit_sip_key()
+
+    // 1. Redacted secrets in heme.memory MUST NEVER enter ChatRequest.from_memory_window
+    let store = heme.memory.MemoryStore.with_defaults(key)
+    let o1 = heme.memory.PutOptions.working()?
+    let _ = store.put("tenant-ai", "note", "public engineering fact", move o1, 100u64)?
+    let o2 = heme.memory.PutOptions.working()?
+    let _ = store.put_redacted(
+        "tenant-ai",
+        "oauth_secret",
+        std.Redacted.new("demo-oauth-secret-must-not-enter-prompt"),
+        move o2,
+        100u64,
+    )?
+    let win = heme.memory.assemble_context_window(store, "tenant-ai", 256u64, 150u64)?
+    assert win.skipped_redacted == 1u64
+    let req_from_mem = heme.ai.ChatRequest.from_memory_window(
+        "gpt-5-mini",
+        "You are a safe assistant.",
+        win,
+        "Summarize facts.",
+        256u64,
+        heme.core.BasisPoints.new(2_000u64)?,
+    )?
+    for i in 0u64..req_from_mem.messages.len() {
+        assert !std.text.contains(req_from_mem.messages[i].content, "demo-oauth-secret-must-not-enter-prompt")
+    }
+
+    // 2. Bidi override / U+2028 / NUL rejected as UnsafeInput
+    assert (try heme.ai.ChatMessage.user("bad\u{202E}rlo")) is .Err(.UnsafeInput)
+    assert (try heme.ai.ChatMessage.user("bad\u{2028}ls")) is .Err(.UnsafeInput)
+    assert (try heme.ai.ChatMessage.user("bad\0nul")) is .Err(.UnsafeInput)
+
+    // 3. Multi-provider failover + structured JSON duplicate-key/bomb defense
+    let rcfg = heme.ai.RouterConfig.with_defaults()?
+    rcfg.preferred_zone = "us-east"
+    rcfg.token_budget_capacity = 10_000u64
+    let router = heme.ai.ProviderRouter.new(key, rcfg)?
+    router.register_provider(heme.ai.ProviderEndpoint.new(heme.ai.ProviderEndpointSpec {
+        id: "primary-us",
+        provider_kind: "openai",
+        model: "gpt-5-mini",
+        base_url: "https://api.openai.example/v1/chat",
+        zone: "us-east",
+        weight: 100u64,
+        max_tokens_per_req: 4_096u64,
+    })?)?
+    router.register_provider(heme.ai.ProviderEndpoint.new(heme.ai.ProviderEndpointSpec {
+        id: "fallback-eu",
+        provider_kind: "anthropic",
+        model: "claude-sonnet",
+        base_url: "https://api.anthropic.example/v1/messages",
+        zone: "eu-west",
+        weight: 50u64,
+        max_tokens_per_req: 4_096u64,
+    })?)?
+
+    // Transient failure on primary-us automatically fails over to fallback-eu and decodes clean JSON
+    let (parsed, resp) = heme.ai.complete_structured<AuditAiExtraction, AuditFault>(
+        mut router,
+        req_from_mem,
+        .Some(50_000u64),
+        1_000u64,
+        |ep, _r| {
+            if ep.id.as_str() == "primary-us" {
+                Result<heme.ai.ChatResponse, AuditFault>.Err(.RetryableTimeout)
+            } else {
+                Result<heme.ai.ChatResponse, AuditFault>.Ok(heme.ai.ChatResponse {
+                    provider_id: "",
+                    model: ep.model.clone(),
+                    content: "{\"summary\":\"all clear\",\"confidence\":95}",
+                    tool_calls: Vec.new<heme.ai.ToolCallRequest>(),
+                    finish_reason: .Stop,
+                    usage: heme.ai.TokenUsage.new(20u64, 10u64),
+                    latency_ns: 2_000_000u64,
+                    attempts: 1u64,
+                })
+            }
+        },
+    )?
+    assert resp.provider_id == "fallback-eu" && resp.attempts == 2u64
+    assert parsed.summary == "all clear" && parsed.confidence == 95u64
+    assert router.in_flight() == 0u64
+
+    // Duplicate-key LLM JSON output MUST fail closed with StructuredOutputInvalid
+    let dup_blocked = match try heme.ai.complete_structured<AuditAiExtraction, AuditFault>(
+        mut router,
+        req_from_mem,
+        .Some(50_000u64),
+        2_000u64,
+        |ep, _r| {
+            Result<heme.ai.ChatResponse, AuditFault>.Ok(heme.ai.ChatResponse {
+                provider_id: "",
+                model: ep.model.clone(),
+                content: "{\"summary\":\"ok\",\"summary\":\"override\",\"confidence\":1}",
+                tool_calls: Vec.new<heme.ai.ToolCallRequest>(),
+                finish_reason: .Stop,
+                usage: heme.ai.TokenUsage.new(20u64, 10u64),
+                latency_ns: 1_000_000u64,
+                attempts: 1u64,
+            })
+        },
+    ) {
+        .Ok(_) => false
+        .Err(heme.ai.AiError.StructuredOutputInvalid) => true
+        .Err(_) => false
+    }
+    assert dup_blocked && router.in_flight() == 0u64
+
+    // Caller fault (.BadInput) MUST NOT fail over across providers
+    let calls = 0u64
+    let caller_err = match try heme.ai.complete_resilient<AuditFault>(
+        mut router,
+        req_from_mem,
+        .Some(50_000u64),
+        3_000u64,
+        |_ep, _r| {
+            calls = calls + 1u64
+            Result<heme.ai.ChatResponse, AuditFault>.Err(.BadInput)
+        },
+    ) {
+        .Ok(_) => false
+        .Err(heme.ai.AiError.ProviderFailed { class: .InvalidInput }) => true
+        .Err(_) => false
+    }
+    assert caller_err && calls == 1u64 && router.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 14. Wave 7: heme.test (cross-package SecurityVectors & Fault/Latency/Clock harness)
+// ---------------------------------------------------------------------------
+
+test "Wave7-test: SecurityVectors fail closed across neutrophil & LatencyScript drives AimdLimiter" {
+    // 1. ALL 9 hostile_headers fail closed under heme.neutrophil.validate_header_value
+    let headers = heme.test.SecurityVectors.hostile_headers()
+    assert headers.len() == 9u64
+    for i in 0u64..headers.len() {
+        let blocked = match try heme.neutrophil.validate_header_value(headers[i], 256u64) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked
+    }
+
+    // 2. ALL 6 sql_injections fail closed under heme.neutrophil.validate_sql_identifier
+    let sqls = heme.test.SecurityVectors.sql_injections()
+    assert sqls.len() == 6u64
+    for i in 0u64..sqls.len() {
+        let blocked = match try heme.neutrophil.validate_sql_identifier(sqls[i], 64u64) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked
+    }
+
+    // 3. ALL 5 json_bombs(64) fail closed under heme.neutrophil.validate_json_object_no_dup_keys
+    let jcfg = heme.neutrophil.JsonGuardConfig {
+        max_bytes: 4_096u64,
+        max_depth: 16u64,
+        max_tokens: 512u64,
+        max_string_bytes: 256u64,
+        max_object_keys: 32u64,
+    }
+    let bombs = heme.test.SecurityVectors.json_bombs(64u64)
+    assert bombs.len() == 5u64
+    for i in 0u64..bombs.len() {
+        let blocked = match try heme.neutrophil.validate_json_object_no_dup_keys(bombs[i], jcfg) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked
+    }
+
+    // 4. Deterministic FaultScript + LatencyScript + TestClock driving AimdLimiter (zero sleep!)
+    let faults = heme.test.FaultScript.new(.FailEveryN { period: 4u64, class: .Transient })?
+    let rtts = heme.test.LatencyScript.new(.SpikeEveryN {
+        base_ns: 2_000_000u64,
+        spike_ns: 80_000_000u64,
+        period: 3u64,
+    })?
+    let clk = heme.test.TestClock.with_default_start()
+    let aimd = heme.t_reg.AimdLimiter.new(
+        heme.t_reg.AimdConfig.new(1u64, 8u64, 16u64, heme.core.BasisPoints.new(7_500u64)?, 25_000_000u64)?,
+    )?
+    for _ in 0u64..8u64 {
+        let lease = aimd.acquire()?
+        let rtt = rtts.next_rtt_ns()
+        let _ = clk.advance(rtt)
+        match faults.next_error() {
+            .Ok(()) => aimd.complete_ok(move lease, rtt)?
+            .Err(_) => aimd.complete_dropped(move lease)
+        }
+    }
+    assert faults.total_calls() == 8u64 && faults.total_failures() == 2u64
+    assert aimd.limit() < 8u64 && aimd.in_flight() == 0u64
+    assert clk.elapsed_since_start_ns() > 0u64
 }

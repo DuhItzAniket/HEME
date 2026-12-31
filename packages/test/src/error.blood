@@ -1,0 +1,80 @@
+/// Deterministic testing, fault-injection, virtual-clock, fixture-builder, and adversarial
+/// security-vector harness for Project HEME (`namespace heme.test`).
+///
+/// Plain-English engineering summary: provides pure, zero-capability (`caps: []`), 100%
+/// `--engine vm`-compatible test building blocks — `DeterministicRng` (SplitMix64 PRNG),
+/// `TestClock` (sans-I/O monotonic virtual clock), `FaultScript` & `LatencyScript` (reproducible
+/// failure and RTT injectors), `FixtureBuilder` (validated HEME context/scope builders), and
+/// `SecurityVectors` (curated SSRF, path-traversal, CRLF/bidi header, SQL-injection, and JSON-bomb
+/// corpora) — with zero wall-clock `sleep()`, zero FFI, and zero `std.Unsafe`.
+namespace heme.test
+
+/// Maximum byte length accepted by `DeterministicRng.from_label`.
+pub const MAX_SEED_LABEL_BYTES: u64 = 128
+
+/// Maximum periodic interval accepted by `FaultMode.FailEveryN` and `LatencySchedule.SpikeEveryN`.
+pub const MAX_FAULT_PERIOD: u64 = 1_000_000
+
+/// Maximum hostnames accepted by `FixtureBuilder.scoped_https`.
+pub const MAX_FIXTURE_HOSTS: u64 = 64
+
+/// Default per-file byte limit applied by `FixtureBuilder.scoped_fs` (`1 MiB`).
+pub const DEFAULT_FS_MAX_BYTES: u64 = 1_048_576
+
+/// Default initial monotonic timestamp (`1s` in nanoseconds) for `TestClock.with_default_start`.
+pub const DEFAULT_TEST_START_NS: u64 = 1_000_000_000
+
+/// Zero-allocation, `Copy` error taxonomy returned by `heme.test` builders and injectors.
+@derive(Copy, Eq, Show)
+pub enum TestError {
+    /// Configuration or schedule parameters failed validation.
+    InvalidConfig
+    /// Random range bounds were empty or inverted (`min >= max` or `bound == 0`).
+    InvalidRange { min: u64, max: u64 }
+    /// `TestClock.set` attempted to move virtual time backwards.
+    ClockBackwards { current_ns: u64, requested_ns: u64 }
+    /// Underlying `heme.core`, `heme.plasma`, or `heme.capabilities` fixture validation failed.
+    FixtureFailed
+    /// `FixtureBuilder.scoped_https` received an empty host allowlist.
+    EmptyHostList
+    /// `FixtureBuilder.scoped_https` exceeded `MAX_FIXTURE_HOSTS`.
+    TooManyHosts { max: u64, actual: u64 }
+    /// Deterministic fault emitted by `FaultScript.next_error`, preserving exact `ErrorClass`.
+    InjectedFault { class: heme.core.ErrorClass, call_index: u64 }
+}
+
+impl heme.core.ClassifyError for TestError {
+    fn error_class(e: TestError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig
+            | .InvalidRange { .. }
+            | .ClockBackwards { .. }
+            | .FixtureFailed
+            | .EmptyHostList => .InvalidInput
+            .TooManyHosts { .. } => .BudgetExceeded
+            .InjectedFault { class, .. } => class
+        }
+    }
+}
+
+/// Returns the stable machine-readable error code for `e` (zero allocations).
+pub fn TestError.code(e: TestError) -> str {
+    match e {
+        .InvalidConfig => "TEST_INVALID_CONFIG"
+        .InvalidRange { .. } => "TEST_INVALID_RANGE"
+        .ClockBackwards { .. } => "TEST_CLOCK_BACKWARDS"
+        .FixtureFailed => "TEST_FIXTURE_FAILED"
+        .EmptyHostList => "TEST_EMPTY_HOST_LIST"
+        .TooManyHosts { .. } => "TEST_TOO_MANY_HOSTS"
+        .InjectedFault { .. } => "TEST_INJECTED_FAULT"
+    }
+}
+
+/// Converts `e` into a canonical `heme.core.HemeError` preserving its semantic `ErrorClass`.
+pub fn TestError.to_heme_error(e: TestError, move detail: str) -> heme.core.HemeError {
+    heme.core.HemeError.new(
+        heme.core.ClassifyError.error_class(e),
+        TestError.code(e),
+        move detail,
+    )
+}
