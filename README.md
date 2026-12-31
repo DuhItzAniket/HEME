@@ -274,7 +274,7 @@ sh scripts/check_all.sh
 powershell -ExecutionPolicy Bypass -File .\scripts\check_all.ps1
 ```
 
-Direct workspace verification (**36 packages · 346 tests · 0 lint findings · 12 pure-VM packages = 144 VM tests**):
+Direct workspace verification (**36 packages · 349 tests · 0 lint findings · 12 pure-VM packages = 144 VM tests**):
 
 ```bash
 python tools/verify_workspace.py --strict-security

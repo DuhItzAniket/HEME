@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2027-01-01
-> **Current Phase:** Wave 7 — **Complete 25/25 Architecture Ecosystem & Static Docs Site (`feat/wave7-complete-ecosystem`, PR #9 Gate Next)** — 36 workspace packages (**25/25** architecture libraries, 18 strictly `caps: []`), `346/346` tests, `144/144` 12-pkg pure VM, `0` lint findings, `23` resolved bugs (`0` open), Blood-palette static docs site (`site/` + `tools/build_docs_site.py`), **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (`main` @ `b81a40c` PR #8)
+> **Current Phase:** Wave 7 — **Complete 25/25 Architecture Ecosystem & Static Docs Site (`feat/wave7-complete-ecosystem`, PR #9 Gate Next)** — 36 workspace packages (**25/25** architecture libraries, 18 strictly `caps: []`), `349/349` tests, `144/144` 12-pkg pure VM, `0` lint findings, `26` resolved bugs (`0` open), Blood-palette static docs site (`site/` + `tools/build_docs_site.py`), **43/43** clean-Clang Linux benchmarks + 6 binary sizes published (`main` @ `b81a40c` PR #8)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -184,14 +184,14 @@
 
 1. **Final 4 Architecture Libraries & Lockfile Expansion (Complete):**
    - [x] Locked 3 additional pure-Blood official deps (`config`, `toml`, `pool` -> **15** total in `package.lock`, `0` FFI, `0` new `workspace.blood` `grants`).
-   - [x] Implemented & verified `heme.config` (`packages/config`, `caps: [.Env, .Fs]`, 7/7) + `docs/packages/config.md`.
-   - [x] Implemented & verified `heme.vascular` (`packages/vascular`, `caps: [.Clock..Scheduler]`, 8/8) + `docs/packages/vascular.md`.
-   - [x] Implemented & verified `heme.ai` (`packages/ai`, `caps: [.Clock, .Scheduler]`, 7/7) + `docs/packages/ai.md`.
+   - [x] Implemented & verified `heme.config` (`packages/config`, `caps: [.Env, .Fs]`, 8/8, `BUG-0025` hardened) + `docs/packages/config.md`.
+   - [x] Implemented & verified `heme.vascular` (`packages/vascular`, `caps: [.Clock..Scheduler]`, 9/9, `BUG-0024` hardened) + `docs/packages/vascular.md`.
+   - [x] Implemented & verified `heme.ai` (`packages/ai`, `caps: [.Clock, .Scheduler]`, 8/8, `BUG-0026` hardened) + `docs/packages/ai.md`.
    - [x] Implemented & verified `heme.test` (`packages/test`, pure `caps: []`, 9/9 VM/native/guard — **12th pure-VM CI package**) + `docs/packages/test.md`.
    - [x] Extended `tests/blackbox_audit` (`10 -> 14` tests) covering all **25/25** architecture libraries + updated `tests/README.md`.
 2. **Blood-Themed Static Documentation Site & 25-Library Living Docs (Complete):**
-   - [x] Authored zero-dependency `tools/build_docs_site.py` (`--check` CI mode) generating 8 Blood-palette static HTML/CSS/JS/SVG files in `site/` (verified `libs=25`, `pure=18`, `pkgs=36`, `tests=346`, `benches=43`, `bin_sizes=6`, `tms=5`, `adrs=8`).
-   - [x] Synced `docs/packages/README.md` (25/25), `DEPENDENCY_GRAPH.md` (25/25 acyclic DAG, 18 pure `caps: []`), `README.md` (25-lib Mermaid + catalog + `site/index.html` link), `ROADMAP.md`, `CHANGELOG.md`, `TEST_REPORTS.md` (**36 packages / `346/346` / `144/144` 12-pkg pure VM**), and `docs/project/*`.
+   - [x] Authored zero-dependency `tools/build_docs_site.py` (`--check` CI mode) generating 8 Blood-palette static HTML/CSS/JS/SVG files in `site/` (verified `libs=25`, `pure=18`, `pkgs=36`, `tests=349`, `benches=43`, `bin_sizes=6`, `tms=5`, `adrs=8`).
+   - [x] Synced `docs/packages/README.md` (25/25), `DEPENDENCY_GRAPH.md` (25/25 acyclic DAG, 18 pure `caps: []`), `README.md` (25-lib Mermaid + catalog + `site/index.html` link), `ROADMAP.md`, `CHANGELOG.md`, `BUG_REGISTER.md` (`BUG-0001`–`BUG-0026`), `TEST_REPORTS.md` (**36 packages / `349/349` / `144/144` 12-pkg pure VM**), and `docs/project/*`.
 3. **Final PR #9 Deep Audit, CI & Release Validation Gate (Next):**
    - [ ] Update `.github/workflows/{ci,release-validation,compatibility}.yml` pure-VM list (add `packages/test` -> 12 packages = `144/144`), run cold-cache `BLOOD_PKG_CACHE` fetch check + unified 36-package suite (`scripts/check_all.ps1`, `tools/build_docs_site.py --check`), and commit atomically on `feat/wave7-complete-ecosystem`.
    - [ ] Independent `blackbox-tester` adversarial attack on the 4 new libraries (`config`, `vascular`, `ai`, `test`) + full `scratch/blackbox-qa` re-run, followed by `@verifier` 36-package gate.
