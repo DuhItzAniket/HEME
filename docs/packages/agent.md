@@ -239,7 +239,9 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 
 - **Zero-Allocation Precondition Checks:** `validate_tool_name`, `ToolRegistry.get_view` (O(1) SipHash-1-3 `std.SecureMap`), `heme.neutrophil.validate_json_complexity`, `heme.capabilities.is_global_ip`, and `heme.core.TokenBudget.try_spend` execute without heap allocations; per-turn overhead is dominated strictly by bounded transcript & workflow journal appends.
 - **Bounded Memory Ceilings:** `ToolRegistry` caps declared tools at `MAX_TOOLS <= 256`, `AgentConfig` caps turns at `MAX_TURNS_CEILING <= 128`, and `ToolSpec` caps tool argument sizes at `MAX_TOOL_ARG_BYTES <= 65_536`.
-- **Micro-Benchmark Status (Pending Future Benchmark Wave):** Dedicated clean-Clang Linux `blood bench` micro-benchmarks for `heme.agent` have not yet been added to `benchmarks/`; once measured on CI they will be published in [RESULTS.md](../performance/RESULTS.md) (no fabricated numbers are reported here).
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_agent_tool_preconditions_ssrf_block` (full JSON + AuthZ + `NetScope` IMDS SSRF rejection): **619.96 ns** median (`708.09 ns` p95, `5.0` allocs/iter, `192.0` heap B/iter, `3.0` buffer copies/iter).
+  - `bench_agent_tool_preconditions_allow` (full tool precondition allow + `linear CapabilityLease` acquisition & commit): **736.93 ns** median (`763.39 ns` p95, `6.0` allocs/iter, `224.0` heap B/iter, `3.0` buffer copies/iter).
 
 ---
 

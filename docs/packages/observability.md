@@ -172,7 +172,9 @@ pub fn format_audit_event(
 
 ## 9. Performance Characteristics
 
-> **Benchmark Status (Honest Disclosure):** Dedicated `blood bench` latency benchmarks (`bench_observability_counter_inc` and `bench_observability_prometheus_render`) are wired in [`benchmarks/phase6_bench`](../../benchmarks/phase6_bench/package.blood) and await clean-Clang Linux CI capture in [RESULTS.md](../performance/RESULTS.md). No fabricated numbers are reported here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_observability_counter_inc` (`HemeMetrics.inc_requests` lock-free striped atomic increment): **3.82 ns** median (`3.83 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_observability_prometheus_render` (full Prometheus `0.0.4` exposition rendering across all 9 pre-wired metric families): **713.43 ns** median (`715.98 ns` p95, `1.0` alloc/iter, `3,080.0` heap B/iter, `0.0` buffer copies/iter).
 
 Verified allocation & concurrency properties:
 - **Zero-allocation metric hot paths:** `inc_requests`, `inc_errors`, `observe_latency_ns`, `inc_breaker_trip`, `inc_bulkhead_active`, `dec_bulkhead_active`, `inc_security_denial`, `record_agent_turn`, and `snapshot` execute with **0 heap allocations** (verified by `@budget(max_heap_allocs: 0)` in `observability_tests.blood`).

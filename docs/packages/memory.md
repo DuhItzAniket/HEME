@@ -235,7 +235,9 @@ pub fn read_working_tokens(
 
 ## 9. Performance Characteristics
 
-> **Benchmark Status (Honest Disclosure):** Dedicated `blood bench` latency benchmarks for `heme.memory` are **pending** a future benchmark-suite expansion on clean-Clang Linux CI (see [RESULTS.md](../performance/RESULTS.md) for currently measured suites). No fabricated latency numbers are reported here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_memory_store_get_view` (keyed per-tenant SipHash-1-3 `get_view`): **20.09 ns** median (`20.27 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+  - `bench_memory_assemble_window` (budget-bounded plaintext prompt context window assembly excluding `MemoryValue.Redacted`): **72.72 ns** median (`73.41 ns` p95, `2.0` allocs/iter, `584.0` heap B/iter, `0.0` buffer copies/iter).
 
 Verified structural and allocation properties (enforced by tests in `packages/memory/src/memory_tests.blood`):
 

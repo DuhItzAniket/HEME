@@ -211,7 +211,8 @@ Every failure returns a `Copy`, secret-free `McpError` mapped onto `heme.core.Cl
 
 - **Frontline Zero-Allocation Shield:** `validate_call_id`, `heme.neutrophil.validate_json_complexity`, `BoundaryRateGuard` checks for existing clients, `McpToolRegistry.get_view` (O(1) keyed `std.SecureMap`), and `heme.immune.PolicyEngine.evaluate_verdict` avoid heap allocation on rejection paths so malicious JSON bombs and rate floods do minimal work.
 - **Bounded State Ceilings:** `McpToolRegistry` caps declared tools at `<= 256`, `McpGuardConfig` caps inbound frames at `<= 128 KiB` and argument JSON at `<= 64 KiB` / depth `32`.
-- **Micro-Benchmark Status (Pending Post-PR #6 CI):** Wave 5 adds `bench_mcp_guard_allow` in `benchmarks/phase6_bench`; authoritative clean-Clang Linux `blood bench` measurements will be published in [RESULTS.md](../performance/RESULTS.md) once CI completes (no fabricated numbers are reported here).
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_mcp_guard_allow` (end-to-end 6-gate `McpGuard` tool admission: JSON guard + rate limit + tenant AuthZ + `NetScope`/`FsScope` + `QuotaGovernor` + `linear CapabilityLease`): **724.55 ns** median (`733.50 ns` p95, `6.0` allocs/iter, `224.0` heap B/iter, `3.0` buffer copies/iter).
 
 ---
 

@@ -202,26 +202,31 @@ Biological names follow the strict 5-Gate Naming Rubric ([NAMING_RATIONALE.md](.
 
 ---
 
-## Verified Clean-Clang Linux Benchmarks
+## Verified Clean-Clang Linux Benchmarks & Binary Sizes
 
-Authoritative numbers measured on GitHub Actions `ubuntu-latest` (`AMD EPYC 9V45 96-Core Processor`, `Ubuntu clang 22.1.2`, `blood 0.0.28`, `samples = 20`, `-O3`, Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503)) — full **31/31** tables and Xeon/EPYC archives in [docs/performance/RESULTS.md](./docs/performance/RESULTS.md). *(Wave 5's `rbc` 256-entry CRC-32 LUT speedup, 12 new `benchmarks/phase6_bench` benchmarks = 43 total, and `--release` ELF/Wasm32 binary sizes await the post-PR #6 clean-Clang Linux CI `benchmarks.yml` run.)*
+Authoritative numbers measured on GitHub Actions `ubuntu-latest` (`AMD EPYC 9V74 80-Core Processor`, `Ubuntu clang 22.1.2`, `blood 0.0.28`, `samples = 20`, `-O3`, Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378)) — full **43 / 43** tables across **19** libraries, **2.50×** CRC-32 LUT comparison, and EPYC 9V45 / Xeon archives in [docs/performance/RESULTS.md](./docs/performance/RESULTS.md).
 
 | Hot Path | Median (ns/iter) | p95 (ns/iter) | Allocs / Iter |
 |---|---:|---:|---:|
-| `heme.core` `BasisPoints` ratio (vs `0.60 ns` `u64` div) | **0.45 ns** | 0.45 ns | `0.0` |
-| `heme.platelets` `CircuitBreaker.allow` + `record_success` (`Closed`) | **0.84 ns** | 0.88 ns | `0.0` |
-| `heme.t_reg` `AimdLimiter` / `VegasLimiter` (`try_acquire` + `complete_ok`) | **1.07** / **2.16 ns** | 1.12 / 2.29 ns | `0.0` |
-| `heme.coagulation` `CascadeCoordinator.admit` (4 tiers + canary gating) | **1.18 ns** | 1.45 ns | `0.0` |
-| `heme.capabilities` `NetScope.check_resolved_ip` (IPv4/IPv6/NAT64/6to4 SSRF) | **2.97 ns** | 3.01 ns | `0.0` |
-| `heme.rbc` `peek_header` (22-byte `HME1` header validation) | **5.46 ns** | 5.79 ns | `0.0` |
-| `heme.plasma` `Baggage.get_view` (`std.SecureMap` vs `4.44 ns` `std.Map`) | **9.74 ns** | 9.79 ns | `0.0` |
-| `heme.chemokine` Smooth WRR / P2C+EWMA / SipHash-1-3 HRW (8 endpoints) | **9.91** / **27.13** / **140.82 ns** | 10.02 / 27.25 / 141.21 ns | `0.0` |
-| `heme.neutrophil` `BoundaryRateGuard` (`std.SecureMap` vs `1.83 ns` `ratelimit`) | **12.64 ns** | 12.71 ns | `0.0` |
-| `heme.t_reg` `QuotaGovernor` (`try_admit` + `complete_with_actual`, 4 tenants) | **15.51 ns** | 15.71 ns | `0.0` |
-| `heme.immune` `PolicyEngine.evaluate_verdict` (`Allow` / `Deny`) | **48.15** / **50.93 ns** | 49.59 / 56.15 ns | `0.0` |
-| `heme.cytokine` `TopicBus<u64>.publish` + `Subscription.try_recv` | **79.30 ns** | 79.89 ns | `0.0` |
-| `heme.neutrophil` Streaming JSON guard (93 B valid / 128-deep bomb) | **82.95** / **100.42 ns** | 84.83 / 102.25 ns | `0.0` |
-| `heme.workflow` `WorkflowRun.resume` + 4× cached `execute_step` replay | **206.77 ns** | 209.97 ns | `5.0` (`1,064` B) |
+| `heme.core` `BasisPoints` ratio (vs `0.95 ns` `u64` div) | **0.55 ns** | 0.77 ns | `0.0` |
+| `heme.platelets` `CircuitBreaker.allow` + `record_success` (`Closed`) | **1.36 ns** | 1.38 ns | `0.0` |
+| `heme.t_reg` `AimdLimiter` / `VegasLimiter` (`try_acquire` + `complete_ok`) | **1.64** / **2.27 ns** | 1.65 / 2.28 ns | `0.0` |
+| `heme.coagulation` `CascadeCoordinator.admit` (4 tiers + canary gating) | **1.91 ns** | 1.96 ns | `0.0` |
+| `heme.observability` `HemeMetrics.inc_requests` (striped atomic counter) | **3.82 ns** | 3.83 ns | `0.0` |
+| `heme.capabilities` `NetScope.check_resolved_ip` (IPv4/IPv6/NAT64/6to4 SSRF) | **5.18 ns** | 5.25 ns | `0.0` |
+| `heme.antibody` `ReplayCache.is_replayed` / `heme.macrophage` `is_quarantined` | **5.65** / **5.72 ns** | 5.85 / 5.87 ns | `0.0` |
+| `heme.rbc` `peek_header` / `encode+decode` (64 B, 256-LUT, **2.27×** faster) | **9.00** / **393.40 ns** | 9.28 / 402.67 ns | `0.0` / `2.0` (`176` B) |
+| `heme.plasma` `Baggage.get_view` (`std.SecureMap` vs `6.08 ns` `std.Map`) | **14.51 ns** | 14.62 ns | `0.0` |
+| `heme.chemokine` Smooth WRR / P2C+EWMA / SipHash-1-3 HRW (8 endpoints) | **15.50** / **33.69** / **208.75 ns** | 19.69 / 33.93 / 215.53 ns | `0.0` |
+| `heme.complement` `SecurityGate` Stage-1 quarantine abort vs. 5-stage allow | **15.53** / **350.09 ns** | 15.67 / 355.78 ns | `0.0` / `1.0` (`32` B) |
+| `heme.memory` `MemoryStore.get_view` / `assemble_context_window` | **20.09** / **72.72 ns** | 20.27 / 73.41 ns | `0.0` / `2.0` (`584` B) |
+| `heme.immune` `PolicyEngine.evaluate_verdict` (`Allow` / `Deny`) | **80.06** / **89.17 ns** | 81.97 / 90.43 ns | `0.0` |
+| `heme.neutrophil` Streaming JSON guard (93 B valid / 128-deep bomb) | **139.97** / **147.09 ns** | 141.04 / 152.75 ns | `0.0` |
+| `heme.workflow` `WorkflowRun.resume` + 4× cached `execute_step` replay | **304.59 ns** | 310.59 ns | `5.0` (`1,064` B) |
+| `heme.agent` SSRF block / `heme.mcp` guard allow / `heme.agent` allow | **619.96** / **724.55** / **736.93 ns** | 708.09 / 733.50 / 763.39 ns | `5.0`–`6.0` (`192`–`224` B) |
+| `heme.rbc` 1 KiB IEEE CRC-32 (256-entry pure-Blood LUT, **2.50×** faster) | **2,204.26 ns** (`~443.0 MiB/s`) | 2,207.75 ns | `0.0` |
+
+**Measured Release Binary & Wasm32 Sizes (Run `52994651378`, unstripped `--release` Linux ELF / `wasm32-wasip1`):** `hello_heme.wasm` **27,041 B** (`26.4 KiB`) · `hello_heme` **120,408 B** (`117.6 KiB`) · `sandboxed_agent` **527,504 B** (`515.1 KiB`) · `resilient_worker` **805,336 B** (`786.5 KiB`) · `event_pipeline` (13 libs) **1,020,536 B** (`996.6 KiB`) · `http_service` (`pkg/http` + `capillary`) **1,057,336 B** (`1.01 MiB`).
 
 ---
 
