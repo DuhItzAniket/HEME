@@ -1,0 +1,756 @@
+/// Exhaustive unit, adversarial security, tenant-isolation, capability-bridge,
+/// `heme.plasma.Ctx`, zero-allocation `@budget(max_heap_allocs: 0)`, and VM `std.Tape`
+/// property-based tests for `heme.immune`. Zero wall-clock `sleep()` calls.
+namespace heme.immune
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+        0x49u8, 0x4au8, 0x4bu8, 0x4cu8, 0x4du8, 0x4eu8, 0x4fu8, 0x50u8,
+    ])
+}
+
+priv fn make_roles(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    v
+}
+
+priv fn make_roles2(a: str, b: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    v.push(b.clone())
+    v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_eval(
+    engine: PolicyEngine,
+    allow_req: AuthzRequest,
+    deny_req: AuthzRequest,
+    miss_req: AuthzRequest,
+) -> bool {
+    let v1 = engine.evaluate_verdict(allow_req)
+    let v2 = engine.evaluate_verdict(deny_req)
+    let v3 = engine.evaluate_verdict(miss_req)
+    let id1_ok = match v1 {
+        .Allow { rule_index } => match engine.rule_id_at(rule_index) {
+            .Some(rid) => rid == "allow-reports-long-non-sso-rule-id-00001"
+            .None => false
+        }
+        .Deny { .. } | .TenantMismatch | .ImplicitDeny | .InvalidRequest => false
+    }
+    let id2_ok = match v2 {
+        .Deny { rule_index } => match engine.rule_id_at(rule_index) {
+            .Some(rid) => rid == "deny-secrets-long-non-sso-rule-id-00002"
+            .None => false
+        }
+        .Allow { .. } | .TenantMismatch | .ImplicitDeny | .InvalidRequest => false
+    }
+    id1_ok && id2_ok && v3 == .ImplicitDeny
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ClassifyError mapping & CryptoProvenance
+// ---------------------------------------------------------------------------
+
+test "immune_error classifies via heme.core.ClassifyError and enforces CryptoProvenance" {
+    assert heme.core.ClassifyError.error_class(ImmuneError.InvalidConfig { reason: "x" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ImmuneError.InvalidPolicy { reason: "x" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ImmuneError.ResourceInvalid { reason: "x" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ImmuneError.RuleLimitExceeded { max: 1u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(ImmuneError.RoleLimitExceeded { max: 1u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(ImmuneError.PrincipalMissing) == .Unauthorized
+    assert heme.core.ClassifyError.error_class(ImmuneError.AccessDenied { rule_id: "r", reason: "d" }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(ImmuneError.TenantMismatch { principal_tenant: "a", target_tenant: "b" }) == .Forbidden
+
+    assert !heme.core.is_error_retryable(ImmuneError.AccessDenied { rule_id: "r", reason: "d" })
+    assert !heme.core.is_error_retryable(ImmuneError.PrincipalMissing)
+
+    let herr = ImmuneError.AccessDenied { rule_id: "r1", reason: "denied" }.to_heme_error("forbidden")
+    assert herr.code == "IMMUNE_ACCESS_DENIED"
+    assert herr.http_status() == 403u16
+
+    let herr_unauth = ImmuneError.PrincipalMissing.to_heme_error("no principal")
+    assert herr_unauth.http_status() == 401u16
+
+    require_audited_crypto(.AuditedProduction)?
+    let unaudited_blocked = try {
+        require_audited_crypto(.UnauditedTestOnly)?
+        false
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => true
+        _ => ?
+    }
+    assert unaudited_blocked
+}
+
+// ---------------------------------------------------------------------------
+// 2. Lexical pattern validation: traversal, control bytes, prefix confusion
+// ---------------------------------------------------------------------------
+
+test "pattern parsers reject traversal, control bytes, ambiguous wildcards, and prefix-boundary confusion" {
+    // Valid exact, delimited prefix, and full wildcard patterns
+    let p_exact = ResourcePattern.parse("reports/2026/summary.json")?
+    let p_slash = ResourcePattern.parse("reports/*")?
+    let p_colon = ResourcePattern.parse("tenant:acme:*")?
+    let p_any = ResourcePattern.parse("*")?
+
+    assert p_exact.matches("reports/2026/summary.json")
+    assert !p_exact.matches("reports/2026/other.json")
+
+    // Exact delimiter boundary: `reports/*` MUST match `reports/a` and MUST NOT match `reports2/a` or `reports`
+    assert p_slash.matches("reports/a.json")
+    assert p_slash.matches("reports/2026/a.json")
+    assert !p_slash.matches("reports")
+    assert !p_slash.matches("reports2/a.json")
+
+    assert p_colon.matches("tenant:acme:doc1")
+    assert !p_colon.matches("tenant:acme2:doc1")
+    assert !p_colon.matches("tenant:acme")
+    assert p_any.matches("anything/here")
+
+    // Malformed patterns rejected fail-closed
+    let bad_patterns: [str; 16] = [
+        "",
+        "reports*",
+        "a/*/b",
+        "**",
+        "/*",
+        ":*",
+        "//*",
+        "reports//*",
+        "reports::*",
+        "reports/:*",
+        "../secret/*",
+        "reports/../admin",
+        "reports//double",
+        "reports\\win",
+        "reports/\0null",
+        "reports/bad\nline",
+    ]
+    for i in 0u64..16u64 {
+        let rejected = try {
+            let _ = ResourcePattern.parse(bad_patterns[i])?
+            false
+        } catch {
+            ImmuneError.InvalidPolicy { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    // Invalid actions rejected
+    let bad_actions: [str; 5] = ["", "READ", "read*", "read write", "read\r\n"]
+    for i in 0u64..5u64 {
+        let rejected = try {
+            let _ = ActionPattern.parse(bad_actions[i])?
+            false
+        } catch {
+            ImmuneError.InvalidPolicy { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    let act_exact = ActionPattern.parse("fs:read")?
+    assert act_exact.matches("fs:read") && !act_exact.matches("fs:write")
+    let act_any = ActionPattern.parse("*")?
+    assert act_any.matches("fs:write")
+}
+
+// ---------------------------------------------------------------------------
+// 3. INV-IMM-01 (Default Deny), INV-IMM-02 (Explicit Deny Wins), INV-IMM-03 (Tenant Isolation)
+// ---------------------------------------------------------------------------
+
+test "policy_engine enforces default-deny, explicit-deny-wins regardless of order, and tenant isolation" {
+    let empty = PolicyEngine.with_defaults(test_sip_key())
+    let p_alice = heme.plasma.PrincipalRef.new("alice", .Some("acme"), "mtls")?
+    let req_base = AuthzRequest.new(
+        p_alice.clone(),
+        make_roles("reader"),
+        "read",
+        "reports/q1.json",
+        .Some("acme"),
+    )?
+    // Empty engine ALWAYS denies (Default Deny)
+    let dec_empty = empty.evaluate(req_base)
+    assert !dec_empty.is_allowed()
+    assert dec_empty is .ImplicitDeny { .. }
+
+    // Order A: Allow inserted BEFORE Deny -> Deny MUST win
+    let eng_a = PolicyEngine.with_defaults(test_sip_key())
+    eng_a.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r-allow", role: "reader", action: "read", resource: "reports/*" })?)?
+    eng_a.add_rule(PolicyRule.deny_role(RoleRuleSpec { rule_id: "r-deny", role: "reader", action: "read", resource: "reports/secret/*" })?)?
+
+    // Order B: Deny inserted BEFORE Allow -> Deny MUST win identically
+    let eng_b = PolicyEngine.with_defaults(test_sip_key())
+    eng_b.add_rule(PolicyRule.deny_role(RoleRuleSpec { rule_id: "r-deny", role: "reader", action: "read", resource: "reports/secret/*" })?)?
+    eng_b.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r-allow", role: "reader", action: "read", resource: "reports/*" })?)?
+
+    let req_ok = AuthzRequest.new(p_alice.clone(), make_roles("reader"), "read", "reports/public.json", .Some("acme"))?
+    let req_sec = AuthzRequest.new(p_alice.clone(), make_roles("reader"), "read", "reports/secret/keys.json", .Some("acme"))?
+    let req_wrong_action = AuthzRequest.new(p_alice.clone(), make_roles("reader"), "write", "reports/public.json", .Some("acme"))?
+    let req_wrong_role = AuthzRequest.new(p_alice.clone(), make_roles("guest"), "read", "reports/public.json", .Some("acme"))?
+
+    assert eng_a.evaluate(req_ok) == .Allow { matched_rule_id: "r-allow" }
+    assert eng_b.evaluate(req_ok) == .Allow { matched_rule_id: "r-allow" }
+    assert eng_a.evaluate(req_sec) is .Deny { matched_rule_id: "r-deny", .. }
+    assert eng_b.evaluate(req_sec) is .Deny { matched_rule_id: "r-deny", .. }
+    assert eng_a.evaluate(req_wrong_action) is .ImplicitDeny { .. }
+    assert eng_a.evaluate(req_wrong_role) is .ImplicitDeny { .. }
+
+    // Cross-tenant privilege escalation rejected with TenantMismatch!
+    let req_cross = AuthzRequest.new(
+        p_alice.clone(),
+        make_roles("reader"),
+        "read",
+        "reports/public.json",
+        .Some("beta"),
+    )?
+    let cross_failed = try {
+        let _ = eng_a.authorize(req_cross)?
+        false
+    } catch {
+        ImmuneError.TenantMismatch { principal_tenant, target_tenant } => {
+            principal_tenant == "acme" && target_tenant == "beta"
+        }
+        _ => ?
+    }
+    assert cross_failed
+
+    // Missing principal.tenant OR missing target_tenant cannot bypass `require_same_tenant == true` (`INV-IMM-03`)!
+    let p_no_tenant = heme.plasma.PrincipalRef.new("tenantless-user", .None, "jwt")?
+    let req_no_pt = AuthzRequest.new(
+        move p_no_tenant,
+        make_roles("reader"),
+        "read",
+        "reports/public.json",
+        .Some("acme"),
+    )?
+    let no_pt_failed = try {
+        let _ = eng_a.authorize(req_no_pt)?
+        false
+    } catch {
+        ImmuneError.TenantMismatch { principal_tenant, target_tenant } => {
+            principal_tenant == "" && target_tenant == "acme"
+        }
+        _ => ?
+    }
+    assert no_pt_failed
+
+    let req_no_tt = AuthzRequest.new(
+        p_alice.clone(),
+        make_roles("reader"),
+        "read",
+        "reports/public.json",
+        .None,
+    )?
+    let no_tt_failed = try {
+        let _ = eng_a.authorize(req_no_tt)?
+        false
+    } catch {
+        ImmuneError.TenantMismatch { principal_tenant, target_tenant } => {
+            principal_tenant == "acme" && target_tenant == ""
+        }
+        _ => ?
+    }
+    assert no_tt_failed
+
+    // Direct struct literal with empty `.Some("")` tenants on both sides MUST NOT satisfy `require_same_tenant`!
+    let forged_empty_req = AuthzRequest {
+        principal: heme.plasma.PrincipalRef { subject: "alice", tenant: .Some(""), auth_scheme: "jwt" },
+        roles: make_roles("reader"),
+        action: "read",
+        resource: "reports/public.json",
+        target_tenant: .Some(""),
+    }
+    assert eng_a.evaluate_verdict(forged_empty_req) == .TenantMismatch
+    let empty_t_failed = try {
+        let _ = eng_a.authorize(forged_empty_req)?
+        false
+    } catch {
+        ImmuneError.TenantMismatch { principal_tenant, target_tenant } => {
+            principal_tenant == "" && target_tenant == ""
+        }
+        _ => ?
+    }
+    assert empty_t_failed
+
+    // Non-tenant-scoped admin Allow rule can authorize cross-tenant, YET an explicit global Deny STILL overrules it!
+    eng_a.add_rule(PolicyRule.new(
+        "r-global-admin",
+        .Allow,
+        SubjectMatcher.role("global-admin")?,
+        "read",
+        "reports/*",
+        false,
+    )?)?
+    eng_a.add_rule(PolicyRule.new(
+        "r-deny-suspended",
+        .Deny,
+        SubjectMatcher.subject("bob-suspended")?,
+        "*",
+        "*",
+        false,
+    )?)?
+
+    let req_admin_cross = AuthzRequest.new(
+        p_alice.clone(),
+        make_roles("global-admin"),
+        "read",
+        "reports/public.json",
+        .Some("beta"),
+    )?
+    let audit_admin = eng_a.authorize(req_admin_cross)?
+    assert audit_admin.matched_rule_id() == .Some("r-global-admin")
+
+    let p_bob = heme.plasma.PrincipalRef.new("bob-suspended", .Some("acme"), "mtls")?
+    let req_bob = AuthzRequest.new(
+        move p_bob,
+        make_roles("global-admin"),
+        "read",
+        "reports/public.json",
+        .Some("beta"),
+    )?
+    let bob_denied = try {
+        let _ = eng_a.authorize(req_bob)?
+        false
+    } catch {
+        ImmuneError.AccessDenied { rule_id, .. } => rule_id == "r-deny-suspended"
+        _ => ?
+    }
+    assert bob_denied
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cardinality & HashDoS bounds (`RuleLimitExceeded`, `RoleLimitExceeded`, duplicate `rule_id`)
+// ---------------------------------------------------------------------------
+
+test "policy_engine enforces EngineConfig bounds, duplicate rule_id rejection, and HashDoS ceilings" {
+    let bad_cfg1 = try {
+        let _ = PolicyEngine.new(test_sip_key(), EngineConfig { max_rules: 0u64, max_roles: 4u64 })?
+        false
+    } catch {
+        ImmuneError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_cfg1
+
+    let bad_cfg2 = try {
+        let _ = PolicyEngine.new(test_sip_key(), EngineConfig { max_rules: MAX_RULES + 1u64, max_roles: 4u64 })?
+        false
+    } catch {
+        ImmuneError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_cfg2
+
+    let eng = PolicyEngine.new(test_sip_key(), EngineConfig { max_rules: 3u64, max_roles: 2u64 })?
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r1", role: "role-a", action: "read", resource: "doc/*" })?)?
+
+    // Duplicate rule_id rejected
+    let dup = try {
+        eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r1", role: "role-a", action: "write", resource: "doc/*" })?)?
+        false
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => true
+        _ => ?
+    }
+    assert dup
+
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r2", role: "role-b", action: "read", resource: "doc/*" })?)?
+    assert eng.role_count() == 2u64
+
+    // 3rd distinct role hits RoleLimitExceeded without mutating rule_count
+    let role_cap = try {
+        eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r3", role: "role-c", action: "read", resource: "doc/*" })?)?
+        false
+    } catch {
+        ImmuneError.RoleLimitExceeded { max } => max == 2u64
+        _ => ?
+    }
+    assert role_cap
+    assert eng.rule_count() == 2u64
+
+    // Adding a 3rd rule on existing role-a succeeds, then 4th hits RuleLimitExceeded
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r3", role: "role-a", action: "write", resource: "doc/*" })?)?
+    assert eng.rule_count() == 3u64
+    let rule_cap = try {
+        eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "r4", role: "role-a", action: "delete", resource: "doc/*" })?)?
+        false
+    } catch {
+        ImmuneError.RuleLimitExceeded { max } => max == 3u64
+        _ => ?
+    }
+    assert rule_cap
+
+    // Oversized roles list in AuthzRequest rejected
+    let too_many: Vec<str> = Vec.with_capacity(MAX_REQUEST_ROLES + 1u64)
+    for i in 0u64..(MAX_REQUEST_ROLES + 1u64) {
+        too_many.push("role-$i")
+    }
+    let p = heme.plasma.PrincipalRef.new("u1", .Some("acme"), "jwt")?
+    let req_cap = try {
+        let _ = AuthzRequest.new(move p, move too_many, "read", "doc/1", .Some("acme"))?
+        false
+    } catch {
+        ImmuneError.RoleLimitExceeded { max } => max == MAX_REQUEST_ROLES
+        _ => ?
+    }
+    assert req_cap
+}
+
+// ---------------------------------------------------------------------------
+// 5. `heme.plasma.Ctx` integration, `service Authz` layers, & `heme.capabilities` bridge
+// ---------------------------------------------------------------------------
+
+test "authorize_in_ctx propagates CorrelationId, rejects missing principal, and wires Authz service layers" {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-api", role: "worker", action: "invoke", resource: "tools/*" })?)?
+
+    // Missing principal in Ctx fails PrincipalMissing
+    let cid1 = heme.core.CorrelationId.parse("corr-no-principal")?
+    let ctx_anon = heme.plasma.RequestContext.new(move cid1, test_sip_key())
+    let missing_p = provide { heme.plasma.Ctx.Scoped(move ctx_anon) } {
+        try {
+            let _ = authorize_in_ctx(eng, make_roles("worker"), "invoke", "tools/calc", .Some("acme"))?
+            false
+        } catch {
+            ImmuneError.PrincipalMissing => true
+            _ => ?
+        }
+    }
+    assert missing_p
+
+    // Authenticated principal in Ctx succeeds and records secret-free AuditRecord with CorrelationId
+    let cid2 = heme.core.CorrelationId.parse("corr-auth-ok")?
+    let principal = heme.plasma.PrincipalRef.new("svc-agent", .Some("acme"), "mtls")?
+    let ctx_auth = heme.plasma.RequestContext.new(move cid2, test_sip_key())
+        .with_principal(principal.clone())
+        .with_redacted_baggage("bearer_token", std.Redacted.new("immune-demo-secret-xyz"))?
+
+    let audit = provide { heme.plasma.Ctx.Scoped(move ctx_auth) } {
+        authorize_in_ctx(eng, make_roles("worker"), "invoke", "tools/calc", .Some("acme"))?
+    }
+    assert audit.subject == "svc-agent"
+    assert audit.principal_tenant == .Some("acme")
+    assert audit.matched_rule_id() == .Some("allow-api")
+    match audit.correlation_id {
+        .Some(c) => assert c.as_str() == "corr-auth-ok"
+        .None => assert false
+    }
+    let audit_text = "$audit"
+    assert !std.text.contains(audit_text, "immune-demo-secret-xyz")
+
+    // Default `Authz.DenyAll` layer ALWAYS denies; `Authz.FromEngine` evaluates wired rules
+    let req = AuthzRequest.new(principal, make_roles("worker"), "invoke", "tools/calc", .Some("acme"))?
+    let default_denied = provide { Authz.DenyAll } {
+        assert !Authz.evaluate(req).is_allowed()
+        try {
+            let _ = Authz.authorize(req)?
+            false
+        } catch {
+            ImmuneError.AccessDenied { .. } => true
+            _ => ?
+        }
+    }
+    assert default_denied
+
+    let wired_ok = provide { Authz.FromEngine(move eng) } {
+        assert Authz.evaluate(req).is_allowed()
+        let rec = Authz.authorize(req)?
+        rec.matched_rule_id() == .Some("allow-api")
+    }
+    assert wired_ok
+}
+
+test "capability bridge gates FsScope and NetScope witnesses fail-closed (VM-pure)" {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-fs-read", role: "reader", action: "fs:read", resource: "reports/*" })?)?
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-fs-write", role: "writer", action: "fs:write", resource: "reports/*" })?)?
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-net", role: "fetcher", action: "net:get", resource: "api:example:*" })?)?
+    // Global wildcard Deny guardrail overrules any role Allow
+    eng.add_rule(PolicyRule.new("deny-banned-path", .Deny, SubjectMatcher.any(), "*", "reports/banned/*", false)?)?
+
+    let fs_ro = heme.capabilities.FsScope.read_only("/srv/app/reports", 4_096u64)?
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("api.example.com")
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+    let p = heme.plasma.PrincipalRef.new("svc-1", .Some("acme"), "mtls")?
+
+    // 1. Authorized FS read succeeds and mints opaque SafePath
+    let req_fs = AuthzRequest.new(p.clone(), make_roles("reader"), "fs:read", "reports/daily.json", .Some("acme"))?
+    let (audit_fs, safe_path) = authorize_fs_read(eng, req_fs, fs_ro, "daily.json")?
+    assert audit_fs.matched_rule_id() == .Some("allow-fs-read")
+    assert safe_path.as_str() == "/srv/app/reports/daily.json"
+
+    // 2. Global SubjectMatcher.Any Deny blocks before FsScope resolution
+    let req_banned = AuthzRequest.new(p.clone(), make_roles("reader"), "fs:read", "reports/banned/x.json", .Some("acme"))?
+    let banned_denied = try {
+        let _ = authorize_fs_read(eng, req_banned, fs_ro, "banned/x.json")?
+        false
+    } catch {
+        ImmuneError.AccessDenied { rule_id, .. } => rule_id == "deny-banned-path"
+        heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => false
+        _ => ?
+    }
+    assert banned_denied
+
+    // 3. Authorized NetScope request succeeds for allowlisted host and blocks SSRF fail-closed
+    let req_net = AuthzRequest.new(p.clone(), make_roles("fetcher"), "net:get", "api:example:v1", .Some("acme"))?
+    let (audit_net, safe_target) = authorize_net_url(eng, req_net, net, "https://api.example.com/v1/items")?
+    assert audit_net.matched_rule_id() == .Some("allow-net")
+    assert safe_target.host() == "api.example.com"
+
+    let ssrf_blocked = try {
+        let _ = authorize_net_url(eng, req_net, net, "https://169.254.169.254/latest/meta-data/")?
+        false
+    } catch {
+        heme.capabilities.CapError.PrivateIpBlocked { .. } => true
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing | ImmuneError.ResourceInvalid { .. } => false
+        _ => ?
+    }
+    assert ssrf_blocked
+
+    // 4. Authorized write against ReadOnly FsScope still fails ReadOnlyViolation
+    let req_w = AuthzRequest.new(move p, make_roles("writer"), "fs:write", "reports/out.txt", .Some("acme"))?
+    let ro_blocked = try {
+        let _ = authorize_fs_write(eng, req_w, fs_ro, "out.txt")?
+        false
+    } catch {
+        heme.capabilities.CapError.ReadOnlyViolation => true
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing | ImmuneError.ResourceInvalid { .. } => false
+        _ => ?
+    }
+    assert ro_blocked
+}
+
+test "prop: authorize_with_lease never debits ToolBudget on denied requests and conserves linear leases on allow" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec { rule_id: "allow-tool", role: "runner", action: "invoke", resource: "tools/*" })?)?
+
+    let max_calls = t.pick(6u64) + 2u64
+    let max_bytes = 2_048u64
+    let budget = heme.capabilities.ToolBudget.new(max_calls, max_bytes, .None)
+    let p = heme.plasma.PrincipalRef.new("svc-lease", .Some("acme"), "mtls")?
+
+    let req_ok = AuthzRequest.new(p.clone(), make_roles("runner"), "invoke", "tools/run", .Some("acme"))?
+    let req_denied = AuthzRequest.new(move p, make_roles("guest"), "invoke", "tools/run", .Some("acme"))?
+
+    let spent_calls = 0u64
+    let spent_bytes = 0u64
+    let steps = t.pick(10u64) + 1u64
+    for _ in 0u64..steps {
+        let allow_case = t.pick(2u64) == 0u64
+        let req_bytes = t.pick(256u64) + 1u64
+        if !allow_case {
+            let before_c = budget.remaining_calls()
+            let before_b = budget.remaining_bytes()
+            let blocked = try {
+                let (_, lease) = authorize_with_lease(eng, req_denied, budget, 1u64, req_bytes, 0i64)?
+                lease.release(budget)
+                false
+            } catch {
+                ImmuneError.AccessDenied { .. } => true
+                heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => false
+                _ => ?
+            }
+            assert blocked
+            assert budget.remaining_calls() == before_c
+            assert budget.remaining_bytes() == before_b
+        } else {
+            let actual = t.pick(req_bytes + 16u64)
+            let _ = try {
+                let (audit, lease) = authorize_with_lease(eng, req_ok, budget, 2u64, req_bytes, 0i64)?
+                assert audit.matched_rule_id() == .Some("allow-tool")
+                let used = lease.commit_and_refund(budget, actual)
+                spent_calls = spent_calls + 1u64
+                spent_bytes = spent_bytes + used
+                true
+            } catch {
+                heme.capabilities.CapError.BudgetExhausted { .. } => false
+                ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing | ImmuneError.ResourceInvalid { .. } => {
+                    assert false
+                    false
+                }
+                _ => ?
+            }
+        }
+        assert spent_calls + budget.remaining_calls() == max_calls
+        assert spent_bytes + budget.remaining_bytes() == max_bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-allocation hot-path evaluation (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "evaluate_verdict and rule_id_at perform zero heap allocations (@budget max_heap_allocs: 0)" {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.allow_role(RoleRuleSpec {
+        rule_id: "allow-reports-long-non-sso-rule-id-00001",
+        role: "analyst",
+        action: "read",
+        resource: "reports/*",
+    })?)?
+    eng.add_rule(PolicyRule.deny_role(RoleRuleSpec {
+        rule_id: "deny-secrets-long-non-sso-rule-id-00002",
+        role: "analyst",
+        action: "read",
+        resource: "reports/secrets/*",
+    })?)?
+
+    let p = heme.plasma.PrincipalRef.new("carol", .Some("acme"), "mtls")?
+    let r_allow = AuthzRequest.new(p.clone(), make_roles("analyst"), "read", "reports/public.csv", .Some("acme"))?
+    let r_deny = AuthzRequest.new(p.clone(), make_roles("analyst"), "read", "reports/secrets/k.csv", .Some("acme"))?
+    let r_miss = AuthzRequest.new(move p, make_roles("viewer"), "read", "reports/public.csv", .Some("acme"))?
+
+    assert check_zero_alloc_hot_eval(eng, r_allow, r_deny, r_miss)
+}
+
+// ---------------------------------------------------------------------------
+// 7. VM `std.Tape` Property Tests: permutation invariance, explicit-deny-wins & tenant isolation
+// ---------------------------------------------------------------------------
+
+test "prop: explicit-deny-wins and default-deny hold identically under arbitrary rule insertion permutations" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let actions: [str; 3] = ["read", "write", "delete"]
+    let resources: [str; 3] = ["reports/a", "reports/b", "billing/x"]
+    let patterns: [str; 4] = ["reports/*", "reports/a", "billing/*", "*"]
+    let role_names: [str; 3] = ["r0", "r1", "r2"]
+
+    let rule_n = t.pick(8u64) + 1u64
+    let raw_effects: Vec<bool> = Vec.with_capacity(rule_n)
+    let raw_roles: Vec<u64> = Vec.with_capacity(rule_n)
+    let raw_actions: Vec<u64> = Vec.with_capacity(rule_n)
+    let raw_pats: Vec<u64> = Vec.with_capacity(rule_n)
+    let raw_same_t: Vec<bool> = Vec.with_capacity(rule_n)
+
+    for _ in 0u64..rule_n {
+        raw_effects.push(t.pick(2u64) == 0u64)
+        raw_roles.push(t.pick(3u64))
+        raw_actions.push(t.pick(4u64))
+        raw_pats.push(t.pick(4u64))
+        raw_same_t.push(t.pick(2u64) == 0u64)
+    }
+
+    // Build Engine 1 in forward order (0..rule_n) and Engine 2 in reversed order (rule_n-1..0)
+    let eng_fwd = PolicyEngine.with_defaults(test_sip_key())
+    let eng_rev = PolicyEngine.with_defaults(test_sip_key())
+
+    for i in 0u64..rule_n {
+        let eff = if raw_effects[i] { PolicyEffect.Allow } else { PolicyEffect.Deny }
+        let act_str = if raw_actions[i] == 3u64 { "*" } else { actions[raw_actions[i]] }
+        let r_fwd = PolicyRule.new(
+            "rule-$i",
+            eff,
+            SubjectMatcher.role(role_names[raw_roles[i]])?,
+            act_str,
+            patterns[raw_pats[i]],
+            raw_same_t[i],
+        )?
+        eng_fwd.add_rule(move r_fwd)?
+
+        let j = (rule_n - 1u64) - i
+        let eff_j = if raw_effects[j] { PolicyEffect.Allow } else { PolicyEffect.Deny }
+        let act_str_j = if raw_actions[j] == 3u64 { "*" } else { actions[raw_actions[j]] }
+        let r_rev = PolicyRule.new(
+            "rule-$j",
+            eff_j,
+            SubjectMatcher.role(role_names[raw_roles[j]])?,
+            act_str_j,
+            patterns[raw_pats[j]],
+            raw_same_t[j],
+        )?
+        eng_rev.add_rule(move r_rev)?
+    }
+
+    // Test request with 2 chosen roles, chosen action, chosen resource, and same vs cross tenant
+    let req_r0 = role_names[t.pick(3u64)]
+    let req_r1 = role_names[t.pick(3u64)]
+    let req_act = actions[t.pick(3u64)]
+    let req_res = resources[t.pick(3u64)]
+    let same_tenant = t.pick(2u64) == 0u64
+    let target_t = if same_tenant { "acme" } else { "other" }
+
+    let principal = heme.plasma.PrincipalRef.new("subj-prop", .Some("acme"), "jwt")?
+    let req = AuthzRequest.new(
+        move principal,
+        make_roles2(req_r0, req_r1),
+        req_act,
+        req_res,
+        .Some(target_t),
+    )?
+
+    // Compute ground-truth oracle directly over all generated rules
+    let oracle_deny = false
+    let oracle_allow = false
+    for i in 0u64..rule_n {
+        let role_match = role_names[raw_roles[i]] == req_r0 || role_names[raw_roles[i]] == req_r1
+        if !role_match { continue }
+        let act_match = raw_actions[i] == 3u64 || actions[raw_actions[i]] == req_act
+        if !act_match { continue }
+        let pat = ResourcePattern.parse(patterns[raw_pats[i]])?
+        if !pat.matches(req_res) { continue }
+        if raw_effects[i] {
+            if !raw_same_t[i] || same_tenant {
+                oracle_allow = true
+            }
+        } else {
+            if !raw_same_t[i] || same_tenant {
+                oracle_deny = true
+            }
+        }
+    }
+
+    let expected_allowed = !oracle_deny && oracle_allow
+    let v_fwd = eng_fwd.evaluate_verdict(req)
+    let v_rev = eng_rev.evaluate_verdict(req)
+
+    assert v_fwd.is_allowed() == expected_allowed
+    assert v_rev.is_allowed() == expected_allowed
+    if oracle_deny {
+        assert v_fwd is .Deny { .. }
+        assert v_rev is .Deny { .. }
+    }
+}
+
+test "prop: ResourcePattern.parse and validate_resource never accept '..' or control bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(48u64)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let has_forbidden = n == 0u64
+    for i in 0u64..n {
+        let b = t.pick(128u64).to_u8()
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' || b == ' ' {
+            has_forbidden = true
+        }
+        buf.push_byte(b)
+    }
+    let raw = buf.to_str()?
+    let has_dd = contains_dot_dot(raw)
+
+    let res_ok = try {
+        validate_resource(raw)?
+        true
+    } catch {
+        ImmuneError.ResourceInvalid { .. } => false
+        _ => ?
+    }
+    if has_forbidden || has_dd {
+        assert !res_ok
+    }
+
+    let pat_ok = try {
+        let _ = ResourcePattern.parse(raw)?
+        true
+    } catch {
+        ImmuneError.InvalidPolicy { .. } => false
+        _ => ?
+    }
+    if has_forbidden || has_dd {
+        assert !pat_ok
+    }
+}
