@@ -1,0 +1,234 @@
+/// Error taxonomy, memory categories, eviction policies, validated configuration bounds,
+/// and zero-allocation identifier validators for Project HEME's bounded agent and service
+/// memory store (`namespace heme.memory`).
+///
+/// Plain-English engineering summary: defines `MemoryError` (mapped onto
+/// `heme.core.ClassifyError`), `MemoryKind` (`Working`, `Episodic`, `Summary`),
+/// `EvictionPolicy` (`Fifo`, `Lru`, `LowestImportance`), validated `MemoryConfig` ceilings
+/// preventing HashDoS and OOM exhaustion, and ASCII validators (`validate_tenant_id`,
+/// `validate_memory_key`). Uses a plain technical Domain F name per `NAMING_RATIONALE.md` §4
+/// (never conflated with rejected `heme.memory_b`).
+namespace heme.memory
+
+/// Hard ceiling on distinct tenant partitions in a single `MemoryStore` (HashDoS/OOM cap).
+pub const MAX_TENANTS: u64 = 4_096
+
+/// Hard ceiling on entries stored within a single tenant partition.
+pub const MAX_ENTRIES_PER_TENANT: u64 = 4_096
+
+/// Maximum allowed ASCII byte length for a `tenant_id` (`[A-Za-z0-9._:-]`).
+pub const MAX_TENANT_ID_BYTES: u64 = 128
+
+/// Maximum allowed ASCII byte length for a memory `key` (`[A-Za-z0-9._:-]`).
+pub const MAX_KEY_BYTES: u64 = 128
+
+/// Hard ceiling on `key.len() + value.byte_len()` for a single memory entry (`64 KiB`).
+pub const MAX_ENTRY_BYTES: u64 = 65_536
+
+/// Hard ceiling on cumulative entry bytes stored for a single tenant (`16 MiB`).
+pub const MAX_BYTES_PER_TENANT: u64 = 16_777_216
+
+/// Hard ceiling on cumulative estimated tokens stored for a single tenant (`4,194,304`).
+pub const MAX_TOKENS_PER_TENANT: u64 = 4_194_304
+
+/// Default maximum distinct tenants per `MemoryStore`.
+pub const DEFAULT_MAX_TENANTS: u64 = 256
+
+/// Default maximum entries per tenant partition.
+pub const DEFAULT_MAX_ENTRIES_PER_TENANT: u64 = 256
+
+/// Default maximum cumulative bytes per tenant partition (`256 KiB`).
+pub const DEFAULT_MAX_BYTES_PER_TENANT: u64 = 262_144
+
+/// Default maximum cumulative estimated tokens per tenant partition (`65,536`).
+pub const DEFAULT_MAX_TOKENS_PER_TENANT: u64 = 65_536
+
+/// Default maximum byte footprint (`key + value`) for a single entry (`16 KiB`).
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 16_384
+
+/// Default importance score in basis points (`5_000` = `50.00%`).
+pub const DEFAULT_IMPORTANCE_BPS: u64 = 5_000
+
+/// Zero-allocation, secret-free failure taxonomy returned by `heme.memory`.
+@derive(Copy, Eq, Show)
+pub enum MemoryError {
+    /// Invalid configuration bounds or zero/out-of-range parameters.
+    InvalidConfig
+    /// Tenant identifier is empty, exceeds `MAX_TENANT_ID_BYTES`, contains unsafe bytes, or is absent in context.
+    InvalidTenant
+    /// Memory entry key is empty, exceeds `MAX_KEY_BYTES`, or contains unsafe bytes.
+    InvalidKey
+    /// Single entry byte footprint (`key + value`) exceeds `max_entry_bytes` (or tenant byte ceiling in strict mode).
+    EntryTooLarge { max: u64, actual: u64 }
+    /// Entry token estimate exceeds `max_tokens_per_tenant` (or remaining budget in strict mode).
+    TokenBudgetExceeded { max: u64, actual: u64 }
+    /// Creating a new tenant partition would exceed `MemoryConfig.max_tenants` (HashDoS defense).
+    TenantLimitExceeded { max_tenants: u64 }
+    /// Strict insertion rejected because tenant entry count reached `max_entries_per_tenant`.
+    NamespaceFull { max_entries: u64 }
+    /// Requested tenant or key does not exist in the store.
+    NotFound
+    /// Target entry has reached or passed its `expires_at_ns` timestamp at `now_ns`.
+    Expired { expired_at_ns: u64, now_ns: u64 }
+    /// Caller attempted to read, write, or assemble memory for a tenant differing from the authenticated `RequestContext` principal.
+    CrossTenantDenied
+}
+
+impl heme.core.ClassifyError for MemoryError {
+    fn error_class(e: MemoryError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidTenant | .InvalidKey => .InvalidInput
+            .EntryTooLarge { .. } | .TokenBudgetExceeded { .. } | .TenantLimitExceeded { .. } | .NamespaceFull { .. } => .BudgetExceeded
+            .NotFound | .Expired { .. } => .NotFound
+            .CrossTenantDenied => .Forbidden
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn MemoryError.code(e: MemoryError) -> str {
+    match e {
+        .InvalidConfig => "MEMORY_INVALID_CONFIG"
+        .InvalidTenant => "MEMORY_INVALID_TENANT"
+        .InvalidKey => "MEMORY_INVALID_KEY"
+        .EntryTooLarge { .. } => "MEMORY_ENTRY_TOO_LARGE"
+        .TokenBudgetExceeded { .. } => "MEMORY_TOKEN_BUDGET_EXCEEDED"
+        .TenantLimitExceeded { .. } => "MEMORY_TENANT_LIMIT_EXCEEDED"
+        .NamespaceFull { .. } => "MEMORY_NAMESPACE_FULL"
+        .NotFound => "MEMORY_NOT_FOUND"
+        .Expired { .. } => "MEMORY_EXPIRED"
+        .CrossTenantDenied => "MEMORY_CROSS_TENANT_DENIED"
+    }
+}
+
+/// Converts a `MemoryError` into a cross-module `heme.core.HemeError`.
+pub fn MemoryError.to_heme_error(e: MemoryError, move detail: str) -> heme.core.HemeError {
+    let code = MemoryError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Semantic lifetime category of a stored memory item.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MemoryKind {
+    /// Short-lived active task scratchpad and working state.
+    Working
+    /// Historical interaction record or observed event.
+    Episodic
+    /// Compacted high-signal summary prioritized during context-window assembly.
+    Summary
+}
+
+/// Returns the tie-breaking priority rank used during deterministic context-window assembly
+/// (`Summary = 3 > Working = 2 > Episodic = 1`).
+pub fn MemoryKind.priority_rank(kind: MemoryKind) -> u64 {
+    match kind {
+        .Summary => 3u64
+        .Working => 2u64
+        .Episodic => 1u64
+    }
+}
+
+/// Deterministic victim-selection policy applied when a tenant partition reaches its entry,
+/// byte, or token ceiling.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum EvictionPolicy {
+    /// Evicts the oldest inserted entry (`created_at_ns`, then insertion sequence, then key).
+    Fifo
+    /// Evicts the least-recently accessed entry (`last_accessed_ns`, then access sequence, then key).
+    Lru
+    /// Evicts the lowest-importance entry (`importance_bps`, then LRU timestamp/sequence, then key).
+    LowestImportance
+}
+
+/// Validated cardinality, byte, token, and eviction ceilings for a `MemoryStore`.
+@derive(Copy, Eq, Show)
+pub struct MemoryConfig {
+    pub max_tenants: u64 = DEFAULT_MAX_TENANTS
+    pub max_entries_per_tenant: u64 = DEFAULT_MAX_ENTRIES_PER_TENANT
+    pub max_bytes_per_tenant: u64 = DEFAULT_MAX_BYTES_PER_TENANT
+    pub max_tokens_per_tenant: u64 = DEFAULT_MAX_TOKENS_PER_TENANT
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+    pub eviction_policy: EvictionPolicy = .Lru
+}
+
+/// Validates every field of `cfg`, rejecting zero limits, inverted entry/tenant byte ceilings,
+/// or ceilings exceeding hard package constants (`MAX_*`).
+pub fn MemoryConfig.validate(cfg: MemoryConfig) fails { MemoryError } {
+    if cfg.max_tenants == 0u64 || cfg.max_tenants > MAX_TENANTS {
+        fail MemoryError.InvalidConfig
+    }
+    if cfg.max_entries_per_tenant == 0u64 || cfg.max_entries_per_tenant > MAX_ENTRIES_PER_TENANT {
+        fail MemoryError.InvalidConfig
+    }
+    if cfg.max_entry_bytes == 0u64 || cfg.max_entry_bytes > MAX_ENTRY_BYTES {
+        fail MemoryError.InvalidConfig
+    }
+    if cfg.max_bytes_per_tenant == 0u64 || cfg.max_bytes_per_tenant > MAX_BYTES_PER_TENANT {
+        fail MemoryError.InvalidConfig
+    }
+    if cfg.max_entry_bytes > cfg.max_bytes_per_tenant {
+        fail MemoryError.InvalidConfig
+    }
+    if cfg.max_tokens_per_tenant == 0u64 || cfg.max_tokens_per_tenant > MAX_TOKENS_PER_TENANT {
+        fail MemoryError.InvalidConfig
+    }
+}
+
+/// Constructs and validates a `MemoryConfig`.
+pub fn MemoryConfig.new(
+    max_tenants: u64,
+    max_entries_per_tenant: u64,
+    max_bytes_per_tenant: u64,
+    max_tokens_per_tenant: u64,
+    max_entry_bytes: u64,
+    eviction_policy: EvictionPolicy,
+) -> MemoryConfig fails { MemoryError } {
+    let cfg = MemoryConfig {
+        max_tenants,
+        max_entries_per_tenant,
+        max_bytes_per_tenant,
+        max_tokens_per_tenant,
+        max_entry_bytes,
+        eviction_policy,
+    }
+    MemoryConfig.validate(cfg)?
+    cfg
+}
+
+priv fn is_safe_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == ':'
+        || b == '-'
+}
+
+/// Validates a tenant identifier (`1..=MAX_TENANT_ID_BYTES` ASCII `[A-Za-z0-9._:-]`).
+/// Performs zero heap allocations.
+pub fn validate_tenant_id(tenant_id: str) fails { MemoryError } {
+    let n = tenant_id.len()
+    if n == 0u64 || n > MAX_TENANT_ID_BYTES {
+        fail MemoryError.InvalidTenant
+    }
+    for i in 0u64..n {
+        if !is_safe_id_byte(tenant_id.byte(i)) {
+            fail MemoryError.InvalidTenant
+        }
+    }
+}
+
+/// Validates a memory entry key (`1..=MAX_KEY_BYTES` ASCII `[A-Za-z0-9._:-]`).
+/// Performs zero heap allocations.
+pub fn validate_memory_key(key: str) fails { MemoryError } {
+    let n = key.len()
+    if n == 0u64 || n > MAX_KEY_BYTES {
+        fail MemoryError.InvalidKey
+    }
+    for i in 0u64..n {
+        if !is_safe_id_byte(key.byte(i)) {
+            fail MemoryError.InvalidKey
+        }
+    }
+}

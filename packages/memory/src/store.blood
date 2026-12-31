@@ -1,0 +1,688 @@
+/// Bounded, tenant-isolated `MemoryStore` backed by keyed `std.SecureMap` (SipHash-1-3)
+/// partitions, deterministic FIFO/LRU/LowestImportance eviction, TTL expiry, secret redaction,
+/// and `heme.plasma.RequestContext` / `heme.plasma.Ctx` cross-tenant enforcement.
+namespace heme.memory
+
+priv struct StoredEntry {
+    pub entry: MemoryEntry
+    pub insert_seq: u64
+    pub access_seq: u64
+}
+
+priv struct TenantPartition {
+    pub entries: std.SecureMap<str, StoredEntry>
+    pub total_bytes: u64 = 0
+    pub total_tokens: u64 = 0
+    pub redacted_count: u64 = 0
+    pub total_evictions: u64 = 0
+    pub total_expirations: u64 = 0
+    pub next_seq: u64 = 1
+}
+
+/// Bounded, multi-tenant working and episodic memory store with strict tenant partitioning.
+///
+/// Security invariants:
+/// - Outer map (`tenants`) and every inner per-tenant map (`entries`) use keyed `std.SecureMap`
+///   (SipHash-1-3), preventing algorithmic hash-collision DoS from untrusted tenant IDs or keys.
+/// - Every tenant's entries reside in an isolated `TenantPartition`; identical keys across
+///   tenants never collide and cross-tenant reads/writes are structurally impossible.
+/// - Enforces hard `max_tenants`, `max_entries_per_tenant`, `max_bytes_per_tenant`,
+///   `max_tokens_per_tenant`, and `max_entry_bytes` bounds with overflow-safe `u64` math.
+pub struct MemoryStore {
+    priv sip_key: std.crypto.SipKey
+    priv cfg: MemoryConfig
+    priv tenants: std.SecureMap<str, TenantPartition>
+    priv total_evictions: u64 = 0
+    priv total_expirations: u64 = 0
+}
+
+/// Constructs a validated `MemoryStore` keyed with caller-supplied `sip_key`.
+pub fn MemoryStore.new(sip_key: std.crypto.SipKey, cfg: MemoryConfig) -> MemoryStore fails { MemoryError } {
+    MemoryConfig.validate(cfg)?
+    MemoryStore {
+        sip_key,
+        cfg,
+        tenants: heme.core.secure_map_with_key<str, TenantPartition>(sip_key),
+        total_evictions: 0u64,
+        total_expirations: 0u64,
+    }
+}
+
+/// Constructs a `MemoryStore` using default `MemoryConfig` ceilings.
+pub fn MemoryStore.with_defaults(sip_key: std.crypto.SipKey) -> MemoryStore {
+    MemoryStore {
+        sip_key,
+        cfg: MemoryConfig {},
+        tenants: heme.core.secure_map_with_key<str, TenantPartition>(sip_key),
+        total_evictions: 0u64,
+        total_expirations: 0u64,
+    }
+}
+
+/// Returns the store's active `MemoryConfig`.
+pub fn MemoryStore.config(store: MemoryStore) -> MemoryConfig {
+    store.cfg
+}
+
+/// Returns the number of active tenant partitions currently allocated in `store`.
+pub fn MemoryStore.tenant_count(store: MemoryStore) -> u64 {
+    store.tenants.len()
+}
+
+/// Returns `true` iff `tenant_id` currently has an allocated partition in `store`.
+pub fn MemoryStore.has_tenant(store: MemoryStore, tenant_id: str) -> bool {
+    store.tenants.contains_str(tenant_id)
+}
+
+/// Returns zero-allocation point-in-time accounting statistics for `tenant_id`, or `.None` if absent.
+pub fn MemoryStore.tenant_stats(store: MemoryStore, tenant_id: str) -> Option<TenantMemoryStats> {
+    match store.tenants.get_view_str(tenant_id) {
+        .Some(part) => .Some(TenantMemoryStats {
+            entry_count: part.entries.len(),
+            redacted_count: part.redacted_count,
+            total_bytes: part.total_bytes,
+            total_tokens: part.total_tokens,
+            total_evictions: part.total_evictions,
+            total_expirations: part.total_expirations,
+        })
+        .None => .None
+    }
+}
+
+/// Returns zero-allocation aggregate accounting statistics across all tenant partitions.
+pub fn MemoryStore.store_stats(store: MemoryStore) -> StoreMemoryStats {
+    let vals = store.tenants.values_view()
+    let n = vals.len()
+    let total_entries = 0u64
+    let total_bytes = 0u64
+    let total_tokens = 0u64
+    for i in 0u64..n {
+        total_entries = heme.core.saturating_add_u64(total_entries, vals[i].entries.len())
+        total_bytes = heme.core.saturating_add_u64(total_bytes, vals[i].total_bytes)
+        total_tokens = heme.core.saturating_add_u64(total_tokens, vals[i].total_tokens)
+    }
+    StoreMemoryStats {
+        tenant_count: n,
+        max_tenants: store.cfg.max_tenants,
+        total_entries,
+        total_bytes,
+        total_tokens,
+        total_evictions: store.total_evictions,
+        total_expirations: store.total_expirations,
+    }
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let an = a.len()
+    let bn = b.len()
+    let m = if an < bn { an } else { bn }
+    for i in 0u64..m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    an < bn
+}
+
+priv fn partition_subtract_entry(mut part: TenantPartition, removed: StoredEntry) {
+    let fp = removed.entry.byte_footprint()
+    part.total_bytes = heme.core.saturating_sub_u64(part.total_bytes, fp)
+    part.total_tokens = heme.core.saturating_sub_u64(part.total_tokens, removed.entry.token_estimate)
+    if removed.entry.is_redacted() {
+        part.redacted_count = heme.core.saturating_sub_u64(part.redacted_count, 1u64)
+    }
+}
+
+priv fn partition_sweep_expired(mut part: TenantPartition, now_ns: u64) -> u64 {
+    let expired_keys: Vec<str> = Vec.new()
+    let keys = part.entries.keys_view()
+    let vals = part.entries.values_view()
+    let n = keys.len()
+    for i in 0u64..n {
+        if vals[i].entry.is_expired_at(now_ns) {
+            expired_keys.push(keys[i].clone())
+        }
+    }
+    let removed_count = 0u64
+    let en = expired_keys.len()
+    for i in 0u64..en {
+        match part.entries.remove(expired_keys[i]) {
+            .Some(old) => {
+                partition_subtract_entry(mut part, old)
+                part.total_expirations = heme.core.saturating_add_u64(part.total_expirations, 1u64)
+                removed_count = heme.core.saturating_add_u64(removed_count, 1u64)
+            }
+            .None => ()
+        }
+    }
+    removed_count
+}
+
+priv fn is_better_victim(policy: EvictionPolicy, cand: StoredEntry, best: StoredEntry) -> bool {
+    match policy {
+        .Fifo => {
+            if cand.entry.created_at_ns != best.entry.created_at_ns {
+                cand.entry.created_at_ns < best.entry.created_at_ns
+            } else if cand.insert_seq != best.insert_seq {
+                cand.insert_seq < best.insert_seq
+            } else {
+                str_lt(cand.entry.key, best.entry.key)
+            }
+        }
+        .Lru => {
+            if cand.entry.last_accessed_ns != best.entry.last_accessed_ns {
+                cand.entry.last_accessed_ns < best.entry.last_accessed_ns
+            } else if cand.access_seq != best.access_seq {
+                cand.access_seq < best.access_seq
+            } else {
+                str_lt(cand.entry.key, best.entry.key)
+            }
+        }
+        .LowestImportance => {
+            let ci = cand.entry.importance_bps.raw()
+            let bi = best.entry.importance_bps.raw()
+            if ci != bi {
+                ci < bi
+            } else if cand.entry.last_accessed_ns != best.entry.last_accessed_ns {
+                cand.entry.last_accessed_ns < best.entry.last_accessed_ns
+            } else if cand.access_seq != best.access_seq {
+                cand.access_seq < best.access_seq
+            } else {
+                str_lt(cand.entry.key, best.entry.key)
+            }
+        }
+    }
+}
+
+priv fn select_victim_key(part: TenantPartition, policy: EvictionPolicy) -> Option<str> {
+    let keys = part.entries.keys_view()
+    let vals = part.entries.values_view()
+    let n = keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    let best_idx = 0u64
+    for i in 1u64..n {
+        if is_better_victim(policy, vals[i], vals[best_idx]) {
+            best_idx = i
+        }
+    }
+    .Some(keys[best_idx].clone())
+}
+
+@derive(Copy)
+priv struct InsertOutcome {
+    pub evicted: u64
+    pub expired: u64
+}
+
+priv fn partition_insert_entry(
+    mut part: TenantPartition,
+    cfg: MemoryConfig,
+    tenant_id: str,
+    key: str,
+    move value: MemoryValue,
+    move opts: PutOptions,
+    entry_bytes: u64,
+    tokens: u64,
+    now_ns: u64,
+    allow_eviction: bool,
+) -> Result<InsertOutcome, MemoryError> {
+    // 1. Reclaim expired entries first so dead entries never displace live memory
+    let expired_now = partition_sweep_expired(mut part, now_ns)
+
+    // 2. Check non-evicting strict limits BEFORE mutating existing entries
+    if !allow_eviction {
+        let existing_bytes = 0u64
+        let existing_tokens = 0u64
+        let exists = match part.entries.get_view_str(key) {
+            .Some(se) => {
+                existing_bytes = se.entry.byte_footprint()
+                existing_tokens = se.entry.token_estimate
+                true
+            }
+            .None => false
+        }
+        if !exists && part.entries.len() >= cfg.max_entries_per_tenant {
+            return .Err(MemoryError.NamespaceFull { max_entries: cfg.max_entries_per_tenant })
+        }
+        let base_bytes = heme.core.saturating_sub_u64(part.total_bytes, existing_bytes)
+        let next_bytes = heme.core.saturating_add_u64(base_bytes, entry_bytes)
+        if next_bytes > cfg.max_bytes_per_tenant {
+            return .Err(MemoryError.EntryTooLarge { max: cfg.max_bytes_per_tenant, actual: next_bytes })
+        }
+        let base_tokens = heme.core.saturating_sub_u64(part.total_tokens, existing_tokens)
+        let next_tokens = heme.core.saturating_add_u64(base_tokens, tokens)
+        if next_tokens > cfg.max_tokens_per_tenant {
+            return .Err(MemoryError.TokenBudgetExceeded { max: cfg.max_tokens_per_tenant, actual: next_tokens })
+        }
+    }
+
+    // 3. Remove previous version of the same key (if overwriting) to free its exact budget
+    match part.entries.remove(key) {
+        .Some(old) => partition_subtract_entry(mut part, old)
+        .None => ()
+    }
+
+    // 4. Deterministic eviction loop until entry, byte, and token budgets all fit cleanly
+    let evicted_now = 0u64
+    while part.entries.len() >= cfg.max_entries_per_tenant
+        || heme.core.saturating_add_u64(part.total_bytes, entry_bytes) > cfg.max_bytes_per_tenant
+        || heme.core.saturating_add_u64(part.total_tokens, tokens) > cfg.max_tokens_per_tenant
+    {
+        match select_victim_key(part, cfg.eviction_policy) {
+            .Some(victim_key) => {
+                match part.entries.remove(victim_key) {
+                    .Some(victim) => {
+                        partition_subtract_entry(mut part, victim)
+                        part.total_evictions = heme.core.saturating_add_u64(part.total_evictions, 1u64)
+                        evicted_now = heme.core.saturating_add_u64(evicted_now, 1u64)
+                    }
+                    .None => break
+                }
+            }
+            .None => break
+        }
+    }
+
+    // 5. Commit entry and update exact accounting counters
+    let seq = part.next_seq
+    part.next_seq = heme.core.saturating_add_u64(seq, 1u64)
+    let is_red = value.is_redacted()
+    let entry = MemoryEntry {
+        key: key.clone(),
+        tenant_id: tenant_id.clone(),
+        kind: opts.kind,
+        value: move value,
+        token_estimate: tokens,
+        importance_bps: opts.importance_bps,
+        created_at_ns: now_ns,
+        last_accessed_ns: now_ns,
+        expires_at_ns: opts.expires_at_ns,
+        correlation_id: opts.correlation_id,
+    }
+    part.entries.insert(key.clone(), StoredEntry {
+        entry: move entry,
+        insert_seq: seq,
+        access_seq: seq,
+    })
+    part.total_bytes = heme.core.saturating_add_u64(part.total_bytes, entry_bytes)
+    part.total_tokens = heme.core.saturating_add_u64(part.total_tokens, tokens)
+    if is_red {
+        part.redacted_count = heme.core.saturating_add_u64(part.redacted_count, 1u64)
+    }
+    .Ok(InsertOutcome { evicted: evicted_now, expired: expired_now })
+}
+
+priv fn store_insert_internal(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    move value: MemoryValue,
+    move opts: PutOptions,
+    now_ns: u64,
+    allow_eviction: bool,
+) fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+    validate_memory_key(key)?
+
+    let val_len = value.byte_len()
+    let entry_bytes = heme.core.saturating_add_u64(key.len(), val_len)
+    if entry_bytes > store.cfg.max_entry_bytes {
+        fail MemoryError.EntryTooLarge { max: store.cfg.max_entry_bytes, actual: entry_bytes }
+    }
+    let tokens = match opts.token_estimate {
+        .Some(t) => t
+        .None => estimate_tokens_bytes(val_len)
+    }
+    if tokens > store.cfg.max_tokens_per_tenant {
+        fail MemoryError.TokenBudgetExceeded { max: store.cfg.max_tokens_per_tenant, actual: tokens }
+    }
+    match opts.expires_at_ns {
+        .Some(exp) => {
+            if heme.core.is_expired(now_ns, exp) {
+                fail MemoryError.Expired { expired_at_ns: exp, now_ns }
+            }
+        }
+        .None => ()
+    }
+
+    // Take or allocate tenant partition within `max_tenants` HashDoS cap
+    let existed = store.tenants.contains_str(tenant_id)
+    let part = match store.tenants.remove(tenant_id) {
+        .Some(p) => p
+        .None => {
+            if store.tenants.len() >= store.cfg.max_tenants {
+                fail MemoryError.TenantLimitExceeded { max_tenants: store.cfg.max_tenants }
+            }
+            TenantPartition {
+                entries: heme.core.secure_map_with_key<str, StoredEntry>(store.sip_key),
+                total_bytes: 0u64,
+                total_tokens: 0u64,
+                redacted_count: 0u64,
+                total_evictions: 0u64,
+                total_expirations: 0u64,
+                next_seq: 1u64,
+            }
+        }
+    }
+
+    let before_exp = part.total_expirations
+    let res = partition_insert_entry(
+        mut part,
+        store.cfg,
+        tenant_id,
+        key,
+        move value,
+        move opts,
+        entry_bytes,
+        tokens,
+        now_ns,
+        allow_eviction,
+    )
+    let after_exp = part.total_expirations
+    let delta_exp = heme.core.saturating_sub_u64(after_exp, before_exp)
+    store.total_expirations = heme.core.saturating_add_u64(store.total_expirations, delta_exp)
+
+    match res {
+        .Ok(outcome) => {
+            store.tenants.insert(tenant_id.clone(), move part)
+            store.total_evictions = heme.core.saturating_add_u64(store.total_evictions, outcome.evicted)
+        }
+        .Err(err) => {
+            // Preserve pre-existing tenant partition; avoid leaving empty phantom partitions on first-write error
+            if existed || !part.entries.is_empty() {
+                store.tenants.insert(tenant_id.clone(), move part)
+            }
+            fail err
+        }
+    }
+}
+
+/// Inserts or overwrites a plaintext memory entry for `tenant_id`, deterministically evicting
+/// lower-priority / older entries within `tenant_id` according to `EvictionPolicy` if needed.
+pub fn MemoryStore.put(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    value: str,
+    move opts: PutOptions,
+    now_ns: u64,
+) fails { MemoryError } {
+    store_insert_internal(mut store, tenant_id, key, .Plain(value.clone()), move opts, now_ns, true)?
+}
+
+/// Inserts or overwrites a plaintext memory entry strictly without evicting existing entries.
+/// Fails `MemoryError.NamespaceFull`, `EntryTooLarge`, or `TokenBudgetExceeded` if full.
+pub fn MemoryStore.put_strict(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    value: str,
+    move opts: PutOptions,
+    now_ns: u64,
+) fails { MemoryError } {
+    store_insert_internal(mut store, tenant_id, key, .Plain(value.clone()), move opts, now_ns, false)?
+}
+
+/// Inserts or overwrites a `std.Redacted<str>` secret memory entry for `tenant_id`.
+/// Redacted entries are masked in `Show`, invisible to `as_plain_view`, and strictly excluded
+/// from `assemble_context_window`.
+pub fn MemoryStore.put_redacted(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    move secret: std.Redacted<str>,
+    move opts: PutOptions,
+    now_ns: u64,
+) fails { MemoryError } {
+    store_insert_internal(mut store, tenant_id, key, .Redacted(move secret), move opts, now_ns, true)?
+}
+
+priv fn resolve_ctx_tenant(
+    ctx: heme.plasma.RequestContext,
+    expected_tenant: Option<str>,
+) -> str fails { MemoryError } {
+    let ctx_tenant = match ctx.principal {
+        .Some(p) => match p.tenant {
+            .Some(t) => {
+                validate_tenant_id(t)?
+                t.clone()
+            }
+            .None => fail MemoryError.InvalidTenant
+        }
+        .None => fail MemoryError.InvalidTenant
+    }
+    match expected_tenant {
+        .Some(req_t) => {
+            validate_tenant_id(req_t)?
+            if req_t != ctx_tenant {
+                fail MemoryError.CrossTenantDenied
+            }
+        }
+        .None => ()
+    }
+    ctx_tenant
+}
+
+/// Inserts a plaintext entry authorized against `ctx`'s authenticated principal tenant and
+/// automatically attaches `ctx.correlation_id` (if `opts.correlation_id` is `.None`).
+///
+/// Fails `MemoryError.InvalidTenant` if `ctx.principal` or its `tenant` is absent, or
+/// `MemoryError.CrossTenantDenied` if `expected_tenant` does not match `ctx`'s tenant.
+/// Pure and 100% `--engine vm` compatible.
+pub fn MemoryStore.put_from_ctx(
+    mut store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    expected_tenant: Option<str>,
+    key: str,
+    value: str,
+    move opts: PutOptions,
+    now_ns: u64,
+) fails { MemoryError } {
+    let tenant_id = resolve_ctx_tenant(ctx, expected_tenant)?
+    let next_opts = opts
+    if next_opts.correlation_id is .None {
+        next_opts.correlation_id = .Some(ctx.correlation_id.clone())
+    }
+    store_insert_internal(mut store, tenant_id, key, .Plain(value.clone()), move next_opts, now_ns, true)?
+}
+
+/// Inserts a `std.Redacted<str>` entry authorized against `ctx`'s authenticated principal tenant
+/// and attaches `ctx.correlation_id` (100% pure and VM-compatible).
+pub fn MemoryStore.put_redacted_from_ctx(
+    mut store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    expected_tenant: Option<str>,
+    key: str,
+    move secret: std.Redacted<str>,
+    move opts: PutOptions,
+    now_ns: u64,
+) fails { MemoryError } {
+    let tenant_id = resolve_ctx_tenant(ctx, expected_tenant)?
+    let next_opts = opts
+    if next_opts.correlation_id is .None {
+        next_opts.correlation_id = .Some(ctx.correlation_id.clone())
+    }
+    store_insert_internal(mut store, tenant_id, key, .Redacted(move secret), move next_opts, now_ns, true)?
+}
+
+/// Inserts a plaintext entry using the ambient `heme.plasma.Ctx` service's principal tenant and
+/// correlation ID (rejecting cross-tenant requests with `MemoryError.CrossTenantDenied`).
+pub fn MemoryStore.put_in_ctx(
+    mut store: MemoryStore,
+    expected_tenant: Option<str>,
+    key: str,
+    value: str,
+    move opts: PutOptions,
+    now_ns: u64,
+) needs { heme.plasma.Ctx } fails { MemoryError } {
+    let ctx = heme.plasma.Ctx.current()
+    store.put_from_ctx(ctx, expected_tenant, key, value, move opts, now_ns)?
+}
+
+/// Zero-allocation read-only lookup borrowing `MemoryEntry` for `(tenant_id, key)`.
+/// Enforces TTL expiry against `now_ns` without mutating `last_accessed_ns`.
+/// Fails `InvalidTenant`, `InvalidKey`, `NotFound`, or `Expired`.
+pub fn MemoryStore.get_view(
+    store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    now_ns: u64,
+) -> view MemoryEntry from { store } fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+    validate_memory_key(key)?
+    let part = match store.tenants.get_view_str(tenant_id) {
+        .Some(p) => p
+        .None => fail MemoryError.NotFound
+    }
+    let se = match part.entries.get_view_str(key) {
+        .Some(e) => e
+        .None => fail MemoryError.NotFound
+    }
+    match se.entry.expires_at_ns {
+        .Some(exp) => {
+            if heme.core.is_expired(now_ns, exp) {
+                fail MemoryError.Expired { expired_at_ns: exp, now_ns }
+            }
+        }
+        .None => ()
+    }
+    se.entry
+}
+
+/// Reads and clones `(tenant_id, key)`, updating `last_accessed_ns = now_ns` (and LRU order).
+/// If the entry has expired at `now_ns`, reclaims it immediately and fails `MemoryError.Expired`.
+pub fn MemoryStore.get(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+    now_ns: u64,
+) -> MemoryEntry fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+    validate_memory_key(key)?
+    let part = match store.tenants.remove(tenant_id) {
+        .Some(p) => p
+        .None => fail MemoryError.NotFound
+    }
+    let expired_at: Option<u64> = .None
+    let out: Option<MemoryEntry> = .None
+    match part.entries.remove(key) {
+        .Some(se) => {
+            let is_exp = match se.entry.expires_at_ns {
+                .Some(exp) => {
+                    if heme.core.is_expired(now_ns, exp) {
+                        expired_at = .Some(exp)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+            if is_exp {
+                partition_subtract_entry(mut part, se)
+                part.total_expirations = heme.core.saturating_add_u64(part.total_expirations, 1u64)
+            } else {
+                let seq = part.next_seq
+                part.next_seq = heme.core.saturating_add_u64(seq, 1u64)
+                let updated = se
+                updated.entry.last_accessed_ns = now_ns
+                updated.access_seq = seq
+                let cloned = updated.entry.clone_entry()
+                part.entries.insert(key.clone(), move updated)
+                out = .Some(cloned)
+            }
+        }
+        .None => ()
+    }
+    store.tenants.insert(tenant_id.clone(), move part)
+
+    match expired_at {
+        .Some(exp) => {
+            store.total_expirations = heme.core.saturating_add_u64(store.total_expirations, 1u64)
+            fail MemoryError.Expired { expired_at_ns: exp, now_ns }
+        }
+        .None => ()
+    }
+    match out {
+        .Some(e) => e
+        .None => fail MemoryError.NotFound
+    }
+}
+
+/// Reads `(tenant_id, key)` after verifying `tenant_id` matches `ctx.principal.tenant`.
+/// Fails `MemoryError.CrossTenantDenied` if a caller attempts cross-tenant access.
+pub fn MemoryStore.get_from_ctx(
+    mut store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    tenant_id: str,
+    key: str,
+    now_ns: u64,
+) -> MemoryEntry fails { MemoryError } {
+    let authed = resolve_ctx_tenant(ctx, .Some(tenant_id.clone()))?
+    store.get(authed, key, now_ns)?
+}
+
+/// Deletes `key` from `tenant_id`'s partition, reclaiming its byte and token budgets.
+/// Returns `true` if the key existed, or `false` if absent.
+pub fn MemoryStore.delete(
+    mut store: MemoryStore,
+    tenant_id: str,
+    key: str,
+) -> bool fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+    validate_memory_key(key)?
+    let part = match store.tenants.remove(tenant_id) {
+        .Some(p) => p
+        .None => return false
+    }
+    let deleted = match part.entries.remove(key) {
+        .Some(old) => {
+            partition_subtract_entry(mut part, old)
+            true
+        }
+        .None => false
+    }
+    store.tenants.insert(tenant_id.clone(), move part)
+    deleted
+}
+
+/// Removes an entire tenant partition and all of its entries, returning the number of entries cleared.
+pub fn MemoryStore.clear_tenant(mut store: MemoryStore, tenant_id: str) -> u64 fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+    match store.tenants.remove(tenant_id) {
+        .Some(part) => part.entries.len()
+        .None => 0u64
+    }
+}
+
+/// Sweeps all expired entries across every tenant partition as of `now_ns`, reclaiming byte and
+/// token budgets and returning the total number of expired entries removed.
+pub fn MemoryStore.sweep_expired(mut store: MemoryStore, now_ns: u64) -> u64 {
+    let tids: Vec<str> = Vec.new()
+    {
+        let keys = store.tenants.keys_view()
+        let n = keys.len()
+        for i in 0u64..n {
+            tids.push(keys[i].clone())
+        }
+    }
+    let removed_total = 0u64
+    let tn = tids.len()
+    for i in 0u64..tn {
+        let tid = tids[i].clone()
+        match store.tenants.remove(tid) {
+            .Some(part) => {
+                let r = partition_sweep_expired(mut part, now_ns)
+                removed_total = heme.core.saturating_add_u64(removed_total, r)
+                store.tenants.insert(tid, move part)
+            }
+            .None => ()
+        }
+    }
+    store.total_expirations = heme.core.saturating_add_u64(store.total_expirations, removed_total)
+    removed_total
+}

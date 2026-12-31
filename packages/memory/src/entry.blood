@@ -1,0 +1,248 @@
+/// Memory entry payloads (`MemoryValue` with `std.Redacted<str>` isolation), metadata records
+/// (`MemoryEntry`), insertion options (`PutOptions`), accounting snapshots, and context-window
+/// output types for `namespace heme.memory`.
+namespace heme.memory
+
+/// Stored memory payload distinguishing plaintext context from secret `std.Redacted<str>` data.
+///
+/// Security invariant: `.Redacted(r)` always masks itself as `"<REDACTED>"` via `Show`, is
+/// invisible to `as_plain_view`, and is unconditionally excluded from `assemble_context_window`.
+@derive(Show)
+pub enum MemoryValue {
+    Plain(str)
+    Redacted(std.Redacted<str>)
+}
+
+/// Returns `true` iff `v` holds a `std.Redacted<str>` secret.
+pub fn MemoryValue.is_redacted(v: MemoryValue) -> bool {
+    v is .Redacted(_)
+}
+
+/// Returns the byte length of the stored payload without leaking secret content.
+pub fn MemoryValue.byte_len(v: MemoryValue) -> u64 {
+    match v {
+        .Plain(s) => s.len()
+        .Redacted(r) => r.expose().len()
+    }
+}
+
+/// Borrows plaintext payload bytes without allocating (returns `.None` for `.Redacted`).
+pub fn MemoryValue.as_plain_view(v: MemoryValue) -> Option<view str> from { v } {
+    match v {
+        .Plain(s) => .Some(s)
+        .Redacted(_) => .None
+    }
+}
+
+/// Borrows redacted payload handle without copying (returns `.None` for `.Plain`).
+pub fn MemoryValue.as_redacted_view(v: MemoryValue) -> Option<view std.Redacted<str>> from { v } {
+    match v {
+        .Plain(_) => .None
+        .Redacted(r) => .Some(r)
+    }
+}
+
+/// Produces an owned deep copy of `v`, preserving `.Redacted` wrapping for secret entries.
+pub fn MemoryValue.clone_value(v: MemoryValue) -> MemoryValue {
+    match v {
+        .Plain(s) => .Plain(s.clone())
+        .Redacted(r) => .Redacted(std.Redacted.new(r.expose().to_owned()))
+    }
+}
+
+/// Overflow-free deterministic token estimator (`ceil(bytes / 4)`, returning `0` for empty input).
+pub fn estimate_tokens_bytes(byte_len: u64) -> u64 {
+    if byte_len == 0u64 {
+        0u64
+    } else {
+        1u64 + (byte_len - 1u64) / 4u64
+    }
+}
+
+/// Overflow-free deterministic token estimator for a UTF-8 string (`ceil(text.len() / 4)`).
+pub fn estimate_tokens(text: str) -> u64 {
+    estimate_tokens_bytes(text.len())
+}
+
+/// Constructs `heme.core.BasisPoints` for `bps` (`0..=10_000`), mapping invalid ratios to
+/// `MemoryError.InvalidConfig`.
+pub fn importance_bps(bps: u64) -> heme.core.BasisPoints fails { MemoryError } {
+    try {
+        heme.core.BasisPoints.new(bps)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => {
+            fail MemoryError.InvalidConfig
+        }
+    }
+}
+
+/// Per-write metadata options passed to `MemoryStore.put`, `put_redacted`, and `put_from_ctx`.
+@derive(Show)
+pub struct PutOptions {
+    pub kind: MemoryKind = .Working
+    /// Explicit token budget estimate; `.None` auto-computes `estimate_tokens_bytes(value_bytes)`.
+    pub token_estimate: Option<u64> = .None
+    /// Relative importance score (`0..=10_000` bps) used by `LowestImportance` eviction and context assembly.
+    pub importance_bps: heme.core.BasisPoints
+    /// Optional absolute monotonic expiry timestamp (entry expires once `now_ns >= expires_at_ns`).
+    pub expires_at_ns: Option<u64> = .None
+    /// Optional validated correlation identifier for trace attribution.
+    pub correlation_id: Option<heme.core.CorrelationId> = .None
+}
+
+/// Constructs `PutOptions` with validated `importance` in basis points (`0..=10_000`).
+pub fn PutOptions.new(kind: MemoryKind, importance_raw_bps: u64) -> PutOptions fails { MemoryError } {
+    let imp = importance_bps(importance_raw_bps)?
+    PutOptions {
+        kind,
+        token_estimate: .None,
+        importance_bps: imp,
+        expires_at_ns: .None,
+        correlation_id: .None,
+    }
+}
+
+/// Constructs default `Working` options at `DEFAULT_IMPORTANCE_BPS` (`5_000` bps).
+pub fn PutOptions.working() -> PutOptions fails { MemoryError } {
+    PutOptions.new(.Working, DEFAULT_IMPORTANCE_BPS)?
+}
+
+/// Constructs `PutOptions` with an explicit token count estimate.
+pub fn PutOptions.with_tokens(move opts: PutOptions, tokens: u64) -> PutOptions {
+    let next = opts
+    next.token_estimate = .Some(tokens)
+    next
+}
+
+/// Constructs `PutOptions` expiring at `heme.core.deadline_at(now_ns, ttl_ns)` (saturating `u64`).
+/// Rejects `ttl_ns == 0` with `MemoryError.InvalidConfig`.
+pub fn PutOptions.with_ttl(move opts: PutOptions, now_ns: u64, ttl_ns: u64) -> PutOptions fails { MemoryError } {
+    if ttl_ns == 0u64 {
+        fail MemoryError.InvalidConfig
+    }
+    let next = opts
+    next.expires_at_ns = .Some(heme.core.deadline_at(now_ns, ttl_ns))
+    next
+}
+
+/// Constructs `PutOptions` with an explicit absolute expiry timestamp `expires_at_ns`.
+pub fn PutOptions.with_expires_at(move opts: PutOptions, expires_at_ns: u64) -> PutOptions {
+    let next = opts
+    next.expires_at_ns = .Some(expires_at_ns)
+    next
+}
+
+/// Attaches a validated `heme.core.CorrelationId` to `opts`.
+pub fn PutOptions.with_correlation(move opts: PutOptions, move cid: heme.core.CorrelationId) -> PutOptions {
+    let next = opts
+    next.correlation_id = .Some(cid)
+    next
+}
+
+/// Stored tenant-scoped memory entry carrying value, budget accounting, importance, timestamps,
+/// optional TTL expiry, and optional `heme.core.CorrelationId`.
+@derive(Show)
+pub struct MemoryEntry {
+    pub key: str
+    pub tenant_id: str
+    pub kind: MemoryKind
+    pub value: MemoryValue
+    pub token_estimate: u64
+    pub importance_bps: heme.core.BasisPoints
+    pub created_at_ns: u64
+    pub last_accessed_ns: u64
+    pub expires_at_ns: Option<u64> = .None
+    pub correlation_id: Option<heme.core.CorrelationId> = .None
+}
+
+/// Returns the accounted byte footprint `key.len() + value.byte_len()` (saturating `u64`).
+pub fn MemoryEntry.byte_footprint(e: MemoryEntry) -> u64 {
+    heme.core.saturating_add_u64(e.key.len(), e.value.byte_len())
+}
+
+/// Returns `true` iff `e` carries an `expires_at_ns` timestamp and `now_ns >= expires_at_ns`.
+pub fn MemoryEntry.is_expired_at(e: MemoryEntry, now_ns: u64) -> bool {
+    match e.expires_at_ns {
+        .Some(exp) => heme.core.is_expired(now_ns, exp)
+        .None => false
+    }
+}
+
+/// Returns `true` iff `e.value` is a `std.Redacted<str>` secret.
+pub fn MemoryEntry.is_redacted(e: MemoryEntry) -> bool {
+    e.value.is_redacted()
+}
+
+/// Produces an owned clone of `e`, preserving `std.Redacted` wrapping for secret entries.
+pub fn MemoryEntry.clone_entry(e: MemoryEntry) -> MemoryEntry {
+    MemoryEntry {
+        key: e.key.clone(),
+        tenant_id: e.tenant_id.clone(),
+        kind: e.kind,
+        value: e.value.clone_value(),
+        token_estimate: e.token_estimate,
+        importance_bps: e.importance_bps,
+        created_at_ns: e.created_at_ns,
+        last_accessed_ns: e.last_accessed_ns,
+        expires_at_ns: e.expires_at_ns,
+        correlation_id: e.correlation_id.clone(),
+    }
+}
+
+/// Zero-allocation point-in-time accounting snapshot for a single tenant partition.
+@derive(Copy, Eq, Show)
+pub struct TenantMemoryStats {
+    pub entry_count: u64
+    pub redacted_count: u64
+    pub total_bytes: u64
+    pub total_tokens: u64
+    pub total_evictions: u64
+    pub total_expirations: u64
+}
+
+/// Zero-allocation point-in-time accounting snapshot across all partitions in a `MemoryStore`.
+@derive(Copy, Eq, Show)
+pub struct StoreMemoryStats {
+    pub tenant_count: u64
+    pub max_tenants: u64
+    pub total_entries: u64
+    pub total_bytes: u64
+    pub total_tokens: u64
+    pub total_evictions: u64
+    pub total_expirations: u64
+}
+
+/// Single plaintext, non-expired item selected into a bounded `ContextWindow`.
+/// Structurally carries `content: str` (never `MemoryValue.Redacted`) so secret values cannot
+/// leak into LLM prompt windows.
+@derive(Eq, Show)
+pub struct ContextItem {
+    pub key: str
+    pub kind: MemoryKind
+    pub content: str
+    pub token_estimate: u64
+    pub importance_bps: heme.core.BasisPoints
+    pub created_at_ns: u64
+    pub last_accessed_ns: u64
+    pub correlation_id: Option<heme.core.CorrelationId> = .None
+}
+
+/// Deterministically assembled, tenant-isolated, token-bounded prompt context window.
+/// Guarantees `used_tokens <= max_tokens`, zero expired entries, zero redacted secrets, and
+/// strict single-tenant provenance.
+@derive(Eq, Show)
+pub struct ContextWindow {
+    pub tenant_id: str
+    pub max_tokens: u64
+    pub used_tokens: u64
+    pub skipped_expired: u64
+    pub skipped_redacted: u64
+    pub skipped_budget: u64
+    pub items: Vec<ContextItem>
+}
+
+pub fn ContextWindow.len(w: ContextWindow) -> u64 { w.items.len() }
+pub fn ContextWindow.is_empty(w: ContextWindow) -> bool { w.items.is_empty() }
+pub fn ContextWindow.remaining_tokens(w: ContextWindow) -> u64 {
+    heme.core.saturating_sub_u64(w.max_tokens, w.used_tokens)
+}

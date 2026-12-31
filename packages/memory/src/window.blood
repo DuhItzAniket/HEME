@@ -1,0 +1,159 @@
+/// Deterministic, tenant-isolated, token-bounded context-window assembly for AI agent prompts
+/// (`namespace heme.memory`).
+///
+/// Guarantees:
+/// - **Zero cross-tenant bleed:** reads exclusively from `tenant_id`'s isolated `TenantPartition`.
+/// - **Zero secret leakage:** unconditionally excludes `MemoryValue.Redacted` entries (recording
+///   their count in `ContextWindow.skipped_redacted`) and emits plaintext-only `ContextItem`s.
+/// - **Zero expired entries:** filters out every entry with `now_ns >= expires_at_ns`.
+/// - **Strict token ceiling:** `window.used_tokens <= max_tokens` holds unconditionally without
+///   overflow across all inputs.
+/// - **SipKey-independent determinism:** sorts candidates under a strict total order
+///   `(importance_bps desc, kind.priority_rank desc, last_accessed_ns desc, access_seq desc, key asc)`
+///   before greedy packing so output never depends on hash-table bucket order.
+namespace heme.memory
+
+priv fn candidate_beats(a: StoredEntry, b: StoredEntry) -> bool {
+    let ai = a.entry.importance_bps.raw()
+    let bi = b.entry.importance_bps.raw()
+    if ai != bi {
+        return ai > bi
+    }
+    let ak = a.entry.kind.priority_rank()
+    let bk = b.entry.kind.priority_rank()
+    if ak != bk {
+        return ak > bk
+    }
+    if a.entry.last_accessed_ns != b.entry.last_accessed_ns {
+        return a.entry.last_accessed_ns > b.entry.last_accessed_ns
+    }
+    if a.access_seq != b.access_seq {
+        return a.access_seq > b.access_seq
+    }
+    str_lt(a.entry.key, b.entry.key)
+}
+
+/// Deterministically assembles a bounded prompt `ContextWindow` for `tenant_id` fitting strictly
+/// within `max_tokens` as of `now_ns`.
+///
+/// Non-existent tenants return an empty `ContextWindow` cleanly without inspecting any other
+/// tenant's partition. Expired and `MemoryValue.Redacted` entries are strictly excluded and
+/// tallied in `skipped_expired` / `skipped_redacted`.
+pub fn assemble_context_window(
+    store: MemoryStore,
+    tenant_id: str,
+    max_tokens: u64,
+    now_ns: u64,
+) -> ContextWindow fails { MemoryError } {
+    validate_tenant_id(tenant_id)?
+
+    let part = match store.tenants.get_view_str(tenant_id) {
+        .Some(p) => p
+        .None => return ContextWindow {
+            tenant_id: tenant_id.clone(),
+            max_tokens,
+            used_tokens: 0u64,
+            skipped_expired: 0u64,
+            skipped_redacted: 0u64,
+            skipped_budget: 0u64,
+            items: Vec.new(),
+        }
+    }
+
+    let vals = part.entries.values_view()
+    let n = vals.len()
+    let skipped_expired = 0u64
+    let skipped_redacted = 0u64
+    let order: Vec<u64> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        if vals[i].entry.is_expired_at(now_ns) {
+            skipped_expired = heme.core.saturating_add_u64(skipped_expired, 1u64)
+        } else if vals[i].entry.is_redacted() {
+            skipped_redacted = heme.core.saturating_add_u64(skipped_redacted, 1u64)
+        } else {
+            // Deterministic insertion sort maintaining strict total priority order
+            order.push(i)
+            let pos = order.len() - 1u64
+            while pos > 0u64 {
+                let prev_idx = order[pos - 1u64]
+                let cur_idx = order[pos]
+                if candidate_beats(vals[cur_idx], vals[prev_idx]) {
+                    order[pos - 1u64] = cur_idx
+                    order[pos] = prev_idx
+                    pos = pos - 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let used_tokens = 0u64
+    let skipped_budget = 0u64
+    let items: Vec<ContextItem> = Vec.new()
+    let cn = order.len()
+
+    for i in 0u64..cn {
+        let idx = order[i]
+        let e = vals[idx].entry
+        let remaining = heme.core.saturating_sub_u64(max_tokens, used_tokens)
+        if e.token_estimate <= remaining {
+            match e.value {
+                .Plain(text) => {
+                    items.push(ContextItem {
+                        key: e.key.clone(),
+                        kind: e.kind,
+                        content: text.clone(),
+                        token_estimate: e.token_estimate,
+                        importance_bps: e.importance_bps,
+                        created_at_ns: e.created_at_ns,
+                        last_accessed_ns: e.last_accessed_ns,
+                        correlation_id: e.correlation_id.clone(),
+                    })
+                    used_tokens = heme.core.saturating_add_u64(used_tokens, e.token_estimate)
+                }
+                .Redacted(_) => {
+                    skipped_redacted = heme.core.saturating_add_u64(skipped_redacted, 1u64)
+                }
+            }
+        } else {
+            skipped_budget = heme.core.saturating_add_u64(skipped_budget, 1u64)
+        }
+    }
+
+    ContextWindow {
+        tenant_id: tenant_id.clone(),
+        max_tokens,
+        used_tokens,
+        skipped_expired,
+        skipped_redacted,
+        skipped_budget,
+        items,
+    }
+}
+
+/// Assembles a context window after verifying `tenant_id` matches `ctx.principal.tenant`.
+/// Fails `MemoryError.CrossTenantDenied` if a prompt or caller requests another tenant's memory.
+/// Pure and 100% `--engine vm` compatible.
+pub fn assemble_context_window_from_ctx(
+    store: MemoryStore,
+    ctx: heme.plasma.RequestContext,
+    tenant_id: str,
+    max_tokens: u64,
+    now_ns: u64,
+) -> ContextWindow fails { MemoryError } {
+    let authed = resolve_ctx_tenant(ctx, .Some(tenant_id.clone()))?
+    assemble_context_window(store, authed, max_tokens, now_ns)?
+}
+
+/// Assembles a context window for the ambient `heme.plasma.Ctx` service's authenticated tenant.
+pub fn assemble_context_window_in_ctx(
+    store: MemoryStore,
+    max_tokens: u64,
+    now_ns: u64,
+) -> ContextWindow needs { heme.plasma.Ctx } fails { MemoryError } {
+    let ctx = heme.plasma.Ctx.current()
+    let authed = resolve_ctx_tenant(ctx, .None)?
+    assemble_context_window(store, authed, max_tokens, now_ns)?
+}
