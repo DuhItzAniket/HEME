@@ -1,0 +1,997 @@
+/// Permanent cross-ecosystem black-box regression suite (`heme.blackbox_audit`) covering all
+/// 21 HEME library packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`,
+/// `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`,
+/// `macrophage`, `complement`, `memory`, `agent`, `observability`, `capillary`, `mcp`, and
+/// `antibody`). Encodes every confirmed Wave 6 independent-review defect (`BB-01`..`BB-15`,
+/// `SEC-01`..`SEC-24`, `CORE-01`..`CORE-31`) with zero FFI, zero `std.Unsafe`, zero
+/// `crypto.Unaudited`, and zero wall-clock `sleep()`.
+namespace heme.blackbox_audit
+
+priv fn audit_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xB8u8, 0xA0u8, 0x20u8, 0x26u8, 0x06u8, 0x01u8, 0x11u8, 0x22u8,
+        0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8,
+    ])
+}
+
+priv fn audit_hs256_secret_a() -> [u8; 32] {
+    [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0xE0u8, 0xF0u8, 0x01u8,
+        0x12u8, 0x23u8, 0x34u8, 0x45u8, 0x56u8, 0x67u8, 0x78u8, 0x89u8,
+        0x9Au8, 0xABu8, 0xBCu8, 0xCDu8, 0xDEu8, 0xEFu8, 0xF1u8, 0x02u8,
+    ]
+}
+
+priv fn audit_hs256_secret_b() -> [u8; 32] {
+    [
+        0xFEu8, 0xEDu8, 0xDCu8, 0xCBu8, 0xBAu8, 0xA9u8, 0x98u8, 0x87u8,
+        0x76u8, 0x65u8, 0x54u8, 0x43u8, 0x32u8, 0x21u8, 0x10u8, 0x0Fu8,
+        0x01u8, 0x11u8, 0x21u8, 0x31u8, 0x41u8, 0x51u8, 0x61u8, 0x71u8,
+        0x81u8, 0x91u8, 0xA1u8, 0xB1u8, 0xC1u8, 0xD1u8, 0xE1u8, 0xF1u8,
+    ]
+}
+
+@derive(Copy, Eq, Show)
+priv enum AuditFault {
+    BadInput
+    RetryableTimeout
+}
+
+impl heme.core.ClassifyError for AuditFault {
+    fn error_class(e: AuditFault) -> heme.core.ErrorClass {
+        match e {
+            .BadInput => .InvalidInput
+            .RetryableTimeout => .Timeout
+        }
+    }
+}
+
+priv fn str_vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push(a.clone())
+    v
+}
+
+// ---------------------------------------------------------------------------
+// 1. Observability (BB-01, CORE-18, CORE-28, BB-09, BB-15)
+// ---------------------------------------------------------------------------
+
+test "BB-01/CORE-18/CORE-28/BB-09/BB-15: observability UTF-8 logfmt, quoting, dedup, finite metrics & stage cap" {
+    let key = audit_sip_key()
+    let cid = heme.core.CorrelationId.parse("corr-bb01")?
+    let p = heme.plasma.PrincipalRef.new("alice", .Some("tenant-a"), "bearer-jwt")?
+    let ctx = heme.plasma.RequestContext.new(move cid, key).with_principal(move p)
+
+    // BB-01: Multi-byte UTF-8 MUST render cleanly without ASCII push_byte traps
+    // CORE-18: Injection characters in event name MUST be quoted/escaped
+    // BB-15: "bearer"/"jwt" auto-redact and duplicate keys overwrite in place
+    let bad_ev_rejected = match try heme.observability.StructuredEvent.new(.Info, "evt bad\r\n", 100u64) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_ev_rejected
+    let ev = heme.observability.StructuredEvent.from_request_ctx(
+        .Info,
+        "audit.event",
+        100u64,
+        ctx,
+    )?
+    ev.event = "evt bad\r\ninject=1"
+    ev.with_field("msg", "café 日本語 🚀")?
+    ev.with_field("bearer", "demo-val-1")?
+    ev.with_field("jwt", "demo-val-2")?
+    ev.with_field("status", "pending")?
+    ev.with_field("status", "ok")?
+
+    assert ev.fields.len() == 4u64
+    assert ev.redacted_field_count == 2u64
+    let line = ev.render_logfmt()
+    assert std.text.contains(line, "café 日本語 🚀")
+    assert std.text.contains(line, "event=\"evt bad\\r\\ninject=1\"")
+    assert std.text.contains(line, "status=\"ok\"")
+    assert !std.text.contains(line, "pending")
+    assert !std.text.contains(line, "demo-val-1")
+    assert !std.text.contains(line, "demo-val-2")
+
+    // BB-09: NaN, +Inf, -Inf, and negative latencies are silently ignored
+    let m = heme.observability.HemeMetrics.new(
+        heme.observability.MetricsConfig.new("bb_audit", "audit", "test")?,
+    )?
+    defer m.close()
+    m.observe_latency_seconds(0.0 / 0.0)
+    m.observe_latency_seconds(1.0 / 0.0)
+    m.observe_latency_seconds(-1.0 / 0.0)
+    m.observe_latency_seconds(-10.0)
+    assert m.snapshot().latency_count == 0u64
+    m.observe_latency_seconds(0.025)
+    assert m.snapshot().latency_count == 1u64
+
+    // CORE-28: Distinct security denial stages capped at MAX_SECURITY_STAGES (64)
+    for i in 0u64..heme.observability.MAX_SECURITY_STAGES {
+        let s = "stage-"
+        std.Show.show(i, mut s)
+        m.record_security_denial(s)?
+    }
+    let stage_capped = match try m.record_security_denial("stage-overflow") {
+        .Ok(_) => false
+        .Err(heme.observability.ObsError.StageLimitExceeded { max }) => {
+            max == heme.observability.MAX_SECURITY_STAGES
+        }
+        .Err(_) => false
+    }
+    assert stage_capped
+}
+
+// ---------------------------------------------------------------------------
+// 2. Neutrophil (SEC-01/BB-02, SEC-17, SEC-19, SEC-21)
+// ---------------------------------------------------------------------------
+
+test "SEC-01/BB-02/SEC-17/SEC-19/SEC-21: neutrophil ExceedsBurst fail-closed, evict_idle, dup-key JSON & headers" {
+    let key = audit_sip_key()
+    let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 1u64, 2u64, 4u64)?
+
+    // SEC-01/BB-02: weight > burst MUST fail closed (never Allowed!)
+    let over_burst = rl.check_client_n("c-over", 1_000u64, 5u64)?
+    assert over_burst == .Limited { retry_after_ns: std.u64.MAX }
+
+    // SEC-01/BB-02 & SEC-19: zero-rate fixed quota fails closed after burst and is NEVER evicted when depleted
+    let zero_cfg = ratelimit.Config { rate: ratelimit.Rate.zero(), burst: 2u64 }
+    let fixed_rl = heme.neutrophil.BoundaryRateGuard.new(key, zero_cfg, 4u64)?
+    assert fixed_rl.check_client("c-fixed", 100u64)? == .Allowed
+    assert fixed_rl.check_client("c-fixed", 200u64)? == .Allowed
+    assert fixed_rl.check_client("c-fixed", 300u64)? == .Limited { retry_after_ns: std.u64.MAX }
+    assert fixed_rl.evict_idle(100_000_000_000u64, 1_000u64) == 0u64
+    assert fixed_rl.check_client("c-fixed", 100_000_000_001u64)? == .Limited { retry_after_ns: std.u64.MAX }
+
+    // SEC-19: positive-rate guard evicts ONLY fully-refilled idle entries
+    let rl_refill = heme.neutrophil.BoundaryRateGuard.per_second(key, 1u64, 2u64, 4u64)?
+    assert rl_refill.check_client("c-refill", 1_000u64)? == .Allowed
+    assert rl_refill.evict_idle(1_500u64, 100u64) == 0u64
+    assert rl_refill.evict_idle(10_000_000_000u64, 1_000u64) == 1u64
+
+    // SEC-17: duplicate JSON keys and lone UTF-16 surrogates rejected
+    let jcfg = heme.neutrophil.JsonGuardConfig {}
+    let dup_rejected = match try heme.neutrophil.validate_json_object_no_dup_keys("{\"a\":1,\"a\":2}", jcfg) {
+        .Ok(_) => false
+        .Err(heme.neutrophil.NeutrophilError.JsonMalformed { .. }) => true
+        .Err(_) => false
+    }
+    let surr_rejected = match try heme.neutrophil.validate_json_object_no_dup_keys("{\"s\":\"\\uD800\"}", jcfg) {
+        .Ok(_) => false
+        .Err(heme.neutrophil.NeutrophilError.JsonMalformed { .. }) => true
+        .Err(_) => false
+    }
+    let clean_ok = heme.neutrophil.validate_json_object_no_dup_keys("{\"a\":1,\"b\":{\"c\":2}}", jcfg)?
+    assert dup_rejected && surr_rejected && clean_ok.tokens_seen > 0u64
+
+    // SEC-21: strict RFC 9110 header value validation
+    let lead_ws = match try heme.neutrophil.validate_header_value(" ok", 64u64) { .Ok(_) => false, .Err(_) => true }
+    let trail_ws = match try heme.neutrophil.validate_header_value("ok ", 64u64) { .Ok(_) => false, .Err(_) => true }
+    let non_ascii = match try heme.neutrophil.validate_header_value("café", 64u64) { .Ok(_) => false, .Err(_) => true }
+    let crlf = match try heme.neutrophil.validate_header_value("a\r\nb", 64u64) { .Ok(_) => false, .Err(_) => true }
+    assert lead_ws && trail_ws && non_ascii && crlf
+}
+
+// ---------------------------------------------------------------------------
+// 3. Capabilities (SEC-02/BB-03, SEC-15, SEC-20/BB-10)
+// ---------------------------------------------------------------------------
+
+test "SEC-02/BB-03/SEC-15/SEC-20/BB-10: capabilities backslash SSRF, Windows devices & ScopedToolBudget" {
+    // SEC-02 / BB-03: backslash WHATWG/RFC 3986 differentials blocked; query preserved
+    let net = heme.capabilities.NetScope.https_only(str_vec1("api.example.com"))?
+    let b1 = match try net.check_url("https:\\\\api.example.com\\@169.254.169.254/://clean") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    let b2 = match try net.check_url("https:\\\\0x5db8d822/://93.184.216.34") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    let b3 = match try net.check_url("https:/\\api.example.com/") {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert b1 && b2 && b3
+
+    let target = net.check_url("https://api.example.com/v1/items?page=2&sort=asc")?
+    assert target.query() == .Some("page=2&sort=asc")
+    assert std.text.contains(target.canonical_url(), "page=2&sort=asc")
+
+    // SEC-20 / BB-10: double-trailing-slash root & Windows device names blocked
+    let bad_root = match try heme.capabilities.FsScope.read_only("/srv/app//", 4_096u64) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_root
+    let fs = heme.capabilities.FsScope.read_only("/srv/app", 4_096u64)?
+    let dev_names: [str; 5] = ["CONIN$", "CONOUT$", "CLOCK$", "COM0", "LPT0"]
+    for i in 0u64..5u64 {
+        let blocked = match try fs.resolve_read(dev_names[i]) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked
+    }
+
+    // SEC-15: cross-budget release isolation + parent-linked ScopedToolBudget cascading revoke
+    let budget_a = heme.capabilities.ToolBudget.new(5u64, 4_096u64, .None)
+    let budget_b = heme.capabilities.ToolBudget.new(5u64, 4_096u64, .None)
+    let lease_b = budget_b.acquire_lease(1u64, 512u64, 100i64)?
+    assert budget_b.remaining_calls() == 4u64
+    let lease_a = match try budget_a.acquire_lease(1u64, 512u64, 100i64) {
+        .Ok(l) => l
+        .Err(e) => {
+            lease_b.release(budget_b)
+            fail e
+        }
+    }
+    lease_a.release(budget_b)
+    assert budget_b.remaining_calls() == 4u64
+    lease_b.release(budget_b)
+    assert budget_b.remaining_calls() == 5u64
+
+    let scoped = budget_a.carve_scoped(2u64, 1_024u64, .None)?
+    budget_a.revoke()
+    assert scoped.is_revoked()
+    let scoped_blocked = match try scoped.acquire_lease(1u64, 64u64, 100i64) {
+        .Ok(l) => {
+            l.release_scoped(scoped)
+            false
+        }
+        .Err(heme.capabilities.CapError.LeaseExpired) => true
+        .Err(_) => false
+    }
+    assert scoped_blocked
+}
+
+// ---------------------------------------------------------------------------
+// 4. Platelets (CORE-01/BB-04, BB-06, CORE-03)
+// ---------------------------------------------------------------------------
+
+test "CORE-01/BB-04/BB-06: platelets Bulkhead closed-fast & cross-bulkhead bulkhead_id isolation" {
+    // CORE-01 / BB-04: shutdown bulkhead MUST fail BulkheadClosed immediately even with buffered slots
+    let b_closed = heme.platelets.Bulkhead.new(4u64)?
+    b_closed.shutdown()
+    let closed_err = match try b_closed.try_acquire() {
+        .Ok(p) => {
+            b_closed.release(move p)
+            false
+        }
+        .Err(heme.platelets.PlateletError.BulkheadClosed) => true
+        .Err(_) => false
+    }
+    assert closed_err && b_closed.in_flight() == 0u64
+    b_closed.close()
+
+    // BB-06: cross-bulkhead permit release MUST NOT corrupt foreign in_flight counter
+    let b1 = heme.platelets.Bulkhead.new(2u64)?
+    let b2 = match try heme.platelets.Bulkhead.new(2u64) {
+        .Ok(b) => b
+        .Err(e) => {
+            b1.close()
+            fail e
+        }
+    }
+    let p1 = match try b1.try_acquire() {
+        .Ok(p) => p
+        .Err(e) => {
+            b1.close()
+            b2.close()
+            fail e
+        }
+    }
+    let p2 = match try b2.try_acquire() {
+        .Ok(p) => p
+        .Err(e) => {
+            b1.release(move p1)
+            b1.close()
+            b2.close()
+            fail e
+        }
+    }
+    assert b1.in_flight() == 1u64 && b2.in_flight() == 1u64
+    b2.release(move p1)
+    assert b2.in_flight() == 1u64
+    b2.release(move p2)
+    assert b2.in_flight() == 0u64
+    b1.close()
+    b2.close()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Capillary (CORE-04/BB-05, CORE-22, CORE-D4)
+// ---------------------------------------------------------------------------
+
+priv layer ProxyPolicyAuditApp(key: std.crypto.SipKey, trust: bool): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/items", 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = match try heme.capillary.extract_request_context_with_policy(
+            req,
+            key,
+            1_000_000_000u64,
+            2_000_000_000u64,
+            512u64,
+            trust,
+        ) {
+            .Ok(ex) => if ex.ctx.principal is .Some(_) { "HAS_PRINCIPAL" } else { "NO_PRINCIPAL" }
+            .Err(_) => "ERR"
+        }
+        http.Response.ok(res)
+    }
+}
+
+test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live DispatchGuard & trust_proxy_headers" {
+    let key = audit_sip_key()
+
+    // CORE-D4: CapillaryConfig defaults trust_proxy_headers == false; forged proxy headers ignored
+    let cfg = heme.capillary.CapillaryConfig { sip_key: key }
+    assert !cfg.trust_proxy_headers
+    provide { ProxyPolicyAuditApp(key, false) } {
+        let res = http.call_req(
+            http.TestReq.get("/items")
+                .header("X-Subject", "forged-admin")
+                .header("X-Tenant", "victim")
+                .header("X-Role", "admin"),
+            http.Config {},
+        )
+        assert res.status == 200u16 && res.body_text()? == "NO_PRINCIPAL"
+    }
+    provide { ProxyPolicyAuditApp(key, true) } {
+        let res = http.call_req(
+            http.TestReq.get("/items")
+                .header("X-Subject", "svc-trusted")
+                .header("X-Tenant", "acme")
+                .header("X-Role", "admin"),
+            http.Config {},
+        )
+        assert res.status == 200u16 && res.body_text()? == "HAS_PRINCIPAL"
+    }
+
+    // CORE-04/BB-05 & CORE-22: Recovering canary admits Normal traffic + DispatchGuard holds live in_flight
+    let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 100u64, 100u64, 16u64)?
+    let pol = heme.immune.PolicyEngine.with_defaults(key)
+    let net = heme.capabilities.NetScope.https_only(str_vec1("api.example.com"))?
+    let eps = heme.chemokine.EndpointRegistry.with_defaults(key)
+    eps.register(heme.chemokine.EndpointConfig.new("be-1", "10.0.0.1:443", "z1", 100u64)?)?
+    let lcfg = heme.t_reg.AimdConfig.new(1u64, 8u64, 16u64, heme.core.BasisPoints.new(8_000u64)?, 50_000_000u64)?
+    let lim = heme.t_reg.AimdLimiter.new(lcfg)?
+    let brk = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+        window_size: 8u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 10_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+    let cascade = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
+    let _ = cascade.force_isolate(1_000u64, .None)
+    let ok_sig = heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 4u64)?
+    let _ = cascade.evaluate(ok_sig, 10_000_000_000u64)
+    assert cascade.stage() == .Recovering
+
+    let gate = heme.capillary.CapillaryGate.new(
+        cfg,
+        move rl,
+        move pol,
+        move net,
+        move eps,
+        move lim,
+        move brk,
+        move cascade,
+    )?
+
+    // Hold a live DispatchGuard and verify AimdLimiter in_flight == 1 during upstream work
+    let crit_guard = gate.begin_dispatch(.Critical, 10_000_000_000u64)?
+    assert gate.limiter.in_flight() == 1u64
+    let _ = gate.finish_dispatch(move crit_guard, true, 1_000_000u64, 10_000_000_000u64)
+    assert gate.limiter.in_flight() == 0u64
+
+    // Run 200 Normal requests in Recovering (25% canary) -> MUST admit canaries (never 0% starved!)
+    let admitted = 0u64
+    let shed = 0u64
+    for _ in 0u64..200u64 {
+        match try gate.begin_dispatch(.Normal, 10_000_000_000u64) {
+            .Ok(guard) => {
+                admitted = admitted + 1u64
+                let _ = gate.finish_dispatch(move guard, true, 1_000_000u64, 10_000_000_000u64)
+            }
+            .Err(_) => {
+                shed = shed + 1u64
+            }
+        }
+    }
+    assert admitted > 15u64 && shed > 15u64 && gate.limiter.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. T-Reg (CORE-05/BB-08, CORE-24, CORE-D3)
+// ---------------------------------------------------------------------------
+
+test "CORE-05/BB-08/CORE-24/CORE-D3: t_reg Vegas full contraction, probe decay block & orphan quota" {
+    let key = audit_sip_key()
+
+    // CORE-05/BB-08 & CORE-24: 10,000x RTT spike contracts Vegas to min_limit=1 without decaying min_rtt_ns
+    let drop_bp = heme.core.BasisPoints.new(8_000u64)?
+    let decay = heme.core.BasisPoints.new(100u64)?
+    let vcfg = heme.t_reg.VegasConfig.new(1u64, 10u64, 64u64, 3u64, 6u64, 4u64, drop_bp, decay)?
+    let veg = heme.t_reg.VegasLimiter.new(vcfg)?
+    let base_l = veg.acquire()?
+    veg.complete_ok(move base_l, 1_000_000u64)?
+    assert veg.min_rtt_ns() == 1_000_000u64
+
+    for _ in 0u64..50u64 {
+        let l = veg.acquire()?
+        veg.complete_ok(move l, 10_000_000_000u64)?
+    }
+    assert veg.limit() == 1u64
+    assert veg.min_rtt_ns() == 1_000_000u64
+    assert veg.in_flight() == 0u64
+
+    // CORE-D3: remove_tenant preserves global_in_flight until orphaned lease completes
+    let gov = heme.t_reg.QuotaGovernor.new(key, 4u64, 4u64)?
+    gov.register_tenant("tenant-a", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let tl = gov.admit("tenant-a", 10u64)?
+    assert gov.global_in_flight() == 1u64
+    assert gov.remove_tenant("tenant-a")
+    assert gov.global_in_flight() == 1u64
+    gov.complete(move tl)
+    assert gov.global_in_flight() == 0u64
+
+    // Cross-limiter limiter_id guard
+    let acfg = heme.t_reg.AimdConfig.new(1u64, 4u64, 8u64, heme.core.BasisPoints.new(8_000u64)?, 50_000_000u64)?
+    let lim1 = heme.t_reg.AimdLimiter.with_id(acfg, 101u64)?
+    let lim2 = heme.t_reg.AimdLimiter.with_id(acfg, 202u64)?
+    let l_from_1 = lim1.acquire()?
+    let foreign_rejected = match try lim2.complete_ok(move l_from_1, 1_000u64) {
+        .Ok(_) => false
+        .Err(heme.t_reg.TregError.InvalidSample) => true
+        .Err(_) => false
+    }
+    assert foreign_rejected && lim2.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Immune, Macrophage & Complement (SEC-04..SEC-08, SEC-16, BB-07)
+// ---------------------------------------------------------------------------
+
+test "SEC-04..SEC-08/SEC-16/BB-07: immune Deny precedence, macrophage TTL sweep & complement fail-closed" {
+    let key = audit_sip_key()
+
+    // SEC-04: .Deny with require_same_tenant: true MUST be rejected
+    let bad_deny = match try heme.immune.PolicyRule.new(
+        "bad-deny",
+        .Deny,
+        heme.immune.SubjectMatcher.any(),
+        "*",
+        "*",
+        true,
+    ) {
+        .Ok(_) => false
+        .Err(heme.immune.ImmuneError.InvalidPolicy { .. }) => true
+        .Err(_) => false
+    }
+    assert bad_deny
+
+    // SEC-04 & SEC-05: explicit .Deny beats .Allow across tenants; authorize_fs_read enforces SafePath match
+    let eng = heme.immune.PolicyEngine.with_defaults(key)
+    eng.add_rule(heme.immune.PolicyRule.new(
+        "allow-all",
+        .Allow,
+        heme.immune.SubjectMatcher.any(),
+        "*",
+        "*",
+        false,
+    )?)?
+    eng.add_rule(heme.immune.PolicyRule.new(
+        "deny-secrets",
+        .Deny,
+        heme.immune.SubjectMatcher.any(),
+        "*",
+        "secrets/*",
+        false,
+    )?)?
+    let p_a = heme.plasma.PrincipalRef.new("bob", .Some("tenant-a"), "bearer-jwt")?
+    let denied_secret = match try eng.authorize(heme.immune.AuthzRequest {
+        principal: p_a.clone(),
+        roles: Vec.new<str>(),
+        action: "fs:read",
+        resource: "secrets/key",
+        target_tenant: .Some("tenant-b"),
+    }) {
+        .Ok(_) => false
+        .Err(heme.immune.ImmuneError.AccessDenied { .. }) => true
+        .Err(_) => false
+    }
+    assert denied_secret
+
+    let fs = heme.capabilities.FsScope.read_only("/srv/app", 4_096u64)?
+    let fs_opt: Option<(heme.immune.AuditRecord, heme.capabilities.SafePath)> = try {
+        .Some(heme.immune.authorize_fs_read(
+            eng,
+            heme.immune.AuthzRequest {
+                principal: p_a.clone(),
+                roles: Vec.new<str>(),
+                action: "fs:read",
+                resource: "public/readme.txt",
+                target_tenant: .Some("tenant-a"),
+            },
+            fs,
+            "secrets/key",
+        )?)
+    } catch {
+        heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. } => .None
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => .None
+    }
+    assert fs_opt is .None
+
+    // SEC-07: QuarantineTable strike_ttl_ns auto-sweep prevents permanent saturation
+    let qcfg = heme.macrophage.QuarantineConfig {
+        max_subjects: 2u64,
+        strike_threshold: 3u64,
+        base_duration_ns: 60_000_000_000u64,
+        max_duration_ns: 600_000_000_000u64,
+        strike_ttl_ns: 1_000u64,
+        history_ttl_ns: 100_000u64,
+    }
+    let qt = heme.macrophage.QuarantineTable.new(key, qcfg)?
+    let _ = qt.record_violation("k1", "STRIKE", 100u64)?
+    let _ = qt.record_violation("k2", "STRIKE", 100u64)?
+    let swept_ok = qt.record_violation("k3", "STRIKE", 5_000u64)?
+    assert swept_ok is .Clear { .. }
+
+    // SEC-06 / SEC-08 / BB-07: complement header limit 8_192, oversized client_key blocked, QuarantineTableFull propagated
+    assert heme.complement.MAX_HEADER_VALUE_BYTES == 8_192u64
+    let full_qt = heme.macrophage.QuarantineTable.new(key, heme.macrophage.QuarantineConfig {
+        max_subjects: 1u64,
+        strike_threshold: 1u64,
+        base_duration_ns: 60_000_000_000u64,
+        max_duration_ns: 600_000_000_000u64,
+        strike_ttl_ns: 60_000_000_000u64,
+        history_ttl_ns: 600_000_000_000u64,
+    })?
+    let _ = full_qt.record_violation("occupied", "BANNED", 100u64)?
+    let gate_rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 10u64, 16u64)?
+    let gate_pol = heme.immune.PolicyEngine.with_defaults(key)
+    let gate = heme.complement.SecurityGate.new(
+        heme.complement.GateConfig {},
+        move full_qt,
+        move gate_rl,
+        move gate_pol,
+    )?
+
+    let long_key_b = std.text.Builder.new()
+    for _ in 0u64..200u64 { long_key_b.push_str("a") }
+    let bad_client_trace = gate.evaluate(heme.complement.GateRequest {
+        client_key: long_key_b.finish(),
+        principal: p_a.clone(),
+        roles: Vec.new<str>(),
+        action: "read",
+        resource: "doc",
+        target_tenant: .Some("tenant-a"),
+        headers: Vec.new<heme.complement.HeaderPair>(),
+        body_json: .None,
+        correlation_id: .None,
+    }, 200u64)
+    assert !(bad_client_trace.verdict is .Allowed)
+
+    let qfull_trace = gate.evaluate(heme.complement.GateRequest {
+        client_key: "new-attacker",
+        principal: p_a,
+        roles: Vec.new<str>(),
+        action: "read",
+        resource: "doc",
+        target_tenant: .Some("tenant-a"),
+        headers: Vec.new<heme.complement.HeaderPair>(),
+        body_json: .None,
+        correlation_id: .None,
+    }, 200u64)
+    assert qfull_trace.verdict is .DeniedQuarantineFull { .. }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Core, Plasma, Lifecycle, Cytokine, RBC, Coagulation & Chemokine
+// ---------------------------------------------------------------------------
+
+test "CORE-06..30/BB-12: core/plasma Json & traceparent, lifecycle/cytokine IDs, rbc/coagulation/chemokine" {
+    let key = audit_sip_key()
+
+    // CORE-27: validating std.Json decode on ServiceMeta and PrincipalRef
+    let bad_meta = match try std.json.decode<heme.core.ServiceMeta>(
+        "{\"name\":\"svc\",\"version\":\"1.0\\r\\n\",\"environment\":\"prod\"}",
+    ) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    let bad_principal = match try std.json.decode<heme.plasma.PrincipalRef>(
+        "{\"subject\":\"\",\"tenant\":null,\"auth_scheme\":\"bearer\"}",
+    ) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert bad_meta && bad_principal
+
+    // CORE-11/12 & BB-12/15: strict parse_traceparent + put_redacted + sensitive keys
+    let padded_tp = match try heme.plasma.parse_traceparent(
+        " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    assert padded_tp
+    assert heme.plasma.is_sensitive_baggage_key("bearer")
+    assert heme.plasma.is_sensitive_baggage_key("jwt")
+    let cid_p = heme.core.CorrelationId.parse("corr-plasma-bb08")?
+    let pctx = heme.plasma.RequestContext.new(move cid_p, key)
+    pctx.baggage.put_redacted("bearer", std.Redacted.new("Bearer abc=def;x"))?
+    assert pctx.baggage.len() == 1u64
+
+    // CORE-19: foreign DrainGuard cannot underflow another DrainCoordinator
+    let c1 = heme.lifecycle.DrainCoordinator.new()
+    let c2 = heme.lifecycle.DrainCoordinator.new()
+    c1.mark_starting()?
+    c1.mark_ready()?
+    c2.mark_starting()?
+    c2.mark_ready()?
+    let .Some(g1) = c1.enter_work() else {
+        assert false
+        return
+    }
+    c2.finish_work(move g1)
+    assert c2.in_flight() == 0u64
+
+    // CORE-06 / CORE-13: foreign Subscription unsubscribe rejected; TopicBus.release signals BusClosed
+    let bcfg = heme.cytokine.TopicConfig {
+        subscriber_capacity: 4u64,
+        max_subscribers: 4u64,
+        policy: .DropNewest,
+    }
+    let bus1 = heme.cytokine.TopicBus.new<u64>("audit.bus.one", bcfg)?
+    let bus2 = match try heme.cytokine.TopicBus.new<u64>("audit.bus.two", bcfg) {
+        .Ok(b) => b
+        .Err(e) => {
+            bus1.release()
+            fail e
+        }
+    }
+    let sub1 = match try bus1.subscribe() {
+        .Ok(s) => s
+        .Err(e) => {
+            bus1.release()
+            bus2.release()
+            fail e
+        }
+    }
+    let sub_closed = match try bus1.subscribe() {
+        .Ok(s) => s
+        .Err(e) => {
+            let _ = bus1.unsubscribe(move sub1)
+            bus1.release()
+            bus2.release()
+            fail e
+        }
+    }
+    assert !bus2.unsubscribe(move sub1)
+    bus1.release()
+    let saw_closed = match try sub_closed.try_recv() {
+        .Ok(_) => false
+        .Err(heme.cytokine.CytokineError.BusClosed) => true
+        .Err(_) => false
+    }
+    assert saw_closed
+    let _ = bus2.unsubscribe(move sub_closed)
+    bus2.release()
+
+    // CORE-30: ChunkAssembler rejects StreamIdMismatch and FLAG_HAS_CORRELATION
+    let fcfg = heme.rbc.FrameConfig.new(4_096u64, 16_384u64)?
+    let asm = heme.rbc.ChunkAssembler.new(7u32, heme.core.ByteLimit.new(1_024u64)?, 8u64)?
+    let wrong_stream_bytes = heme.rbc.encode_frame(
+        heme.rbc.FrameMeta { flags: heme.rbc.FLAG_END_STREAM, stream_id: 99u32, seq: 0u32 },
+        b"abc",
+        fcfg,
+    )?
+    let wrong_stream_frame = heme.rbc.decode_frame(wrong_stream_bytes, fcfg)?
+    let mismatch_ok = match try asm.push_frame(wrong_stream_frame) {
+        .Ok(_) => false
+        .Err(heme.rbc.RbcError.StreamIdMismatch { expected: 7u32, actual: 99u32 }) => true
+        .Err(_) => false
+    }
+    let corr_bytes = heme.rbc.encode_frame(
+        heme.rbc.FrameMeta { flags: heme.rbc.FLAG_HAS_CORRELATION, stream_id: 7u32, seq: 0u32 },
+        b"abc",
+        fcfg,
+    )?
+    let corr_frame = heme.rbc.decode_frame(corr_bytes, fcfg)?
+    let corr_rejected = match try asm.push_frame(corr_frame) {
+        .Ok(_) => false
+        .Err(heme.rbc.RbcError.InvalidCorrelation) => true
+        .Err(_) => false
+    }
+    assert mismatch_ok && corr_rejected
+
+    // CORE-08 & CORE-09: Coagulation PrimaryRejected preserves ErrorClass; Degraded->Recovering keeps Normal 100%
+    let coord = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
+    let prim_res = heme.coagulation.execute_with_fallback<u64, AuditFault>(
+        coord,
+        .Normal,
+        0u64,
+        || Result<u64, AuditFault>.Err(.BadInput),
+        || Result<u64, AuditFault>.Ok(99u64),
+    )
+    assert prim_res == .Err(.PrimaryRejected { class: .InvalidInput })
+
+    let deg_sig = heme.coagulation.CascadeSignal.from_metrics(1_500u64, 0u64, 0u64, 0u64)?
+    let _ = coord.evaluate(deg_sig, 1_000u64)
+    assert coord.stage() == .Degraded
+    let heal_sig = heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    let _ = coord.evaluate(heal_sig, 10_000_000_000u64)
+    assert coord.stage() == .Recovering
+    assert coord.admit(.Normal, 9_999u64) == .Ok(.Admit)
+
+    // CORE-10: WrrCursor.with_key stability across endpoint removal
+    let reg = heme.chemokine.EndpointRegistry.with_defaults(key)
+    reg.register(heme.chemokine.EndpointConfig.new("ep-1", "10.0.0.1:80", "z1", 100u64)?)?
+    reg.register(heme.chemokine.EndpointConfig.new("ep-2", "10.0.0.2:80", "z1", 100u64)?)?
+    let cur = heme.chemokine.WrrCursor.with_key(key, 4u64)
+    let _ = heme.chemokine.select_weighted_round_robin(reg, mut cur)?
+    let _ = reg.deregister(heme.core.ComponentId.parse("ep-1")?)?
+    let picked = heme.chemokine.select_weighted_round_robin(reg, mut cur)?
+    assert picked.id.as_str() == "ep-2"
+}
+
+// ---------------------------------------------------------------------------
+// 9. Workflow (CORE-15, CORE-16, CORE-17)
+// ---------------------------------------------------------------------------
+
+test "CORE-15/CORE-16/CORE-17: workflow replay ErrorClass, strict LIFO fold_journal & retryable compensation" {
+    let key = audit_sip_key()
+    let cfg = heme.workflow.WorkflowConfig.new(8u64, 4_096u64, .None)?
+    let runner = heme.workflow.SagaRunner.new(cfg, key)?
+
+    // CORE-15: replay restores exact BudgetExceeded ErrorClass for ERR_OUTPUT_TOO_LARGE
+    let run1 = runner.start("wf-bb09-err", 100u64)?
+    let _ = heme.workflow.execute_step<AuditFault>(mut run1, "s1", 110u64, || {
+        let big = std.text.Builder.new()
+        for _ in 0u64..5_000u64 { big.push_str("x") }
+        Result<str, AuditFault>.Ok(big.finish())
+    })
+    let resumed = runner.resume(run1.clone_journal())?
+    let replay_cls = match heme.workflow.execute_step<AuditFault>(mut resumed, "s1", 120u64, || {
+        Result<str, AuditFault>.Ok("ok")
+    }) {
+        .Ok(_) => false
+        .Err(heme.workflow.WorkflowError.StepFailed { class, .. }) => class == .BudgetExceeded
+        .Err(_) => false
+    }
+    assert replay_cls
+
+    // CORE-16: fold_journal rejects non-LIFO compensation and premature Finished{.Completed}
+    let bad_journal: Vec<heme.workflow.JournalEvent> = Vec.new<heme.workflow.JournalEvent>()
+    bad_journal.push(.Started { workflow_id: "wf-bad", started_at_ns: 1u64 })
+    bad_journal.push(.StepCompleted { seq: 1u64, step_name: "a", output: "1" })
+    bad_journal.push(.StepCompleted { seq: 2u64, step_name: "b", output: "2" })
+    bad_journal.push(.CompensationCompleted { seq: 1u64, step_name: "a" })
+    let non_lifo_rejected = match try heme.workflow.fold_journal(bad_journal) {
+        .Ok(_) => false
+        .Err(heme.workflow.WorkflowError.JournalCorrupt { .. }) => true
+        .Err(_) => false
+    }
+    assert non_lifo_rejected
+
+    // CORE-17: retryable compensation failure keeps status .Compensating and retries to .Compensated
+    let run2 = runner.start("wf-bb09-comp", 100u64)?
+    let _ = heme.workflow.execute_step<AuditFault>(mut run2, "step-a", 110u64, || Result<str, AuditFault>.Ok("ok"))
+    let attempt = 0u64
+    let first_try = heme.workflow.compensate_lifo<AuditFault>(mut run2, 120u64, |_s, _o| {
+        attempt = attempt + 1u64
+        Result<(), AuditFault>.Err(.RetryableTimeout)
+    })
+    assert first_try is .Err(_)
+    assert run2.status() == .Compensating
+    let second_try = heme.workflow.compensate_lifo<AuditFault>(mut run2, 130u64, |_s, _o| {
+        attempt = attempt + 1u64
+        Result<(), AuditFault>.Ok(())
+    })
+    assert second_try is .Ok(_) && run2.status() == .Compensated && attempt == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 10. Memory, Antibody, MCP & Agent (SEC-09..14, SEC-22..24, BB-11)
+// ---------------------------------------------------------------------------
+
+test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/replay, mcp quota & agent clock" {
+    let key = audit_sip_key()
+
+    // SEC-11a/b & SEC-23: memory byte floor, zombie partition cleanup, sensitive plaintext rejection
+    let store = heme.memory.MemoryStore.new(key, heme.memory.MemoryConfig {})?
+    let zero_opts = heme.memory.PutOptions.working()?.with_tokens(0u64)
+    let floor_rejected = match try store.put("tenant-a", "k1", "hello world payload", move zero_opts, 100u64) {
+        .Ok(_) => false
+        .Err(heme.memory.MemoryError.InvalidConfig) => true
+        .Err(_) => false
+    }
+    let sec_opts = heme.memory.PutOptions.working()?
+    let secret_rejected = match try store.put("tenant-a", "jwt_secret", "demo-val", move sec_opts, 100u64) {
+        .Ok(_) => false
+        .Err(heme.memory.MemoryError.InvalidKey) => true
+        .Err(_) => false
+    }
+    assert floor_rejected && secret_rejected
+
+    let ok_opts = heme.memory.PutOptions.working()?
+    let _ = store.put("tenant-a", "note", "ok", move ok_opts, 100u64)?
+    assert store.tenant_count() == 1u64
+    assert store.delete("tenant-a", "note")?
+    assert store.tenant_count() == 0u64
+
+    // SEC-14 & SEC-22: KeyRing.rotate_key never resurrects revoked kid; ReplayCache auto-sweeps seconds
+    let ring = heme.antibody.KeyRing.with_defaults(key)
+    ring.add_key("kid-1", jwt.VerifyingKey.hs256(audit_hs256_secret_a())?)?
+    assert ring.revoke_key("kid-1")
+    let resurrect_blocked = match try ring.rotate_key("kid-1", jwt.VerifyingKey.hs256(audit_hs256_secret_b())?) {
+        .Ok(_) => false
+        .Err(heme.antibody.AntibodyError.KeyRevoked) => true
+        .Err(_) => false
+    }
+    assert resurrect_blocked
+
+    let rcache = heme.antibody.ReplayCache.new(key, 2u64)?
+    rcache.check_and_record("jti-1", 1_010u64, 1_000u64)?
+    rcache.check_and_record("jti-2", 1_010u64, 1_000u64)?
+    rcache.check_and_record("jti-3", 1_050u64, 1_020u64)?
+    assert rcache.len() == 1u64
+
+    // SEC-10 & SEC-12: McpGuard.dispatch_tool rejects dup-key JSON & fails closed on requires_tenant_quota
+    let mreg = heme.mcp.McpToolRegistry.with_defaults(key)
+    mreg.register(heme.mcp.McpToolPolicy.new(
+        "quota.op",
+        "tool.run",
+        "compute/quota",
+        1_024u64,
+        heme.mcp.McpToolCapabilities { requires_tenant_quota: true },
+        10u64,
+    )?)?
+    let mrl = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 10u64, 8u64)?
+    let mpol = heme.immune.PolicyEngine.with_defaults(key)
+    mpol.add_rule(heme.immune.PolicyRule.new(
+        "allow-op",
+        .Allow,
+        heme.immune.SubjectMatcher.role("op")?,
+        "*",
+        "*",
+        true,
+    )?)?
+    let mguard = heme.mcp.McpGuard.new(heme.mcp.McpGuardConfig {}, move mreg, move mrl, move mpol)?
+    let mcid = heme.core.CorrelationId.parse("corr-mcp-bb10")?
+    let mp = heme.plasma.PrincipalRef.new("agent-1", .Some("tenant-a"), "bearer-jwt")?
+    let mctx_base = heme.plasma.RequestContext.new(move mcid, key).with_principal(move mp)
+    let mcall_ctx = heme.mcp.McpCallContext.from_request_ctx(
+        mctx_base,
+        "client-1",
+        str_vec1("op"),
+        .Some("tenant-a"),
+        .None,
+        .None,
+    )
+    let mbudget = heme.capabilities.ToolBudget.new(4u64, 4_096u64, .None)
+
+    let dup_mcp = match try mguard.dispatch_tool(
+        mcall_ctx,
+        heme.mcp.McpDispatchRequest { call_id: "c-dup", tool_name: "quota.op", arguments_json: "{\"a\":1,\"a\":2}" },
+        mbudget,
+        100u64,
+        |_w| Result<mcp.Tool.Result, heme.mcp.McpError>.Ok(mcp.Tool.Result.text("ok")),
+    ) {
+        .Ok(_) => false
+        .Err(heme.mcp.McpError.InputUnsafe) => true
+        .Err(_) => false
+    }
+    let quota_bypass_blocked = match try mguard.dispatch_tool(
+        mcall_ctx,
+        heme.mcp.McpDispatchRequest { call_id: "c-q", tool_name: "quota.op", arguments_json: "{\"a\":1}" },
+        mbudget,
+        100u64,
+        |_w| Result<mcp.Tool.Result, heme.mcp.McpError>.Ok(mcp.Tool.Result.text("ok")),
+    ) {
+        .Ok(_) => false
+        .Err(heme.mcp.McpError.QuotaExceeded) => true
+        .Err(_) => false
+    }
+    assert dup_mcp && quota_bypass_blocked && mbudget.remaining_calls() == 4u64
+
+    // SEC-09 & SEC-24/BB-11: run_agent_loop_with_clock live deadline + CompensatedAfterFailure.cause_class
+    let atools = heme.agent.ToolRegistry.with_defaults(key)
+    atools.register(heme.agent.ToolSpec.new(
+        "write.rec",
+        "tool:write",
+        "rec/item",
+        512u64,
+        heme.agent.ToolCapabilities { compensatable: true },
+        10u64,
+    )?)?
+    let apol = heme.immune.PolicyEngine.with_defaults(key)
+    apol.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-agent",
+        role: "agent",
+        action: "tool:write",
+        resource: "rec/*",
+    })?)?
+    let asandbox = heme.agent.AgentSandbox {
+        principal: heme.plasma.PrincipalRef.new("bot-1", .Some("tenant-a"), "bearer-jwt")?,
+        roles: str_vec1("agent"),
+        target_tenant: .Some("tenant-a"),
+        deadline_ns: .Some(500u64),
+        fs_scope: .None,
+        net_scope: .None,
+        tool_budget: heme.capabilities.ToolBudget.new(8u64, 4_096u64, .None),
+        sip_key: key,
+    }
+    let wf_runner = heme.workflow.SagaRunner.new(
+        heme.workflow.WorkflowConfig.new(8u64, 2_048u64, .None)?,
+        key,
+    )?
+    let wf_run = wf_runner.start("wf-agent-bb10", 100u64)?
+
+    let tick = 0u64
+    let compensated = 0u64
+    let loop_res = heme.agent.run_agent_loop_with_clock<AuditFault, AuditFault>(
+        heme.agent.AgentConfig {},
+        atools,
+        apol,
+        asandbox,
+        mut wf_run,
+        || {
+            tick = tick + 1u64
+            if tick == 1u64 { 200u64 } else { 600u64 }
+        },
+        |turn, _tr| {
+            if turn == 0u64 {
+                Result<heme.agent.ModelDirective, AuditFault>.Ok(.InvokeTool {
+                    call_id: "call-1",
+                    tool_name: "write.rec",
+                    args_json: "{\"id\":1}",
+                    target_path: .None,
+                    target_url: .None,
+                    tokens_used: 16u64,
+                })
+            } else {
+                Result<heme.agent.ModelDirective, AuditFault>.Ok(.FinalAnswer {
+                    text: "done",
+                    tokens_used: 16u64,
+                })
+            }
+        },
+        |_tool, _args| Result<str, AuditFault>.Ok("written"),
+        |_step, _out| {
+            compensated = compensated + 1u64
+            Result<(), AuditFault>.Ok(())
+        },
+    )
+    let agent_ok = match loop_res {
+        .Err(heme.agent.AgentError.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Timeout }) => true
+        .Err(_) => false
+        .Ok(_) => false
+    }
+    assert agent_ok && compensated == 1u64
+}

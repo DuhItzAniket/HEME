@@ -25,14 +25,29 @@ Full-ecosystem end-to-end chaos and adversarial integration suite uniting all **
 - **Scenario 3 — Wire Corruption, Slow Consumers & `SIGTERM` Concurrent Drain:** Rejects 1-bit flipped `heme.rbc` CRC-32 frames before `heme.cytokine` dispatch, verifies 5-chunk `FrameDecoder` + `ChunkAssembler` reassembly and fast/slow `DropNewest` backpressure, and injects `Signals.Test` `SIGTERM` into concurrent `PoolTasks` workers holding `DrainGuard` + `BulkheadPermit` + `ConcurrencyLease` (immediate `CancelToken` wakeup and zero leaked permits).
 - **Scenario 4 — Crash-Resume Workflow Replay Under `QuotaGovernor` & `heme.plasma` Deadline:** Admits and checkpoints a durable workflow under `QuotaGovernor` `linear TenantLease` and `heme.plasma.RequestContext` deadline, simulates process crash and journal resume (`0` duplicate side effects), and proves `NonDeterminismDetected` on mutated step order plus `DeadlineExceeded` on expired deadlines.
 
-#### Running the Integration & E2E Chaos Suites
+### Wave 6 Permanent Black-Box Audit Suite: `tests/blackbox_audit` (`heme.blackbox_audit`)
+
+Cross-ecosystem black-box security and correctness regression suite spanning all **21** HEME library packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`, `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `macrophage`, `complement`, `memory`, `agent`, `observability`, `capillary`, `mcp`, and `antibody`) with explicit least-privilege capabilities, zero FFI, zero `std.Unsafe`, and zero wall-clock `sleep()` calls. Encodes every confirmed Wave 6 independent-review defect (`BB-01`–`BB-15`, `SEC-01`–`SEC-24`, `CORE-01`–`CORE-31`) as permanent executable assertions:
+
+- **Observability (`BB-01`, `CORE-18`, `CORE-28`, `BB-09`, `BB-15`):** Multi-byte UTF-8 (`"café"`, `"日本語"`, `"🚀"`) logfmt rendering without ASCII-only byte traps, CRLF/injection quoting on correlation/identity fields, `"bearer"`/`"jwt"` auto-redaction + duplicate-key overwrite, non-finite/negative latency ignore, and `MAX_SECURITY_STAGES` cardinality cap.
+- **Neutrophil (`SEC-01`/`BB-02`, `SEC-17`, `SEC-19`, `SEC-21`):** `weight > burst` and zero-rate fail-closed limiting (`ExceedsBurst`), depleted-bucket preservation across `evict_idle`, strict duplicate-key & surrogate JSON rejection (`validate_json_object_no_dup_keys`), and strict RFC 9110 printable ASCII header validation.
+- **Capabilities (`SEC-02`/`BB-03`, `SEC-15`, `SEC-20`/`BB-10`):** Backslash/WHATWG differential SSRF blocking (`https:\\...`), `SafeTarget.query` / `canonical_url` preservation, Windows device (`CONIN$`/`CONOUT$`/`CLOCK$`/`COM0`/`LPT0`) and double-slash root rejection, cross-budget `budget_id` lease isolation, and zero-alloc `ScopedToolBudget` cascading revocation.
+- **Platelets (`CORE-01`/`BB-04`, `BB-06`, `CORE-25`):** Immediate `BulkheadClosed` on shut-down bulkheads, cross-bulkhead `bulkhead_id` permit isolation, and monotonic `BreakerRegistry` replacement epochs.
+- **Capillary (`CORE-04`/`BB-05`, `CORE-22`, `CORE-D4`):** Unconditional `p2c_seed` advance eliminating `Recovering` canary starvation, live two-phase `DispatchGuard` holding concurrency + breaker + endpoint reservations across upstream work, and fail-closed `trust_proxy_headers: false` default.
+- **T-Reg (`CORE-05`/`BB-08`, `CORE-24`, `CORE-D3`):** `VegasLimiter` full contraction to `min_limit = 1` under 10,000x RTT spikes, congestion-blocked `min_rtt_ns` probe decay, `QuotaGovernor.remove_tenant` orphaned-lease accounting, and cross-limiter `limiter_id` isolation.
+- **Immune, Macrophage & Complement (`SEC-04`–`SEC-08`, `SEC-16`, `BB-07`):** Unconditional `.Deny` precedence and `authorize_fs_*` canonical `SafePath` match, `strike_ttl_ns` auto-sweep preventing permanent saturation, oversized `client_key` fail-closed pre-validation, and `QuarantineTableFull` propagation.
+- **Core, Plasma, Lifecycle, Cytokine, RBC, Coagulation & Chemokine (`CORE-06`–`CORE-14`, `CORE-19`, `CORE-27`, `CORE-30`, `BB-12`):** Validating `std.Json` decode for `ServiceMeta`/`PrincipalRef`, strict 55-byte `parse_traceparent`, `put_redacted` secret handling, cross-coordinator `DrainGuard` & cross-bus `Subscription` isolation, `RbcError.StreamIdMismatch` & `FLAG_HAS_CORRELATION` rejection, `CoagulationError.PrimaryRejected` class preservation & monotonic `Degraded -> Recovering`, and `WrrCursor.with_key` removal stability.
+- **Workflow (`CORE-15`, `CORE-16`, `CORE-17`):** Exact `ErrorClass` restoration on crash-resume replay, strict LIFO/state-machine `fold_journal` validation, and retryable compensation staying `.Compensating`.
+- **Memory, Antibody, MCP & Agent (`SEC-09`–`SEC-14`, `SEC-22`–`SEC-24`, `BB-11`):** Byte-floor token validation + zombie-partition cleanup + sensitive-key plaintext rejection, non-resurrecting revoked `kid`s + seconds-scale `ReplayCache` auto-sweep, fail-closed `McpGuard.dispatch_tool` on `requires_tenant_quota` + duplicate-key JSON rejection, and `run_agent_loop_with_clock` live deadline + `CompensatedAfterFailure.cause_class`.
+
+#### Running the Integration, E2E Chaos & Black-Box Audit Suites
 
 ```bash
-blood check tests/phase3_integration tests/phase5_e2e
-blood lint tests/phase3_integration tests/phase5_e2e
-blood test tests/phase3_integration tests/phase5_e2e
-blood test --engine native tests/phase3_integration tests/phase5_e2e
-blood test --guard tests/phase3_integration tests/phase5_e2e
+blood check tests/phase3_integration tests/phase5_e2e tests/blackbox_audit
+blood lint tests/phase3_integration tests/phase5_e2e tests/blackbox_audit
+blood test tests/phase3_integration tests/phase5_e2e tests/blackbox_audit
+blood test --engine native tests/phase3_integration tests/phase5_e2e tests/blackbox_audit
+blood test --guard tests/phase3_integration tests/phase5_e2e tests/blackbox_audit
 ```
 
 ## Planned Future Suites

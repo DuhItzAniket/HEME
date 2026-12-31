@@ -43,8 +43,8 @@ test "phase6_bench macrophage and complement workloads produce exact expected ou
 test "phase6_bench memory, agent, and observability workloads produce exact expected outputs" {
     let .Some(store) = build_bench_memory_store() else { assert false; return }
     assert check_zero_alloc_memory(store) > 0u64
-    // Budget 36 fits Summary(12) + Working(10) + Working(10) = 32 tokens, 3 items, 1 skipped redacted -> 36
-    assert step_memory_assemble_window(store, 36u64, 200u64) == 36u64
+    // Budget 36 fits Summary(12) + Working(12) + Working(10) = 34 tokens, 3 items, 1 skipped redacted -> 38
+    assert step_memory_assemble_window(store, 36u64, 200u64) == 38u64
 
     let .Some(env) = build_bench_agent_env() else { assert false; return }
     assert step_agent_preconditions(env, "https://api.trusted.example/v1/status") == 1u64

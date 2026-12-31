@@ -439,7 +439,7 @@ test "e2e_chaos scenario 3: wire bit-flip rejection, chunked cytokine backpressu
             false
         } catch {
             heme.rbc.RbcError.ChecksumMismatch { .. } => true
-            heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => false
+            heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation | heme.rbc.RbcError.StreamIdMismatch { .. } => false
         }
         aimd.complete_dropped(move drop_lease)
         assert crc_rejected
@@ -466,7 +466,7 @@ test "e2e_chaos scenario 3: wire bit-flip rejection, chunked cytokine backpressu
                     .None => false
                 }
             } catch {
-                heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => false
+                heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation | heme.rbc.RbcError.StreamIdMismatch { .. } => false
             }
             aimd.complete_ok(move cl, 1_000u64)?
             assert dec_ok

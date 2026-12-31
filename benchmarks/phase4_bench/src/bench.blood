@@ -539,7 +539,7 @@ priv fn build_bench_rbc_frame_64() -> Option<Vec<u8>> {
         let meta = heme.rbc.FrameMeta { flags: heme.rbc.FLAG_END_STREAM, stream_id: 1u32, seq: 0u32 }
         .Some(heme.rbc.encode_frame(meta, payload, cfg)?)
     } catch {
-        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => .None
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation | heme.rbc.RbcError.StreamIdMismatch { .. } => .None
     }
 }
 
@@ -552,7 +552,7 @@ priv fn step_rbc_peek_header(frame: [u8], cfg: heme.rbc.FrameConfig) -> u64 {
         let hdr = heme.rbc.peek_header(frame, cfg)?
         hdr.total_frame_bytes()
     } catch {
-        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => 0u64
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation | heme.rbc.RbcError.StreamIdMismatch { .. } => 0u64
     }
 }
 
@@ -563,7 +563,7 @@ priv fn step_rbc_encode_decode(payload: [u8], cfg: heme.rbc.FrameConfig, seq: u3
         let decoded = heme.rbc.decode_frame(encoded, cfg)?
         decoded.payload.len()
     } catch {
-        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation => 0u64
+        heme.rbc.RbcError.InvalidConfig | heme.rbc.RbcError.FrameTooLarge { .. } | heme.rbc.RbcError.TruncatedHeader { .. } | heme.rbc.RbcError.TruncatedPayload { .. } | heme.rbc.RbcError.InvalidMagic | heme.rbc.RbcError.UnsupportedVersion { .. } | heme.rbc.RbcError.ChecksumMismatch { .. } | heme.rbc.RbcError.BufferLimitExceeded { .. } | heme.rbc.RbcError.ChunkSequenceInvalid { .. } | heme.rbc.RbcError.ChunkLimitExceeded { .. } | heme.rbc.RbcError.EmptyPayload | heme.rbc.RbcError.InvalidCorrelation | heme.rbc.RbcError.StreamIdMismatch { .. } => 0u64
     }
 }
 
@@ -612,7 +612,7 @@ priv fn build_bench_coagulation_recovering() -> heme.coagulation.CascadeCoordina
     let sig_ok = try {
         heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
     } catch {
-        heme.coagulation.CoagulationError.InvalidConfig | heme.coagulation.CoagulationError.ShedByPriority { .. } | heme.coagulation.CoagulationError.Isolated | heme.coagulation.CoagulationError.FallbackFailed | heme.coagulation.CoagulationError.StageTransitionBlocked | heme.coagulation.CoagulationError.InvalidSignal => return coord
+        heme.coagulation.CoagulationError.InvalidConfig | heme.coagulation.CoagulationError.ShedByPriority { .. } | heme.coagulation.CoagulationError.Isolated | heme.coagulation.CoagulationError.FallbackFailed | heme.coagulation.CoagulationError.PrimaryRejected { .. } | heme.coagulation.CoagulationError.StageTransitionBlocked | heme.coagulation.CoagulationError.InvalidSignal => return coord
     }
     // Advance past DEFAULT_MIN_DWELL_NS (5s) into Recovering (2_500 bps canary)
     let _ = coord.evaluate(sig_ok, 10_000_000_000u64)
