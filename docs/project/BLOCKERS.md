@@ -32,9 +32,9 @@ Blood **`v0.0.28`** compiles, typechecks, lints, executes unit/property/determin
   ```
 - **Verified Root Cause:**
   - Local system LLVM at `C:\Program Files\LLVM\bin\clang.exe` is `clang version 23.1.2 (85ac560262434c9ccfc0c183ec22d4138ed647fb)`.
-  - Visual Studio Build Tools 2022 (`VC\Tools\Llvm`) contains only `clang-format.exe` and `clang-tidy.exe`, not a second `clang.exe` driver.
+  - Comprehensive local scan across `C:\Program Files`, `C:\Program Files (x86)`, `%LOCALAPPDATA%`, and `%USERPROFILE%` confirmed **no alternate `clang.exe` driver** (16–22 or `>=23.1.8`) exists on this workstation; Visual Studio Build Tools 2022 (`VC\Tools\Llvm`) contains only `clang-format.exe` and `clang-tidy.exe`.
   - Blood's compiler explicitly checks upstream (non-Apple) Clang version banners in `compiler/drive_core/toolchain/link_toolchain.blood:677-689` (`clang_version_warning`): versions `23.1.0..=23.1.6` trigger the warning; the upstream bug is fixed in `23.1.7` and Blood verified `23.1.8` clean.
-  - `winget show --id LLVM.LLVM --versions` confirms `23.1.7` (fixed) and `22.1.8` are available, while `23.1.8` is not yet published on `winget`. Upgrading `C:\Program Files\LLVM` via `winget` requires UAC administrator elevation, so it was not invoked during unattended Phase 0 execution.
+  - `winget show --id LLVM.LLVM --versions` confirms `23.1.7` (fixed) and `22.1.8` are available, while `23.1.8` is not yet published on `winget`. Upgrading `C:\Program Files\LLVM` via `winget` requires UAC administrator elevation, so it was not invoked during unattended execution.
 - **Workarounds & Resolution Plan:**
   1. **Immediate (local Phase 0–3 dev/test):** Use `blood check`, `blood lint`, `blood test`, and `blood build --dev` (which uses Blood's native `dev_x64` backend and emits **zero** Clang warnings), or `--opt 0` / `--opt 1` when testing LLVM builds locally.
   2. **Host resolution (when interactive admin prompt is acceptable):** Upgrade `LLVM.LLVM` to `23.1.7+` (or `23.1.8+` once published) or install a portable clean Clang 16–22 / 23.1.8+ binary and set `$env:BLOOD_CC`.
@@ -67,7 +67,7 @@ Blood **`v0.0.28`** compiles, typechecks, lints, executes unit/property/determin
 - **Impact:**
   - Any HEME security, identity, or encrypted transport component must NOT build production guarantees on unaudited pure-Blood primitives.
 - **Workarounds & Resolution Plan:**
-  - Formalize `ADR-002` in Phase 1: keep pure HEME interfaces parameterized over Blood's `crypto.Crypto` / `tls.Tls` services so tests stay fast and isolated while production layers wire `crypto.awslc` and `tls.awslc`.
+  - Formalize `ADR-0006` (`docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md`) in Phase 1: keep pure HEME interfaces parameterized over Blood's `crypto.Crypto` / `tls.Tls` services so tests stay fast and isolated while production layers wire `crypto.awslc` and `tls.awslc`.
 
 ---
 

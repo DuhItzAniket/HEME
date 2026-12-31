@@ -1,7 +1,7 @@
 # Project HEME — Progress Log
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 0 — **Verified & Complete** (Entering Phase 1 — System Architecture & Workspace Validation)
+> **Current Phase:** Phase 1 — **Verified & Complete** (Entering Phase 2 — Repository Foundation & CI/CD)
 > **Repository Root:** `c:\Users\Luikz\Downloads\HEME` (Git branch: `main`)
 
 ---
@@ -92,3 +92,35 @@ All probe projects (`hello-probe`, `ws-probe`, `heme-smoke`) were created and ex
 | 2026-12-31 | Clang 23.1.2 `-O2`/`-O3` warning root-caused | Completed | Traced to `compiler/drive_core/toolchain/link_toolchain.blood:677-689` (`23.1.0..=23.1.6` affected; fixed in `23.1.7`, verified clean in `23.1.8+`); logged in [BLOCKERS.md](BLOCKERS.md) |
 | 2026-12-31 | Phase 0 project tracking suite established | Completed | Created `PROGRESS.md`, `NEXT_TASKS.md`, `BLOCKERS.md`, and `IMPLEMENTATION_STATUS.md` under `docs/project/` |
 | 2026-12-31 | Phase 0 full independent verification passed | **Verified** | All 4 streams (`blood-researcher`, `toolchain-ops`, `bio-researcher`, `gap-analyst`) and all 12 Phase 0 docs passed `@verifier` with 0 open defects, 0 broken links, and 0 placeholders |
+| 2026-12-31 | Phase 0 baseline committed on `main` | **Verified** | Root commit `c3da903a7a4c3ed16bfd7c9d22c8ad530d4704e6` (`docs(phase0): complete Blood language, ecosystem, biology, and toolchain research`; 13 files, 2,868 insertions, zero stray files) |
+| 2026-12-31 | Phase 1 multi-package Blood `v0.0.28` workspace probe verified | **Verified** | 3-member workspace (`heme.core`, `heme.platelets`, `heme.smoke`) in scratch passed `check`, `lint` (`0` findings), `test` (3/3 incl. `std.Tape`), `map`, and `--dev` build & run; shared verified syntax with Phase 1 architects |
+| 2026-12-31 | Phase 2+ Clang & GitHub read-only checks completed | **Verified** | Confirmed only Clang `23.1.2` exists locally (`BLK-001` unchanged); verified `gh` login `DuhItzAniket` and existing empty public repo `https://github.com/DuhItzAniket/HEME` (`size: 0`, 0 branches, default `main`) |
+| 2026-12-31 | Phase 1 architecture, DAG & ADRs verified | **Verified** | All 3 Phase 1 streams (`toolchain-ops`, `blood-researcher`, `gap-analyst`) and 14 new Phase 1 docs (`VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `MODULE_SPECS.md`, `DEPENDENCY_GRAPH.md`, `docs/decisions/README.md`, `ADR-0001`–`ADR-0008`) passed `@verifier` with 0 open defects, 0 broken links, 0 cycles across 24 packages |
+
+---
+
+## 5. Phase 1 Empirical Workspace & Environment Validation
+
+### 5.1 Live Multi-Package Blood `v0.0.28` Workspace Probe (`scratch\toolchain-probe\ws_test`)
+
+Tested a real 3-member workspace (`packages/core` = `heme.core` with `caps: []`, `packages/platelets` = `heme.platelets` with `caps: []` depending on `heme.core`, and `examples/smoke` = `heme.smoke` with `caps: [.Stdio]`) exclusively in scratch:
+
+- **Verified `workspace.blood`:** `Workspace { toolchain: "0.0.28", members: ["packages/*", "examples/*"] }` works natively on Windows with `blood 0.0.28` (no leading `v` on `toolchain`; workspace-level `grants` supported).
+- **Verified package naming (`compiler/drive_core/workspace/pkg_name.blood` + live test):** Dotted lowercase names (`"heme.core"`, `"heme.platelets"`, `"heme.smoke"`) are first-class both inside workspaces and when fetched (`blood pkg add mcp.client --dry-run` ExitCode `0`). Rules: 1–128 ASCII chars, `.`-separated segments matching `[A-Za-z_][A-Za-z0-9_-]*` locally (`[a-z][a-z0-9_]*` per segment for fetched packages), no `_` segment, no Windows reserved device names (`CON`, `NUL`, `PRN`, `AUX`, `COM0`–`COM9`, `LPT0`–`LPT9`).
+- **Verified cross-package dependencies:** Both `Dep { name: "heme.core", source: .Path { path: "../core" } }` and workspace-name lookup `Dep { name: "heme.core" }` passed `blood check` (ExitCode `0`). Pure workspace members **must** declare `caps: []` explicitly (omitting `caps` allows all host capabilities locally).
+- **Verified cross-package reference & `v0.0.28` syntax rules:**
+  - **No `import` or `use` syntax** (`blood guide language`): every file declares `namespace heme.<mod>` and references other packages by fully qualified dot paths (`heme.core.Budget`, `heme.core.CoreError`, `heme.core.TelemetrySink.Noop`, `heme.core.consume(...)`), never `::`.
+  - **`let mut` removed in `v0.0.28`:** compiler rejected `let mut` with `old_syntax`; `let` locals are mutable until borrowed.
+  - **Explicit typed `catch` arms:** compiler rejected leading-dot `.Exhausted` in `catch` (`unsupported_pattern`) and `blood lint` rejected catch-all `_ =>` (`lint[silent_catch]`); named error arms (`heme.core.CoreError.Exhausted => ...`) passed both `check` and `lint`.
+  - **Separate test files (`*_tests.blood`):** `packages/platelets/platelets_tests.blood` auto-assigned to the `.Test` batch (skipped by `blood build`, executed by `blood test`).
+- **Verified workspace CLI commands & results:**
+  - `blood check` -> `ok: check` (ExitCode `0`, 0.34s); `blood check packages/platelets` -> `ok: check` (ExitCode `0`).
+  - `blood lint` -> `ok: 0 lint findings` (ExitCode `0`, 0.30s; `lint[unwired_export]` did not fire on library members).
+  - `blood test` -> `ok listed=0 picked=3 executed=2 passed=3 failed=0 skipped=0 refused=0 cached=1` (ExitCode `0`, 2.07s, including `std.Tape` property test `cases=8`); `blood test -k breaker` -> 2/2 passed (ExitCode `0`, `cached=2`).
+  - `blood map` -> mapped `examples/smoke`, `packages/core`, `packages/platelets` with `fan_in`/`fan_out`/`hubs` (ExitCode `0`).
+  - `blood build --dev heme.smoke.main -o smoke.exe` -> `ok: built heme.smoke.main -> smoke.exe` (ExitCode `0`, 1.98s); `.\smoke.exe` -> `state=BreakerState.Open rem=0` (ExitCode `0`).
+
+### 5.2 Phase 2+ Toolchain & GitHub Readiness Checks (Read-Only)
+
+- **Local Clang inventory:** Full filesystem scan across `C:\Program Files`, `C:\Program Files (x86)`, `%LOCALAPPDATA%`, and `%USERPROFILE%` (depth 5) found **only** `C:\Program Files\LLVM\bin\clang.exe` (`clang version 23.1.2`). No alternate Clang 16–22 or `>=23.1.8` binary exists locally; `winget` offers `LLVM.LLVM` `23.1.7` and `22.1.8` (requiring UAC elevation to replace system LLVM) — see [BLOCKERS.md](BLOCKERS.md) (`BLK-001`).
+- **GitHub remote status (read-only):** `gh api user --jq .login` returned `DuhItzAniket` (ExitCode `0`). Repository `https://github.com/DuhItzAniket/HEME` already exists (`private: false`, `default_branch: "main"`, `size: 0`, `branches: []`, created `2026-12-31T07:19:50Z`). No remote has been added and nothing has been pushed yet (deferred to Phase 2).

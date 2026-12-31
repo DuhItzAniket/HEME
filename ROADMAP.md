@@ -1,0 +1,157 @@
+# Project HEME — Phased Engineering Roadmap
+
+> **Baseline Date:** `2026-12-31`  
+> **Pinned Initial Toolchain:** `blood 0.0.28 (#905363dd, store vintage #b6a0044a)` (`anomalyco/blood` HEAD audited: `21d581434330118224b79965428f99f74b286491`)  
+> **Governance Principle:** Every phase has concrete, empirically verifiable **Exit Criteria**. No phase advances until all exit gates pass independent verification and CI checks.
+
+---
+
+## Phase Overview
+
+| Phase | Name | Status | Primary Output |
+| :---: |---|---|---|
+| **Phase 0** | Research, Toolchain Verification & Foundations | **Complete (Verified)** | 12 verified research/biology/project docs, clean Git repo on `main`, live Windows `blood 0.0.28` verification |
+| **Phase 1** | System Architecture, Module Contracts & ADRs | **Complete (Verified)** | `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `MODULE_SPECS.md`, `DEPENDENCY_GRAPH.md`, `ADR-0001`–`ADR-0008`, live multi-package workspace probe |
+| **Phase 2** | Repository Foundation, Workspace Skeleton & CI/CD | **In Progress** | Verified `workspace.blood`, `.gitattributes`, starter example, automated `verify_workspace.py`, Linux + Windows CI (clean Clang per `BLK-001`), governance files |
+| **Phase 3** | Core 5 Packages & Thin Foundation Facades | **Planned** | Production-quality `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets` + thin `heme.config`, `heme.observability`, `heme.test` |
+| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4D) | **Planned** | Transport glue & signaling, Immunity & Security suite, Governance/Workflows/Recovery, AI SDK / Hardened MCP / Agent Runtime |
+| **Phase 5** | End-to-End Reference Application & Chaos Benchmark Suite | **Planned** | Production-shaped Blood service + AI/MCP agent app integrating Phases 3–4 end-to-end, deterministic chaos tests, reproducible perf benchmarks |
+| **Phase 6** | Advanced Modules & Multi-Node Extensions | **Planned** | Deferred adaptive immunity (`dendritic`, `nk`, `thymus`), adaptive coordination (`t_helper`, `t_cytotoxic`, `t_memory`), adaptive resilience (`homeostasis`, `spleen`), `memory`, `rag`, multi-node transports |
+| **Phase 7** | Ecosystem Maturity, Security Audit & `1.0` Readiness | **Planned** | Blood `1.0` alignment, independent security review of immunity & FFI boundaries, semver stability guarantees, cross-platform releases & docs |
+
+---
+
+## Phase 0 — Research, Toolchain Verification & Foundations (`COMPLETE`)
+
+**Scope:** Verify the real `anomalyco/blood` codebase and compiler live on the host machine, audit the 133-package first-party ecosystem, complete rigorous 41-entity biological taxonomy and naming governance, and produce a clean-room competitive and build-vs-integrate gap analysis.
+
+**Exit Criteria (All Met & Verified):**
+- [x] `anomalyco/blood` audited directly at HEAD (`21d581434330118224b79965428f99f74b286491`, `v0.0.28`): `BLOOD_LANGUAGE_AUDIT.md`, `EXISTING_ECOSYSTEM_AUDIT.md`, `DEPENDENCY_AUDIT.md`.
+- [x] Official `blood 0.0.28` installed, SHA-256 verified, and tested end-to-end natively on Windows x86_64 (`check`, `lint`, `test`, `--dev`, `--release`, `wasm32-wasip1`, `pkg add`); risks logged honestly (`BLK-001`–`BLK-005`).
+- [x] All 41 biological entities evaluated across all 11 required fields (`BIOLOGICAL_TAXONOMY.md`, `SOFTWARE_MAPPING.md`, `NAMING_RATIONALE.md`).
+- [x] Competitive analysis (`COMPETITIVE_ANALYSIS.md`) and 43-row Build-vs-Integrate matrix (`TECHNICAL_GAP_ANALYSIS.md`) cross-checked with zero contradictions.
+- [x] Independent read-only `@verifier` sign-off with 0 open defects and clean baseline commit on `main` (`c3da903a7a4c3ed16bfd7c9d22c8ad530d4704e6`).
+
+---
+
+## Phase 1 — System Architecture, Module Contracts & ADRs (`COMPLETE`)
+
+**Scope:** Define HEME's idiomatic `blood 0.0.28` system architecture, exact public API contracts for the 5 Phase 3 core packages, contract boundaries for Phase 4 modules, the complete acyclic dependency DAG with strict `caps`/`allow_ffi` ceilings, and formal Architecture Decision Records (`ADR-0001`–`ADR-0008`), backed by an empirical multi-package Blood `v0.0.28` workspace probe.
+
+**Measurable Exit Criteria (All Met & Verified):**
+- [x] Live 3-member Blood `v0.0.28` workspace probe (`heme.core`, `heme.platelets`, `heme.smoke` in scratch) passes `blood check`, `blood lint`, `blood test` (3/3 incl. `std.Tape`), `blood map`, and `blood build --dev`, empirically verifying `workspace.blood`, `.Path` dependency syntax, dotted package naming conventions, explicit `caps: []`, and cross-package dot-path resolution.
+- [x] `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `docs/architecture/MODULE_SPECS.md`, `docs/architecture/DEPENDENCY_GRAPH.md`, `docs/decisions/README.md`, and `ADR-0001` through `ADR-0008` are complete and mutually consistent.
+- [x] Zero invented Blood syntax in any spec or ADR (100% verified against `blood 0.0.28` probe and `BLOOD_LANGUAGE_AUDIT.md`: zero `dyn Trait`, zero Rule 15 stored capturing closures, pure `trait`/`impl`, zero `Blood.toml` regressions).
+- [x] Dependency DAG is provably acyclic (`Layer 0 -> Layer 1 -> Layer 2 -> Layer 3`) with `caps: []` and `allow_ffi: false` enforced on every pure core package.
+- [x] Independent `@verifier` audit passes with 0 open defects.
+
+---
+
+## Phase 2 — Repository Foundation, Workspace Skeleton & CI/CD (`PLANNED`)
+
+**Scope:** Translate Phase 1 architecture into a compiling, linted, CI-verified Blood monorepo scaffold before writing full module logic.
+
+**Deliverables:**
+- Root `workspace.blood` (pinned `toolchain: "0.0.28"`), `.gitattributes` (`* text=auto eol=lf`), `blood-lint.json`, `LICENSE` (MIT / Apache-2.0 dual or MIT — matching `ADR-0006`), `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`.
+- Minimal compiling `package.blood` + smoke-tested module skeletons for Phase 3 packages (`core`, `plasma`, `capabilities`, `lifecycle`, `platelets`, plus thin facade skeletons `config`, `observability`, `test`).
+- GitHub Actions CI workflows running on **Linux x86_64** (Tier-1 Blood platform) and **Windows x86_64** (host parity), pinning a **clean Clang driver (`<=22.x` or `>=23.1.8`)** to eliminate `BLK-001` on `--release` checks.
+- Automated capability-ceiling & dependency-DAG verification check in CI (verifying pure core `package.blood` files maintain `caps: []` and zero `ffi:` blocks).
+
+**Measurable Exit Criteria:**
+- [ ] `blood check`, `blood lint`, `blood test --engine vm`, `blood test --engine native`, and `blood build --dev` pass with exit code `0` across the entire HEME workspace on Windows x86_64.
+- [ ] GitHub Actions CI (Linux x86_64 + Windows x86_64) passes green on `check`, `lint`, `test`, `--dev`, `--release` (zero Clang `BLK-001` warnings in CI), and `wasm32-unknown-unknown` build for pure `caps: []` packages.
+- [ ] Zero `std.Unsafe`, zero unaudited production crypto deps, and zero circular workspace dependencies verified automatically.
+
+---
+
+## Phase 3 — Core 5 Packages & Thin Foundation Facades (`PLANNED`)
+
+**Scope:** Implement, formally verify, and benchmark HEME's pure-Blood, zero-FFI core foundation and flagship resilience engine.
+
+**Ordered Milestones:**
+1. **`heme.core`** (`caps: []`): `HemeError` taxonomy (`Transient`, `Permanent`, `Security`, `Budget`, `Cancelled`, `Timeout`), correlation/causation IDs, bounded-policy structs, `std.SecureMap` / `std.Redacted` default-safe utilities.
+2. **`heme.plasma`** (`caps: []`): Typed `RequestContext` `service` (`Deadline`, `CancelToken`, W3C `TraceContext`, bounded `Baggage`, `Principal`) + `without_cancel` detachment helpers.
+3. **`heme.capabilities`** (`caps: []`, `test_caps: [.Fs, .Net, .Clock]`): Pure path-jailed `FsScope` (`-> SafePath`, symlink/traversal blocked), SSRF-safe `NetScope` (`-> SafeTarget`, private/loopback/link-local/IPv6-mapped IPv4 blocked), `ToolBudget`, `linear` single-use `CapabilityLease` tokens, and `AuditLayer` — keeping downstream security packages `caps: []`.
+4. **`heme.lifecycle`** (`caps: [.Clock, .Process, .Scheduler]`): Ordered startup/readiness/liveness health DAG, graceful drain with per-stage budgets, OS signal (`std.sys.Signals` -> `.Process`) to `CancelSource` bridge, OTP-style bounded supervision (`max_restarts`/`window`, `one_for_one`/`rest_for_one`).
+5. **`heme.platelets`** (`caps: [.Clock, .Scheduler]`): **Flagship** sans-I/O Circuit Breaker (`Closed -> Open -> HalfOpen` sliding-window FSM), `linear`-permit Bulkhead, concurrent Request Hedging (`std.tasks.race_ok`), Timeout + Retry composing `pkg/schedule` + `pkg/ratelimit`, and canonically ordered Resilience Pipeline (`RateLimit -> Bulkhead -> CircuitBreaker -> Timeout -> Retry/Hedge`).
+6. **Thin Foundation Facades:** `heme.config` (layered validated `service` over `pkg/config`), `heme.observability` (unified `std.Log` + `pkg/metrics` + `pkg/otel` + `heme.plasma` auto-correlation), and `heme.test` (`test_deps` deterministic fakes, fault-injection layers, and `pkg/verify` invariant harnesses).
+
+**Measurable Exit Criteria:**
+- [ ] All 5 core packages + 3 thin facades pass `blood check`, `blood lint` (0 findings), `blood test --engine vm`, `blood test --engine native`, and `blood test --guard` on Linux + Windows CI.
+- [ ] `heme.platelets` Circuit Breaker and Bulkhead state machines pass **`pkg/verify` finite-state model checks** (no stuck-open livelock, no permit leaks, bounded concurrency invariant) and `std.Tape` property tests with >= 1,000 cases per property.
+- [ ] `heme.capabilities` passes adversarial path-traversal and SSRF bypass test vectors (100% pass rate on loopback, RFC 1918, `169.254.169.254`, `::ffff:127.0.0.1`, symlink escape, and IDNA edge cases).
+- [ ] Pure `caps: []` packages (`heme.core`, `heme.plasma`, `heme.capabilities`) cross-compile cleanly to `wasm32-unknown-unknown`.
+- [ ] Baseline `blood bench` latency/allocation benchmarks recorded for `platelets` fast-path (Closed breaker + bulkhead acquire/release) and `plasma` context propagation.
+
+---
+
+## Phase 4 — First Differentiated Ecosystem Modules (`PLANNED`)
+
+**Scope:** Deliver the 4 high-impact vertical waves identified in [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) §5.2, cleanly integrating Blood's first-party `pkg/*` libraries rather than rewriting protocols.
+
+**Execution Waves:**
+- **Wave 4A — Transport Glue & Signaling:** `heme.rbc` (typed bounded `Envelope<T>` over `std.json`/`std.bind`), `heme.cytokine` (bounded `Channel<E>` typed pub/sub event bus), `heme.chemokine` (pure-Blood P2C/EWMA/consistent-hash endpoint routing), `heme.capillary` (unified HTTP/JSON-RPC/gRPC middleware adapter over `pkg/http`, `pkg/jsonrpc`, `pkg/grpc`), `heme.vascular` (pooled health-checked gRPC/Redis/TLS conduits over `pkg/pool`, `pkg/grpc`, `pkg/redis`, `tls.awslc`).
+- **Wave 4B — Immunity & Security Suite:** `heme.immune` (RBAC/ABAC/capability authorization facade + startup ban on `*.Unaudited` crypto/TLS), `heme.neutrophil` (stateless perimeter validation, SSRF egress filter, keyed rate-limit middleware over `pkg/ratelimit` + `std.SecureMap`), `heme.antibody` (strict JWT/JWKS/API-key/Argon2id credential verification wired to `crypto.awslc` with canonical Ed25519 key checks), `heme.complement` (deterministic multi-stage security rule cascade), `heme.macrophage` (PII/secret scrubbing + DLQ quarantine/remediation).
+- **Wave 4C — Governance, Durable Workflows & Recovery:** `heme.t_reg` (non-trapping step/token/cost/blast-radius governance budgets), `heme.workflow` (**compile-time deterministic** durable workflow & saga engine backed by `pkg/kv`/`pkg/bsqlite`/`pkg/pg`), `heme.coagulation` (transactional outbox, idempotency deduplication, staged quarantine, and canary "fibrinolytic" recovery).
+- **Wave 4D — AI SDK, Hardened MCP & Agent Runtime:** `heme.ai` (unified streaming `LlmProvider` `service` for OpenAI/Anthropic/Gemini/local OpenAI-compat + `MockLlm`, with `@derive(std.JsonSchema)` structured output), `heme.mcp` (security/capability/budget/resilience wrapper over Blood's 10 official `pkg/mcp*` packages), `heme.agent` (capability-sandboxed, budget-governed deterministic step-loop Agent Runtime).
+
+**Measurable Exit Criteria:**
+- [ ] Every Wave 4A–4D package passes `check`, `lint`, VM deterministic tests, native tests, and `blood test --guard` across Linux + Windows CI.
+- [ ] **Security Gate (`BLK-003`):** Negative tests prove `heme.immune` / `heme.antibody` refuse `crypto.Unaudited` / `tls.Unaudited` in production mode; RFC 7515/7519 JWT negative vectors (`alg: none`, key-type confusion, expired/nbf skew, invalid Ed25519 small-order keys) pass 100%.
+- [ ] **Compile-Time Determinism Gate:** Negative compilation test proves `heme.workflow` definitions fail `blood check` if they attempt to require ambient `std.sys.Clock`, `std.sys.Random`, `std.sys.Net`, or `std.sys.Fs`; crash-replay invariants pass `pkg/verify`.
+- [ ] **AI/MCP Gate:** End-to-end deterministic agent & hardened MCP test suite passes offline using `MockLlm` + `pkg/mcp/testing` + jailed `heme.capabilities` scopes, proving prompt-injected path escapes and SSRF tool calls are blocked deterministically.
+- [ ] **Provenance Gate:** Every added `.Blood` or FFI dependency is registered in `DEPENDENCY_AUDIT.md` and pinned in `package.lock`.
+
+---
+
+## Phase 5 — End-to-End Integration Reference Application (`PLANNED`)
+
+**Scope:** Build and stress-test a real, non-trivial, production-shaped Blood application (**HEME Reference Service & Sandboxed AI/MCP Agent Gateway**) exercising every Phase 3 and Phase 4 package together over live HTTP, SSE, SQLite/PostgreSQL, OTLP telemetry, and MCP.
+
+**Measurable Exit Criteria:**
+- [ ] Reference app builds cleanly (`--dev` and clean-Clang `--release`) and runs on Linux x86_64 and Windows x86_64.
+- [ ] Full request path verified end-to-end: HTTP/MCP ingress -> `capillary` + `plasma` W3C trace -> `neutrophil` + `antibody` + `complement` -> `platelets` + `coagulation` -> `workflow` + `ai` + `agent` -> `observability` OTLP export + `lifecycle` zero-dropped-request graceful shutdown.
+- [ ] Deterministic chaos simulation (`std.sim.SimHost` + `Tasks.Deterministic` network partitions, disk crashes, slow upstreams, and failing downstreams) passes 100% with zero leaked linear handles and zero corrupted workflow replays.
+- [ ] Published benchmark report (`blood bench --save` + `blood profile --alloc`) quantifying overhead of `plasma`, `platelets`, `neutrophil`, `complement`, and `workflow` replay.
+
+---
+
+## Phase 6 — Advanced Modules & Multi-Node Extensions (`PLANNED`)
+
+**Scope:** Deliver the 9 explicitly deferred Phase 6 modules from [TECHNICAL_GAP_ANALYSIS.md](./docs/research/TECHNICAL_GAP_ANALYSIS.md) (plus optional biological extensions from [NAMING_RATIONALE.md](./docs/biology/NAMING_RATIONALE.md) §3.2) once Phases 3–5 prove real operational demand and upstream dependencies land.
+
+**Candidate Modules & Gates:**
+- **Adaptive Resilience & Hygiene:** `heme.homeostasis` (Vegas/AIMD/PSI closed-loop adaptive concurrency & load shedding — keeping `heme.hemostasis` permanently banned), `heme.spleen` (fleet-wide senescent pool/stream hygiene).
+- **Adaptive Immunity & Governance:** `heme.dendritic` (threat-signal normalization), `heme.nk` (**gated on upstream mTLS in `pkg/tls/awslc` or audited mTLS FFI adapter**), `heme.thymus` (positive/negative selection policy sandbox), `heme.t_helper`, `heme.t_cytotoxic`, `heme.t_memory`.
+- **Advanced AI & Retrieval:** `heme.memory` (multi-tier episodic/semantic memory consolidation over `pkg/bsqlite`/`pkg/kv`/`pkg/pg`), `heme.rag` (chunking, `heme.ai` embeddings, `std.simd` vector search + `pkg/bsqlite` FTS5 hybrid RRF retrieval, eval harness).
+- **Multi-Node Transport Extensions:** Redis Cluster/Sentinel routing (`heme.vascular`), distributed service discovery (`heme.chemokine`), optional HTTP/3 edge adapter (`pkg/http/h3`), and optional `heme.lymph` / `heme.endothelium` only if independently justified.
+
+**Measurable Exit Criteria:**
+- [ ] Each promoted Phase 6 module passes an explicit ADR/RFC design review confirming no duplication of newly landed upstream Blood `0.x` packages.
+- [ ] Multi-node fault-injection and linearizability tests (`pkg/verify`) pass for distributed coordination and adaptive control loops.
+- [ ] `heme.nk` ships ONLY after audited mTLS attestation is verified and registered in `DEPENDENCY_AUDIT.md`.
+
+---
+
+## Phase 7 — Ecosystem Maturity, Hardening & `1.0` Readiness (`PLANNED`)
+
+**Scope:** Align HEME with Blood's path toward `1.0`, harden security boundaries, establish long-term API compatibility commitments, and ship polished cross-platform documentation and releases.
+
+**Measurable Exit Criteria:**
+- [ ] Blood upstream reaches stability milestone (`1.0` or stability-locked RC) and ownership-checker soundness gaps (`.github/SECURITY.md:28`) are closed upstream.
+- [ ] Independent security review completed covering `heme.capabilities`, `heme.immune`, `heme.neutrophil`, `heme.antibody`, `heme.complement`, `heme.macrophage`, and any native FFI shims (`crypto.awslc`/`tls.awslc` or successor audited layers).
+- [ ] Full cross-platform CI & tagged release verification across Tier-1 targets (Linux x86_64/ARM64, macOS ARM64), Windows x86_64, and `wasm32-unknown-unknown` (for `caps: []` packages).
+- [ ] Versioned migration guides, complete runnable examples per package, API stability policy (SemVer `1.0.0`), and reproducible `package.lock` verification published.
+
+---
+
+## Upstream Blood Tracking Gates
+
+Because `anomalyco/blood` is pre-alpha (`0.0.28`), HEME explicitly tracks four upstream gates across phases:
+
+| Gate | Upstream Condition | Impact on HEME Roadmap |
+|---|---|---|
+| **`BLK-001` (Clang `23.1.0..=23.1.6`)** | Clean Clang `<=22.x` or `>=23.1.8` in CI & dev hosts | Mandatory before trusting `--release` benchmarks or binary releases (Phase 2+). |
+| **`BLK-002` (Pre-alpha churn & Windows `0.x`)** | Deliberate `toolchain` upgrades (`0.0.28 -> 0.0.x`) | Pin exact Blood version in `workspace.blood`; upgrade in dedicated PRs with full Linux + Windows test runs. |
+| **`BLK-003` (AWS-LC shims & TLS 1.3-only / no mTLS)** | Upstream audit of `awslc` shims + mTLS support | Keeps `heme.nk` deferred to Phase 6; mandates explicit pre-alpha security disclaimers until audited. |
+| **Compiler feature evolution** | Potential future Rule 15 closures / `dyn Trait` / `blood fmt` / `blood doc` | HEME's Phase 1–4 designs do **not** block on them; if they land later, adopt strictly via ADR revision. |

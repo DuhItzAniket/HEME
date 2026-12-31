@@ -1,12 +1,12 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 0 — **Verified & Complete** -> Entering Phase 1 (System Architecture & Workspace Validation)
+> **Current Phase:** Phase 1 — **Verified & Complete** -> Entering Phase 2 (Repository Foundation & CI/CD)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
 
-## Phase 0 Exit Checklist (Verified — Ready for Baseline Commit)
+## Phase 0 Exit Checklist (Complete & Committed on `main`)
 
 1. **Complete all Phase 0 research and tracking deliverables:**
    - [x] Git repository initialized on `main` with clean `.gitignore` (`toolchain-ops`).
@@ -20,25 +20,33 @@
    - [x] Zero open defects, zero broken relative links, zero placeholders confirmed by `verifier`.
 3. **Phase 0 commit & checkpoint (coordinator approved):**
    - [x] Sync `docs/project/*` verification status (`IMPLEMENTATION_STATUS.md`, `NEXT_TASKS.md`, `PROGRESS.md`) and mark `heme.wbc` rejected.
-   - [ ] Create the clean Phase 0 baseline commit on `main` containing strictly Phase 0 artifacts (`.gitignore`, `docs/research/*`, `docs/biology/*`, `docs/project/*`).
-   - [ ] Defer remote GitHub repository creation until Phase 2 (perform read-only `gh` availability check in Phase 1).
+   - [x] Create the clean Phase 0 baseline commit on `main` (`c3da903a7a4c3ed16bfd7c9d22c8ad530d4704e6`: `.gitignore` + 12 Phase 0 docs, 0 stray files).
+   - [x] Perform read-only GitHub check (`DuhItzAniket/HEME` exists, empty public repo on `main`, `size: 0`; defer configuring `origin`/pushing until Phase 2).
 
 ---
 
-## Phase 1 — Architecture & Design (Next After Phase 0 Gate)
+## Phase 1 — Architecture & Design (Complete & Verified)
 
-1. **Ecosystem Architecture Specification (`docs/architecture/SYSTEM_ARCHITECTURE.md`):**
-   - Design HEME strictly around Blood `v0.0.28`'s verified paradigms: compile-time `service` / `layer` / `needs { ... }` / `provide { ... }`, explicit typed error clauses (`fails { ... }`), compile-time origin-based ownership (`move` / borrow / `view T` / `linear`), pure traits, and `package.blood` capability sandboxing (`caps` / `grants`).
-   - Define hard non-duplication boundaries against Blood's 128 built-in `pkg/` packages (`http`, `grpc`, `jsonrpc`, `mcp`, `otel`, `metrics`, `sql`, `bsqlite`, `pg`, `redis`, `cache`, `ratelimit`, `schedule`, `config`, `verify`, `crypto.awslc`, `tls.awslc`): integrate and compose rather than re-implementing commodity transport or storage layers.
-2. **Domain & Module Contract Design (`docs/architecture/MODULE_CONTRACTS.md`):**
-   - Lock the final adopted module roster from `NAMING_RATIONALE.md` and `TECHNICAL_GAP_ANALYSIS.md`, keeping plain technical names where biological metaphors do not clarify intent.
-   - Specify package dependency DAG (acyclic, minimal capability surface per package, pure core packages with zero ambient I/O capabilities).
-3. **Architecture Decision Records (`docs/architecture/adr/`):**
-   - `ADR-001`: Blood toolchain pinning & upgrade cadence (`v0.0.28` pre-alpha pinning, migration strategy via `blood rewrite` / `UPGRADE.md`).
-   - `ADR-002`: Cryptography & TLS policy (mandating `crypto.awslc` + `tls.awslc` with `allow_ffi: true` for production security boundaries; explicitly forbidding `std.crypto` / `tls.Unaudited` in production layers).
-   - `ADR-003`: Error handling, cancellation, and deterministic testing standards (`MemFs`, `Tasks.Deterministic`, `SimHost`, property tests via `std.Tape`, model checking via `verify`).
-   - `ADR-004`: Host & CI compiler toolchain hygiene (addressing `BLK-001`: requiring Clang `23.1.7+`/`23.1.8+` or clean Clang 16–22 for `-O2`/`-O3` release builds; using `--dev` for fast local iteration).
-4. **Phase 1 architecture review gate** before writing workspace source code.
+1. **Empirical Multi-Package Workspace & Environment Validation (`toolchain-ops`):**
+   - [x] Verify live 3-member Blood `v0.0.28` workspace (`workspace.blood`, `package.blood` `.Path`/name deps, dotted package names, `caps: []`, no-import qualified dot paths, `check`/`lint`/`test`/`map`/`build --dev`).
+   - [x] Complete local Clang scan (`BLK-001`) and read-only GitHub repository check (`DuhItzAniket/HEME`).
+2. **Master Architecture & Module Specifications (`blood-researcher`):**
+   - [x] Author root `ARCHITECTURE.md` grounded in verified Blood `v0.0.28` paradigms (origin-based ownership, compile-time `service`/`layer`/`needs`/`fails`/`provide`, no `dyn Trait`, no Rule 15 closures, `std.SecureMap`, audited `crypto.awslc`/`tls.awslc`).
+   - [x] Author `docs/architecture/MODULE_SPECS.md` covering deep API specs for all 5 Phase 3 Core packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`) and contracts for Phase 4 priority modules.
+3. **Vision, Roadmap, Dependency Graph & ADRs (`gap-analyst`):**
+   - [x] Author root `VISION.md` and `ROADMAP.md` (Phases 0–7 with concrete measurable exit criteria).
+   - [x] Author `docs/architecture/DEPENDENCY_GRAPH.md` (acyclic DAG across Layers 0–3 with explicit `caps` ceilings and `allow_ffi` boundaries).
+   - [x] Author `docs/decisions/README.md` and `ADR-0001` through `ADR-0008`:
+     - `ADR-0001-workspace-and-package-layout.md`
+     - `ADR-0002-effect-and-composition-architecture.md`
+     - `ADR-0003-capability-attenuation-and-security-model.md`
+     - `ADR-0004-build-vs-integrate-blood-stdlib.md`
+     - `ADR-0005-biological-naming-governance.md`
+     - `ADR-0006-cryptography-tls-and-ffi-provenance.md`
+     - `ADR-0007-resilience-and-fault-containment.md`
+     - `ADR-0008-testing-verification-and-benchmarking.md`
+4. **Phase 1 Independent Verification Gate (`verifier`):**
+   - [x] Verify all Phase 1 deliverables against live `v0.0.28` syntax, acyclic DAG / `caps` invariants, and Phase 0 audits (0 open defects).
 
 ---
 
