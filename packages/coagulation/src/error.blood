@@ -1,0 +1,131 @@
+/// Multi-stage failure containment, priority load-shedding, hysteresis anti-flapping, and
+/// controlled canary recovery for Project HEME (`namespace heme.coagulation`).
+///
+/// Biological basis (`NAMING_RATIONALE.md` #34): following primary platelet hemostasis
+/// (`heme.platelets`), the secondary coagulation cascade progressively stabilizes severe faults
+/// across escalating containment stages and then executes controlled fibrinolysis to dissolve
+/// isolation smoothly once downstream health returns. Metaphor boundary: transitions are strictly
+/// deterministic, reversible, and bounded by explicit integer basis-point hysteresis—never
+/// irreversible "thrombosis".
+namespace heme.coagulation
+
+/// Hard upper bound on stored `IncidentEvent` history entries per `CascadeCoordinator`.
+pub const MAX_INCIDENT_HISTORY: u64 = 4_096u64
+
+/// Default `IncidentEvent` history capacity.
+pub const DEFAULT_MAX_INCIDENT_HISTORY: u64 = 256u64
+
+/// Default minimum dwell duration (`5 s`) before any de-escalation or recovery step is permitted.
+pub const DEFAULT_MIN_DWELL_NS: u64 = 5_000_000_000u64
+
+/// Default consecutive healthy probes required before entering or stepping `Recovering`.
+pub const DEFAULT_HEALTHY_PROBES_TO_RECOVER: u64 = 3u64
+
+/// Default fibrinolysis canary ramp increment (`2_500` bps = `25.00%` per recovery step).
+pub const DEFAULT_RECOVERY_STEP_BPS: u64 = 2_500u64
+
+/// Progressive failure containment stages from steady-state operation through full isolation
+/// and gradual fibrinolysis recovery.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ContainmentStage {
+    Normal
+    Recovering
+    Degraded
+    Shedding
+    Isolated
+}
+
+/// Deterministic severity rank (`0 = Normal` .. `4 = Isolated`) used for escalation comparisons.
+pub fn ContainmentStage.severity_rank(s: ContainmentStage) -> u8 {
+    match s {
+        .Normal => 0u8
+        .Recovering => 1u8
+        .Degraded => 2u8
+        .Shedding => 3u8
+        .Isolated => 4u8
+    }
+}
+
+/// Projects `s` onto its canonical `heme.core.HealthStatus`.
+pub fn ContainmentStage.health_status(s: ContainmentStage) -> heme.core.HealthStatus {
+    match s {
+        .Normal => .Healthy
+        .Recovering | .Degraded => .Degraded
+        .Shedding => .Draining
+        .Isolated => .Unhealthy
+    }
+}
+
+/// Projects `s` onto its canonical `heme.core.ReadinessState` for orchestrator/LB probes.
+pub fn ContainmentStage.readiness(s: ContainmentStage) -> heme.core.ReadinessState {
+    s.health_status().readiness()
+}
+
+/// Returns `true` iff `s` is outside steady-state `ContainmentStage.Normal`.
+pub fn ContainmentStage.is_elevated(s: ContainmentStage) -> bool {
+    s != .Normal
+}
+
+/// Request criticality tier governing deterministic priority load-shedding under overload.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum PriorityTier {
+    Critical
+    High
+    Normal
+    BestEffort
+}
+
+/// Deterministic priority rank (`0 = Critical` highest, `3 = BestEffort` lowest).
+pub fn PriorityTier.rank(p: PriorityTier) -> u8 {
+    match p {
+        .Critical => 0u8
+        .High => 1u8
+        .Normal => 2u8
+        .BestEffort => 3u8
+    }
+}
+
+/// Returns `true` iff `p` has priority greater than or equal to `min_tier`.
+pub fn PriorityTier.is_at_least(p: PriorityTier, min_tier: PriorityTier) -> bool {
+    p.rank() <= min_tier.rank()
+}
+
+/// Typed, secret-free error taxonomy returned by `CascadeCoordinator`, signal builders, and fallback runners.
+@derive(Copy, Eq, Show)
+pub enum CoagulationError {
+    InvalidConfig
+    ShedByPriority { stage: ContainmentStage, priority: PriorityTier }
+    Isolated
+    FallbackFailed
+    StageTransitionBlocked
+    InvalidSignal
+}
+
+impl heme.core.ClassifyError for CoagulationError {
+    fn error_class(e: CoagulationError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidSignal => .InvalidInput
+            .ShedByPriority { .. } | .Isolated => .Overloaded
+            .FallbackFailed => .Transient
+            .StageTransitionBlocked => .Conflict
+        }
+    }
+}
+
+/// Stable machine-readable error code for `CoagulationError`.
+pub fn CoagulationError.code(e: CoagulationError) -> str {
+    match e {
+        .InvalidConfig => "COAG_INVALID_CONFIG"
+        .ShedByPriority { .. } => "COAG_SHED_BY_PRIORITY"
+        .Isolated => "COAG_ISOLATED"
+        .FallbackFailed => "COAG_FALLBACK_FAILED"
+        .StageTransitionBlocked => "COAG_STAGE_TRANSITION_BLOCKED"
+        .InvalidSignal => "COAG_INVALID_SIGNAL"
+    }
+}
+
+/// Converts `e` into a canonical cross-module `heme.core.HemeError`.
+pub fn CoagulationError.to_heme_error(e: CoagulationError, move detail: str) -> heme.core.HemeError {
+    let code = CoagulationError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}

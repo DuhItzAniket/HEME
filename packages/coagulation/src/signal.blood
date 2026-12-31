@@ -1,0 +1,94 @@
+/// Overflow-free health/pressure telemetry snapshots (`CascadeSignal`) bridging primary
+/// fault-containment signals (`heme.platelets.BreakerStats`) and adaptive concurrency signals
+/// (`heme.t_reg.LimiterStats`) into `CascadeCoordinator`.
+namespace heme.coagulation
+
+priv fn make_bps_or_invalid(raw: u64) -> heme.core.BasisPoints fails { CoagulationError } {
+    try {
+        heme.core.BasisPoints.new(raw)?
+    } catch {
+        heme.core.CoreError.InvalidRatio { .. }
+        | heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. } => fail CoagulationError.InvalidSignal
+    }
+}
+
+/// Safe, overflow-free `floor(min(num, den) * 10_000 / den)` in `0..=10_000`.
+priv fn safe_ratio_bps_raw(num: u64, den: u64) -> u64 {
+    if den == 0u64 {
+        return 0u64
+    }
+    let clamped = if num > den { den } else { num }
+    if den <= heme.core.MAX_SAFE_RATE_DENOM {
+        (clamped * heme.core.BPS_SCALE) / den
+    } else {
+        // Scale down denominator to remain strictly overflow-free for arbitrarily large `u64`.
+        let scale = den / heme.core.BPS_SCALE
+        if scale == 0u64 { heme.core.BPS_SCALE } else {
+            let r = clamped / scale
+            if r > heme.core.BPS_SCALE { heme.core.BPS_SCALE } else { r }
+        }
+    }
+}
+
+/// Aggregated downstream health and saturation signal evaluated by `CascadeCoordinator`.
+@derive(Copy, Eq, Show)
+pub struct CascadeSignal {
+    pub error_rate_bps: heme.core.BasisPoints
+    pub open_breaker_ratio_bps: heme.core.BasisPoints
+    pub concurrency_utilization_bps: heme.core.BasisPoints
+    pub consecutive_healthy_probes: u64
+}
+
+/// Constructs a validated `CascadeSignal` from raw basis-point readings (`0..=10_000`),
+/// failing `CoagulationError.InvalidSignal` if any ratio exceeds `10_000` bps.
+pub fn CascadeSignal.from_metrics(
+    error_rate_bps: u64,
+    open_breaker_ratio_bps: u64,
+    concurrency_utilization_bps: u64,
+    consecutive_healthy_probes: u64,
+) -> CascadeSignal fails { CoagulationError } {
+    CascadeSignal {
+        error_rate_bps: make_bps_or_invalid(error_rate_bps)?,
+        open_breaker_ratio_bps: make_bps_or_invalid(open_breaker_ratio_bps)?,
+        concurrency_utilization_bps: make_bps_or_invalid(concurrency_utilization_bps)?,
+        consecutive_healthy_probes,
+    }
+}
+
+/// Derives a `CascadeSignal` directly from live `heme.platelets.BreakerStats` and
+/// `heme.t_reg.LimiterStats` snapshots using pure overflow-free integer basis-point math.
+pub fn CascadeSignal.from_breaker_and_limiter(
+    breaker: heme.platelets.BreakerStats,
+    limiter: heme.t_reg.LimiterStats,
+    consecutive_healthy_probes: u64,
+) -> CascadeSignal fails { CoagulationError } {
+    let err_raw = safe_ratio_bps_raw(breaker.window_failures, breaker.window_total)
+    let open_raw = match breaker.state {
+        .Closed => 0u64
+        .HalfOpen => 5_000u64
+        .Open => heme.core.BPS_SCALE
+    }
+    let util_raw = if limiter.limit == 0u64 {
+        heme.core.BPS_SCALE
+    } else {
+        safe_ratio_bps_raw(limiter.in_flight, limiter.limit)
+    }
+    CascadeSignal.from_metrics(err_raw, open_raw, util_raw, consecutive_healthy_probes)?
+}
+
+/// Returns the composite pressure reading in basis points (`0..=10_000`), defined as the maximum
+/// of `error_rate_bps`, `open_breaker_ratio_bps`, and `concurrency_utilization_bps`.
+pub fn CascadeSignal.pressure_bps(sig: CascadeSignal) -> u64 {
+    let a = sig.error_rate_bps.raw()
+    let b = sig.open_breaker_ratio_bps.raw()
+    let c = sig.concurrency_utilization_bps.raw()
+    let ab = if a >= b { a } else { b }
+    if ab >= c { ab } else { c }
+}

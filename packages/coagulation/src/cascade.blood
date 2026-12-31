@@ -1,0 +1,402 @@
+/// Multi-stage containment coordinator (`CascadeCoordinator`), priority load-shedding gate,
+/// hysteresis anti-flapping state machine, fibrinolysis canary ramp, and zero-closure inline
+/// fallback execution (`execute_with_fallback`) for `heme.coagulation`.
+namespace heme.coagulation
+
+/// Validated hysteresis and fibrinolysis configuration for `CascadeCoordinator`.
+/// Enforces `deescalate_bps < degraded_bps < shedding_bps < isolated_bps <= 10_000` so
+/// oscillating telemetry signals can never cause rapid stage flapping.
+@derive(Eq, Show)
+pub struct CascadeConfig {
+    pub deescalate_bps: u64 = 750u64
+    pub degraded_bps: u64 = 1_500u64
+    pub shedding_bps: u64 = 4_000u64
+    pub isolated_bps: u64 = 7_500u64
+    pub min_dwell_ns: u64 = DEFAULT_MIN_DWELL_NS
+    pub healthy_probes_to_recover: u64 = DEFAULT_HEALTHY_PROBES_TO_RECOVER
+    pub recovery_step_bps: u64 = DEFAULT_RECOVERY_STEP_BPS
+    pub allow_critical_when_isolated: bool = false
+    pub max_incident_history: u64 = DEFAULT_MAX_INCIDENT_HISTORY
+}
+
+/// Validates `cfg`, failing `CoagulationError.InvalidConfig` if hysteresis ordering or bounds fail.
+pub fn CascadeConfig.validate(cfg: CascadeConfig) fails { CoagulationError } {
+    if cfg.deescalate_bps >= cfg.degraded_bps
+        || cfg.degraded_bps >= cfg.shedding_bps
+        || cfg.shedding_bps >= cfg.isolated_bps
+        || cfg.isolated_bps > heme.core.BPS_SCALE
+        || cfg.healthy_probes_to_recover == 0u64
+        || cfg.recovery_step_bps == 0u64
+        || cfg.recovery_step_bps > heme.core.BPS_SCALE
+        || cfg.max_incident_history == 0u64
+        || cfg.max_incident_history > MAX_INCIDENT_HISTORY
+    {
+        fail CoagulationError.InvalidConfig
+    }
+}
+
+/// Admission outcome returned by `CascadeCoordinator.admit` (strictly `Copy`, zero heap allocations).
+@derive(Copy, Eq, Show)
+pub enum AdmitDecision {
+    Admit
+    AdmitCanary { canary_bps: u64 }
+}
+
+/// Returns `true` iff the request was admitted under a fibrinolysis canary ramp (`Recovering`).
+pub fn AdmitDecision.is_canary(d: AdmitDecision) -> bool {
+    match d {
+        .Admit => false
+        .AdmitCanary { .. } => true
+    }
+}
+
+/// Structured audit record emitted whenever `CascadeCoordinator` transitions stage or ramps recovery.
+@derive(Eq, Show)
+pub struct IncidentEvent {
+    pub seq: u64
+    pub at_ns: u64
+    pub from_stage: ContainmentStage
+    pub to_stage: ContainmentStage
+    pub reason_code: str
+    pub correlation_id: Option<heme.core.CorrelationId>
+}
+
+/// Deterministic, overflow-free multi-stage failure containment & fibrinolysis coordinator.
+pub struct CascadeCoordinator {
+    priv cfg: CascadeConfig
+    priv stage: ContainmentStage
+    priv stage_entered_ns: u64
+    priv recovery_canary_raw: u64
+    priv next_seq: u64
+    priv history: Vec<IncidentEvent>
+}
+
+/// Constructs a `CascadeCoordinator` in `ContainmentStage.Normal` after validating `cfg`.
+pub fn CascadeCoordinator.new(
+    cfg: CascadeConfig,
+    initial_now_ns: u64,
+) -> CascadeCoordinator fails { CoagulationError } {
+    cfg.validate()?
+    CascadeCoordinator {
+        cfg: cfg.clone(),
+        stage: .Normal,
+        stage_entered_ns: initial_now_ns,
+        recovery_canary_raw: heme.core.BPS_SCALE,
+        next_seq: 1u64,
+        history: Vec.new(),
+    }
+}
+
+/// Constructs a `CascadeCoordinator` using validated default hysteresis & recovery settings.
+pub fn CascadeCoordinator.with_defaults(initial_now_ns: u64) -> CascadeCoordinator {
+    CascadeCoordinator {
+        cfg: CascadeConfig {},
+        stage: .Normal,
+        stage_entered_ns: initial_now_ns,
+        recovery_canary_raw: heme.core.BPS_SCALE,
+        next_seq: 1u64,
+        history: Vec.new(),
+    }
+}
+
+pub fn CascadeCoordinator.stage(coord: CascadeCoordinator) -> ContainmentStage {
+    coord.stage
+}
+
+pub fn CascadeCoordinator.config(coord: CascadeCoordinator) -> CascadeConfig {
+    coord.cfg.clone()
+}
+
+pub fn CascadeCoordinator.stage_entered_ns(coord: CascadeCoordinator) -> u64 {
+    coord.stage_entered_ns
+}
+
+/// Current fibrinolysis canary admission percentage in basis points (`0..=10_000`):
+/// `10_000` in `Normal`, `recovery_step_bps..10_000` during `Recovering`, `0` in elevated stages.
+pub fn CascadeCoordinator.recovery_canary_bps(coord: CascadeCoordinator) -> u64 {
+    coord.recovery_canary_raw
+}
+
+pub fn CascadeCoordinator.incident_count(coord: CascadeCoordinator) -> u64 {
+    coord.history.len()
+}
+
+/// Borrows the bounded incident transition log without allocating.
+pub fn CascadeCoordinator.incident_history(coord: CascadeCoordinator) -> [IncidentEvent] from { coord } {
+    coord.history.view_of()
+}
+
+pub fn CascadeCoordinator.health_status(coord: CascadeCoordinator) -> heme.core.HealthStatus {
+    coord.stage.health_status()
+}
+
+pub fn CascadeCoordinator.readiness(coord: CascadeCoordinator) -> heme.core.ReadinessState {
+    coord.stage.readiness()
+}
+
+priv fn record_transition(
+    mut coord: CascadeCoordinator,
+    at_ns: u64,
+    from_stage: ContainmentStage,
+    to_stage: ContainmentStage,
+    reason_code: str,
+    move correlation_id: Option<heme.core.CorrelationId>,
+) -> IncidentEvent {
+    let seq = coord.next_seq
+    coord.next_seq = heme.core.saturating_add_u64(coord.next_seq, 1u64)
+    let ev = IncidentEvent {
+        seq,
+        at_ns,
+        from_stage,
+        to_stage,
+        reason_code: reason_code.clone(),
+        correlation_id,
+    }
+    if coord.history.len() >= coord.cfg.max_incident_history {
+        let _ = try {
+            let _ = coord.history.remove(0u64)?
+            true
+        } catch {
+            std.NotFound => false
+        }
+    }
+    let ret = ev.clone()
+    coord.history.push(move ev)
+    ret
+}
+
+priv fn target_escalation_stage(cfg: CascadeConfig, pressure_bps: u64) -> ContainmentStage {
+    if pressure_bps >= cfg.isolated_bps {
+        .Isolated
+    } else if pressure_bps >= cfg.shedding_bps {
+        .Shedding
+    } else if pressure_bps >= cfg.degraded_bps {
+        .Degraded
+    } else {
+        .Normal
+    }
+}
+
+priv fn escalation_reason(from: ContainmentStage, to: ContainmentStage) -> str {
+    if from == .Recovering {
+        "RECOVERY_REESCALATED"
+    } else {
+        match to {
+            .Degraded => "ESCALATE_DEGRADED"
+            .Shedding => "ESCALATE_SHEDDING"
+            .Isolated => "ESCALATE_ISOLATED"
+            .Normal | .Recovering => "ESCALATE"
+        }
+    }
+}
+
+/// Evaluates `signal` at monotonic timestamp `now_ns` with optional `correlation_id`:
+/// - Escalates immediately whenever `signal.pressure_bps()` crosses a stricter stage threshold
+///   (including immediate abort & re-escalation if fault recurs mid-`Recovering`).
+/// - De-escalates and steps the fibrinolysis canary ramp ONLY when `pressure <= deescalate_bps`,
+///   `elapsed_ns(stage_entered_ns, now_ns) >= min_dwell_ns`, AND
+///   `consecutive_healthy_probes >= healthy_probes_to_recover`.
+pub fn CascadeCoordinator.evaluate_with_correlation(
+    mut coord: CascadeCoordinator,
+    signal: CascadeSignal,
+    now_ns: u64,
+    move correlation_id: Option<heme.core.CorrelationId>,
+) -> Option<IncidentEvent> {
+    let pressure = signal.pressure_bps()
+    let cur = coord.stage
+    let esc = target_escalation_stage(coord.cfg, pressure)
+
+    // 1. Prompt escalation (zero dwell lag for containment safety)
+    if esc != .Normal && esc.severity_rank() > cur.severity_rank() {
+        coord.stage = esc
+        coord.stage_entered_ns = now_ns
+        coord.recovery_canary_raw = 0u64
+        let reason = escalation_reason(cur, esc)
+        return .Some(record_transition(mut coord, now_ns, cur, esc, reason, move correlation_id))
+    }
+
+    // 2. Steady-state normal has nothing to recover
+    if cur == .Normal {
+        return .None
+    }
+
+    // 3. Hysteresis dwell & healthy-probe gate before de-escalation / fibrinolysis step
+    let dwell = heme.core.elapsed_ns(coord.stage_entered_ns, now_ns)
+    if pressure > coord.cfg.deescalate_bps
+        || dwell < coord.cfg.min_dwell_ns
+        || signal.consecutive_healthy_probes < coord.cfg.healthy_probes_to_recover
+    {
+        return .None
+    }
+
+    // 4. Controlled fibrinolysis ramp: Isolated/Shedding/Degraded -> Recovering -> ... -> Normal
+    if cur == .Recovering {
+        let next_canary = heme.core.saturating_add_u64(coord.recovery_canary_raw, coord.cfg.recovery_step_bps)
+        if next_canary >= heme.core.BPS_SCALE {
+            coord.stage = .Normal
+            coord.stage_entered_ns = now_ns
+            coord.recovery_canary_raw = heme.core.BPS_SCALE
+            return .Some(record_transition(mut coord, now_ns, cur, .Normal, "RECOVERED_NORMAL", move correlation_id))
+        }
+        coord.stage_entered_ns = now_ns
+        coord.recovery_canary_raw = next_canary
+        return .Some(record_transition(mut coord, now_ns, cur, .Recovering, "RECOVERY_RAMP", move correlation_id))
+    }
+
+    // Entering fibrinolysis recovery from Degraded, Shedding, or Isolated
+    if coord.cfg.recovery_step_bps >= heme.core.BPS_SCALE {
+        coord.stage = .Normal
+        coord.stage_entered_ns = now_ns
+        coord.recovery_canary_raw = heme.core.BPS_SCALE
+        return .Some(record_transition(mut coord, now_ns, cur, .Normal, "RECOVERED_NORMAL", move correlation_id))
+    }
+    coord.stage = .Recovering
+    coord.stage_entered_ns = now_ns
+    coord.recovery_canary_raw = coord.cfg.recovery_step_bps
+    .Some(record_transition(mut coord, now_ns, cur, .Recovering, "ENTER_RECOVERING", move correlation_id))
+}
+
+/// Evaluates `signal` at explicit monotonic timestamp `now_ns` without ambient capabilities.
+pub fn CascadeCoordinator.evaluate(
+    mut coord: CascadeCoordinator,
+    signal: CascadeSignal,
+    now_ns: u64,
+) -> Option<IncidentEvent> {
+    coord.evaluate_with_correlation(signal, now_ns, .None)
+}
+
+/// Evaluates `signal` using the ambient `std.sys.Clock` (`Clock.Live` or `Clock.Test`).
+pub fn CascadeCoordinator.evaluate_now(
+    mut coord: CascadeCoordinator,
+    signal: CascadeSignal,
+) -> Option<IncidentEvent> needs { std.sys.Clock } {
+    coord.evaluate_with_correlation(signal, std.sys.Clock.now(), .None)
+}
+
+/// Evaluates `signal` using ambient `std.sys.Clock` and attaches `heme.plasma.Ctx.correlation_id()`
+/// to any emitted `IncidentEvent`.
+pub fn CascadeCoordinator.evaluate_in_ctx(
+    mut coord: CascadeCoordinator,
+    signal: CascadeSignal,
+) -> Option<IncidentEvent> needs { std.sys.Clock, heme.plasma.Ctx } {
+    let cid = heme.plasma.Ctx.correlation_id()
+    coord.evaluate_with_correlation(signal, std.sys.Clock.now(), .Some(move cid))
+}
+
+/// Operator emergency override forcing immediate `ContainmentStage.Isolated`.
+pub fn CascadeCoordinator.force_isolate(
+    mut coord: CascadeCoordinator,
+    now_ns: u64,
+    move correlation_id: Option<heme.core.CorrelationId>,
+) -> IncidentEvent {
+    let cur = coord.stage
+    coord.stage = .Isolated
+    coord.stage_entered_ns = now_ns
+    coord.recovery_canary_raw = 0u64
+    record_transition(mut coord, now_ns, cur, .Isolated, "FORCE_ISOLATED", move correlation_id)
+}
+
+/// Operator override resetting the coordinator back to `ContainmentStage.Normal`.
+/// Returns `.None` if already `Normal`.
+pub fn CascadeCoordinator.reset(
+    mut coord: CascadeCoordinator,
+    now_ns: u64,
+    move correlation_id: Option<heme.core.CorrelationId>,
+) -> Option<IncidentEvent> {
+    let cur = coord.stage
+    if cur == .Normal {
+        return .None
+    }
+    coord.stage = .Normal
+    coord.stage_entered_ns = now_ns
+    coord.recovery_canary_raw = heme.core.BPS_SCALE
+    .Some(record_transition(mut coord, now_ns, cur, .Normal, "MANUAL_RESET", move correlation_id))
+}
+
+/// Evaluates priority load-shedding for a request of tier `priority` and deterministic canary
+/// sampling slot `sample_slot_bps` (`0..=9_999`). Strictly **0 heap allocations** and strictly
+/// monotonic in priority (`BestEffort <= Normal <= High <= Critical`).
+pub fn CascadeCoordinator.admit(
+    coord: CascadeCoordinator,
+    priority: PriorityTier,
+    sample_slot_bps: u64,
+) -> Result<AdmitDecision, CoagulationError> {
+    if sample_slot_bps >= heme.core.BPS_SCALE {
+        return .Err(.InvalidSignal)
+    }
+    match coord.stage {
+        .Normal => .Ok(.Admit)
+        .Degraded => {
+            if priority == .BestEffort {
+                .Err(.ShedByPriority { stage: .Degraded, priority })
+            } else {
+                .Ok(.Admit)
+            }
+        }
+        .Shedding => {
+            if priority.is_at_least(.High) {
+                .Ok(.Admit)
+            } else {
+                .Err(.ShedByPriority { stage: .Shedding, priority })
+            }
+        }
+        .Isolated => {
+            if priority == .Critical && coord.cfg.allow_critical_when_isolated {
+                .Ok(.Admit)
+            } else {
+                .Err(.Isolated)
+            }
+        }
+        .Recovering => {
+            if priority.is_at_least(.High) {
+                .Ok(.Admit)
+            } else if sample_slot_bps < coord.recovery_canary_raw {
+                .Ok(.AdmitCanary { canary_bps: coord.recovery_canary_raw })
+            } else {
+                .Err(.ShedByPriority { stage: .Recovering, priority })
+            }
+        }
+    }
+}
+
+/// Zero-closure inline execution helper:
+/// 1. Evaluates `coord.admit(priority, sample_slot_bps)`.
+/// 2. If shed or isolated, skips `primary` and invokes `fallback()` directly.
+/// 3. If admitted, invokes `primary()`; on a retryable (`ClassifyError.is_retryable`) transient
+///    primary failure, seamlessly invokes `fallback()`.
+/// 4. Returns `.Err(CoagulationError.FallbackFailed)` if `fallback()` fails or if `primary()`
+///    returns a non-retryable caller fault, and `.Err(CoagulationError.InvalidSignal)` if
+///    `sample_slot_bps >= 10_000`.
+@inline
+pub fn execute_with_fallback<T, E: heme.core.ClassifyError>(
+    coord: CascadeCoordinator,
+    priority: PriorityTier,
+    sample_slot_bps: u64,
+    primary: () -> Result<T, E>,
+    fallback: () -> Result<T, E>,
+) -> Result<T, CoagulationError> {
+    let run_fallback = match coord.admit(priority, sample_slot_bps) {
+        .Err(CoagulationError.InvalidSignal) => return .Err(.InvalidSignal)
+        .Err(_) => true
+        .Ok(_) => {
+            match primary() {
+                .Ok(v) => return .Ok(v)
+                .Err(e) => {
+                    if heme.core.ClassifyError.is_retryable(e) {
+                        true
+                    } else {
+                        return .Err(.FallbackFailed)
+                    }
+                }
+            }
+        }
+    }
+    if run_fallback {
+        match fallback() {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(.FallbackFailed)
+        }
+    } else {
+        .Err(.FallbackFailed)
+    }
+}

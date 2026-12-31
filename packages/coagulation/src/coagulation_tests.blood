@@ -1,0 +1,84 @@
+/// Virtual-clock (`std.sys.Clock.Test`) and ambient request-context (`heme.plasma.Ctx.Scoped`)
+/// integration tests for `heme.coagulation` (`evaluate_now`, `evaluate_in_ctx`, `min_dwell_ns`
+/// enforcement without wall-clock `sleep()`).
+namespace heme.coagulation
+
+test "min_dwell_ns hysteresis and full fibrinolysis ramp under deterministic std.sys.Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let cfg = CascadeConfig {
+            deescalate_bps: 1_000u64,
+            degraded_bps: 2_000u64,
+            shedding_bps: 5_000u64,
+            isolated_bps: 8_000u64,
+            min_dwell_ns: 5_000_000_000u64, // 5s virtual dwell
+            healthy_probes_to_recover: 3u64,
+            recovery_step_bps: 5_000u64, // 50% -> Normal (2 steps)
+            allow_critical_when_isolated: false,
+            max_incident_history: 32u64,
+        }
+        let coord = CascadeCoordinator.new(cfg, std.sys.Clock.now())?
+
+        // Escalate immediately to Isolated at virtual t = 1s
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let ev_iso = coord.evaluate_now(CascadeSignal.from_metrics(9_000u64, 0u64, 0u64, 0u64)?)
+        let iso_ok = match ev_iso {
+            .Some(e) => e.to_stage == .Isolated && e.at_ns == 1_000_000_000u64
+            .None => false
+        }
+        assert iso_ok && coord.stage() == .Isolated
+
+        // Advance only 4s (< 5s min_dwell_ns) -> healthy signal MUST be held by dwell gate!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4_000_000_000i64 })
+        let healthy = CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+        assert coord.evaluate_now(healthy) == .None
+        assert coord.stage() == .Isolated
+
+        // Advance 1 more second (total dwell == 5s at t = 6s) -> enters Recovering at 50%
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let ev_rec = coord.evaluate_now(healthy)
+        let rec_ok = match ev_rec {
+            .Some(e) => e.from_stage == .Isolated && e.to_stage == .Recovering && e.at_ns == 6_000_000_000u64
+            .None => false
+        }
+        assert rec_ok && coord.stage() == .Recovering && coord.recovery_canary_bps() == 5_000u64
+
+        // Advance 5s to t = 11s -> completes fibrinolysis to Normal
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let ev_norm = coord.evaluate_now(healthy)
+        let norm_ok = match ev_norm {
+            .Some(e) => e.from_stage == .Recovering && e.to_stage == .Normal && e.at_ns == 11_000_000_000u64
+            .None => false
+        }
+        assert norm_ok && coord.stage() == .Normal && coord.recovery_canary_bps() == 10_000u64
+    }
+}
+
+test "evaluate_in_ctx propagates heme.plasma.Ctx.correlation_id into IncidentEvent" {
+    let cid = heme.core.CorrelationId.parse("corr-coag-incident-42")?
+    let key = std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+    ])
+    let ctx = heme.plasma.RequestContext.new(cid.clone(), key)
+
+    provide { std.sys.Clock.Test, heme.plasma.Ctx.Scoped(move ctx) } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000i64 })
+
+        let coord = CascadeCoordinator.with_defaults(0u64)
+        let ev = coord.evaluate_in_ctx(CascadeSignal.from_metrics(4_500u64, 0u64, 0u64, 0u64)?)
+        let matched = match ev {
+            .Some(e) => {
+                let cid_ok = match e.correlation_id {
+                    .Some(got) => got == cid
+                    .None => false
+                }
+                cid_ok && e.to_stage == .Shedding && e.at_ns == 2_000_000_000u64
+            }
+            .None => false
+        }
+        assert matched
+        assert coord.incident_count() == 1u64
+    }
+}
