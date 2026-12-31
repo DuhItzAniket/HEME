@@ -263,7 +263,9 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/plasma/src/plasma_tests.blood` verifies 0 heap allocations on `Baggage.get_view`, `Baggage.is_redacted`, `Baggage.contains`, `Baggage.remaining_bytes`, `RequestContext.remaining_ns`, `RequestContext.is_expired`, `is_sensitive_baggage_key`, `parse_traceparent` (both valid and invalid paths), and `format_traceparent_bytes` (`[u8; 55]` stack buffer).
 - **O(1) HashDoS-Safe Lookup:** `Baggage` delegates directly to `std.SecureMap` (keyed SipHash-1-3).
-- **Benchmarks Status:** Authoritative `blood bench` latency/throughput measurements (`bench_traceparent_parse`, `bench_baggage_lookup`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_plasma_baggage_get` (`std.SecureMap` keyed SipHash-1-3 + redaction check): **14.95 ns** median / **15.25 ns** p95 (`0.0` allocs, `0.0` heap B) vs. unseeded `std.Map` baseline `bench_baseline_baggage_plain_map` (**6.58 ns** median / **6.69 ns** p95, `0.0` allocs) — `+8.37 ns` explicit security cost for HashDoS immunity while staying strictly zero-allocation and well under the `< 50 ns` target.
+  - `parse_traceparent` standalone microbenchmark and multi-threaded `Ctx` contention benchmarks remain planned for Phase 4/5 (see [RESULTS.md](../performance/RESULTS.md) §4).
 
 ---
 

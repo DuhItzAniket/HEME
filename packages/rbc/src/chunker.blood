@@ -1,0 +1,261 @@
+/// Bounded multi-chunk payload splitting (`split_payload`), ordered streaming reassembly
+/// (`ChunkAssembler`), and `heme.core.CorrelationId` / `heme.plasma.RequestContext` frame
+/// propagation helpers for Project HEME (`namespace heme.rbc`).
+///
+/// Plain-English engineering summary: splits large payloads into ordered `HME1` wire frames
+/// (`seq = 0, 1, ...`, `FLAG_END_STREAM` on the final frame), reassembles received chunks
+/// strictly in sequence up to a `heme.core.ByteLimit` and `max_chunks` cap, and encodes/decodes
+/// validated correlation IDs inside `FLAG_HAS_CORRELATION` frames.
+namespace heme.rbc
+
+/// Splits non-empty `payload` into ordered `HME1` wire frames of at most `max_chunk_bytes`
+/// payload bytes each, setting `FLAG_END_STREAM` strictly on the final frame.
+/// Fails closed on invalid config, empty payload, or chunk count exceeding `MAX_CHUNKS`.
+pub fn split_payload(
+    stream_id: u32,
+    payload: [u8],
+    max_chunk_bytes: u64,
+    cfg: FrameConfig,
+) -> Vec<Vec<u8>> fails { RbcError } {
+    FrameConfig.validate(cfg)?
+    if max_chunk_bytes == 0u64 || max_chunk_bytes > cfg.max_frame_bytes {
+        fail RbcError.InvalidConfig
+    }
+    let total = payload.len()
+    if total == 0u64 {
+        fail RbcError.EmptyPayload
+    }
+    let chunk_count = ((total - 1u64) / max_chunk_bytes) + 1u64
+    if chunk_count > MAX_CHUNKS {
+        fail RbcError.ChunkLimitExceeded { max: MAX_CHUNKS }
+    }
+
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(chunk_count)
+    let pos = 0u64
+    for seq_idx in 0u64..chunk_count {
+        let rem = total - pos
+        let take = if rem < max_chunk_bytes { rem } else { max_chunk_bytes }
+        let slice_buf: Vec<u8> = Vec.with_capacity(take)
+        for j in 0u64..take {
+            slice_buf.push(payload[pos + j])
+        }
+        let flags = if seq_idx + 1u64 == chunk_count { FLAG_END_STREAM } else { 0u8 }
+        let meta = FrameMeta {
+            flags,
+            stream_id,
+            seq: seq_idx.to_u32(),
+        }
+        let encoded = encode_frame(meta, slice_buf, cfg)?
+        frames.push(move encoded)
+        pos = pos + take
+    }
+    frames
+}
+
+/// Ordered, capacity-bounded streaming payload reassembler verifying `stream_id`, gapless
+/// sequence numbering (`0, 1, 2, ...`), `heme.core.ByteLimit`, and `max_chunks`.
+pub struct ChunkAssembler {
+    priv stream_id: u32
+    priv max_total_bytes: heme.core.ByteLimit
+    priv max_chunks: u64
+    priv expected_seq: u32
+    priv chunks_received: u64
+    priv complete: bool
+    priv data: Vec<u8>
+}
+
+/// Constructs a validated `ChunkAssembler` for `stream_id` bounded by `max_total_bytes` and
+/// `max_chunks` (`1 <= max_chunks <= MAX_CHUNKS`).
+pub fn ChunkAssembler.new(
+    stream_id: u32,
+    max_total_bytes: heme.core.ByteLimit,
+    max_chunks: u64,
+) -> ChunkAssembler fails { RbcError } {
+    if max_chunks == 0u64 || max_chunks > MAX_CHUNKS {
+        fail RbcError.InvalidConfig
+    }
+    ChunkAssembler {
+        stream_id,
+        max_total_bytes,
+        max_chunks,
+        expected_seq: 0u32,
+        chunks_received: 0u64,
+        complete: false,
+        data: Vec.new<u8>(),
+    }
+}
+
+pub fn ChunkAssembler.stream_id(asm: ChunkAssembler) -> u32 { asm.stream_id }
+pub fn ChunkAssembler.expected_seq(asm: ChunkAssembler) -> u32 { asm.expected_seq }
+pub fn ChunkAssembler.chunks_received(asm: ChunkAssembler) -> u64 { asm.chunks_received }
+pub fn ChunkAssembler.assembled_bytes(asm: ChunkAssembler) -> u64 { asm.data.len() }
+pub fn ChunkAssembler.is_complete(asm: ChunkAssembler) -> bool { asm.complete }
+
+/// Appends one decoded chunk frame into `asm`, returning `true` once `FLAG_END_STREAM` completes
+/// the stream. Fails closed on out-of-order/duplicate/post-completion chunks, wrong `stream_id`,
+/// empty chunk payload, chunk limit overflow, or `max_total_bytes` overflow without mutating state.
+pub fn ChunkAssembler.push_frame(
+    mut asm: ChunkAssembler,
+    frame: DecodedFrame,
+) -> bool fails { RbcError } {
+    if asm.complete {
+        fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }
+    }
+    if frame.header.stream_id != asm.stream_id {
+        fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }
+    }
+    if frame.header.seq != asm.expected_seq {
+        fail RbcError.ChunkSequenceInvalid { expected: asm.expected_seq, actual: frame.header.seq }
+    }
+    if frame.payload.len() == 0u64 {
+        fail RbcError.EmptyPayload
+    }
+    if asm.chunks_received >= asm.max_chunks {
+        fail RbcError.ChunkLimitExceeded { max: asm.max_chunks }
+    }
+    let next_len = heme.core.saturating_add_u64(asm.data.len(), frame.payload.len())
+    if !asm.max_total_bytes.fits(next_len) {
+        fail RbcError.BufferLimitExceeded {
+            max: asm.max_total_bytes.max_bytes(),
+            actual: next_len,
+        }
+    }
+    for i in 0u64..frame.payload.len() {
+        asm.data.push(frame.payload[i])
+    }
+    asm.chunks_received = asm.chunks_received + 1u64
+    asm.expected_seq = asm.expected_seq + 1u32
+    if frame.header.is_end_stream() {
+        asm.complete = true
+    }
+    asm.complete
+}
+
+/// Consumes a completed `ChunkAssembler`, returning the reassembled payload bytes.
+/// Fails `RbcError.TruncatedPayload` if `FLAG_END_STREAM` has not yet been received.
+pub fn ChunkAssembler.take_payload(move asm: ChunkAssembler) -> Vec<u8> fails { RbcError } {
+    if !asm.complete {
+        fail RbcError.TruncatedPayload {
+            needed: heme.core.saturating_add_u64(asm.data.len(), 1u64),
+            actual: asm.data.len(),
+        }
+    }
+    asm.data
+}
+
+// ---------------------------------------------------------------------------
+// Correlated frame helpers (`heme.core.CorrelationId` & `heme.plasma`)
+// ---------------------------------------------------------------------------
+
+/// Decoded wire frame with optional extracted & validated `heme.core.CorrelationId`.
+@derive(Eq, Show)
+pub struct CorrelatedFrame {
+    pub header: FrameHeader
+    pub correlation_id: Option<heme.core.CorrelationId>
+    pub body: Vec<u8>
+}
+
+/// Encodes `body` prefixed with a validated `heme.core.CorrelationId` (`[cid_len: u8][cid][body]`)
+/// and sets `FLAG_HAS_CORRELATION` on the `HME1` header.
+pub fn encode_correlated_frame(
+    meta: FrameMeta,
+    correlation_id: heme.core.CorrelationId,
+    body: [u8],
+    cfg: FrameConfig,
+) -> Vec<u8> fails { RbcError } {
+    FrameConfig.validate(cfg)?
+    let cid_str = correlation_id.as_str()
+    let cid_len = cid_str.len()
+    if cid_len == 0u64 || cid_len > heme.core.MAX_ID_BYTES {
+        fail RbcError.InvalidCorrelation
+    }
+    let combined_len = heme.core.saturating_add_u64(1u64 + cid_len, body.len())
+    if combined_len > cfg.max_frame_bytes {
+        fail RbcError.FrameTooLarge { max: cfg.max_frame_bytes, actual: combined_len }
+    }
+    let combined: Vec<u8> = Vec.with_capacity(combined_len)
+    combined.push(cid_len.to_u8())
+    for i in 0u64..cid_len {
+        combined.push(cid_str.byte(i))
+    }
+    for i in 0u64..body.len() {
+        combined.push(body[i])
+    }
+    let flagged = FrameMeta {
+        flags: meta.flags | FLAG_HAS_CORRELATION,
+        stream_id: meta.stream_id,
+        seq: meta.seq,
+    }
+    encode_frame(flagged, combined, cfg)?
+}
+
+/// Pure helper extracting `ctx.correlation_id` from a `heme.plasma.RequestContext` and encoding
+/// a correlated `HME1` frame (100% pure & VM-compatible).
+pub fn encode_context_frame(
+    meta: FrameMeta,
+    ctx: heme.plasma.RequestContext,
+    body: [u8],
+    cfg: FrameConfig,
+) -> Vec<u8> fails { RbcError } {
+    encode_correlated_frame(meta, ctx.correlation_id, body, cfg)?
+}
+
+/// Ambient-context helper reading `heme.plasma.Ctx.correlation_id()` and encoding a correlated
+/// `HME1` frame.
+pub fn encode_ctx_frame(
+    meta: FrameMeta,
+    body: [u8],
+    cfg: FrameConfig,
+) -> Vec<u8> needs { heme.plasma.Ctx } fails { RbcError } {
+    let cid = heme.plasma.Ctx.correlation_id()
+    encode_correlated_frame(meta, cid, body, cfg)?
+}
+
+/// Decodes a wire frame and, when `FLAG_HAS_CORRELATION` is set, extracts and re-validates
+/// the embedded `heme.core.CorrelationId` (failing closed with `RbcError.InvalidCorrelation`
+/// if truncated, invalid UTF-8, or violating `CorrelationId` grammar).
+pub fn decode_correlated_frame(
+    buf: [u8],
+    cfg: FrameConfig,
+) -> CorrelatedFrame fails { RbcError } {
+    let frame = decode_frame(buf, cfg)?
+    if !frame.header.has_correlation() {
+        return CorrelatedFrame {
+            header: frame.header,
+            correlation_id: .None,
+            body: frame.payload,
+        }
+    }
+    if frame.payload.len() < 2u64 {
+        fail RbcError.InvalidCorrelation
+    }
+    let cid_len = frame.payload[0u64].to_u64()
+    if cid_len == 0u64 || cid_len > heme.core.MAX_ID_BYTES || 1u64 + cid_len > frame.payload.len() {
+        fail RbcError.InvalidCorrelation
+    }
+    let cid_bytes = std.bytes.Bytes.with_capacity(cid_len)
+    for i in 0u64..cid_len {
+        cid_bytes.push_byte(frame.payload[1u64 + i])
+    }
+    let cid_str = try {
+        cid_bytes.into_str()?
+    } catch {
+        std.Malformed { .. } => fail RbcError.InvalidCorrelation
+    }
+    let cid = try {
+        heme.core.CorrelationId.parse(cid_str)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => fail RbcError.InvalidCorrelation
+    }
+    let body_start = 1u64 + cid_len
+    let body_len = frame.payload.len() - body_start
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    for i in 0u64..body_len {
+        body.push(frame.payload[body_start + i])
+    }
+    CorrelatedFrame {
+        header: frame.header,
+        correlation_id: .Some(cid),
+        body,
+    }
+}

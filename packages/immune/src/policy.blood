@@ -1,0 +1,454 @@
+/// Closed-ADT authorization policies, lexical pattern validators, request types, decisions,
+/// and secret-free audit records for Project HEME (`namespace heme.immune`).
+///
+/// Plain-English engineering summary: defines `PolicyEffect`, `SubjectMatcher`, `ActionPattern`,
+/// `ResourcePattern`, `PolicyRule`, `AuthzRequest`, `EvalVerdict`, `AuthzDecision`, and
+/// `AuditRecord` using pure closed enums and structs (zero `dyn Trait`, zero stored closures
+/// per `ADR-0002`), rejecting path traversal (`..`), backslashes, NUL/control bytes, and
+/// ambiguous mid-string or non-delimited wildcards.
+namespace heme.immune
+
+/// Authorization effect applied when a `PolicyRule` matches an `AuthzRequest`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum PolicyEffect {
+    Allow
+    Deny
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+        || b == ':'
+}
+
+priv fn is_action_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+        || b == ':'
+}
+
+priv fn is_resource_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '/'
+        || b == ':'
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn str_starts_with_bytes(haystack: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if haystack.len() < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if haystack.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_dot_dot(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 {
+        return false
+    }
+    for i in 0u64..(n - 1u64) {
+        if s.byte(i) == '.' && s.byte(i + 1u64) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_double_slash(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 {
+        return false
+    }
+    for i in 0u64..(n - 1u64) {
+        if s.byte(i) == '/' && s.byte(i + 1u64) == '/' {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a rule ID, role name, or subject token (`1..=128` safe ASCII bytes, no `*` or `..`).
+pub fn validate_identifier(raw: str) fails { ImmuneError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_IDENT_BYTES {
+        fail ImmuneError.InvalidPolicy { reason: "identifier must be 1..=128 bytes" }
+    }
+    if contains_dot_dot(raw) {
+        fail ImmuneError.InvalidPolicy { reason: "identifier must not contain '..'" }
+    }
+    for i in 0u64..n {
+        if !is_ident_byte(raw.byte(i)) {
+            fail ImmuneError.InvalidPolicy { reason: "identifier contains forbidden byte" }
+        }
+    }
+}
+
+/// Validates a concrete request action (`1..=64` lowercase `[a-z0-9._:-]` bytes, no `*` or `..`).
+pub fn validate_action(raw: str) fails { ImmuneError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_ACTION_BYTES {
+        fail ImmuneError.ResourceInvalid { reason: "action must be 1..=64 bytes" }
+    }
+    if contains_dot_dot(raw) {
+        fail ImmuneError.ResourceInvalid { reason: "action must not contain '..'" }
+    }
+    for i in 0u64..n {
+        if !is_action_byte(raw.byte(i)) {
+            fail ImmuneError.ResourceInvalid { reason: "action must contain only lowercase [a-z0-9._:-]" }
+        }
+    }
+}
+
+/// Validates a concrete request resource (`1..=256` safe bytes, rejecting `..`, `//`, `\`, `*`,
+/// whitespace, NUL/control bytes, and trailing dots).
+pub fn validate_resource(raw: str) fails { ImmuneError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_RESOURCE_BYTES {
+        fail ImmuneError.ResourceInvalid { reason: "resource must be 1..=256 bytes" }
+    }
+    if contains_dot_dot(raw) {
+        fail ImmuneError.ResourceInvalid { reason: "resource must not contain '..' traversal" }
+    }
+    if contains_double_slash(raw) {
+        fail ImmuneError.ResourceInvalid { reason: "resource must not contain consecutive slashes '//'" }
+    }
+    if raw.byte(n - 1u64) == '.' {
+        fail ImmuneError.ResourceInvalid { reason: "resource must not end with '.'" }
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == '*' {
+            fail ImmuneError.ResourceInvalid { reason: "concrete resource must not contain wildcard '*'" }
+        }
+        if b == '\\' {
+            fail ImmuneError.ResourceInvalid { reason: "resource must not contain backslash" }
+        }
+        if !is_resource_byte(b) {
+            fail ImmuneError.ResourceInvalid { reason: "resource contains forbidden or control byte" }
+        }
+    }
+}
+
+priv fn validate_action_for_policy(raw: str) fails { ImmuneError } {
+    try {
+        validate_action(raw)?
+    } catch {
+        ImmuneError.ResourceInvalid { reason } => fail ImmuneError.InvalidPolicy { reason: reason.clone() }
+        _ => ?
+    }
+}
+
+priv fn validate_resource_for_policy(raw: str) fails { ImmuneError } {
+    try {
+        validate_resource(raw)?
+    } catch {
+        ImmuneError.ResourceInvalid { reason } => fail ImmuneError.InvalidPolicy { reason: reason.clone() }
+        _ => ?
+    }
+}
+
+/// Principal or role target matched by a `PolicyRule`.
+@derive(Eq, Hash, Show)
+pub enum SubjectMatcher {
+    /// Matches when the request carries this exact role in `AuthzRequest.roles`.
+    Role { name: str }
+    /// Matches when `AuthzRequest.principal.subject` equals `name`.
+    Subject { name: str }
+    /// Matches any authenticated principal (e.g., global deny guardrails).
+    Any
+}
+
+/// Constructs a validated `SubjectMatcher.Role`.
+pub fn SubjectMatcher.role(name: str) -> SubjectMatcher fails { ImmuneError } {
+    validate_identifier(name)?
+    SubjectMatcher.Role { name: name.clone() }
+}
+
+/// Constructs a validated `SubjectMatcher.Subject`.
+pub fn SubjectMatcher.subject(name: str) -> SubjectMatcher fails { ImmuneError } {
+    validate_identifier(name)?
+    SubjectMatcher.Subject { name: name.clone() }
+}
+
+/// Constructs a wildcard `SubjectMatcher.Any`.
+pub fn SubjectMatcher.any() -> SubjectMatcher {
+    SubjectMatcher.Any
+}
+
+/// Closed-ADT action matcher: exact validated lowercase action or explicit `"*"` wildcard.
+@derive(Eq, Hash, Show)
+pub enum ActionPattern {
+    Exact { value: str }
+    Any
+}
+
+/// Parses and validates an `ActionPattern` (`"*"` or concrete lowercase `[a-z0-9._:-]`).
+pub fn ActionPattern.parse(raw: str) -> ActionPattern fails { ImmuneError } {
+    if raw == "*" {
+        return .Any
+    }
+    validate_action_for_policy(raw)?
+    .Exact { value: raw.clone() }
+}
+
+/// Returns `true` iff `pat` matches concrete validated `action` (zero heap allocations).
+pub fn ActionPattern.matches(pat: ActionPattern, action: str) -> bool {
+    match pat {
+        .Any => true
+        .Exact { value } => action == value
+    }
+}
+
+/// Closed-ADT resource matcher: exact resource, delimited trailing prefix (`"foo/*"` or
+/// `"ns:*"`), or explicit `"*"` wildcard. Rejects `..`, `\`, control bytes, mid-string `*`,
+/// and non-delimited prefixes like `"app*"`.
+@derive(Eq, Hash, Show)
+pub enum ResourcePattern {
+    Exact { value: str }
+    /// Stores the boundary-delimited prefix including its trailing `/` or `:` (e.g., `"reports/"`).
+    Prefix { prefix: str }
+    Any
+}
+
+/// Parses and validates a `ResourcePattern`, rejecting traversal, control bytes, and ambiguous wildcards.
+pub fn ResourcePattern.parse(raw: str) -> ResourcePattern fails { ImmuneError } {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_RESOURCE_BYTES {
+        fail ImmuneError.InvalidPolicy { reason: "resource pattern must be 1..=256 bytes" }
+    }
+    if raw == "*" {
+        return .Any
+    }
+    // Check if `*` appears anywhere; only trailing `/*` or `:*` with a non-empty base is allowed.
+    let star_count = 0u64
+    let star_pos = 0u64
+    for i in 0u64..n {
+        if raw.byte(i) == '*' {
+            star_count = star_count + 1u64
+            star_pos = i
+        }
+    }
+    if star_count == 0u64 {
+        validate_resource_for_policy(raw)?
+        return .Exact { value: raw.clone() }
+    }
+    if star_count > 1u64 || star_pos != n - 1u64 {
+        fail ImmuneError.InvalidPolicy { reason: "wildcard '*' is permitted only as exact '*' or trailing '/*' / ':*'" }
+    }
+    if n < 3u64 {
+        fail ImmuneError.InvalidPolicy { reason: "prefix wildcard requires a non-empty segment before '/*' or ':*'" }
+    }
+    if contains_double_slash(raw) {
+        fail ImmuneError.InvalidPolicy { reason: "resource pattern must not contain consecutive slashes '//'" }
+    }
+    let delim = raw.byte(n - 2u64)
+    if delim != '/' && delim != ':' {
+        fail ImmuneError.InvalidPolicy { reason: "prefix wildcard must end with '/*' or ':*' to prevent prefix confusion" }
+    }
+
+    // Validate the base before the delimiter (e.g., "reports" in "reports/*") and reject empty
+    // boundary segments such as `"reports//*"`, `"//*"`, `"reports::*"`, or `"reports/:*"`.
+    let base_buf = std.bytes.Bytes.with_capacity(n - 2u64)
+    base_buf.push_str_range(raw, 0u64, n - 2u64)
+    let base_str = try {
+        base_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail ImmuneError.InvalidPolicy { reason: "invalid UTF-8 in resource pattern" }
+    }
+    let base_last = base_str.byte(base_str.len() - 1u64)
+    if base_last == '/' || base_last == ':' {
+        fail ImmuneError.InvalidPolicy { reason: "prefix wildcard base must not end with '/' or ':'" }
+    }
+    validate_resource_for_policy(base_str)?
+
+    // Store prefix including the boundary delimiter (`"reports/"` or `"tenant:"`)
+    let pref_buf = std.bytes.Bytes.with_capacity(n - 1u64)
+    pref_buf.push_str_range(raw, 0u64, n - 1u64)
+    let pref_str = try {
+        pref_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail ImmuneError.InvalidPolicy { reason: "invalid UTF-8 in resource pattern" }
+    }
+    .Prefix { prefix: pref_str }
+}
+
+/// Returns `true` iff `pat` matches concrete validated `resource` on an exact delimiter boundary
+/// (zero heap allocations).
+pub fn ResourcePattern.matches(pat: ResourcePattern, resource: str) -> bool {
+    match pat {
+        .Any => true
+        .Exact { value } => resource == value
+        .Prefix { prefix } => resource.len() > prefix.len() && str_starts_with_bytes(resource, prefix)
+    }
+}
+
+/// Single validated authorization rule evaluated by `PolicyEngine`.
+@derive(Eq, Show)
+pub struct PolicyRule {
+    pub rule_id: str
+    pub effect: PolicyEffect
+    pub matcher: SubjectMatcher
+    pub action: ActionPattern
+    pub resource: ResourcePattern
+    /// When `true` on an `Allow` rule, cross-tenant requests (`target_tenant != principal.tenant`)
+    /// cannot be authorized by this rule. Defaults to `true` for fail-closed tenant isolation.
+    pub require_same_tenant: bool = true
+}
+
+/// Constructs a validated `PolicyRule` from parsed/raw string patterns.
+pub fn PolicyRule.new(
+    rule_id: str,
+    effect: PolicyEffect,
+    move matcher: SubjectMatcher,
+    action_pattern: str,
+    resource_pattern: str,
+    require_same_tenant: bool,
+) -> PolicyRule fails { ImmuneError } {
+    validate_identifier(rule_id)?
+    let action = ActionPattern.parse(action_pattern)?
+    let resource = ResourcePattern.parse(resource_pattern)?
+    PolicyRule {
+        rule_id: rule_id.clone(),
+        effect,
+        matcher,
+        action,
+        resource,
+        require_same_tenant,
+    }
+}
+
+/// Named descriptor for role-based `PolicyRule` construction, preventing transposition of
+/// adjacent string parameters at call sites.
+@derive(Eq, Show)
+pub struct RoleRuleSpec {
+    pub rule_id: str
+    pub role: str
+    pub action: str
+    pub resource: str
+}
+
+/// Convenience constructor for a tenant-isolated `Allow` rule targeting a role (`require_same_tenant: true`).
+pub fn PolicyRule.allow_role(spec: RoleRuleSpec) -> PolicyRule fails { ImmuneError } {
+    let m = SubjectMatcher.role(spec.role)?
+    PolicyRule.new(spec.rule_id, .Allow, move m, spec.action, spec.resource, true)?
+}
+
+/// Convenience constructor for a global (cross-tenant-enforced) `Deny` rule targeting a role
+/// (`require_same_tenant: false`).
+pub fn PolicyRule.deny_role(spec: RoleRuleSpec) -> PolicyRule fails { ImmuneError } {
+    let m = SubjectMatcher.role(spec.role)?
+    PolicyRule.new(spec.rule_id, .Deny, move m, spec.action, spec.resource, false)?
+}
+
+/// Concrete authorization request evaluated against a `PolicyEngine`.
+@derive(Eq, Show)
+pub struct AuthzRequest {
+    pub principal: heme.plasma.PrincipalRef
+    pub roles: Vec<str>
+    pub action: str
+    pub resource: str
+    pub target_tenant: Option<str> = .None
+}
+
+/// Constructs a validated `AuthzRequest`, rejecting invalid principals, oversized role lists,
+/// malformed roles, invalid actions, or traversal/control-byte resources.
+pub fn AuthzRequest.new(
+    move principal: heme.plasma.PrincipalRef,
+    move roles: Vec<str>,
+    action: str,
+    resource: str,
+    move target_tenant: Option<str>,
+) -> AuthzRequest fails { ImmuneError } {
+    if principal.subject.len() == 0u64 {
+        fail ImmuneError.PrincipalMissing
+    }
+    try {
+        principal.validate()?
+    } catch {
+        heme.plasma.PlasmaError.InvalidPrincipal | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. } | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. } | heme.plasma.PlasmaError.KeyTooLong { .. } | heme.plasma.PlasmaError.ValueTooLong { .. } | heme.plasma.PlasmaError.InvalidKey | heme.plasma.PlasmaError.SensitiveKeyRejected | heme.plasma.PlasmaError.InvalidValue | heme.plasma.PlasmaError.DeadlineWidened { .. } | heme.plasma.PlasmaError.InvalidTraceparent | heme.plasma.PlasmaError.InvalidBaggageHeader => fail ImmuneError.PrincipalMissing
+    }
+    if roles.len() > MAX_REQUEST_ROLES {
+        fail ImmuneError.RoleLimitExceeded { max: MAX_REQUEST_ROLES }
+    }
+    for i in 0u64..roles.len() {
+        validate_identifier(roles[i])?
+    }
+    validate_action(action)?
+    validate_resource(resource)?
+    match target_tenant {
+        .Some(t) => validate_identifier(t)?
+        .None => ()
+    }
+    AuthzRequest {
+        principal,
+        roles,
+        action: action.clone(),
+        resource: resource.clone(),
+        target_tenant,
+    }
+}
+
+/// Zero-allocation copyable evaluation verdict returned by `PolicyEngine.evaluate_verdict`.
+@derive(Copy, Eq, Show)
+pub enum EvalVerdict {
+    Allow { rule_index: u64 }
+    Deny { rule_index: u64 }
+    TenantMismatch
+    ImplicitDeny
+    InvalidRequest
+}
+
+pub fn EvalVerdict.is_allowed(v: EvalVerdict) -> bool {
+    v is .Allow { .. }
+}
+
+/// Structured authorization outcome returned by `PolicyEngine.evaluate` and stored in `AuditRecord`.
+@derive(Eq, Show)
+pub enum AuthzDecision {
+    Allow { matched_rule_id: str }
+    Deny { matched_rule_id: str, reason: str }
+    ImplicitDeny { reason: str }
+}
+
+/// Returns `true` iff `d` is `AuthzDecision.Allow`.
+pub fn AuthzDecision.is_allowed(d: AuthzDecision) -> bool {
+    d is .Allow { .. }
+}
+
+/// Structured, secret-free authorization audit event (never carries bearer tokens or redacted baggage).
+@derive(Eq, Show)
+pub struct AuditRecord {
+    pub correlation_id: Option<heme.core.CorrelationId>
+    pub subject: str
+    pub principal_tenant: Option<str>
+    pub target_tenant: Option<str>
+    pub action: str
+    pub resource: str
+    pub decision: AuthzDecision
+}
+
+/// Returns the matched `rule_id` if an explicit `Allow` or `Deny` rule matched, or `.None`.
+pub fn AuditRecord.matched_rule_id(rec: AuditRecord) -> Option<view str> from { rec } {
+    match rec.decision {
+        .Allow { matched_rule_id } => .Some(matched_rule_id)
+        .Deny { matched_rule_id, .. } => .Some(matched_rule_id)
+        .ImplicitDeny { .. } => .None
+    }
+}

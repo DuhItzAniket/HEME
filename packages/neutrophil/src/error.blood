@@ -1,0 +1,102 @@
+/// Pure zero-capability frontline input sanitization, zero-allocation streaming JSON complexity
+/// guard, and HashDoS-safe boundary rate limiting for Project HEME (`namespace heme.neutrophil`).
+///
+/// Biological basis (`NAMING_RATIONALE.md` #08): neutrophils are the immune system's fast
+/// first-line perimeter responders, intercepting malformed or overwhelming threats at entry
+/// boundaries before deeper subsystems engage. Metaphor boundary: `heme.neutrophil` consists of
+/// reusable, deterministic, zero-allocation validators and bounded limiters—never self-destructing
+/// single-use cells.
+namespace heme.neutrophil
+
+/// Maximum permitted HTTP header name byte length.
+pub const MAX_HEADER_NAME_BYTES: u64 = 256u64
+
+/// Maximum permitted HTTP header field-value byte length (`8 KiB`).
+pub const MAX_HEADER_VALUE_BYTES: u64 = 8_192u64
+
+/// Maximum permitted SQL/schema identifier byte length.
+pub const MAX_IDENTIFIER_BYTES: u64 = 128u64
+
+/// Default maximum raw JSON payload size (`1 MiB`) for `JsonGuardConfig`.
+pub const DEFAULT_JSON_MAX_BYTES: u64 = 1_048_576u64
+
+/// Default maximum JSON nesting depth for `JsonGuardConfig`.
+pub const DEFAULT_JSON_MAX_DEPTH: u64 = 64u64
+
+/// Hard stack-allocated JSON nesting depth ceiling (`512` levels, strictly zero heap allocations).
+pub const MAX_JSON_DEPTH_CEILING: u64 = 512u64
+
+/// Default maximum structural/scalar token count for `JsonGuardConfig`.
+pub const DEFAULT_JSON_MAX_TOKENS: u64 = 10_000u64
+
+/// Default maximum single JSON string byte length (`16 KiB`) for `JsonGuardConfig`.
+pub const DEFAULT_JSON_MAX_STRING_BYTES: u64 = 16_384u64
+
+/// Default maximum JSON object key count for `JsonGuardConfig`.
+pub const DEFAULT_JSON_MAX_OBJECT_KEYS: u64 = 1_024u64
+
+/// Maximum number of distinct clients tracked by a single `BoundaryRateGuard` (HashDoS / OOM bound).
+pub const MAX_CLIENTS: u64 = 65_536u64
+
+/// Maximum allowed byte length of a client key passed to `BoundaryRateGuard`.
+pub const MAX_CLIENT_KEY_BYTES: u64 = 256u64
+
+/// Secret-free, `Copy` error taxonomy returned by `heme.neutrophil` perimeter validators and limiters.
+@derive(Copy, Eq, Show)
+pub enum NeutrophilError {
+    InvalidConfig
+    PayloadTooLarge { max: u64, actual: u64 }
+    HeaderInjection { at: u64 }
+    ControlCharForbidden { at: u64 }
+    InvalidIdentifier { at: u64 }
+    JsonDepthExceeded { max_depth: u64 }
+    JsonTooManyTokens { max_tokens: u64 }
+    JsonStringTooLong { max_bytes: u64 }
+    JsonTooManyObjectKeys { max_keys: u64 }
+    JsonMalformed { at: u64 }
+    RateLimited { retry_after_ns: u64 }
+    ClientRegistryFull { max_clients: u64 }
+}
+
+impl heme.core.ClassifyError for NeutrophilError {
+    fn error_class(e: NeutrophilError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig
+            | .PayloadTooLarge { .. }
+            | .HeaderInjection { .. }
+            | .ControlCharForbidden { .. }
+            | .InvalidIdentifier { .. }
+            | .JsonDepthExceeded { .. }
+            | .JsonTooManyTokens { .. }
+            | .JsonStringTooLong { .. }
+            | .JsonTooManyObjectKeys { .. }
+            | .JsonMalformed { .. } => .InvalidInput
+            .RateLimited { .. } => .Overloaded
+            .ClientRegistryFull { .. } => .BudgetExceeded
+        }
+    }
+}
+
+/// Stable machine-readable error code for `NeutrophilError`.
+pub fn NeutrophilError.code(e: NeutrophilError) -> str {
+    match e {
+        .InvalidConfig => "NEU_INVALID_CONFIG"
+        .PayloadTooLarge { .. } => "NEU_PAYLOAD_TOO_LARGE"
+        .HeaderInjection { .. } => "NEU_HEADER_INJECTION"
+        .ControlCharForbidden { .. } => "NEU_CONTROL_CHAR_FORBIDDEN"
+        .InvalidIdentifier { .. } => "NEU_INVALID_IDENTIFIER"
+        .JsonDepthExceeded { .. } => "NEU_JSON_DEPTH_EXCEEDED"
+        .JsonTooManyTokens { .. } => "NEU_JSON_TOO_MANY_TOKENS"
+        .JsonStringTooLong { .. } => "NEU_JSON_STRING_TOO_LONG"
+        .JsonTooManyObjectKeys { .. } => "NEU_JSON_TOO_MANY_OBJECT_KEYS"
+        .JsonMalformed { .. } => "NEU_JSON_MALFORMED"
+        .RateLimited { .. } => "NEU_RATE_LIMITED"
+        .ClientRegistryFull { .. } => "NEU_CLIENT_REGISTRY_FULL"
+    }
+}
+
+/// Converts `e` into a cross-module `heme.core.HemeError`.
+pub fn NeutrophilError.to_heme_error(e: NeutrophilError, move detail: str) -> heme.core.HemeError {
+    let code = NeutrophilError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}

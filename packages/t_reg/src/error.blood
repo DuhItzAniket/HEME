@@ -1,0 +1,184 @@
+/// Adaptive concurrency control, backpressure, and multi-tenant quota governance for Project HEME
+/// (`namespace heme.t_reg`).
+///
+/// Plain-English summary: provides pure, zero-capability (`caps: []`) adaptive concurrency limiters
+/// (`AimdLimiter`, `VegasLimiter`), compiler-enforced non-leakable linear admission handles
+/// (`ConcurrencyLease`, `TenantLease`), and a HashDoS-safe multi-tenant concurrency and cost-unit
+/// governor (`QuotaGovernor`) built strictly on overflow-free checked `u64` integer math.
+///
+/// Biological rationale (`NAMING_RATIONALE.md` #18): Regulatory T cells (Tregs) enforce
+/// self-tolerance and suppress runaway immune escalation so defense mechanisms never trigger
+/// self-inflicted overload. `heme.t_reg` translates this into explicit, deterministic concurrency
+/// and quota ceilings—never opaque heuristic suppression.
+namespace heme.t_reg
+
+/// Maximum validated concurrency limit (`1_000_000` simultaneous leases), keeping basis-point
+/// products (`limit * 10_000 <= 10^10 << std.u64.MAX`) strictly overflow-free with zero floats.
+pub const MAX_CONCURRENCY_LIMIT: u64 = 1_000_000u64
+
+/// Maximum validated tenant cardinality for a single `QuotaGovernor` (`16_384` tenants).
+pub const MAX_TENANTS: u64 = 16_384u64
+
+/// Maximum allowed byte length of a validated tenant identifier (`128` ASCII bytes).
+pub const MAX_TENANT_ID_BYTES: u64 = 128u64
+
+/// Internal limiter kind tag stored in `ConcurrencyLease` to prevent cross-limiter misuse.
+priv const LEASE_KIND_AIMD: u8 = 1u8
+priv const LEASE_KIND_VEGAS: u8 = 2u8
+
+/// Copyable, secret-free error taxonomy for `heme.t_reg`.
+/// Contains zero arbitrary strings so errors and telemetry never leak credentials or secrets.
+@derive(Copy, Eq, Show)
+pub enum TregError {
+    InvalidConfig
+    InvalidTenantId
+    LimitReached { limit: u64, in_flight: u64 }
+    QuotaExceeded { requested: u64, available: u64 }
+    TenantRegistryFull { max_tenants: u64 }
+    UnknownTenant
+    DuplicateTenant
+    InvalidSample
+    AttenuationWidening
+}
+
+impl heme.core.ClassifyError for TregError {
+    fn error_class(e: TregError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidTenantId | .InvalidSample => .InvalidInput
+            .LimitReached { .. } | .TenantRegistryFull { .. } => .Overloaded
+            .QuotaExceeded { .. } => .BudgetExceeded
+            .UnknownTenant => .NotFound
+            .DuplicateTenant => .Conflict
+            .AttenuationWidening => .Forbidden
+        }
+    }
+}
+
+/// Stable machine-readable error code for `TregError`.
+pub fn TregError.code(e: TregError) -> str {
+    match e {
+        .InvalidConfig => "TREG_INVALID_CONFIG"
+        .InvalidTenantId => "TREG_INVALID_TENANT_ID"
+        .LimitReached { .. } => "TREG_LIMIT_REACHED"
+        .QuotaExceeded { .. } => "TREG_QUOTA_EXCEEDED"
+        .TenantRegistryFull { .. } => "TREG_TENANT_REGISTRY_FULL"
+        .UnknownTenant => "TREG_UNKNOWN_TENANT"
+        .DuplicateTenant => "TREG_DUPLICATE_TENANT"
+        .InvalidSample => "TREG_INVALID_SAMPLE"
+        .AttenuationWidening => "TREG_ATTENUATION_WIDENING"
+    }
+}
+
+/// Converts a `TregError` into a canonical cross-module `heme.core.HemeError`.
+pub fn TregError.to_heme_error(e: TregError, move detail: str) -> heme.core.HemeError {
+    let code = TregError.code(e)
+    let class = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.detailed(
+        class,
+        class.default_severity(),
+        class.default_origin(),
+        move code,
+        move detail,
+        .None,
+    )
+}
+
+/// Compiler-enforced non-leakable concurrency lease minted by `AimdLimiter` or `VegasLimiter`.
+///
+/// The Blood compiler statically requires every `ConcurrencyLease` to be consumed via
+/// `complete_ok`, `complete_dropped`, or `cancel`, guaranteeing `in_flight` counters can never
+/// drift or leak across early `?` return paths.
+pub linear struct ConcurrencyLease {
+    priv kind: u8
+    priv epoch: u64
+    priv in_flight_at_acquire: u64
+    priv limit_at_acquire: u64
+}
+
+/// Returns the limiter epoch active when this lease was minted.
+pub fn ConcurrencyLease.epoch(lease: ConcurrencyLease) -> u64 {
+    lease.epoch
+}
+
+/// Returns the limiter's `in_flight` count immediately after this lease was admitted.
+pub fn ConcurrencyLease.in_flight_at_acquire(lease: ConcurrencyLease) -> u64 {
+    lease.in_flight_at_acquire
+}
+
+/// Returns the limiter's active concurrency ceiling at the moment this lease was admitted.
+pub fn ConcurrencyLease.limit_at_acquire(lease: ConcurrencyLease) -> u64 {
+    lease.limit_at_acquire
+}
+
+/// Point-in-time snapshot of adaptive concurrency limiter state and counters.
+@derive(Eq, Show)
+pub struct LimiterStats {
+    pub limit: u64
+    pub min_limit: u64
+    pub max_limit: u64
+    pub in_flight: u64
+    pub peak_in_flight: u64
+    pub total_admitted: u64
+    pub total_rejected: u64
+    pub total_succeeded: u64
+    pub total_dropped: u64
+    pub total_cancelled: u64
+    pub total_backoffs: u64
+    pub min_rtt_ns: u64
+    pub last_rtt_ns: u64
+}
+
+/// Exact, overflow-free `floor((a * b) / d)` for any `a, b: u64` and `d > 0`, saturating at
+/// `std.u64.MAX` if the mathematical quotient exceeds `std.u64.MAX`. Never traps on overflow
+/// or division by zero (`d == 0` returns `0` defensively).
+priv fn mul_div_floor_u64(a: u64, b: u64, d: u64) -> u64 {
+    if a == 0u64 || b == 0u64 || d == 0u64 {
+        return 0u64
+    }
+    // Fast path: direct product fits inside `u64` without overflow.
+    if b <= std.u64.MAX / a {
+        return (a * b) / d
+    }
+    // Slow path: binary modular accumulation using the smaller factor as multiplier.
+    // Every subtraction is guarded by `add_r < d` and `rem < d`, so zero overflow/underflow
+    // can occur even when `a == std.u64.MAX`, `b == std.u64.MAX`, or `d == std.u64.MAX`.
+    let x = if a <= b { a } else { b }
+    let y = if a <= b { b } else { a }
+    let quot = 0u64
+    let rem = 0u64
+    let add_q = y / d
+    let add_r = y % d
+
+    while x > 0u64 {
+        if (x & 1u64) != 0u64 {
+            quot = heme.core.saturating_add_u64(quot, add_q)
+            let gap = d - add_r
+            if rem >= gap {
+                rem = rem - gap
+                quot = heme.core.saturating_add_u64(quot, 1u64)
+            } else {
+                rem = rem + add_r
+            }
+        }
+        if x > 1u64 {
+            add_q = heme.core.saturating_add_u64(add_q, add_q)
+            let gap = d - add_r
+            if add_r >= gap {
+                add_r = add_r - gap
+                add_q = heme.core.saturating_add_u64(add_q, 1u64)
+            } else {
+                add_r = add_r + add_r
+            }
+        }
+        x = x >> 1u64
+    }
+    quot
+}
+
+/// Applies multiplicative backoff `floor(limit * backoff_bps / 10_000)`, clamped to `min_limit`.
+/// Because `limit <= MAX_CONCURRENCY_LIMIT` and `1 <= backoff_bps <= 9_999`, the product never
+/// overflows and strictly decreases `limit` whenever `limit > min_limit`.
+priv fn apply_backoff_u64(limit: u64, min_limit: u64, backoff_bps: heme.core.BasisPoints) -> u64 {
+    let scaled = mul_div_floor_u64(limit, backoff_bps.raw(), heme.core.BPS_SCALE)
+    if scaled < min_limit { min_limit } else { scaled }
+}

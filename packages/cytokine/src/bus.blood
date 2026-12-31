@@ -1,0 +1,988 @@
+/// Thread-safe, bounded, typed fan-out topic bus (`linear TopicBus<E>`) and compiler-enforced
+/// linear channel subscriptions (`linear Subscription<E>`) for Project HEME
+/// (`namespace heme.cytokine`).
+///
+/// Plain-English engineering summary: delivers typed `EventEnvelope<E>` values to bounded
+/// per-subscriber `std.sync.Channel` queues (zero stored capturing closures per `ADR-0002`),
+/// enforces `FailFast` / `DropNewest` / `DropOldest` backpressure and `max_subscribers` storm
+/// caps, releases all channel references deterministically via linear handles, and supports
+/// immediate `CancelToken` wakeup on `Subscription.recv_timeout` and `TopicBus.publish_timeout`.
+namespace heme.cytokine
+
+priv const MAX_I64_NS: u64 = 9_223_372_036_854_775_807
+
+priv linear struct SubscriberSlot<E: std.Portable> {
+    id: u64
+    channel: std.sync.Shared<std.sync.Channel<EventEnvelope<E>>>
+}
+
+priv fn close_and_release_slot<E: std.Portable>(move slot: SubscriberSlot<E>) {
+    let SubscriberSlot { channel, .. } = move slot
+    channel.with { ch => ch.close() }
+    std.sync.Shared.release_with(move channel) { move ch =>
+        ch.release()
+    }
+}
+
+priv fn release_slot_handle<E: std.Portable>(move slot: SubscriberSlot<E>) {
+    let SubscriberSlot { channel, .. } = move slot
+    std.sync.Shared.release_with(move channel) { move ch =>
+        ch.release()
+    }
+}
+
+priv linear struct BusState<E: std.Portable> {
+    topic: heme.core.ComponentId
+    cfg: TopicConfig
+    slots: Vec<SubscriberSlot<E>>
+    next_sub_id: u64
+    next_seq: u64
+    total_published: u64
+    total_fanout_attempts: u64
+    total_delivered: u64
+    total_dropped: u64
+    total_evicted: u64
+    total_closed_removed: u64
+    closed: bool
+}
+
+priv fn dispose_bus_state<E: std.Portable>(move st: BusState<E>) {
+    let BusState { slots, .. } = move st
+    Vec.drain_with(move slots) { move slot =>
+        close_and_release_slot(move slot)
+    }
+}
+
+priv fn parse_topic_id(topic: str) -> heme.core.ComponentId fails { CytokineError } {
+    try {
+        heme.core.ComponentId.parse(topic)?
+    } catch {
+        heme.core.CoreError.Empty => fail CytokineError.InvalidConfig { reason: "topic name cannot be empty" }
+        heme.core.CoreError.TooLong { .. } => fail CytokineError.InvalidConfig { reason: "topic name exceeds ComponentId max length" }
+        heme.core.CoreError.InvalidChar { .. } => fail CytokineError.InvalidConfig { reason: "topic name must be lowercase [a-z][a-z0-9._-] without .. or trailing ." }
+        _ => fail CytokineError.InvalidConfig { reason: "invalid topic name" }
+    }
+}
+
+priv fn prune_closed_slots<E: std.Portable>(mut st: BusState<E>) -> u64 {
+    let removed = 0u64
+    let i = 0u64
+    while i < st.slots.len() {
+        let is_closed = st.slots[i].channel.with { ch => ch.is_closed() }
+        if is_closed {
+            let dead_opt: Option<SubscriberSlot<E>> = try {
+                .Some(st.slots.swap_remove(i)?)
+            } catch {
+                std.NotFound => .None
+            }
+            match move dead_opt {
+                .Some(dead) => {
+                    release_slot_handle(move dead)
+                    removed = heme.core.saturating_add_u64(removed, 1u64)
+                }
+                .None => {
+                    i = i + 1u64
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if removed > 0u64 {
+        st.total_closed_removed = heme.core.saturating_add_u64(st.total_closed_removed, removed)
+    }
+    removed
+}
+
+/// Compiler-enforced linear subscription handle bound to one bounded subscriber queue on a `TopicBus`.
+/// Every `Subscription<E>` MUST be consumed via `TopicBus.unsubscribe(move sub)` or
+/// `Subscription.close(move sub)`, preventing leaked channel buffers or dangling fan-out slots.
+pub linear struct Subscription<E: std.Portable> {
+    priv id: u64
+    priv topic: heme.core.ComponentId
+    priv capacity: u64
+    priv channel: std.sync.Shared<std.sync.Channel<EventEnvelope<E>>>
+    priv bus_closed: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Thread-safe, bounded, typed in-process fan-out topic bus (`linear`).
+/// Multiple concurrent producers may obtain refcounted handles via `TopicBus.share`; dispose
+/// handles with `TopicBus.release(move bus)` or shut down the topic immediately with
+/// `TopicBus.shutdown(bus)` / `TopicBus.close(move bus)`.
+pub linear struct TopicBus<E: std.Portable> {
+    priv inner: std.sync.Shared<std.sync.Mutex<BusState<E>>>
+    priv bus_closed: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Constructs a validated, bounded `TopicBus<E>` for lowercase topic identifier `topic`.
+pub fn TopicBus.new<E: std.Portable>(
+    topic: str,
+    cfg: TopicConfig,
+) -> TopicBus<E> fails { CytokineError } {
+    let topic_id = parse_topic_id(topic)?
+    TopicConfig.validate(cfg)?
+    let st = BusState {
+        topic: topic_id,
+        cfg,
+        slots: Vec.new_linear<SubscriberSlot<E>>(),
+        next_sub_id: 1u64,
+        next_seq: 1u64,
+        total_published: 0u64,
+        total_fanout_attempts: 0u64,
+        total_delivered: 0u64,
+        total_dropped: 0u64,
+        total_evicted: 0u64,
+        total_closed_removed: 0u64,
+        closed: false,
+    }
+    let inner = std.sync.Shared.new_mutex<BusState<E>>(move st)
+    let bus_closed = std.sync.Shared.new_atomic<bool>(false)
+    TopicBus { inner, bus_closed }
+}
+
+/// Mints a refcounted `TopicBus<E>` handle pointing at the same underlying topic (usable across
+/// `std.tasks` `scope`/`fork` producers). Dispose each shared handle with `TopicBus.release`.
+pub fn TopicBus.share<E: std.Portable>(bus: TopicBus<E>) -> TopicBus<E> {
+    TopicBus {
+        inner: bus.inner.share(),
+        bus_closed: bus.bus_closed.share(),
+    }
+}
+
+/// Returns the validated topic identifier of `bus`.
+pub fn TopicBus.topic<E: std.Portable>(bus: TopicBus<E>) -> heme.core.ComponentId {
+    bus.inner.with_mutex { mut st => st.topic.clone() }
+}
+
+/// Returns the immutable `TopicConfig` governing `bus`.
+pub fn TopicBus.config<E: std.Portable>(bus: TopicBus<E>) -> TopicConfig {
+    bus.inner.with_mutex { mut st => st.cfg }
+}
+
+/// Returns `true` iff `bus` has been shut down or closed.
+pub fn TopicBus.is_closed<E: std.Portable>(bus: TopicBus<E>) -> bool {
+    bus.bus_closed.with { flag => flag.load(.Acquire) }
+}
+
+/// Returns a consistent point-in-time `BusStats` snapshot.
+pub fn TopicBus.stats<E: std.Portable>(bus: TopicBus<E>) -> BusStats {
+    bus.inner.with_mutex { mut st =>
+        BusStats {
+            active_subscribers: st.slots.len(),
+            total_published: st.total_published,
+            total_fanout_attempts: st.total_fanout_attempts,
+            total_delivered: st.total_delivered,
+            total_dropped: st.total_dropped,
+            total_evicted: st.total_evicted,
+            total_closed_removed: st.total_closed_removed,
+            next_seq: st.next_seq,
+            closed: st.closed,
+        }
+    }
+}
+
+/// Registers a new bounded `linear Subscription<E>` on `bus`.
+/// Automatically prunes closed subscriptions before checking `max_subscribers`.
+/// Fails `CytokineError.BusClosed` if shut down, or `CytokineError.MaxSubscribersReached` at cap.
+pub fn TopicBus.subscribe<E: std.Portable>(
+    bus: TopicBus<E>,
+) -> Subscription<E> fails { CytokineError } {
+    let closed_flag = bus.bus_closed.share()
+    let created = try {
+        bus.inner.with_mutex { mut st =>
+            if st.closed {
+                fail CytokineError.BusClosed
+            }
+            let _ = prune_closed_slots(mut st)
+            if st.slots.len() >= st.cfg.max_subscribers {
+                fail CytokineError.MaxSubscribersReached { max: st.cfg.max_subscribers }
+            }
+            let id = st.next_sub_id
+            st.next_sub_id = heme.core.saturating_add_u64(id, 1u64)
+
+            let ch = std.sync.Channel.new<EventEnvelope<E>>(st.cfg.subscriber_capacity)
+            let shared_ch = std.sync.Shared.new<std.sync.Channel<EventEnvelope<E>>>(move ch)
+            let sub_ch = shared_ch.share()
+            st.slots.push_linear(SubscriberSlot { id, channel: move shared_ch })
+
+            (id, st.topic.clone(), st.cfg.subscriber_capacity, move sub_ch)
+        }
+    } catch {
+        e => {
+            std.sync.Shared.release_atomic(move closed_flag)
+            fail e
+        }
+    }
+    let (id, topic, capacity, sub_ch) = move created
+    Subscription {
+        id,
+        topic,
+        capacity,
+        channel: move sub_ch,
+        bus_closed: move closed_flag,
+    }
+}
+
+/// Consumes `sub`, closes its channel, and immediately removes its slot from `bus`.
+/// Returns `true` if the subscription was active and removed, or `false` if already pruned/closed.
+pub fn TopicBus.unsubscribe<E: std.Portable>(
+    bus: TopicBus<E>,
+    move sub: Subscription<E>,
+) -> bool {
+    let Subscription { id, channel, bus_closed, .. } = move sub
+    channel.with { ch => ch.close() }
+    std.sync.Shared.release_with(move channel) { move ch =>
+        ch.release()
+    }
+    std.sync.Shared.release_atomic(move bus_closed)
+
+    bus.inner.with_mutex { mut st =>
+        let found: Option<u64> = for i in 0u64..st.slots.len() {
+            if st.slots[i].id == id {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(idx) => {
+                let removed_opt: Option<SubscriberSlot<E>> = try {
+                    .Some(st.slots.swap_remove(idx)?)
+                } catch {
+                    std.NotFound => .None
+                }
+                match move removed_opt {
+                    .Some(slot) => {
+                        release_slot_handle(move slot)
+                        true
+                    }
+                    .None => false
+                }
+            }
+            .None => false
+        }
+    }
+}
+
+priv fn publish_locked<E: std.Clone + std.Portable>(
+    mut st: BusState<E>,
+    payload: E,
+    correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+) -> Result<PublishReport, CytokineError> {
+    if st.closed {
+        return .Err(CytokineError.BusClosed)
+    }
+    let closed_removed = prune_closed_slots(mut st)
+
+    // All-or-nothing pre-check for `FailFast`: if any live subscriber is full, fail
+    // before assigning `event_seq` or performing partial fan-out.
+    if st.cfg.policy == .FailFast {
+        let cap = st.cfg.subscriber_capacity
+        for i in 0u64..st.slots.len() {
+            let cur_len = st.slots[i].channel.with { ch => ch.len() }
+            if cur_len >= cap {
+                return .Err(CytokineError.TopicFull {
+                    subscriber_id: st.slots[i].id,
+                    capacity: cap,
+                })
+            }
+        }
+    }
+
+    let seq = st.next_seq
+    st.next_seq = heme.core.saturating_add_u64(seq, 1u64)
+    st.total_published = heme.core.saturating_add_u64(st.total_published, 1u64)
+
+    let base_env = EventEnvelope {
+        event_seq: seq,
+        topic: st.topic.clone(),
+        correlation_id: correlation_id.clone(),
+        published_at_ns,
+        payload: payload.clone(),
+    }
+
+    let delivered = 0u64
+    let dropped = 0u64
+    let evicted = 0u64
+    let fanout_attempts = 0u64
+
+    let i = 0u64
+    while i < st.slots.len() {
+        let send_res = st.slots[i].channel.with { ch => ch.try_send(base_env.clone()) }
+        match move send_res {
+            .Ok(()) => {
+                delivered = heme.core.saturating_add_u64(delivered, 1u64)
+                fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                i = i + 1u64
+            }
+            .Err(.Closed { .. }) => {
+                let dead_opt: Option<SubscriberSlot<E>> = try {
+                    .Some(st.slots.swap_remove(i)?)
+                } catch {
+                    std.NotFound => .None
+                }
+                match move dead_opt {
+                    .Some(dead) => {
+                        release_slot_handle(move dead)
+                        closed_removed = heme.core.saturating_add_u64(closed_removed, 1u64)
+                        st.total_closed_removed = heme.core.saturating_add_u64(st.total_closed_removed, 1u64)
+                    }
+                    .None => {
+                        i = i + 1u64
+                    }
+                }
+            }
+            .Err(.Full { .. }) => {
+                match st.cfg.policy {
+                    .DropNewest => {
+                        dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                        fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                        i = i + 1u64
+                    }
+                    .DropOldest => {
+                        let did_evict = st.slots[i].channel.with { ch => ch.try_recv() is .Ok(_) }
+                        if did_evict {
+                            evicted = heme.core.saturating_add_u64(evicted, 1u64)
+                        }
+                        let retry_res = st.slots[i].channel.with { ch => ch.try_send(base_env.clone()) }
+                        match move retry_res {
+                            .Ok(()) => {
+                                delivered = heme.core.saturating_add_u64(delivered, 1u64)
+                                fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                i = i + 1u64
+                            }
+                            .Err(.Full { .. }) => {
+                                dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                i = i + 1u64
+                            }
+                            .Err(.Closed { .. }) => {
+                                let dead_opt: Option<SubscriberSlot<E>> = try {
+                                    .Some(st.slots.swap_remove(i)?)
+                                } catch {
+                                    std.NotFound => .None
+                                }
+                                match move dead_opt {
+                                    .Some(dead) => {
+                                        release_slot_handle(move dead)
+                                        closed_removed = heme.core.saturating_add_u64(closed_removed, 1u64)
+                                        st.total_closed_removed = heme.core.saturating_add_u64(st.total_closed_removed, 1u64)
+                                    }
+                                    .None => {
+                                        i = i + 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .FailFast => {
+                        dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                        fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                        st.total_fanout_attempts = heme.core.saturating_add_u64(st.total_fanout_attempts, fanout_attempts)
+                        st.total_delivered = heme.core.saturating_add_u64(st.total_delivered, delivered)
+                        st.total_dropped = heme.core.saturating_add_u64(st.total_dropped, dropped)
+                        st.total_evicted = heme.core.saturating_add_u64(st.total_evicted, evicted)
+                        return .Err(CytokineError.TopicFull {
+                            subscriber_id: st.slots[i].id,
+                            capacity: st.cfg.subscriber_capacity,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    st.total_fanout_attempts = heme.core.saturating_add_u64(st.total_fanout_attempts, fanout_attempts)
+    st.total_delivered = heme.core.saturating_add_u64(st.total_delivered, delivered)
+    st.total_dropped = heme.core.saturating_add_u64(st.total_dropped, dropped)
+    st.total_evicted = heme.core.saturating_add_u64(st.total_evicted, evicted)
+
+    .Ok(PublishReport {
+        event_seq: seq,
+        delivered,
+        dropped,
+        evicted,
+        closed_removed,
+    })
+}
+
+priv fn publish_core<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move payload: E,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+) -> PublishReport fails { CytokineError } {
+    let outcome = bus.inner.with_mutex { mut st =>
+        publish_locked(mut st, payload, correlation_id, published_at_ns)
+    }
+    match outcome {
+        .Ok(rep) => rep
+        .Err(err) => fail err
+    }
+}
+
+/// Non-blocking publish assigning the next monotonic `event_seq` (`1, 2, 3, ...`) and enforcing
+/// the configured `BackpressurePolicy` (`FailFast`, `DropNewest`, or `DropOldest`).
+pub fn TopicBus.publish<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move payload: E,
+    published_at_ns: u64,
+) -> PublishReport fails { CytokineError } {
+    publish_core(bus, move payload, .None, published_at_ns)?
+}
+
+/// Non-blocking publish attaching an explicit optional `heme.core.CorrelationId`.
+pub fn TopicBus.publish_with_correlation<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move payload: E,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+) -> PublishReport fails { CytokineError } {
+    publish_core(bus, move payload, move correlation_id, published_at_ns)?
+}
+
+/// Context-aware non-blocking publish automatically reading `heme.plasma.Ctx.correlation_id()`.
+pub fn TopicBus.publish_from_ctx<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move payload: E,
+    published_at_ns: u64,
+) -> PublishReport needs { heme.plasma.Ctx } fails { CytokineError } {
+    let cid = heme.plasma.Ctx.correlation_id()
+    publish_core(bus, move payload, .Some(cid), published_at_ns)?
+}
+
+/// Publishes a pre-built `EventEnvelope<E>`, stamping it with the bus's topic and next monotonic
+/// `event_seq` while preserving `correlation_id` and `published_at_ns`.
+pub fn TopicBus.publish_envelope<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move env: EventEnvelope<E>,
+) -> PublishReport fails { CytokineError } {
+    let EventEnvelope { correlation_id, published_at_ns, payload, .. } = move env
+    publish_core(bus, move payload, move correlation_id, published_at_ns)?
+}
+
+/// Cancellable timed delivery: snapshots live subscriber channel handles under the bus lock,
+/// releases the lock BEFORE waiting (preventing deadlock with `unsubscribe` / `shutdown`),
+/// and delivers to each subscriber waiting up to `timeout_ns` when a queue is full.
+/// Fails `CytokineError.Cancelled` if the enclosing scope cancels, `CytokineError.BusClosed`
+/// if shut down, or `CytokineError.SendTimedOut` if any subscriber remains full past `timeout_ns`.
+pub fn TopicBus.publish_timeout<E: std.Clone + std.Portable>(
+    bus: TopicBus<E>,
+    move payload: E,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+    timeout_ns: u64,
+) -> PublishReport needs { std.tasks.Tasks } fails { CytokineError } {
+    scope {
+        let tok = std.tasks.scope_token()
+        if tok.is_cancelled() {
+            fail CytokineError.Cancelled
+        }
+
+        let snap = bus.inner.with_mutex { mut st =>
+            if st.closed {
+                fail CytokineError.BusClosed
+            }
+            let closed_removed = prune_closed_slots(mut st)
+            let seq = st.next_seq
+            st.next_seq = heme.core.saturating_add_u64(seq, 1u64)
+            st.total_published = heme.core.saturating_add_u64(st.total_published, 1u64)
+
+            let targets = Vec.new_linear<SubscriberSlot<E>>()
+            for i in 0u64..st.slots.len() {
+                targets.push_linear(SubscriberSlot {
+                    id: st.slots[i].id,
+                    channel: st.slots[i].channel.share(),
+                })
+            }
+            (seq, st.topic.clone(), closed_removed, move targets)
+        }
+
+        let (seq, topic, closed_removed, targets) = move snap
+        let base_env = EventEnvelope {
+            event_seq: seq,
+            topic,
+            correlation_id,
+            published_at_ns,
+            payload,
+        }
+
+        let clamped_ns = if timeout_ns > MAX_I64_NS { MAX_I64_NS } else { timeout_ns }
+        let delivered = 0u64
+        let dropped = 0u64
+        let fanout_attempts = 0u64
+        let extra_closed = 0u64
+        let failure: Option<CytokineError> = .None
+
+        // Always iterate and dispose EVERY snapshotted linear handle cleanly on all paths.
+        for slot in move targets {
+            let SubscriberSlot { id, channel } = move slot
+            let skip = failure is .Some(_)
+            if !skip {
+                if tok.is_cancelled() {
+                    failure = .Some(CytokineError.Cancelled)
+                } else {
+                    let fast = channel.with { ch => ch.try_send(base_env.clone()) }
+                    match move fast {
+                        .Ok(()) => {
+                            delivered = heme.core.saturating_add_u64(delivered, 1u64)
+                            fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                        }
+                        .Err(.Closed { .. }) => {
+                            extra_closed = heme.core.saturating_add_u64(extra_closed, 1u64)
+                        }
+                        .Err(.Full { .. }) => {
+                            if clamped_ns == 0u64 {
+                                dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                failure = .Some(CytokineError.SendTimedOut {
+                                    subscriber_id: id,
+                                    timeout_ns,
+                                })
+                            } else {
+                                // `with_timeout` cancels its child scope after `clamped_ns`;
+                                // `Channel.send` wakes immediately on cancellation or channel close.
+                                let outcome_code = std.sync.Atomic.new<u8>(0u8)
+                                let timed_out = try {
+                                    with_timeout(std.time.Duration { ns: clamped_ns.to_i64() }) {
+                                        let r = channel.with { ch => ch.send(base_env.clone()) }
+                                        match move r {
+                                            .Ok(()) => outcome_code.store(1u8, .Release)
+                                            .Err(.Closed { .. }) => outcome_code.store(2u8, .Release)
+                                            .Err(.Full { .. }) => outcome_code.store(3u8, .Release)
+                                        }
+                                    }
+                                    false
+                                } catch {
+                                    std.tasks.Timeout {} => true
+                                }
+                                let code = outcome_code.load(.Acquire)
+                                if code == 1u8 {
+                                    delivered = heme.core.saturating_add_u64(delivered, 1u64)
+                                    fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                } else if timed_out {
+                                    dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                    fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                    if tok.is_cancelled() {
+                                        failure = .Some(CytokineError.Cancelled)
+                                    } else {
+                                        failure = .Some(CytokineError.SendTimedOut {
+                                            subscriber_id: id,
+                                            timeout_ns,
+                                        })
+                                    }
+                                } else if code == 2u8 {
+                                    if tok.is_cancelled() {
+                                        dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                        fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                        failure = .Some(CytokineError.Cancelled)
+                                    } else if bus.is_closed() {
+                                        dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                        fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                        failure = .Some(CytokineError.BusClosed)
+                                    } else {
+                                        extra_closed = heme.core.saturating_add_u64(extra_closed, 1u64)
+                                    }
+                                } else {
+                                    dropped = heme.core.saturating_add_u64(dropped, 1u64)
+                                    fanout_attempts = heme.core.saturating_add_u64(fanout_attempts, 1u64)
+                                    failure = .Some(CytokineError.SendTimedOut {
+                                        subscriber_id: id,
+                                        timeout_ns,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sync.Shared.release_with(move channel) { move ch =>
+                ch.release()
+            }
+        }
+
+        let pruned_after = bus.inner.with_mutex { mut st =>
+            st.total_fanout_attempts = heme.core.saturating_add_u64(st.total_fanout_attempts, fanout_attempts)
+            st.total_delivered = heme.core.saturating_add_u64(st.total_delivered, delivered)
+            st.total_dropped = heme.core.saturating_add_u64(st.total_dropped, dropped)
+            let p = if extra_closed > 0u64 { prune_closed_slots(mut st) } else { 0u64 }
+            p
+        }
+
+        match failure {
+            .Some(err) => fail err
+            .None => PublishReport {
+                event_seq: seq,
+                delivered,
+                dropped,
+                evicted: 0u64,
+                closed_removed: heme.core.saturating_add_u64(closed_removed, pruned_after),
+            }
+        }
+    }
+}
+
+/// Immediately marks `bus` closed and closes every subscriber channel so all blocked
+/// `recv` / `recv_timeout` waiters wake immediately with `CytokineError.BusClosed`.
+/// Does not consume `bus`, allowing concurrent tasks to join before `TopicBus.close(move bus)`.
+pub fn TopicBus.shutdown<E: std.Portable>(bus: TopicBus<E>) {
+    bus.bus_closed.with { flag => flag.store(true, .Release) }
+    let drained = bus.inner.with_mutex { mut st =>
+        st.closed = true
+        let old = Vec.new_linear<SubscriberSlot<E>>()
+        while st.slots.len() > 0u64 {
+            let popped: Option<SubscriberSlot<E>> = try {
+                .Some(st.slots.pop()?)
+            } catch {
+                std.NotFound => .None
+            }
+            match move popped {
+                .Some(slot) => old.push_linear(move slot)
+                .None => break
+            }
+        }
+        old
+    }
+    Vec.drain_with(move drained) { move slot =>
+        close_and_release_slot(move slot)
+    }
+}
+
+/// Consumes `bus`, shuts down the topic (waking all subscribers immediately), and releases
+/// this handle's reference to the shared state.
+pub fn TopicBus.close<E: std.Portable>(move bus: TopicBus<E>) {
+    TopicBus.shutdown(bus)
+    TopicBus.release(move bus)
+}
+
+/// Releases one refcounted `TopicBus<E>` handle without shutting down the topic while other
+/// handles remain live; disposes all remaining state cleanly when the last handle drops.
+pub fn TopicBus.release<E: std.Portable>(move bus: TopicBus<E>) {
+    let TopicBus { inner, bus_closed } = move bus
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        dispose_bus_state(move st)
+    }
+    std.sync.Shared.release_atomic(move bus_closed)
+}
+
+// ---------------------------------------------------------------------------
+// `Subscription<E>` receiver methods
+// ---------------------------------------------------------------------------
+
+/// Returns the unique monotonic subscriber identifier assigned by `TopicBus.subscribe`.
+pub fn Subscription.id<E: std.Portable>(sub: Subscription<E>) -> u64 {
+    sub.id
+}
+
+/// Borrows the validated topic identifier of `sub`.
+pub fn Subscription.topic<E: std.Portable>(sub: Subscription<E>) -> view heme.core.ComponentId from { sub } {
+    sub.topic
+}
+
+/// Returns the bounded queue capacity configured for `sub`.
+pub fn Subscription.capacity<E: std.Portable>(sub: Subscription<E>) -> u64 {
+    sub.capacity
+}
+
+/// Returns the number of events currently buffered in `sub`'s queue.
+pub fn Subscription.buffered<E: std.Portable>(sub: Subscription<E>) -> u64 {
+    sub.channel.with { ch => ch.len() }
+}
+
+/// Returns `true` iff `sub`'s underlying channel has been closed.
+pub fn Subscription.is_closed<E: std.Portable>(sub: Subscription<E>) -> bool {
+    sub.channel.with { ch => ch.is_closed() }
+}
+
+priv fn closed_error_for<E: std.Portable>(sub: Subscription<E>) -> CytokineError {
+    let is_bus_down = sub.bus_closed.with { flag => flag.load(.Acquire) }
+    if is_bus_down {
+        CytokineError.BusClosed
+    } else {
+        CytokineError.SubscriberClosed { subscriber_id: sub.id }
+    }
+}
+
+/// Non-blocking receive: returns `.Some(env)` if an event is buffered, `.None` if empty,
+/// or fails `CytokineError.BusClosed` / `CytokineError.SubscriberClosed` once closed and drained.
+pub fn Subscription.try_recv<E: std.Portable>(
+    sub: Subscription<E>,
+) -> Option<EventEnvelope<E>> fails { CytokineError } {
+    let r = sub.channel.with { ch => ch.try_recv() }
+    if r.is_ok() {
+        return std.Result.ok(move r)
+    }
+    match std.Result.err(move r) {
+        .Some(.Closed) => fail closed_error_for(sub)
+        .Some(.Empty) | .None => .None
+    }
+}
+
+/// Cancellable blocking receive waiting up to `timeout_ns` nanoseconds via structured
+/// `with_timeout` over `Channel.recv` (zero clones on receive).
+/// Wakes IMMEDIATELY on enclosing `std.tasks` `CancelToken` cancellation (`CytokineError.Cancelled`)
+/// or `TopicBus.shutdown`/`close` (`CytokineError.BusClosed`), returning `.None` on timeout.
+pub fn Subscription.recv_timeout<E: std.Portable>(
+    sub: Subscription<E>,
+    timeout_ns: u64,
+) -> Option<EventEnvelope<E>> needs { std.tasks.Tasks } fails { CytokineError } {
+    SubscriptionHandle.recv_timeout(sub.handle(), timeout_ns)?
+}
+
+/// Drains all currently buffered events from `sub` in FIFO order without blocking.
+pub fn Subscription.drain_buffered<E: std.Portable>(
+    sub: Subscription<E>,
+) -> Vec<EventEnvelope<E>> {
+    let out = Vec.new<EventEnvelope<E>>()
+    let _ = sub.channel.with { ch => ch.drain(mut out) }
+    out
+}
+
+/// Consumes `sub`, closes its channel (allowing the bus to prune the dead slot automatically
+/// on the next `publish` or `subscribe`), and releases all underlying references.
+pub fn Subscription.close<E: std.Portable>(move sub: Subscription<E>) {
+    let Subscription { channel, bus_closed, .. } = move sub
+    channel.with { ch => ch.close() }
+    std.sync.Shared.release_with(move channel) { move ch =>
+        ch.release()
+    }
+    std.sync.Shared.release_atomic(move bus_closed)
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `Shareable` handles for concurrent `std.tasks` `scope` / `fork` tasks
+// ---------------------------------------------------------------------------
+
+/// Borrowed, `Copy + Shareable` handle to a `TopicBus<E>` for concurrent `scope` / `fork`
+/// producers. Because `TopicBus<E>` is `linear`, concurrent tasks borrow `let h = bus.handle()`
+/// (`from { bus }`): the compiler statically guarantees `bus` cannot be closed until every
+/// task borrowing `h` has joined.
+@derive(Copy)
+pub struct TopicBusHandle<E: std.Portable> {
+    priv inner: view std.sync.Shared<std.sync.Mutex<BusState<E>>>
+    priv bus_closed: view std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Borrows a `Shareable` producer handle to `bus` for concurrent `std.tasks` `scope` / `fork` tasks.
+pub fn TopicBus.handle<E: std.Portable>(bus: TopicBus<E>) -> TopicBusHandle<E> from { bus } {
+    TopicBusHandle {
+        inner: bus.inner,
+        bus_closed: bus.bus_closed,
+    }
+}
+
+pub fn TopicBusHandle.is_closed<E: std.Portable>(h: TopicBusHandle<E>) -> bool {
+    h.bus_closed.with { flag => flag.load(.Acquire) }
+}
+
+pub fn TopicBusHandle.stats<E: std.Portable>(h: TopicBusHandle<E>) -> BusStats {
+    h.inner.with_mutex { mut st =>
+        BusStats {
+            active_subscribers: st.slots.len(),
+            total_published: st.total_published,
+            total_fanout_attempts: st.total_fanout_attempts,
+            total_delivered: st.total_delivered,
+            total_dropped: st.total_dropped,
+            total_evicted: st.total_evicted,
+            total_closed_removed: st.total_closed_removed,
+            next_seq: st.next_seq,
+            closed: st.closed,
+        }
+    }
+}
+
+pub fn TopicBusHandle.publish<E: std.Clone + std.Portable>(
+    h: TopicBusHandle<E>,
+    move payload: E,
+    published_at_ns: u64,
+) -> PublishReport fails { CytokineError } {
+    let outcome = h.inner.with_mutex { mut st =>
+        publish_locked(mut st, payload, .None, published_at_ns)
+    }
+    match outcome {
+        .Ok(rep) => rep
+        .Err(err) => fail err
+    }
+}
+
+pub fn TopicBusHandle.publish_from_ctx<E: std.Clone + std.Portable>(
+    h: TopicBusHandle<E>,
+    move payload: E,
+    published_at_ns: u64,
+) -> PublishReport needs { heme.plasma.Ctx } fails { CytokineError } {
+    let cid = heme.plasma.Ctx.correlation_id()
+    let cid_opt: Option<heme.core.CorrelationId> = .Some(cid)
+    let outcome = h.inner.with_mutex { mut st =>
+        publish_locked(mut st, payload, cid_opt, published_at_ns)
+    }
+    match outcome {
+        .Ok(rep) => rep
+        .Err(err) => fail err
+    }
+}
+
+pub fn TopicBusHandle.publish_timeout<E: std.Clone + std.Portable>(
+    h: TopicBusHandle<E>,
+    move payload: E,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+    timeout_ns: u64,
+) -> PublishReport needs { std.tasks.Tasks } fails { CytokineError } {
+    let owned_bus = TopicBus {
+        inner: h.inner.share(),
+        bus_closed: h.bus_closed.share(),
+    }
+    defer TopicBus.release(move owned_bus)
+    TopicBus.publish_timeout(owned_bus, move payload, move correlation_id, published_at_ns, timeout_ns)?
+}
+
+pub fn TopicBusHandle.shutdown<E: std.Portable>(h: TopicBusHandle<E>) {
+    h.bus_closed.with { flag => flag.store(true, .Release) }
+    let drained = h.inner.with_mutex { mut st =>
+        st.closed = true
+        let old = Vec.new_linear<SubscriberSlot<E>>()
+        while st.slots.len() > 0u64 {
+            let popped: Option<SubscriberSlot<E>> = try {
+                .Some(st.slots.pop()?)
+            } catch {
+                std.NotFound => .None
+            }
+            match move popped {
+                .Some(slot) => old.push_linear(move slot)
+                .None => break
+            }
+        }
+        old
+    }
+    Vec.drain_with(move drained) { move slot =>
+        close_and_release_slot(move slot)
+    }
+}
+
+/// Borrowed, `Copy + Shareable` handle to a `Subscription<E>` for concurrent `scope` / `fork`
+/// consumers. Compiler statically guarantees `sub` cannot be closed until every task borrowing
+/// `h` has joined.
+@derive(Copy)
+pub struct SubscriptionHandle<E: std.Portable> {
+    priv id: u64
+    priv capacity: u64
+    priv channel: view std.sync.Shared<std.sync.Channel<EventEnvelope<E>>>
+    priv bus_closed: view std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Borrows a `Shareable` consumer handle to `sub` for concurrent `std.tasks` `scope` / `fork` tasks.
+pub fn Subscription.handle<E: std.Portable>(sub: Subscription<E>) -> SubscriptionHandle<E> from { sub } {
+    SubscriptionHandle {
+        id: sub.id,
+        capacity: sub.capacity,
+        channel: sub.channel,
+        bus_closed: sub.bus_closed,
+    }
+}
+
+pub fn SubscriptionHandle.id<E: std.Portable>(h: SubscriptionHandle<E>) -> u64 {
+    h.id
+}
+
+pub fn SubscriptionHandle.capacity<E: std.Portable>(h: SubscriptionHandle<E>) -> u64 {
+    h.capacity
+}
+
+pub fn SubscriptionHandle.buffered<E: std.Portable>(h: SubscriptionHandle<E>) -> u64 {
+    h.channel.with { ch => ch.len() }
+}
+
+pub fn SubscriptionHandle.is_closed<E: std.Portable>(h: SubscriptionHandle<E>) -> bool {
+    h.channel.with { ch => ch.is_closed() }
+}
+
+priv fn handle_closed_error<E: std.Portable>(h: SubscriptionHandle<E>) -> CytokineError {
+    let is_bus_down = h.bus_closed.with { flag => flag.load(.Acquire) }
+    if is_bus_down {
+        CytokineError.BusClosed
+    } else {
+        CytokineError.SubscriberClosed { subscriber_id: h.id }
+    }
+}
+
+pub fn SubscriptionHandle.try_recv<E: std.Portable>(
+    h: SubscriptionHandle<E>,
+) -> Option<EventEnvelope<E>> fails { CytokineError } {
+    let r = h.channel.with { ch => ch.try_recv() }
+    if r.is_ok() {
+        return std.Result.ok(move r)
+    }
+    match std.Result.err(move r) {
+        .Some(.Closed) => fail handle_closed_error(h)
+        .Some(.Empty) | .None => .None
+    }
+}
+
+pub fn SubscriptionHandle.recv_timeout<E: std.Portable>(
+    h: SubscriptionHandle<E>,
+    timeout_ns: u64,
+) -> Option<EventEnvelope<E>> needs { std.tasks.Tasks } fails { CytokineError } {
+    scope {
+        let tok = std.tasks.scope_token()
+        if tok.is_cancelled() {
+            fail CytokineError.Cancelled
+        }
+        let fast = SubscriptionHandle.try_recv(h)?
+        if fast is .Some(_) {
+            return fast
+        }
+        if timeout_ns == 0u64 {
+            return .None
+        }
+        let clamped_ns = if timeout_ns > MAX_I64_NS { MAX_I64_NS } else { timeout_ns }
+        let out_ch = std.sync.Channel.new<EventEnvelope<E>>(1u64)
+        let recv_closed = std.sync.Atomic.new<bool>(false)
+        let timed_out = try {
+            with_timeout(std.time.Duration { ns: clamped_ns.to_i64() }) {
+                let r = h.channel.with { ch => try ch.recv() }
+                if r.is_ok() {
+                    let _ = std.Result.map(move r) { move env =>
+                        let _ = out_ch.try_send(move env)
+                    }
+                } else {
+                    recv_closed.store(true, .Release)
+                }
+            }
+            false
+        } catch {
+            std.tasks.Timeout {} => true
+        }
+        let items = std.sync.Channel.into_vec(move out_ch)
+        let got: Option<EventEnvelope<E>> = try {
+            .Some(items.pop()?)
+        } catch {
+            std.NotFound => .None
+        }
+        if got is .Some(_) {
+            return got
+        }
+        if timed_out {
+            if tok.is_cancelled() {
+                fail CytokineError.Cancelled
+            }
+            return .None
+        }
+        if recv_closed.load(.Acquire) {
+            let is_closed = h.channel.with { ch => ch.is_closed() }
+            if is_closed {
+                fail handle_closed_error(h)
+            }
+            fail CytokineError.Cancelled
+        }
+        .None
+    }
+}
+
+pub fn SubscriptionHandle.drain_buffered<E: std.Portable>(
+    h: SubscriptionHandle<E>,
+) -> Vec<EventEnvelope<E>> {
+    let out = Vec.new<EventEnvelope<E>>()
+    let _ = h.channel.with { ch => ch.drain(mut out) }
+    out
+}

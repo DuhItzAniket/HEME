@@ -1,0 +1,227 @@
+/// Deterministic event-sourced durable workflow and LIFO compensating saga engine for
+/// Project HEME (`namespace heme.workflow`).
+///
+/// Plain-English summary: executes multi-step durable workflows backed by an append-only
+/// `WorkflowJournal` and `service JournalStore`, replaying committed step outputs without
+/// re-executing side effects after crashes, detecting mutated step order (`NonDeterminismDetected`),
+/// rolling back completed steps in strict reverse (LIFO) order with idempotent crash recovery,
+/// enforcing `heme.plasma` deadlines, and integrating `heme.t_reg` admission control.
+/// Plain technical name per `NAMING_RATIONALE.md` §2.
+namespace heme.workflow
+
+/// Maximum number of forward steps permitted in a single workflow run (`256`).
+pub const MAX_STEPS: u64 = 256u64
+
+/// Maximum allowed byte length of a validated workflow identifier (`128` ASCII bytes).
+pub const MAX_WORKFLOW_ID_BYTES: u64 = 128u64
+
+/// Maximum allowed byte length of a validated workflow step name (`64` ASCII bytes).
+pub const MAX_STEP_NAME_BYTES: u64 = 64u64
+
+/// Maximum allowed byte length of a single journaled step output (`64 KiB`).
+pub const MAX_OUTPUT_BYTES: u64 = 65_536u64
+
+/// Maximum number of `JournalEvent` records permitted in a single workflow journal (`4_096`).
+pub const MAX_JOURNAL_EVENTS: u64 = 4_096u64
+
+/// Maximum number of workflows stored in `JournalStore.InMemory` (`4_096`, HashDoS/OOM ceiling).
+pub const MAX_STORE_WORKFLOWS: u64 = 4_096u64
+
+/// Lifecycle state of a deterministic workflow execution.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum WorkflowStatus {
+    Pending
+    Running
+    Compensating
+    Completed
+    Compensated
+    Failed
+}
+
+/// Returns `true` iff `s` is a terminal workflow state (`Completed`, `Compensated`, or `Failed`).
+pub fn WorkflowStatus.is_terminal(s: WorkflowStatus) -> bool {
+    match s {
+        .Completed | .Compensated | .Failed => true
+        .Pending | .Running | .Compensating => false
+    }
+}
+
+/// Returns `true` iff `s` is a non-terminal active state (`Pending`, `Running`, or `Compensating`).
+pub fn WorkflowStatus.is_active(s: WorkflowStatus) -> bool {
+    !WorkflowStatus.is_terminal(s)
+}
+
+/// Copyable, secret-free error taxonomy for `heme.workflow`.
+/// Contains zero arbitrary strings so journal/runtime errors never leak step payloads or secrets.
+@derive(Copy, Eq, Show)
+pub enum WorkflowError {
+    InvalidConfig
+    InvalidWorkflowId
+    InvalidStepName
+    DuplicateStepName
+    StepLimitExceeded { max_steps: u64 }
+    DeadlineExceeded { deadline_ns: u64, now_ns: u64 }
+    NonDeterminismDetected { seq: u64 }
+    StepFailed { seq: u64, class: heme.core.ErrorClass }
+    CompensationFailed { seq: u64, compensated: u64, failed_remaining: u64 }
+    JournalCorrupt { event_index: u64 }
+    WorkflowAlreadyTerminal { status: WorkflowStatus }
+    AdmissionRejected { cause: heme.t_reg.TregError }
+}
+
+impl heme.core.ClassifyError for WorkflowError {
+    fn error_class(e: WorkflowError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidWorkflowId | .InvalidStepName | .DuplicateStepName => .InvalidInput
+            .StepLimitExceeded { .. } => .BudgetExceeded
+            .DeadlineExceeded { .. } => .Timeout
+            .NonDeterminismDetected { .. } | .CompensationFailed { .. } | .JournalCorrupt { .. } => .Internal
+            .StepFailed { class, .. } => class
+            .WorkflowAlreadyTerminal { .. } => .Conflict
+            .AdmissionRejected { cause } => heme.core.ClassifyError.error_class(cause)
+        }
+    }
+}
+
+/// Stable machine-readable error code for `WorkflowError`.
+pub fn WorkflowError.code(e: WorkflowError) -> str {
+    match e {
+        .InvalidConfig => "WF_INVALID_CONFIG"
+        .InvalidWorkflowId => "WF_INVALID_WORKFLOW_ID"
+        .InvalidStepName => "WF_INVALID_STEP_NAME"
+        .DuplicateStepName => "WF_DUPLICATE_STEP_NAME"
+        .StepLimitExceeded { .. } => "WF_STEP_LIMIT_EXCEEDED"
+        .DeadlineExceeded { .. } => "WF_DEADLINE_EXCEEDED"
+        .NonDeterminismDetected { .. } => "WF_NON_DETERMINISM_DETECTED"
+        .StepFailed { .. } => "WF_STEP_FAILED"
+        .CompensationFailed { .. } => "WF_COMPENSATION_FAILED"
+        .JournalCorrupt { .. } => "WF_JOURNAL_CORRUPT"
+        .WorkflowAlreadyTerminal { .. } => "WF_ALREADY_TERMINAL"
+        .AdmissionRejected { .. } => "WF_ADMISSION_REJECTED"
+    }
+}
+
+/// Converts a `WorkflowError` into a canonical cross-module `heme.core.HemeError`.
+pub fn WorkflowError.to_heme_error(e: WorkflowError, move detail: str) -> heme.core.HemeError {
+    let code = WorkflowError.code(e)
+    let class = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.detailed(
+        class,
+        class.default_severity(),
+        class.default_origin(),
+        move code,
+        move detail,
+        .None,
+    )
+}
+
+/// Secret-free canonical error code recorded in `JournalEvent` for classified domain failures.
+priv fn error_class_code(cls: heme.core.ErrorClass) -> str {
+    match cls {
+        .Transient => "ERR_TRANSIENT"
+        .Timeout => "ERR_TIMEOUT"
+        .Overloaded => "ERR_OVERLOADED"
+        .Cancelled => "ERR_CANCELLED"
+        .InvalidInput => "ERR_INVALID_INPUT"
+        .Unauthorized => "ERR_UNAUTHORIZED"
+        .Forbidden => "ERR_FORBIDDEN"
+        .NotFound => "ERR_NOT_FOUND"
+        .Conflict => "ERR_CONFLICT"
+        .BudgetExceeded => "ERR_BUDGET_EXCEEDED"
+        .Internal => "ERR_INTERNAL"
+    }
+}
+
+priv fn is_safe_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == ':'
+        || b == '-'
+}
+
+/// Validates a workflow identifier (`1..=128` safe ASCII bytes `[A-Za-z0-9._:-]`).
+pub fn validate_workflow_id(workflow_id: str) fails { WorkflowError } {
+    let n = workflow_id.len()
+    if n == 0u64 || n > MAX_WORKFLOW_ID_BYTES {
+        fail WorkflowError.InvalidWorkflowId
+    }
+    for i in 0u64..n {
+        if !is_safe_ident_byte(workflow_id.byte(i)) {
+            fail WorkflowError.InvalidWorkflowId
+        }
+    }
+}
+
+/// Validates a workflow step name (`1..=64` safe ASCII bytes `[A-Za-z0-9._:-]`).
+pub fn validate_step_name(step_name: str) fails { WorkflowError } {
+    let n = step_name.len()
+    if n == 0u64 || n > MAX_STEP_NAME_BYTES {
+        fail WorkflowError.InvalidStepName
+    }
+    for i in 0u64..n {
+        if !is_safe_ident_byte(step_name.byte(i)) {
+            fail WorkflowError.InvalidStepName
+        }
+    }
+}
+
+/// Validated execution bounds for a `WorkflowRun`.
+@derive(Copy, Eq, Show)
+pub struct WorkflowConfig {
+    pub max_steps: u64 = 64u64
+    pub max_output_bytes: u64 = 16_384u64
+    pub deadline_ns: Option<u64> = .None
+}
+
+/// Constructs and validates a `WorkflowConfig`.
+pub fn WorkflowConfig.new(
+    max_steps: u64,
+    max_output_bytes: u64,
+    deadline_ns: Option<u64>,
+) -> WorkflowConfig fails { WorkflowError } {
+    let cfg = WorkflowConfig {
+        max_steps,
+        max_output_bytes,
+        deadline_ns,
+    }
+    WorkflowConfig.validate(cfg)?
+    cfg
+}
+
+/// Constructs a validated `WorkflowConfig` inheriting `ctx.deadline_ns` from `heme.plasma`.
+pub fn WorkflowConfig.from_request_ctx(
+    max_steps: u64,
+    max_output_bytes: u64,
+    ctx: heme.plasma.RequestContext,
+) -> WorkflowConfig fails { WorkflowError } {
+    WorkflowConfig.new(max_steps, max_output_bytes, ctx.deadline_ns)?
+}
+
+/// Validates `cfg`, failing closed with `WorkflowError.InvalidConfig` on zero or oversized bounds.
+pub fn WorkflowConfig.validate(cfg: WorkflowConfig) fails { WorkflowError } {
+    if cfg.max_steps == 0u64 || cfg.max_steps > MAX_STEPS {
+        fail WorkflowError.InvalidConfig
+    }
+    if cfg.max_output_bytes == 0u64 || cfg.max_output_bytes > MAX_OUTPUT_BYTES {
+        fail WorkflowError.InvalidConfig
+    }
+}
+
+/// Monotonically narrows `cfg.deadline_ns` to `min(current, candidate_ns)` (never extends).
+pub fn WorkflowConfig.with_tighter_deadline(
+    cfg: WorkflowConfig,
+    candidate_ns: u64,
+) -> WorkflowConfig {
+    let next_dl: Option<u64> = match cfg.deadline_ns {
+        .Some(cur) => .Some(if candidate_ns < cur { candidate_ns } else { cur })
+        .None => .Some(candidate_ns)
+    }
+    WorkflowConfig {
+        max_steps: cfg.max_steps,
+        max_output_bytes: cfg.max_output_bytes,
+        deadline_ns: next_dl,
+    }
+}

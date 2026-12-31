@@ -1,0 +1,509 @@
+/// HashDoS-safe, default-deny, explicit-deny-wins `PolicyEngine`, `pub shareable service Authz`,
+/// `heme.plasma.Ctx` integration, and `heme.capabilities` attenuation bridge
+/// (`namespace heme.immune`).
+///
+/// Plain-English engineering summary: stores bounded policy rule sets indexed by role and
+/// subject inside keyed `std.SecureMap` tables (SipHash-1-3) for O(1) lookup without HashDoS
+/// or unbounded memory growth, enforces Default-Deny (`INV-IMM-01`), Explicit-Deny-Wins across
+/// all rule orderings (`INV-IMM-02`), and Tenant Isolation (`INV-IMM-03`), provides zero-alloc
+/// hot-path evaluation (`evaluate_verdict`), and gates `heme.capabilities` `FsScope`/`NetScope`/
+/// `ToolBudget` operations fail-closed.
+namespace heme.immune
+
+/// Validated capacity configuration for `PolicyEngine`.
+@derive(Copy, Eq, Show)
+pub struct EngineConfig {
+    pub max_rules: u64 = MAX_RULES
+    pub max_roles: u64 = MAX_ROLES
+}
+
+/// Validates `cfg`, rejecting zero or out-of-ceiling rule and role limits.
+pub fn EngineConfig.validate(cfg: EngineConfig) fails { ImmuneError } {
+    if cfg.max_rules == 0u64 || cfg.max_rules > MAX_RULES {
+        fail ImmuneError.InvalidConfig { reason: "max_rules must be in 1..=MAX_RULES" }
+    }
+    if cfg.max_roles == 0u64 || cfg.max_roles > MAX_ROLES {
+        fail ImmuneError.InvalidConfig { reason: "max_roles must be in 1..=MAX_ROLES" }
+    }
+}
+
+/// HashDoS-safe, bounded RBAC/ABAC authorization policy engine.
+/// Strictly `Portable + Shareable` so it powers `pub shareable service Authz` across `std.tasks`.
+pub struct PolicyEngine {
+    priv cfg: EngineConfig
+    priv rules: Vec<PolicyRule>
+    priv rule_ids: std.SecureMap<str, u64>
+    priv role_index: std.SecureMap<str, Vec<u64>>
+    priv subject_index: std.SecureMap<str, Vec<u64>>
+    priv wildcard_rules: Vec<u64>
+}
+
+/// Constructs an empty default-deny `PolicyEngine` with SipHash key `key` and validated `cfg`.
+pub fn PolicyEngine.new(
+    key: std.crypto.SipKey,
+    cfg: EngineConfig,
+) -> PolicyEngine fails { ImmuneError } {
+    EngineConfig.validate(cfg)?
+    PolicyEngine {
+        cfg,
+        rules: Vec.new<PolicyRule>(),
+        rule_ids: heme.core.secure_map_with_key<str, u64>(key),
+        role_index: heme.core.secure_map_with_key<str, Vec<u64>>(key),
+        subject_index: heme.core.secure_map_with_key<str, Vec<u64>>(key),
+        wildcard_rules: Vec.new<u64>(),
+    }
+}
+
+/// Constructs an empty default-deny `PolicyEngine` using default `MAX_RULES`/`MAX_ROLES` ceilings.
+pub fn PolicyEngine.with_defaults(key: std.crypto.SipKey) -> PolicyEngine {
+    PolicyEngine {
+        cfg: EngineConfig {},
+        rules: Vec.new<PolicyRule>(),
+        rule_ids: heme.core.secure_map_with_key<str, u64>(key),
+        role_index: heme.core.secure_map_with_key<str, Vec<u64>>(key),
+        subject_index: heme.core.secure_map_with_key<str, Vec<u64>>(key),
+        wildcard_rules: Vec.new<u64>(),
+    }
+}
+
+pub fn PolicyEngine.rule_count(engine: PolicyEngine) -> u64 { engine.rules.len() }
+pub fn PolicyEngine.role_count(engine: PolicyEngine) -> u64 { engine.role_index.len() }
+pub fn PolicyEngine.config(engine: PolicyEngine) -> EngineConfig { engine.cfg }
+
+/// Borrows the `rule_id` at `idx` without allocating (paired with zero-alloc `evaluate_verdict`).
+pub fn PolicyEngine.rule_id_at(engine: PolicyEngine, idx: u64) -> Option<view str> from { engine } {
+    if idx >= engine.rules.len() {
+        return .None
+    }
+    .Some(engine.rules[idx].rule_id)
+}
+
+/// Registers a validated `PolicyRule` into `engine`, updating keyed `SecureMap` indices.
+/// Fails closed on duplicate `rule_id`, `RuleLimitExceeded`, or `RoleLimitExceeded`.
+pub fn PolicyEngine.add_rule(
+    mut engine: PolicyEngine,
+    move rule: PolicyRule,
+) fails { ImmuneError } {
+    validate_identifier(rule.rule_id)?
+    if engine.rules.len() >= engine.cfg.max_rules {
+        fail ImmuneError.RuleLimitExceeded { max: engine.cfg.max_rules }
+    }
+    if engine.rule_ids.contains_str(rule.rule_id) {
+        fail ImmuneError.InvalidPolicy { reason: "duplicate rule_id in PolicyEngine" }
+    }
+
+    // Enforce `max_roles` before mutating any state when adding a new distinct role key.
+    match rule.matcher {
+        .Role { name } => {
+            if !engine.role_index.contains_str(name) && engine.role_index.len() >= engine.cfg.max_roles {
+                fail ImmuneError.RoleLimitExceeded { max: engine.cfg.max_roles }
+            }
+        }
+        .Subject { .. } | .Any => ()
+    }
+
+    let idx = engine.rules.len()
+    engine.rule_ids.insert(rule.rule_id.clone(), idx)
+
+    match rule.matcher {
+        .Role { name } => {
+            match engine.role_index.index_of_str_opt(name) {
+                .Some(slot) => {
+                    let vals = engine.role_index.values_view_mut()
+                    vals[slot].push(idx)
+                }
+                .None => {
+                    let list: Vec<u64> = Vec.with_capacity(1u64)
+                    list.push(idx)
+                    engine.role_index.insert(name.clone(), move list)
+                }
+            }
+        }
+        .Subject { name } => {
+            match engine.subject_index.index_of_str_opt(name) {
+                .Some(slot) => {
+                    let vals = engine.subject_index.values_view_mut()
+                    vals[slot].push(idx)
+                }
+                .None => {
+                    let list: Vec<u64> = Vec.with_capacity(1u64)
+                    list.push(idx)
+                    engine.subject_index.insert(name.clone(), move list)
+                }
+            }
+        }
+        .Any => {
+            engine.wildcard_rules.push(idx)
+        }
+    }
+
+    engine.rules.push(move rule)
+}
+
+/// Strict tenant-isolation predicate (`INV-IMM-03`): returns `true` iff BOTH
+/// `principal_tenant` and `target_tenant` are non-empty `.Some(...)` values with exact byte equality.
+/// Prevents bypassing `require_same_tenant == true` via `.None` or direct struct literals with `.Some("")`.
+priv fn tenant_matches(principal_tenant: Option<str>, target_tenant: Option<str>) -> bool {
+    match target_tenant {
+        .None => false
+        .Some(target) => match principal_tenant {
+            .Some(pt) => pt.len() > 0u64 && pt == target
+            .None => false
+        }
+    }
+}
+
+priv fn is_request_lexically_valid(req: AuthzRequest) -> bool {
+    if req.principal.subject.len() == 0u64 || req.roles.len() > MAX_REQUEST_ROLES {
+        return false
+    }
+    let act_ok = try {
+        validate_action(req.action)?
+        true
+    } catch {
+        ImmuneError.ResourceInvalid { .. } => false
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing => false
+    }
+    if !act_ok {
+        return false
+    }
+    try {
+        validate_resource(req.resource)?
+        true
+    } catch {
+        ImmuneError.ResourceInvalid { .. } => false
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing => false
+    }
+}
+
+/// Evaluates a slice of candidate rule indices against `(req, same_tenant)`, updating
+/// `(allow_idx, deny_idx, saw_tenant_mismatch)` with zero heap allocations.
+priv fn scan_rule_indices(
+    engine: PolicyEngine,
+    indices: Vec<u64>,
+    req: AuthzRequest,
+    same_tenant: bool,
+    mut allow_idx: Option<u64>,
+    mut deny_idx: Option<u64>,
+    mut saw_tenant_mismatch: bool,
+) {
+    for i in 0u64..indices.len() {
+        let ridx = indices[i]
+        if ridx >= engine.rules.len() {
+            continue
+        }
+        let rule = engine.rules[ridx]
+        if !rule.action.matches(req.action) || !rule.resource.matches(req.resource) {
+            continue
+        }
+        match rule.effect {
+            .Deny => {
+                if !rule.require_same_tenant || same_tenant {
+                    // Explicit deny ALWAYS wins; preserve lowest rule index deterministically.
+                    deny_idx = match deny_idx {
+                        .Some(prev) => .Some(if ridx < prev { ridx } else { prev })
+                        .None => .Some(ridx)
+                    }
+                }
+            }
+            .Allow => {
+                if rule.require_same_tenant && !same_tenant {
+                    saw_tenant_mismatch = true
+                } else {
+                    allow_idx = match allow_idx {
+                        .Some(prev) => .Some(if ridx < prev { ridx } else { prev })
+                        .None => .Some(ridx)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-allocation hot-path policy evaluator (`@budget(max_heap_allocs: 0)`).
+/// Enforces:
+/// 1. Malformed/empty request -> `EvalVerdict.InvalidRequest` (fail closed).
+/// 2. Any matching `PolicyEffect.Deny` -> `EvalVerdict.Deny` (explicit deny ALWAYS wins,
+///    independent of rule insertion order).
+/// 3. Matching tenant-compliant `PolicyEffect.Allow` -> `EvalVerdict.Allow`.
+/// 4. Matching `Allow` blocked solely by `require_same_tenant` -> `EvalVerdict.TenantMismatch`.
+/// 5. No matching rule -> `EvalVerdict.ImplicitDeny` (default deny).
+pub fn PolicyEngine.evaluate_verdict(engine: PolicyEngine, req: AuthzRequest) -> EvalVerdict {
+    if !is_request_lexically_valid(req) {
+        return .InvalidRequest
+    }
+    let same_tenant = tenant_matches(req.principal.tenant, req.target_tenant)
+    let allow_idx: Option<u64> = .None
+    let deny_idx: Option<u64> = .None
+    let saw_tenant_mismatch = false
+
+    // 1. Wildcard (`SubjectMatcher.Any`) rules
+    scan_rule_indices(
+        engine,
+        engine.wildcard_rules,
+        req,
+        same_tenant,
+        mut allow_idx,
+        mut deny_idx,
+        mut saw_tenant_mismatch,
+    )
+
+    // 2. Direct subject-indexed rules (`O(1)` SipHash lookup)
+    match engine.subject_index.get_view_str(req.principal.subject) {
+        .Some(indices) => scan_rule_indices(
+            engine,
+            indices,
+            req,
+            same_tenant,
+            mut allow_idx,
+            mut deny_idx,
+            mut saw_tenant_mismatch,
+        )
+        .None => ()
+    }
+
+    // 3. Role-indexed rules (`O(1)` SipHash lookup per role)
+    for i in 0u64..req.roles.len() {
+        match engine.role_index.get_view_str(req.roles[i]) {
+            .Some(indices) => scan_rule_indices(
+                engine,
+                indices,
+                req,
+                same_tenant,
+                mut allow_idx,
+                mut deny_idx,
+                mut saw_tenant_mismatch,
+            )
+            .None => ()
+        }
+    }
+
+    match deny_idx {
+        .Some(d) => .Deny { rule_index: d }
+        .None => match allow_idx {
+            .Some(a) => .Allow { rule_index: a }
+            .None => if saw_tenant_mismatch { .TenantMismatch } else { .ImplicitDeny }
+        }
+    }
+}
+
+/// Evaluates `req` against `engine`, returning an owned structured `AuthzDecision`.
+pub fn PolicyEngine.evaluate(engine: PolicyEngine, req: AuthzRequest) -> AuthzDecision {
+    match engine.evaluate_verdict(req) {
+        .Allow { rule_index } => {
+            let rid = match engine.rule_id_at(rule_index) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            .Allow { matched_rule_id: rid }
+        }
+        .Deny { rule_index } => {
+            let rid = match engine.rule_id_at(rule_index) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            .Deny { matched_rule_id: rid, reason: "explicit deny policy rule matched" }
+        }
+        .TenantMismatch => .ImplicitDeny { reason: "cross-tenant access denied by tenant isolation" }
+        .ImplicitDeny => .ImplicitDeny { reason: "implicit default deny: no matching allow rule" }
+        .InvalidRequest => .ImplicitDeny { reason: "invalid authorization request rejected fail-closed" }
+    }
+}
+
+priv fn build_audit_record(
+    req: AuthzRequest,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    move decision: AuthzDecision,
+) -> AuditRecord {
+    AuditRecord {
+        correlation_id,
+        subject: req.principal.subject.clone(),
+        principal_tenant: req.principal.tenant.clone(),
+        target_tenant: req.target_tenant.clone(),
+        action: req.action.clone(),
+        resource: req.resource.clone(),
+        decision,
+    }
+}
+
+/// Enforces `req` against `engine`, returning a secret-free `AuditRecord` on allow or failing
+/// closed with a typed `ImmuneError` (`AccessDenied`, `TenantMismatch`, `PrincipalMissing`,
+/// `ResourceInvalid`, or `RoleLimitExceeded`).
+pub fn PolicyEngine.authorize_with_correlation(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    move correlation_id: Option<heme.core.CorrelationId>,
+) -> AuditRecord fails { ImmuneError } {
+    if req.principal.subject.len() == 0u64 {
+        fail ImmuneError.PrincipalMissing
+    }
+    if req.roles.len() > MAX_REQUEST_ROLES {
+        fail ImmuneError.RoleLimitExceeded { max: MAX_REQUEST_ROLES }
+    }
+    validate_action(req.action)?
+    validate_resource(req.resource)?
+
+    match engine.evaluate_verdict(req) {
+        .Allow { rule_index } => {
+            let rid = match engine.rule_id_at(rule_index) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            build_audit_record(req, move correlation_id, .Allow { matched_rule_id: rid })
+        }
+        .Deny { rule_index } => {
+            let rid = match engine.rule_id_at(rule_index) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            fail ImmuneError.AccessDenied {
+                rule_id: rid,
+                reason: "explicit deny policy rule matched",
+            }
+        }
+        .TenantMismatch => {
+            let pt = match req.principal.tenant {
+                .Some(t) => t.clone()
+                .None => ""
+            }
+            let tt = match req.target_tenant {
+                .Some(t) => t.clone()
+                .None => ""
+            }
+            fail ImmuneError.TenantMismatch {
+                principal_tenant: pt,
+                target_tenant: tt,
+            }
+        }
+        .ImplicitDeny => fail ImmuneError.AccessDenied {
+            rule_id: "",
+            reason: "implicit default deny: no matching allow rule",
+        }
+        .InvalidRequest => fail ImmuneError.ResourceInvalid {
+            reason: "authorization request failed validation",
+        }
+    }
+}
+
+/// Enforces `req` against `engine` without an external correlation ID.
+pub fn PolicyEngine.authorize(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+) -> AuditRecord fails { ImmuneError } {
+    engine.authorize_with_correlation(req, .None)?
+}
+
+/// Context-aware authorization integrating `heme.plasma.Ctx`: extracts the authenticated
+/// `PrincipalRef` (failing `ImmuneError.PrincipalMissing` if absent) and attaches the ambient
+/// `CorrelationId` to the returned secret-free `AuditRecord`.
+pub fn authorize_in_ctx(
+    engine: PolicyEngine,
+    move roles: Vec<str>,
+    action: str,
+    resource: str,
+    move target_tenant: Option<str>,
+) -> AuditRecord needs { heme.plasma.Ctx } fails { ImmuneError } {
+    let principal = match heme.plasma.Ctx.principal() {
+        .Some(p) => p
+        .None => fail ImmuneError.PrincipalMissing
+    }
+    let cid = heme.plasma.Ctx.correlation_id()
+    let req = AuthzRequest.new(move principal, move roles, action, resource, move target_tenant)?
+    engine.authorize_with_correlation(req, .Some(cid))?
+}
+
+// ---------------------------------------------------------------------------
+// `pub shareable service Authz` + fail-closed `DenyAll` and `FromEngine` layers
+// ---------------------------------------------------------------------------
+
+/// Compile-time ambient authorization service (`ADR-0002`), shareable across `std.tasks`.
+/// Defaults to fail-closed `Authz.DenyAll` so unwired roots never accidentally default-allow.
+pub shareable service Authz default Authz.DenyAll {
+    fn evaluate(req: AuthzRequest) -> AuthzDecision
+    fn authorize(req: AuthzRequest) -> AuditRecord fails { ImmuneError }
+}
+
+/// Fail-closed default layer rejecting every request with `ImplicitDeny` / `AccessDenied`.
+pub layer Authz.DenyAll: Authz {
+    fn evaluate(req: AuthzRequest) -> AuthzDecision {
+        let _ = req
+        .ImplicitDeny { reason: "Authz.DenyAll default fail-closed layer" }
+    }
+
+    fn authorize(req: AuthzRequest) -> AuditRecord fails { ImmuneError } {
+        let _ = req
+        fail ImmuneError.AccessDenied {
+            rule_id: "",
+            reason: "Authz.DenyAll default fail-closed layer",
+        }
+    }
+}
+
+/// Stateful layer wiring a validated `PolicyEngine` as the ambient `Authz` service.
+pub layer Authz.FromEngine(move engine: PolicyEngine): Authz {
+    fn evaluate(req: AuthzRequest) -> AuthzDecision {
+        engine.evaluate(req)
+    }
+
+    fn authorize(req: AuthzRequest) -> AuditRecord fails { ImmuneError } {
+        engine.authorize(req)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capability-attenuation bridges (`heme.immune` + `heme.capabilities`)
+// ---------------------------------------------------------------------------
+
+/// Authorizes `req` against `engine` FIRST (fail-closed) and then mints a jailed read-only
+/// `heme.capabilities.SafePath` witness via `fs_scope.resolve_read`.
+pub fn authorize_fs_read(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    fs_scope: heme.capabilities.FsScope,
+    rel_path: str,
+) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
+    let audit = engine.authorize(req)?
+    let safe_path = fs_scope.resolve_read(rel_path)?
+    (audit, safe_path)
+}
+
+/// Authorizes `req` against `engine` FIRST (fail-closed) and then mints a jailed read-write
+/// `heme.capabilities.SafePath` witness via `fs_scope.resolve_write`.
+pub fn authorize_fs_write(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    fs_scope: heme.capabilities.FsScope,
+    rel_path: str,
+) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
+    let audit = engine.authorize(req)?
+    let safe_path = fs_scope.resolve_write(rel_path)?
+    (audit, safe_path)
+}
+
+/// Authorizes `req` against `engine` FIRST (fail-closed) and then validates `raw_url` against
+/// `net_scope.check_url` (blocking SSRF/private IPs/scheme downgrades) to mint a `SafeTarget`.
+pub fn authorize_net_url(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    net_scope: heme.capabilities.NetScope,
+    raw_url: str,
+) -> (AuditRecord, heme.capabilities.SafeTarget) fails { ImmuneError, heme.capabilities.CapError } {
+    let audit = engine.authorize(req)?
+    let safe_target = net_scope.check_url(raw_url)?
+    (audit, safe_target)
+}
+
+/// Authorizes `req` against `engine` FIRST (so denied requests NEVER debit `budget`) and then
+/// reserves a `linear heme.capabilities.CapabilityLease`.
+pub fn authorize_with_lease(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    budget: heme.capabilities.ToolBudget,
+    scope_id: u64,
+    bytes: u64,
+    now_ns: i64,
+) -> (AuditRecord, heme.capabilities.CapabilityLease) fails { ImmuneError, heme.capabilities.CapError } {
+    let audit = engine.authorize(req)?
+    let lease = budget.acquire_lease(scope_id, bytes, now_ns)?
+    (audit, move lease)
+}

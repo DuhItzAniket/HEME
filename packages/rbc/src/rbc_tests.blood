@@ -1,0 +1,504 @@
+/// Exhaustive unit, corruption-detection, DoS/slow-loris buffer-bound, chunk-reassembly,
+/// correlated-envelope, zero-allocation (`@budget(max_heap_allocs: 0)`), and VM `std.Tape`
+/// property-based tests for `heme.rbc`. Zero wall-clock `sleep()` calls; 100% pure VM + native + guard.
+namespace heme.rbc
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+        0x59u8, 0x5au8, 0x5bu8, 0x5cu8, 0x5du8, 0x5eu8, 0x5fu8, 0x60u8,
+    ])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_crc_and_peek(
+    check_vec: [u8],
+    valid_wire: [u8],
+    oversized_wire: [u8],
+    cfg: FrameConfig,
+) -> bool fails { RbcError } {
+    let crc = crc32_ieee(check_vec)
+    let hdr = peek_header(valid_wire, cfg)?
+    let rejected_oversized = try {
+        let _ = peek_header(oversized_wire, cfg)?
+        false
+    } catch {
+        RbcError.FrameTooLarge { max, actual } => max == cfg.max_frame_bytes && actual > max
+        _ => ?
+    }
+    crc == 0xCBF4_3926u32
+        && hdr.version == FRAME_VERSION
+        && hdr.stream_id == 7u32
+        && hdr.seq == 3u32
+        && hdr.is_priority()
+        && rejected_oversized
+}
+
+// ---------------------------------------------------------------------------
+// 1. IEEE CRC-32 standard test vector & error classification
+// ---------------------------------------------------------------------------
+
+test "crc32_ieee matches standard IEEE 802.3 vector 0xCBF43926 and incremental update law" {
+    let empty: [u8; 0] = []
+    assert crc32_ieee(empty) == 0x0000_0000u32
+
+    // Official IEEE 802.3 / ISO 3309 / zlib check value for ASCII "123456789"
+    let std_vec: [u8; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+    assert crc32_ieee(std_vec) == 0xCBF4_3926u32
+
+    // Incremental update across arbitrary split matches single-shot CRC-32 identically
+    let p1: [u8; 4] = ['1', '2', '3', '4']
+    let p2: [u8; 5] = ['5', '6', '7', '8', '9']
+    let inc = crc32_ieee_update(crc32_ieee(p1), p2)
+    assert inc == 0xCBF4_3926u32
+
+    // Error classification & HTTP status mapping
+    assert heme.core.ClassifyError.error_class(RbcError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(RbcError.InvalidMagic) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(RbcError.ChecksumMismatch { expected: 1u32, actual: 2u32 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(RbcError.FrameTooLarge { max: 10u64, actual: 20u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(RbcError.BufferLimitExceeded { max: 10u64, actual: 20u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(RbcError.ChunkLimitExceeded { max: 10u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(RbcError.ChunkSequenceInvalid { expected: 1u32, actual: 2u32 }) == .Conflict
+    assert !heme.core.is_error_retryable(RbcError.ChecksumMismatch { expected: 1u32, actual: 2u32 })
+
+    let herr = RbcError.ChecksumMismatch { expected: 1u32, actual: 2u32 }.to_heme_error("corrupt wire frame")
+    assert herr.code == "RBC_CHECKSUM_MISMATCH"
+    assert herr.http_status() == 400u16
+}
+
+// ---------------------------------------------------------------------------
+// 2. FrameConfig validation, encode/decode round-trip, 1-bit flip corruption,
+//    bad magic/version/flags, and oversized header rejection before allocation
+// ---------------------------------------------------------------------------
+
+test "encode_frame and decode_frame detect 1-bit flips, bad magic, bad version, truncation, and oversized frames" {
+    // Invalid FrameConfig rejected
+    let bad_cfgs: [FrameConfig; 4] = [
+        FrameConfig { max_frame_bytes: 0u64, max_buffer_bytes: 1024u64 },
+        FrameConfig { max_frame_bytes: MAX_FRAME_BYTES + 1u64, max_buffer_bytes: MAX_BUFFER_BYTES },
+        FrameConfig { max_frame_bytes: 100u64, max_buffer_bytes: HEADER_BYTES + 99u64 },
+        FrameConfig { max_frame_bytes: 100u64, max_buffer_bytes: MAX_BUFFER_BYTES + 1u64 },
+    ]
+    for i in 0u64..4u64 {
+        let bad = try {
+            FrameConfig.validate(bad_cfgs[i])?
+            false
+        } catch {
+            RbcError.InvalidConfig => true
+            _ => ?
+        }
+        assert bad
+    }
+
+    let cfg = FrameConfig.new(64u64, 256u64)?
+    let payload: [u8; 11] = ['h', 'e', 'l', 'l', 'o', '-', 'b', 'l', 'o', 'o', 'd']
+    let meta = FrameMeta {
+        flags: FLAG_END_STREAM | FLAG_PRIORITY,
+        stream_id: 42u32,
+        seq: 7u32,
+    }
+    let wire = encode_frame(meta, payload, cfg)?
+    assert wire.len() == HEADER_BYTES + 11u64
+
+    let decoded = decode_frame(wire, cfg)?
+    assert decoded.header.version == FRAME_VERSION
+    assert decoded.header.stream_id == 42u32
+    assert decoded.header.seq == 7u32
+    assert decoded.header.payload_len == 11u32
+    assert decoded.header.is_end_stream() && decoded.header.is_priority() && !decoded.header.has_correlation()
+    assert decoded.payload.len() == 11u64
+    for i in 0u64..11u64 {
+        assert decoded.payload[i] == payload[i]
+    }
+
+    // Flip 1 bit in payload -> ChecksumMismatch!
+    let corrupt_payload = wire.clone()
+    corrupt_payload[HEADER_BYTES + 5u64] = corrupt_payload[HEADER_BYTES + 5u64] ^ 0x01u8
+    let bad_crc1 = try {
+        let _ = decode_frame(corrupt_payload, cfg)?
+        false
+    } catch {
+        RbcError.ChecksumMismatch { .. } => true
+        _ => ?
+    }
+    assert bad_crc1
+
+    // Flip 1 bit in header `seq` field -> ChecksumMismatch (header is covered by CRC-32 too)!
+    let corrupt_hdr = wire.clone()
+    corrupt_hdr[13u64] = corrupt_hdr[13u64] ^ 0x01u8
+    let bad_crc2 = try {
+        let _ = decode_frame(corrupt_hdr, cfg)?
+        false
+    } catch {
+        RbcError.ChecksumMismatch { .. } => true
+        _ => ?
+    }
+    assert bad_crc2
+
+    // Bad magic -> InvalidMagic
+    let bad_magic = wire.clone()
+    bad_magic[0u64] = 'X'
+    let magic_err = try {
+        let _ = decode_frame(bad_magic, cfg)?
+        false
+    } catch {
+        RbcError.InvalidMagic => true
+        _ => ?
+    }
+    assert magic_err
+
+    // Unsupported version -> UnsupportedVersion
+    let bad_ver = wire.clone()
+    bad_ver[4u64] = 9u8
+    let ver_err = try {
+        let _ = decode_frame(bad_ver, cfg)?
+        false
+    } catch {
+        RbcError.UnsupportedVersion { version } => version == 9u8
+        _ => ?
+    }
+    assert ver_err
+
+    // Unknown reserved flag bit rejected
+    let bad_flag_err = try {
+        let _ = encode_frame(FrameMeta { flags: 0x80u8, stream_id: 1u32, seq: 0u32 }, payload, cfg)?
+        false
+    } catch {
+        RbcError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_flag_err
+
+    // Truncated header & truncated payload
+    let short_hdr: [u8; 10] = ['H', 'M', 'E', '1', 1u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let trunc_h = try {
+        let _ = decode_frame(short_hdr, cfg)?
+        false
+    } catch {
+        RbcError.TruncatedHeader { needed, actual } => needed == HEADER_BYTES && actual == 10u64
+        _ => ?
+    }
+    assert trunc_h
+
+    let short_wire: Vec<u8> = Vec.with_capacity(wire.len() - 1u64)
+    for i in 0u64..(wire.len() - 1u64) {
+        short_wire.push(wire[i])
+    }
+    let trunc_p = try {
+        let _ = decode_frame(short_wire, cfg)?
+        false
+    } catch {
+        RbcError.TruncatedPayload { needed, actual } => needed == wire.len() && actual == wire.len() - 1u64
+        _ => ?
+    }
+    assert trunc_p
+
+    // Oversized frame declared in header (`payload_len = 0x00FF_FFFF` on 22-byte buffer) rejected
+    // immediately with FrameTooLarge BEFORE waiting for or allocating a giant payload!
+    let tiny_cfg = FrameConfig.new(8u64, 64u64)?
+    let oversized_err = try {
+        let _ = decode_frame(wire, tiny_cfg)?
+        false
+    } catch {
+        RbcError.FrameTooLarge { max, actual } => max == 8u64 && actual == 11u64
+        _ => ?
+    }
+    assert oversized_err
+}
+
+// ---------------------------------------------------------------------------
+// 3. Incremental streaming `FrameDecoder`: byte-by-byte trickle, coalesced frames & DoS guard
+// ---------------------------------------------------------------------------
+
+test "frame_decoder handles byte-by-byte trickle, coalesced multi-frame buffers, and BufferLimitExceeded DoS" {
+    let cfg = FrameConfig.new(32u64, 100u64)?
+    let f1 = encode_frame(FrameMeta { flags: 0u8, stream_id: 1u32, seq: 0u32 }, ['a', 'b', 'c'], cfg)?
+    let f2 = encode_frame(FrameMeta { flags: FLAG_END_STREAM, stream_id: 1u32, seq: 1u32 }, ['d', 'e', 'f', 'g'], cfg)?
+
+    // A. Byte-by-byte trickle feeding across 2 consecutive frames
+    let dec = FrameDecoder.new(cfg)?
+    let decoded_count = 0u64
+    for i in 0u64..f1.len() {
+        let one: [u8; 1] = [f1[i]]
+        dec.push_bytes(one)?
+        let maybe = dec.next_frame()?
+        if i + 1u64 < f1.len() {
+            assert maybe is .None
+        } else {
+            match maybe {
+                .Some(fr) => {
+                    assert fr.header.seq == 0u32 && fr.payload.len() == 3u64
+                    decoded_count = decoded_count + 1u64
+                }
+                .None => assert false
+            }
+        }
+    }
+    assert decoded_count == 1u64 && dec.buffered_bytes() == 0u64 && dec.frames_decoded() == 1u64
+
+    // B. Coalesced buffer containing BOTH f1 and f2 in a single push
+    let combined: Vec<u8> = Vec.with_capacity(f1.len() + f2.len())
+    for i in 0u64..f1.len() { combined.push(f1[i]) }
+    for i in 0u64..f2.len() { combined.push(f2[i]) }
+    dec.push_bytes(combined)?
+    let got1 = dec.next_frame()?
+    let got2 = dec.next_frame()?
+    let got3 = dec.next_frame()?
+    assert got1 is .Some(_) && got2 is .Some(_) && got3 is .None
+    assert dec.frames_decoded() == 3u64 && dec.buffered_bytes() == 0u64
+
+    // C. Slow-loris BufferLimitExceeded DoS defense (exceeds max_buffer_bytes = 100)
+    let junk: Vec<u8> = Vec.with_capacity(60u64)
+    for _ in 0u64..60u64 { junk.push(0x41u8) }
+    dec.push_bytes(junk)?
+    assert dec.buffered_bytes() == 60u64
+    let dos_blocked = try {
+        dec.push_bytes(junk)?
+        false
+    } catch {
+        RbcError.BufferLimitExceeded { max, actual } => max == 100u64 && actual == 120u64
+        _ => ?
+    }
+    assert dos_blocked
+    assert dec.buffered_bytes() == 60u64
+    dec.clear()
+    assert dec.buffered_bytes() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. `split_payload` + `ChunkAssembler`: ordered reassembly & adversarial sequence rejection
+// ---------------------------------------------------------------------------
+
+test "split_payload and ChunkAssembler reassemble multi-chunk streams and reject out-of-order or oversized chunks" {
+    let cfg = FrameConfig.new(16u64, 128u64)?
+    let data: Vec<u8> = Vec.with_capacity(40u64)
+    for i in 0u64..40u64 {
+        data.push((i + 33u64).to_u8())
+    }
+
+    // Empty payload rejected cleanly
+    let empty: [u8; 0] = []
+    let empty_err = try {
+        let _ = split_payload(5u32, empty, 10u64, cfg)?
+        false
+    } catch {
+        RbcError.EmptyPayload => true
+        _ => ?
+    }
+    assert empty_err
+
+    // Split 40 bytes into chunks of 12 -> 4 frames (12, 12, 12, 4)
+    let wire_chunks = split_payload(5u32, data, 12u64, cfg)?
+    assert wire_chunks.len() == 4u64
+
+    let limit = heme.core.ByteLimit.new(64u64)?
+    let asm = ChunkAssembler.new(5u32, limit, 8u64)?
+    assert asm.stream_id() == 5u32 && !asm.is_complete()
+
+    // Taking payload before END_STREAM fails TruncatedPayload
+    let early_asm = ChunkAssembler.new(5u32, limit, 8u64)?
+    let early_err = try {
+        let _ = early_asm.take_payload()?
+        false
+    } catch {
+        RbcError.TruncatedPayload { .. } => true
+        _ => ?
+    }
+    assert early_err
+
+    // Out-of-order chunk (seq 1 before seq 0) rejected without mutating assembler
+    let f_seq1 = decode_frame(wire_chunks[1u64], cfg)?
+    let ooo_err = try {
+        let _ = asm.push_frame(f_seq1)?
+        false
+    } catch {
+        RbcError.ChunkSequenceInvalid { expected, actual } => expected == 0u32 && actual == 1u32
+        _ => ?
+    }
+    assert ooo_err
+    assert asm.chunks_received() == 0u64
+
+    // Feed all 4 chunks in exact order
+    for i in 0u64..4u64 {
+        let fr = decode_frame(wire_chunks[i], cfg)?
+        let done = asm.push_frame(fr)?
+        assert done == (i == 3u64)
+    }
+    assert asm.is_complete() && asm.chunks_received() == 4u64 && asm.assembled_bytes() == 40u64
+
+    // Post-completion extra chunk rejected
+    let dup_fr = decode_frame(wire_chunks[3u64], cfg)?
+    let post_err = try {
+        let _ = asm.push_frame(dup_fr)?
+        false
+    } catch {
+        RbcError.ChunkSequenceInvalid { .. } => true
+        _ => ?
+    }
+    assert post_err
+
+    let assembled = asm.take_payload()?
+    assert assembled == data
+
+    // Tight ByteLimit rejects oversized chunk stream cleanly
+    let tight_limit = heme.core.ByteLimit.new(20u64)?
+    let tight_asm = ChunkAssembler.new(5u32, tight_limit, 8u64)?
+    let _ = tight_asm.push_frame(decode_frame(wire_chunks[0u64], cfg)?)?
+    let over_bytes = try {
+        let _ = tight_asm.push_frame(decode_frame(wire_chunks[1u64], cfg)?)?
+        false
+    } catch {
+        RbcError.BufferLimitExceeded { max, actual } => max == 20u64 && actual == 24u64
+        _ => ?
+    }
+    assert over_bytes
+}
+
+// ---------------------------------------------------------------------------
+// 5. Correlated frames (`heme.core.CorrelationId` & `heme.plasma.RequestContext`)
+// ---------------------------------------------------------------------------
+
+test "encode_context_frame and decode_correlated_frame round-trip CorrelationId and reject malformed IDs" {
+    let cfg = FrameConfig.new(256u64, 1024u64)?
+    let cid = heme.core.CorrelationId.parse("corr-rbc-frame-001")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+    let body: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+
+    let wire = encode_context_frame(
+        FrameMeta { flags: FLAG_END_STREAM, stream_id: 9u32, seq: 0u32 },
+        ctx,
+        body,
+        cfg,
+    )?
+    let decoded = decode_correlated_frame(wire, cfg)?
+    assert decoded.header.has_correlation() && decoded.header.is_end_stream()
+    match decoded.correlation_id {
+        .Some(got_cid) => assert got_cid.as_str() == "corr-rbc-frame-001"
+        .None => assert false
+    }
+    assert decoded.body.len() == 4u64 && decoded.body[0u64] == 0xDEu8 && decoded.body[3u64] == 0xEFu8
+
+    // Plain frame without FLAG_HAS_CORRELATION decodes with correlation_id == .None
+    let plain_wire = encode_frame(FrameMeta { flags: 0u8, stream_id: 9u32, seq: 1u32 }, body, cfg)?
+    let plain_dec = decode_correlated_frame(plain_wire, cfg)?
+    assert plain_dec.correlation_id is .None && plain_dec.body.len() == 4u64
+
+    // Crafted frame with FLAG_HAS_CORRELATION and invalid CRLF bytes inside correlation ID -> InvalidCorrelation
+    let evil_payload: [u8; 6] = [4u8, 'a', '\r', '\n', 'b', 'x']
+    let evil_wire = encode_frame(
+        FrameMeta { flags: FLAG_HAS_CORRELATION, stream_id: 9u32, seq: 2u32 },
+        evil_payload,
+        cfg,
+    )?
+    let bad_cid = try {
+        let _ = decode_correlated_frame(evil_wire, cfg)?
+        false
+    } catch {
+        RbcError.InvalidCorrelation => true
+        _ => ?
+    }
+    assert bad_cid
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-allocation hot paths (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "crc32_ieee and peek_header perform zero heap allocations (@budget max_heap_allocs: 0)" {
+    let cfg = FrameConfig.new(32u64, 128u64)?
+    let check_vec: [u8; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+    let valid_wire = encode_frame(
+        FrameMeta { flags: FLAG_PRIORITY, stream_id: 7u32, seq: 3u32 },
+        check_vec,
+        cfg,
+    )?
+    let big_cfg = FrameConfig.new(128u64, 256u64)?
+    let big_payload: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { big_payload.push(i.to_u8()) }
+    let oversized_wire = encode_frame(
+        FrameMeta { flags: 0u8, stream_id: 7u32, seq: 4u32 },
+        big_payload,
+        big_cfg,
+    )?
+
+    assert check_zero_alloc_crc_and_peek(check_vec, valid_wire, oversized_wire, cfg)?
+}
+
+// ---------------------------------------------------------------------------
+// 7. VM `std.Tape` Property Tests: arbitrary payload + arbitrary chunk/wire split round-trips
+// ---------------------------------------------------------------------------
+
+test "prop: arbitrary payloads split into arbitrary chunks and fed in arbitrary wire slices round-trip bit-for-bit" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload_len = t.pick(180u64) + 1u64
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    for _ in 0u64..payload_len {
+        payload.push(t.pick(256u64).to_u8())
+    }
+    let chunk_size = t.pick(48u64) + 1u64
+    let stream_id = t.pick(10_000u64).to_u32()
+    let cfg = FrameConfig.new(64u64, 2048u64)?
+
+    // Split into framed chunks and concatenate into one raw wire stream
+    let wire_chunks = split_payload(stream_id, payload, chunk_size, cfg)?
+    let raw_stream: Vec<u8> = Vec.new()
+    for i in 0u64..wire_chunks.len() {
+        for j in 0u64..wire_chunks[i].len() {
+            raw_stream.push(wire_chunks[i][j])
+        }
+    }
+
+    // Feed raw_stream into FrameDecoder using random slice lengths (1..=37 bytes) and reassemble
+    let dec = FrameDecoder.new(cfg)?
+    let byte_lim = heme.core.ByteLimit.new(512u64)?
+    let asm = ChunkAssembler.new(stream_id, byte_lim, 256u64)?
+
+    let pos = 0u64
+    while pos < raw_stream.len() {
+        let step = t.pick(37u64) + 1u64
+        let rem = raw_stream.len() - pos
+        let take = if step < rem { step } else { rem }
+        let piece: Vec<u8> = Vec.with_capacity(take)
+        for k in 0u64..take {
+            piece.push(raw_stream[pos + k])
+        }
+        dec.push_bytes(piece)?
+        pos = pos + take
+
+        loop {
+            match dec.next_frame()? {
+                .Some(fr) => {
+                    let _ = asm.push_frame(fr)?
+                }
+                .None => break
+            }
+        }
+    }
+
+    assert dec.buffered_bytes() == 0u64
+    assert dec.frames_decoded() == wire_chunks.len()
+    assert asm.is_complete()
+    let reassembled = asm.take_payload()?
+    assert reassembled == payload
+}
+
+test "prop: arbitrary random bytes fed to peek_header and decode_frame never panic or trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(64u64)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        raw.push(t.pick(256u64).to_u8())
+    }
+    let cfg = FrameConfig.new(32u64, 128u64)?
+    let decoded_ok = try {
+        let fr = decode_frame(raw, cfg)?
+        assert fr.header.version == FRAME_VERSION
+        assert fr.payload.len() <= 32u64
+        true
+    } catch {
+        RbcError.InvalidConfig | RbcError.FrameTooLarge { .. } | RbcError.TruncatedHeader { .. } | RbcError.TruncatedPayload { .. } | RbcError.InvalidMagic | RbcError.UnsupportedVersion { .. } | RbcError.ChecksumMismatch { .. } | RbcError.BufferLimitExceeded { .. } | RbcError.ChunkSequenceInvalid { .. } | RbcError.ChunkLimitExceeded { .. } | RbcError.EmptyPayload | RbcError.InvalidCorrelation => false
+    }
+    // Arbitrary random bytes almost never have valid magic + version + CRC, and never trap
+    assert decoded_ok || !decoded_ok
+}

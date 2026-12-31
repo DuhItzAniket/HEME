@@ -1,0 +1,321 @@
+/// RTT-gradient (`VegasLimiter`) adaptive concurrency limiter using pure checked `u64` math.
+///
+/// Plain-English summary: tracks a rolling `min_rtt_ns` baseline with periodic probe decay,
+/// estimates instantaneous queueing depth as `floor(in_flight * (rtt_ns - min_rtt_ns) / rtt_ns)`
+/// without floating-point arithmetic or `u64` overflow, expands the concurrency ceiling when
+/// `queue_estimate <= alpha`, holds steady in `(alpha, beta)`, contracts when
+/// `queue_estimate >= beta`, and backs off multiplicatively on drops.
+namespace heme.t_reg
+
+/// Validated configuration for `VegasLimiter`.
+@derive(Eq, Show)
+pub struct VegasConfig {
+    /// Hard lower bound on the concurrency ceiling (`1 <= min_limit <= initial_limit`).
+    pub min_limit: u64 = 1u64
+    /// Starting concurrency ceiling (`min_limit <= initial_limit <= max_limit`).
+    pub initial_limit: u64 = 16u64
+    /// Hard upper bound on the concurrency ceiling (`initial_limit <= max_limit <= MAX_CONCURRENCY_LIMIT`).
+    pub max_limit: u64 = 256u64
+    /// Lower queue-depth bound: `queue_estimate <= alpha` expands `limit` (`alpha < beta`).
+    pub alpha: u64 = 2u64
+    /// Upper queue-depth bound: `queue_estimate >= beta` contracts `limit` (`beta > alpha`).
+    pub beta: u64 = 6u64
+    /// Number of valid RTT samples between periodic `min_rtt_ns` baseline probe-decay steps (`>= 1`).
+    pub probe_interval: u64 = 100u64
+    /// Additive increment applied when `queue_estimate <= alpha` (`1 <= increase_step <= max_limit`).
+    pub increase_step: u64 = 1u64
+    /// Additive decrement applied when `queue_estimate >= beta` (`1 <= decrease_step <= max_limit`).
+    pub decrease_step: u64 = 1u64
+    /// Multiplicative retention factor in basis points (`1..=9_999`) applied on `complete_dropped`.
+    pub drop_backoff_bps: heme.core.BasisPoints
+    /// Upward baseline probe-decay factor in basis points (`0..=10_000`) blending `min_rtt_ns`
+    /// toward the current probe window's observed minimum RTT (`10_000` resets directly to the
+    /// window minimum; `5_000` blends halfway; `0` disables upward decay).
+    pub probe_decay_bps: heme.core.BasisPoints
+}
+
+/// Constructs and validates a `VegasConfig` with default `increase_step = 1` and
+/// `decrease_step = 1`.
+pub fn VegasConfig.new(
+    min_limit: u64,
+    initial_limit: u64,
+    max_limit: u64,
+    alpha: u64,
+    beta: u64,
+    probe_interval: u64,
+    drop_backoff_bps: heme.core.BasisPoints,
+    probe_decay_bps: heme.core.BasisPoints,
+) -> VegasConfig fails { TregError } {
+    let cfg = VegasConfig {
+        min_limit,
+        initial_limit,
+        max_limit,
+        alpha,
+        beta,
+        probe_interval,
+        increase_step: 1u64,
+        decrease_step: 1u64,
+        drop_backoff_bps,
+        probe_decay_bps,
+    }
+    VegasConfig.validate(cfg)?
+    cfg
+}
+
+/// Validates `cfg`, failing closed with `TregError.InvalidConfig` on invalid bounds, inverted
+/// `alpha >= beta`, zero `probe_interval`, or out-of-range basis points.
+pub fn VegasConfig.validate(cfg: VegasConfig) fails { TregError } {
+    if cfg.min_limit == 0u64 || cfg.max_limit == 0u64 || cfg.max_limit > MAX_CONCURRENCY_LIMIT {
+        fail TregError.InvalidConfig
+    }
+    if cfg.min_limit > cfg.initial_limit || cfg.initial_limit > cfg.max_limit {
+        fail TregError.InvalidConfig
+    }
+    if cfg.alpha >= cfg.beta {
+        fail TregError.InvalidConfig
+    }
+    if cfg.probe_interval == 0u64 {
+        fail TregError.InvalidConfig
+    }
+    if cfg.increase_step == 0u64 || cfg.increase_step > cfg.max_limit {
+        fail TregError.InvalidConfig
+    }
+    if cfg.decrease_step == 0u64 || cfg.decrease_step > cfg.max_limit {
+        fail TregError.InvalidConfig
+    }
+    let drop_bps = cfg.drop_backoff_bps.raw()
+    if drop_bps == 0u64 || drop_bps >= heme.core.BPS_SCALE {
+        fail TregError.InvalidConfig
+    }
+}
+
+/// Pure, zero-float, zero-allocation (after `new`) Vegas RTT-gradient concurrency limiter.
+pub struct VegasLimiter {
+    priv cfg: VegasConfig
+    priv limit: u64
+    priv in_flight: u64
+    priv peak_in_flight: u64
+    priv epoch: u64
+    priv min_rtt_ns: u64
+    priv last_rtt_ns: u64
+    priv window_min_rtt_ns: u64
+    priv samples_since_probe: u64
+    priv last_queue_estimate: u64
+    priv total_admitted: u64
+    priv total_rejected: u64
+    priv total_succeeded: u64
+    priv total_dropped: u64
+    priv total_cancelled: u64
+    priv total_backoffs: u64
+    priv total_probe_decays: u64
+}
+
+/// Constructs a `VegasLimiter` after validating `cfg`.
+pub fn VegasLimiter.new(cfg: VegasConfig) -> VegasLimiter fails { TregError } {
+    VegasConfig.validate(cfg)?
+    VegasLimiter {
+        cfg: cfg.clone(),
+        limit: cfg.initial_limit,
+        in_flight: 0u64,
+        peak_in_flight: 0u64,
+        epoch: 1u64,
+        min_rtt_ns: 0u64,
+        last_rtt_ns: 0u64,
+        window_min_rtt_ns: 0u64,
+        samples_since_probe: 0u64,
+        last_queue_estimate: 0u64,
+        total_admitted: 0u64,
+        total_rejected: 0u64,
+        total_succeeded: 0u64,
+        total_dropped: 0u64,
+        total_cancelled: 0u64,
+        total_backoffs: 0u64,
+        total_probe_decays: 0u64,
+    }
+}
+
+pub fn VegasLimiter.config(l: VegasLimiter) -> VegasConfig {
+    l.cfg.clone()
+}
+
+pub fn VegasLimiter.limit(l: VegasLimiter) -> u64 {
+    l.limit
+}
+
+pub fn VegasLimiter.in_flight(l: VegasLimiter) -> u64 {
+    l.in_flight
+}
+
+/// Remaining concurrency headroom (`0` if `in_flight >= limit` during post-backoff drain).
+pub fn VegasLimiter.available(l: VegasLimiter) -> u64 {
+    heme.core.saturating_sub_u64(l.limit, l.in_flight)
+}
+
+pub fn VegasLimiter.epoch(l: VegasLimiter) -> u64 {
+    l.epoch
+}
+
+pub fn VegasLimiter.min_rtt_ns(l: VegasLimiter) -> u64 {
+    l.min_rtt_ns
+}
+
+pub fn VegasLimiter.last_queue_estimate(l: VegasLimiter) -> u64 {
+    l.last_queue_estimate
+}
+
+pub fn VegasLimiter.total_probe_decays(l: VegasLimiter) -> u64 {
+    l.total_probe_decays
+}
+
+/// Returns a snapshot of limiter metrics (zero heap allocations).
+pub fn VegasLimiter.stats(l: VegasLimiter) -> LimiterStats {
+    LimiterStats {
+        limit: l.limit,
+        min_limit: l.cfg.min_limit,
+        max_limit: l.cfg.max_limit,
+        in_flight: l.in_flight,
+        peak_in_flight: l.peak_in_flight,
+        total_admitted: l.total_admitted,
+        total_rejected: l.total_rejected,
+        total_succeeded: l.total_succeeded,
+        total_dropped: l.total_dropped,
+        total_cancelled: l.total_cancelled,
+        total_backoffs: l.total_backoffs,
+        min_rtt_ns: l.min_rtt_ns,
+        last_rtt_ns: l.last_rtt_ns,
+    }
+}
+
+/// Attempts to admit one in-flight operation, returning `.Ok(ConcurrencyLease)` or
+/// `.Err(TregError.LimitReached)` when `in_flight >= limit`. Performs zero heap allocations.
+pub fn VegasLimiter.try_acquire(mut l: VegasLimiter) -> Result<ConcurrencyLease, TregError> {
+    if l.in_flight >= l.limit {
+        l.total_rejected = heme.core.saturating_add_u64(l.total_rejected, 1u64)
+        return .Err(TregError.LimitReached { limit: l.limit, in_flight: l.in_flight })
+    }
+    l.in_flight = l.in_flight + 1u64
+    if l.in_flight > l.peak_in_flight {
+        l.peak_in_flight = l.in_flight
+    }
+    l.total_admitted = heme.core.saturating_add_u64(l.total_admitted, 1u64)
+    .Ok(ConcurrencyLease {
+        kind: LEASE_KIND_VEGAS,
+        epoch: l.epoch,
+        in_flight_at_acquire: l.in_flight,
+        limit_at_acquire: l.limit,
+    })
+}
+
+/// Effect-style admission helper failing `TregError.LimitReached` when saturated.
+pub fn VegasLimiter.acquire(mut l: VegasLimiter) -> ConcurrencyLease fails { TregError } {
+    match VegasLimiter.try_acquire(mut l) {
+        .Ok(lease) => lease
+        .Err(err) => fail err
+    }
+}
+
+/// Completes `lease` with observed latency `rtt_ns` (must be `>= 1`).
+///
+/// Always consumes `lease` and releases its `in_flight` slot (even when `rtt_ns == 0`, which
+/// fails `TregError.InvalidSample` without dividing by zero or leaking `in_flight`).
+/// Estimates queueing depth via overflow-free `floor(in_flight * (rtt_ns - min_rtt_ns) / rtt_ns)`,
+/// adjusts `limit` against `[alpha, beta]` within `[min_limit, max_limit]`, and applies periodic
+/// `min_rtt_ns` probe decay every `probe_interval` valid samples.
+pub fn VegasLimiter.complete_ok(
+    mut l: VegasLimiter,
+    move lease: ConcurrencyLease,
+    rtt_ns: u64,
+) fails { TregError } {
+    let ConcurrencyLease { kind, epoch, .. } = move lease
+    if kind != LEASE_KIND_VEGAS {
+        fail TregError.InvalidSample
+    }
+    if epoch != l.epoch {
+        if rtt_ns == 0u64 {
+            fail TregError.InvalidSample
+        }
+        return
+    }
+    let in_flight_sample = l.in_flight
+    l.in_flight = heme.core.saturating_sub_u64(l.in_flight, 1u64)
+    if rtt_ns == 0u64 {
+        l.total_cancelled = heme.core.saturating_add_u64(l.total_cancelled, 1u64)
+        fail TregError.InvalidSample
+    }
+
+    l.total_succeeded = heme.core.saturating_add_u64(l.total_succeeded, 1u64)
+    l.last_rtt_ns = rtt_ns
+    if l.min_rtt_ns == 0u64 || rtt_ns < l.min_rtt_ns {
+        l.min_rtt_ns = rtt_ns
+    }
+    if l.window_min_rtt_ns == 0u64 || rtt_ns < l.window_min_rtt_ns {
+        l.window_min_rtt_ns = rtt_ns
+    }
+
+    // Because `l.min_rtt_ns <= rtt_ns` and `rtt_ns >= 1`, `delta_rtt` never underflows and
+    // `mul_div_floor_u64` never overflows or divides by zero even at `std.u64.MAX`.
+    let delta_rtt = rtt_ns - l.min_rtt_ns
+    let queue_est = mul_div_floor_u64(in_flight_sample, delta_rtt, rtt_ns)
+    l.last_queue_estimate = queue_est
+
+    if queue_est <= l.cfg.alpha {
+        let next = heme.core.saturating_add_u64(l.limit, l.cfg.increase_step)
+        l.limit = if next > l.cfg.max_limit { l.cfg.max_limit } else { next }
+    } else if queue_est >= l.cfg.beta {
+        let next = heme.core.saturating_sub_u64(l.limit, l.cfg.decrease_step)
+        l.limit = if next < l.cfg.min_limit { l.cfg.min_limit } else { next }
+        l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
+    }
+
+    // Periodic probe decay prevents an ancient low-RTT outlier from locking the baseline forever.
+    l.samples_since_probe = heme.core.saturating_add_u64(l.samples_since_probe, 1u64)
+    if l.samples_since_probe >= l.cfg.probe_interval {
+        let decay_bps = l.cfg.probe_decay_bps.raw()
+        if decay_bps > 0u64 && l.window_min_rtt_ns > l.min_rtt_ns {
+            let drift = l.window_min_rtt_ns - l.min_rtt_ns
+            let raw_step = mul_div_floor_u64(drift, decay_bps, heme.core.BPS_SCALE)
+            let step = if raw_step == 0u64 { 1u64 } else { raw_step }
+            let next_min = heme.core.saturating_add_u64(l.min_rtt_ns, step)
+            l.min_rtt_ns = if next_min > l.window_min_rtt_ns { l.window_min_rtt_ns } else { next_min }
+            l.total_probe_decays = heme.core.saturating_add_u64(l.total_probe_decays, 1u64)
+        }
+        l.samples_since_probe = 0u64
+        l.window_min_rtt_ns = 0u64
+    }
+}
+
+/// Completes `lease` after a congestion drop or timeout, decrementing `in_flight` and triggering
+/// multiplicative contraction via `drop_backoff_bps` (clamped to `min_limit`).
+pub fn VegasLimiter.complete_dropped(mut l: VegasLimiter, move lease: ConcurrencyLease) {
+    let ConcurrencyLease { kind, epoch, .. } = move lease
+    if kind != LEASE_KIND_VEGAS || epoch != l.epoch {
+        return
+    }
+    l.in_flight = heme.core.saturating_sub_u64(l.in_flight, 1u64)
+    l.total_dropped = heme.core.saturating_add_u64(l.total_dropped, 1u64)
+    l.limit = apply_backoff_u64(l.limit, l.cfg.min_limit, l.cfg.drop_backoff_bps)
+    l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
+}
+
+/// Cancels `lease` without altering `limit` or `min_rtt_ns`, decrementing `in_flight` cleanly.
+pub fn VegasLimiter.cancel(mut l: VegasLimiter, move lease: ConcurrencyLease) {
+    let ConcurrencyLease { kind, epoch, .. } = move lease
+    if kind != LEASE_KIND_VEGAS || epoch != l.epoch {
+        return
+    }
+    l.in_flight = heme.core.saturating_sub_u64(l.in_flight, 1u64)
+    l.total_cancelled = heme.core.saturating_add_u64(l.total_cancelled, 1u64)
+}
+
+/// Resets `l` cleanly to `initial_limit`, `in_flight = 0`, and cleared RTT baseline, bumping
+/// `epoch` so outstanding leases from earlier epochs are safely ignored upon completion.
+pub fn VegasLimiter.reset(mut l: VegasLimiter) {
+    l.limit = l.cfg.initial_limit
+    l.in_flight = 0u64
+    l.min_rtt_ns = 0u64
+    l.last_rtt_ns = 0u64
+    l.window_min_rtt_ns = 0u64
+    l.samples_since_probe = 0u64
+    l.last_queue_estimate = 0u64
+    l.epoch = heme.core.saturating_add_u64(l.epoch, 1u64)
+}

@@ -1,0 +1,381 @@
+/// HashDoS-safe endpoint registry (`EndpointRegistry`) and overflow-free integer EWMA latency
+/// tracking (`Endpoint`, `EndpointConfig`) for `heme.chemokine`.
+///
+/// Backed by keyed `std.SecureMap` (SipHash-1-3) with a strict `max_endpoints` cardinality cap
+/// (`1..=MAX_ENDPOINTS`) and pure `u64` fixed-point EWMA math (zero floating point, zero traps).
+namespace heme.chemokine
+
+/// Maximum active request factor used in `Endpoint.load_score` to guarantee overflow-free `u64` math
+/// (`1_000_000 * 1_000_000_000_000 = 10^18 << std.u64.MAX`).
+priv const MAX_SCORE_ACTIVE_FACTOR: u64 = 1_000_000u64
+
+priv fn is_address_byte(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+priv fn is_zone_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn validate_address(address: str) fails { ChemokineError } {
+    let n = address.len()
+    if n == 0u64 || n > MAX_ADDRESS_BYTES {
+        fail ChemokineError.InvalidEndpoint
+    }
+    for i in 0u64..n {
+        if !is_address_byte(address.byte(i)) {
+            fail ChemokineError.InvalidEndpoint
+        }
+    }
+}
+
+priv fn validate_zone(zone: str) fails { ChemokineError } {
+    let n = zone.len()
+    if n > MAX_ZONE_BYTES {
+        fail ChemokineError.InvalidEndpoint
+    }
+    for i in 0u64..n {
+        if !is_zone_byte(zone.byte(i)) {
+            fail ChemokineError.InvalidEndpoint
+        }
+    }
+}
+
+priv fn validate_weight(weight: u64) fails { ChemokineError } {
+    if weight == 0u64 || weight > MAX_ENDPOINT_WEIGHT {
+        fail ChemokineError.InvalidEndpoint
+    }
+}
+
+/// Validated registration descriptor for a backend service endpoint.
+@derive(Eq, Show)
+pub struct EndpointConfig {
+    pub id: heme.core.ComponentId
+    pub address: str
+    pub zone: str
+    pub weight: u64
+    pub initial_rtt_ns: u64 = 1_000_000u64
+    pub health: heme.core.HealthStatus = .Healthy
+}
+
+/// Constructs a validated `EndpointConfig` from raw strings, rejecting malformed IDs,
+/// empty/overlong/control-char addresses, invalid zones, or out-of-range weights (`1..=10_000`).
+pub fn EndpointConfig.new(
+    id_str: str,
+    address: str,
+    zone: str,
+    weight: u64,
+) -> EndpointConfig fails { ChemokineError } {
+    let id = try {
+        heme.core.ComponentId.parse(id_str)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => fail ChemokineError.InvalidEndpoint
+    }
+    validate_address(address)?
+    validate_zone(zone)?
+    validate_weight(weight)?
+    EndpointConfig {
+        id,
+        address: address.clone(),
+        zone: zone.clone(),
+        weight,
+        initial_rtt_ns: 1_000_000u64,
+        health: .Healthy,
+    }
+}
+
+/// Returns a copy of `cfg` with explicit `initial_rtt_ns` (clamped at `MAX_SAFE_EWMA_RTT_NS`).
+pub fn EndpointConfig.with_initial_rtt(cfg: EndpointConfig, initial_rtt_ns: u64) -> EndpointConfig {
+    let next = cfg.clone()
+    next.initial_rtt_ns = if initial_rtt_ns > MAX_SAFE_EWMA_RTT_NS { MAX_SAFE_EWMA_RTT_NS } else { initial_rtt_ns }
+    next
+}
+
+/// Returns a copy of `cfg` with explicit initial `HealthStatus`.
+pub fn EndpointConfig.with_health(cfg: EndpointConfig, health: heme.core.HealthStatus) -> EndpointConfig {
+    let next = cfg.clone()
+    next.health = health
+    next
+}
+
+/// Live endpoint state tracked inside an `EndpointRegistry`.
+@derive(Eq, Show)
+pub struct Endpoint {
+    pub id: heme.core.ComponentId
+    pub address: str
+    pub zone: str
+    pub weight: u64
+    pub health: heme.core.HealthStatus
+    pub ejected: bool
+    pub active_requests: u64
+    pub ewma_rtt_ns: u64
+    pub rtt_samples: u64
+}
+
+/// Returns `true` iff `ep` is not ejected and its `HealthStatus` accepts new traffic (`Healthy` or `Degraded`).
+pub fn Endpoint.is_routable(ep: Endpoint) -> bool {
+    !ep.ejected && ep.health.is_ready()
+}
+
+/// Computes the pure overflow-free `u64` P2C+EWMA load score:
+/// `((min(active_requests + 1, 10^6)) * clamp(ewma_rtt_ns, 1, 10^12)) / weight`.
+/// Lower scores indicate more desirable endpoints (fewer active requests, lower latency, higher weight).
+pub fn Endpoint.load_score(ep: Endpoint) -> u64 {
+    let act_plus_one = heme.core.saturating_add_u64(ep.active_requests, 1u64)
+    let eff_active = if act_plus_one > MAX_SCORE_ACTIVE_FACTOR { MAX_SCORE_ACTIVE_FACTOR } else { act_plus_one }
+    let eff_rtt = if ep.ewma_rtt_ns == 0u64 {
+        1u64
+    } else if ep.ewma_rtt_ns > MAX_SAFE_EWMA_RTT_NS {
+        MAX_SAFE_EWMA_RTT_NS
+    } else {
+        ep.ewma_rtt_ns
+    }
+    let eff_weight = if ep.weight == 0u64 { 1u64 } else { ep.weight }
+    (eff_active * eff_rtt) / eff_weight
+}
+
+/// HashDoS-safe, cardinality-bounded registry of routable backend endpoints backed by `std.SecureMap`.
+pub struct EndpointRegistry {
+    priv entries: std.SecureMap<str, Endpoint>
+    priv max_endpoints: u64
+    priv decay_bps_raw: u64
+}
+
+/// Constructs an `EndpointRegistry` keyed by `key`, bounded to `1 <= max_endpoints <= MAX_ENDPOINTS`,
+/// using integer fixed-point EWMA decay `decay_bps` (`1..=10_000` bps).
+pub fn EndpointRegistry.new(
+    key: std.crypto.SipKey,
+    max_endpoints: u64,
+    decay_bps: heme.core.BasisPoints,
+) -> EndpointRegistry fails { ChemokineError } {
+    if max_endpoints == 0u64 || max_endpoints > MAX_ENDPOINTS {
+        fail ChemokineError.InvalidConfig
+    }
+    if decay_bps.raw() == 0u64 {
+        fail ChemokineError.InvalidConfig
+    }
+    EndpointRegistry {
+        entries: heme.core.secure_map_with_key<str, Endpoint>(key),
+        max_endpoints,
+        decay_bps_raw: decay_bps.raw(),
+    }
+}
+
+/// Constructs an `EndpointRegistry` with default ceilings (`MAX_ENDPOINTS`, `DEFAULT_EWMA_DECAY_BPS`).
+pub fn EndpointRegistry.with_defaults(key: std.crypto.SipKey) -> EndpointRegistry {
+    EndpointRegistry {
+        entries: heme.core.secure_map_with_key<str, Endpoint>(key),
+        max_endpoints: MAX_ENDPOINTS,
+        decay_bps_raw: DEFAULT_EWMA_DECAY_BPS,
+    }
+}
+
+pub fn EndpointRegistry.len(reg: EndpointRegistry) -> u64 {
+    reg.entries.len()
+}
+
+pub fn EndpointRegistry.is_empty(reg: EndpointRegistry) -> bool {
+    reg.entries.is_empty()
+}
+
+pub fn EndpointRegistry.max_endpoints(reg: EndpointRegistry) -> u64 {
+    reg.max_endpoints
+}
+
+pub fn EndpointRegistry.decay_bps(reg: EndpointRegistry) -> u64 {
+    reg.decay_bps_raw
+}
+
+pub fn EndpointRegistry.contains(reg: EndpointRegistry, id: heme.core.ComponentId) -> bool {
+    reg.entries.contains_str(id.as_str())
+}
+
+/// Borrows the live `Endpoint` record for `id` in O(1) without allocating.
+pub fn EndpointRegistry.get_view(reg: EndpointRegistry, id: heme.core.ComponentId) -> Option<view Endpoint> from { reg } {
+    reg.entries.get_view_str(id.as_str())
+}
+
+/// Registers a new endpoint in `reg`.
+/// Fails `DuplicateEndpoint` if `cfg.id` is already present, `InvalidEndpoint` if fields fail
+/// validation, or `RegistryFull` if `reg.len() >= reg.max_endpoints`.
+pub fn EndpointRegistry.register(
+    mut reg: EndpointRegistry,
+    move cfg: EndpointConfig,
+) fails { ChemokineError } {
+    validate_address(cfg.address)?
+    validate_zone(cfg.zone)?
+    validate_weight(cfg.weight)?
+    if reg.entries.contains_str(cfg.id.as_str()) {
+        fail ChemokineError.DuplicateEndpoint
+    }
+    if reg.entries.len() >= reg.max_endpoints {
+        fail ChemokineError.RegistryFull { max_endpoints: reg.max_endpoints }
+    }
+    let init_rtt = if cfg.initial_rtt_ns > MAX_SAFE_EWMA_RTT_NS {
+        MAX_SAFE_EWMA_RTT_NS
+    } else {
+        cfg.initial_rtt_ns
+    }
+    let key_str = cfg.id.as_str().to_owned()
+    let ep = Endpoint {
+        id: cfg.id,
+        address: cfg.address,
+        zone: cfg.zone,
+        weight: cfg.weight,
+        health: cfg.health,
+        ejected: false,
+        active_requests: 0u64,
+        ewma_rtt_ns: init_rtt,
+        rtt_samples: 0u64,
+    }
+    reg.entries.insert(move key_str, move ep)
+}
+
+/// Removes and returns the endpoint named by `id`, or fails `ChemokineError.EndpointNotFound`.
+pub fn EndpointRegistry.deregister(
+    mut reg: EndpointRegistry,
+    id: heme.core.ComponentId,
+) -> Endpoint fails { ChemokineError } {
+    match reg.entries.remove(id.as_str().to_owned()) {
+        .Some(ep) => ep
+        .None => fail ChemokineError.EndpointNotFound
+    }
+}
+
+priv fn find_endpoint_index(reg: EndpointRegistry, id: heme.core.ComponentId) -> u64 fails { ChemokineError } {
+    match reg.entries.index_of_str_opt(id.as_str()) {
+        .Some(idx) => idx
+        .None => fail ChemokineError.EndpointNotFound
+    }
+}
+
+/// Updates the `HealthStatus` of endpoint `id`.
+pub fn EndpointRegistry.set_health(
+    mut reg: EndpointRegistry,
+    id: heme.core.ComponentId,
+    health: heme.core.HealthStatus,
+) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].health = health
+}
+
+/// Updates the static routing weight (`1..=MAX_ENDPOINT_WEIGHT`) of endpoint `id`.
+pub fn EndpointRegistry.set_weight(
+    mut reg: EndpointRegistry,
+    id: heme.core.ComponentId,
+    weight: u64,
+) fails { ChemokineError } {
+    validate_weight(weight)?
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].weight = weight
+}
+
+/// Temporarily ejects endpoint `id` from routing (outlier detection / maintenance) without deleting it.
+pub fn EndpointRegistry.eject(mut reg: EndpointRegistry, id: heme.core.ComponentId) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].ejected = true
+}
+
+/// Restores a previously ejected endpoint `id` back to active routing eligibility.
+pub fn EndpointRegistry.restore(mut reg: EndpointRegistry, id: heme.core.ComponentId) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].ejected = false
+}
+
+/// Increments `active_requests` for endpoint `id` (saturating at `std.u64.MAX`).
+pub fn EndpointRegistry.acquire_request(mut reg: EndpointRegistry, id: heme.core.ComponentId) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].active_requests = heme.core.saturating_add_u64(vals[idx].active_requests, 1u64)
+}
+
+/// Decrements `active_requests` for endpoint `id` (saturating at `0`).
+pub fn EndpointRegistry.release_request(mut reg: EndpointRegistry, id: heme.core.ComponentId) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let vals = reg.entries.values_view_mut()
+    vals[idx].active_requests = heme.core.saturating_sub_u64(vals[idx].active_requests, 1u64)
+}
+
+/// Records an observed round-trip latency sample `rtt_ns` using pure overflow-free fixed-point
+/// `u64` EWMA math (`alpha * sample + (10_000 - alpha) * prev) / 10_000`, clamping samples at
+/// `MAX_SAFE_EWMA_RTT_NS`.
+pub fn EndpointRegistry.record_rtt(
+    mut reg: EndpointRegistry,
+    id: heme.core.ComponentId,
+    rtt_ns: u64,
+) fails { ChemokineError } {
+    let idx = find_endpoint_index(reg, id)?
+    let sample = if rtt_ns > MAX_SAFE_EWMA_RTT_NS { MAX_SAFE_EWMA_RTT_NS } else { rtt_ns }
+    let alpha = reg.decay_bps_raw
+    let complement = heme.core.BPS_SCALE - alpha
+    let vals = reg.entries.values_view_mut()
+    if vals[idx].rtt_samples == 0u64 {
+        vals[idx].ewma_rtt_ns = sample
+    } else {
+        let prev = if vals[idx].ewma_rtt_ns > MAX_SAFE_EWMA_RTT_NS {
+            MAX_SAFE_EWMA_RTT_NS
+        } else {
+            vals[idx].ewma_rtt_ns
+        }
+        vals[idx].ewma_rtt_ns = (alpha * sample + complement * prev) / heme.core.BPS_SCALE
+    }
+    vals[idx].rtt_samples = heme.core.saturating_add_u64(vals[idx].rtt_samples, 1u64)
+}
+
+/// Returns the number of currently routable (`!ejected && health.is_ready()`) endpoints.
+pub fn EndpointRegistry.healthy_count(reg: EndpointRegistry) -> u64 {
+    let vals = reg.entries.values_view()
+    let count = 0u64
+    for i in 0u64..vals.len() {
+        if vals[i].is_routable() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Returns the number of currently routable endpoints located in `preferred_zone`.
+pub fn EndpointRegistry.zone_healthy_count(reg: EndpointRegistry, preferred_zone: str) -> u64 {
+    if preferred_zone.len() == 0u64 {
+        return 0u64
+    }
+    let vals = reg.entries.values_view()
+    let count = 0u64
+    for i in 0u64..vals.len() {
+        if vals[i].is_routable() && vals[i].zone == preferred_zone {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+/// Returns the IDs of routable endpoints in `preferred_zone` when at least one is healthy,
+/// or falls back to all routable endpoints across all zones otherwise.
+pub fn EndpointRegistry.zone_preferred_candidates(
+    reg: EndpointRegistry,
+    preferred_zone: str,
+) -> Vec<heme.core.ComponentId> {
+    let vals = reg.entries.values_view()
+    let use_zone = preferred_zone.len() > 0u64 && reg.zone_healthy_count(preferred_zone) > 0u64
+    let out: Vec<heme.core.ComponentId> = Vec.new()
+    for i in 0u64..vals.len() {
+        if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            out.push(vals[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Borrows all registered endpoints in entry order as a slice without allocating.
+pub fn EndpointRegistry.endpoints_view(reg: EndpointRegistry) -> [Endpoint] from { reg } {
+    reg.entries.values_view()
+}

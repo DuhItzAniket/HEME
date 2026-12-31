@@ -1,0 +1,946 @@
+/// Exhaustive unit, backpressure, storm-cap, plasma-context propagation, concurrency,
+/// cancellation-wakeup, and VM `std.Tape` property tests for `heme.cytokine`.
+/// Zero wall-clock `sleep()` calls.
+namespace heme.cytokine
+
+@derive(Copy, Eq, Show)
+priv struct AlertEvent {
+    code: u64
+    severity: u8
+}
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+        0x39u8, 0x3au8, 0x3bu8, 0x3cu8, 0x3du8, 0x3eu8, 0x3fu8, 0x40u8,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ClassifyError mapping & TopicConfig validation
+// ---------------------------------------------------------------------------
+
+test "cytokine_error classifies via heme.core.ClassifyError and validates TopicConfig bounds" {
+    assert heme.core.ClassifyError.error_class(CytokineError.InvalidConfig { reason: "x" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CytokineError.TopicFull { subscriber_id: 1u64, capacity: 4u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(CytokineError.MaxSubscribersReached { max: 4u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(CytokineError.SubscriberClosed { subscriber_id: 1u64 }) == .Conflict
+    assert heme.core.ClassifyError.error_class(CytokineError.BusClosed) == .Internal
+    assert heme.core.ClassifyError.error_class(CytokineError.SendTimedOut { subscriber_id: 1u64, timeout_ns: 10u64 }) == .Timeout
+    assert heme.core.ClassifyError.error_class(CytokineError.Cancelled) == .Cancelled
+
+    assert !heme.core.is_error_retryable(CytokineError.InvalidConfig { reason: "x" })
+    assert !heme.core.is_error_retryable(CytokineError.BusClosed)
+    assert heme.core.is_error_retryable(CytokineError.TopicFull { subscriber_id: 1u64, capacity: 4u64 })
+    assert heme.core.is_error_retryable(CytokineError.SendTimedOut { subscriber_id: 1u64, timeout_ns: 10u64 })
+
+    let herr = CytokineError.TopicFull { subscriber_id: 2u64, capacity: 8u64 }.to_heme_error("slow consumer")
+    assert herr.code == "CYTOKINE_TOPIC_FULL"
+    assert herr.http_status() == 429u16
+
+    // Invalid topic names rejected fail-closed
+    let bad_topics: [str; 3] = ["", "UPPER.CASE", "bad..topic"]
+    for i in 0u64..3u64 {
+        let bad = try {
+            let b = TopicBus.new<u64>(bad_topics[i], TopicConfig {})?
+            TopicBus.close(move b)
+            false
+        } catch {
+            CytokineError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert bad
+    }
+
+    // Invalid TopicConfig bounds rejected fail-closed
+    let bad_cfgs: [TopicConfig; 4] = [
+        TopicConfig { subscriber_capacity: 0u64, max_subscribers: 4u64, policy: .DropNewest },
+        TopicConfig { subscriber_capacity: MAX_SUBSCRIBER_CAPACITY + 1u64, max_subscribers: 4u64, policy: .DropNewest },
+        TopicConfig { subscriber_capacity: 4u64, max_subscribers: 0u64, policy: .DropNewest },
+        TopicConfig { subscriber_capacity: 4u64, max_subscribers: MAX_SUBSCRIBERS + 1u64, policy: .DropNewest },
+    ]
+    for i in 0u64..4u64 {
+        let bad = try {
+            let b = TopicBus.new<u64>("events.valid", bad_cfgs[i])?
+            TopicBus.close(move b)
+            false
+        } catch {
+            CytokineError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert bad
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-subscriber fan-out, EventEnvelope & heme.plasma.Ctx propagation
+// ---------------------------------------------------------------------------
+
+test "topic_bus fans out typed envelopes across subscribers and propagates plasma Ctx correlation_id" {
+    let bus = TopicBus.new<AlertEvent>("alerts.security", TopicConfig {
+        subscriber_capacity: 8u64,
+        max_subscribers: 4u64,
+        policy: .DropNewest,
+    })?
+    defer TopicBus.close(move bus)
+
+    let s1 = bus.subscribe()?
+    defer Subscription.close(move s1)
+    let s2 = bus.subscribe()?
+    defer Subscription.close(move s2)
+
+    assert s1.id() == 1u64 && s2.id() == 2u64
+    assert s1.capacity() == 8u64
+    assert bus.stats().active_subscribers == 2u64
+
+    // Direct publish without Ctx
+    let r1 = bus.publish(AlertEvent { code: 100u64, severity: 1u8 }, 1_000u64)?
+    assert r1 == PublishReport { event_seq: 1u64, delivered: 2u64, dropped: 0u64, evicted: 0u64, closed_removed: 0u64 }
+
+    // Context-aware publish via `publish_from_ctx` AND `EventEnvelope.from_ctx`
+    let cid = heme.core.CorrelationId.parse("corr-cyto-777")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+    let (r2, r3) = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+        let rep2 = bus.publish_from_ctx(AlertEvent { code: 200u64, severity: 2u8 }, 2_000u64)?
+        let env3 = EventEnvelope.from_ctx(bus.topic(), AlertEvent { code: 300u64, severity: 3u8 }, 3_000u64)
+        assert env3.event_seq == 0u64
+        assert env3.correlation_str() == .Some("corr-cyto-777")
+        let rep3 = bus.publish_envelope(move env3)?
+        (rep2, rep3)
+    }
+    assert r2.event_seq == 2u64 && r2.delivered == 2u64
+    assert r3.event_seq == 3u64 && r3.delivered == 2u64
+
+    // Both subscribers receive identical ordered envelopes
+    let e1_a = s1.try_recv()?
+    let e1_b = s2.try_recv()?
+    assert e1_a == e1_b
+    match e1_a {
+        .Some(env) => {
+            assert env.event_seq == 1u64
+            assert env.topic_str() == "alerts.security"
+            assert env.correlation_str() is .None
+            assert env.published_at_ns == 1_000u64
+            assert env.payload == AlertEvent { code: 100u64, severity: 1u8 }
+        }
+        .None => assert false
+    }
+
+    let rest_s1 = s1.drain_buffered()
+    let rest_s2 = s2.drain_buffered()
+    assert rest_s1.len() == 2u64 && rest_s2.len() == 2u64
+    assert rest_s1[0u64].event_seq == 2u64 && rest_s1[0u64].correlation_str() == .Some("corr-cyto-777")
+    assert rest_s1[1u64].event_seq == 3u64 && rest_s1[1u64].correlation_str() == .Some("corr-cyto-777")
+    assert rest_s1 == rest_s2
+    assert s1.try_recv()? is .None
+
+    let st = bus.stats()
+    assert st.total_published == 3u64
+    assert st.total_fanout_attempts == 6u64
+    assert st.total_delivered == 6u64
+    assert st.total_dropped == 0u64
+    assert st.next_seq == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Backpressure policies: FailFast, DropNewest, DropOldest
+// ---------------------------------------------------------------------------
+
+test "topic_bus enforces FailFast, DropNewest, and DropOldest backpressure accurately" {
+    // A. FailFast: rejects publish before partial fan-out or seq bump when any subscriber is full
+    let bus_ff = TopicBus.new<u64>("bp.failfast", TopicConfig {
+        subscriber_capacity: 2u64,
+        max_subscribers: 4u64,
+        policy: .FailFast,
+    })?
+    defer TopicBus.close(move bus_ff)
+
+    let ff_slow = bus_ff.subscribe()?
+    defer Subscription.close(move ff_slow)
+    let ff_fast = bus_ff.subscribe()?
+    defer Subscription.close(move ff_fast)
+
+    let _ = bus_ff.publish(10u64, 1u64)?
+    let _ = bus_ff.publish(20u64, 2u64)?
+    // Drain fast subscriber so ONLY slow subscriber is full
+    let _ = ff_fast.try_recv()?
+    let _ = ff_fast.try_recv()?
+    assert ff_slow.buffered() == 2u64 && ff_fast.buffered() == 0u64
+
+    let full_failed = try {
+        let _ = bus_ff.publish(30u64, 3u64)?
+        false
+    } catch {
+        CytokineError.TopicFull { subscriber_id, capacity } => subscriber_id == ff_slow.id() && capacity == 2u64
+        _ => ?
+    }
+    assert full_failed
+    // Fast subscriber did NOT receive partial event 30 and seq did NOT advance!
+    assert ff_fast.buffered() == 0u64
+    assert bus_ff.stats().next_seq == 3u64
+
+    // B. DropNewest: slow subscriber drops newest while fast subscriber keeps receiving
+    let bus_dn = TopicBus.new<u64>("bp.drop_newest", TopicConfig {
+        subscriber_capacity: 2u64,
+        max_subscribers: 4u64,
+        policy: .DropNewest,
+    })?
+    defer TopicBus.close(move bus_dn)
+
+    let dn_slow = bus_dn.subscribe()?
+    defer Subscription.close(move dn_slow)
+    let dn_fast = bus_dn.subscribe()?
+    defer Subscription.close(move dn_fast)
+
+    let _ = bus_dn.publish(1u64, 1u64)?
+    let _ = bus_dn.publish(2u64, 2u64)?
+    let _ = dn_fast.drain_buffered()
+    let rep_dn = bus_dn.publish(3u64, 3u64)?
+    assert rep_dn.delivered == 1u64 && rep_dn.dropped == 1u64 && rep_dn.evicted == 0u64
+    let slow_items = dn_slow.drain_buffered()
+    let fast_items = dn_fast.drain_buffered()
+    assert slow_items.len() == 2u64 && slow_items[0u64].payload == 1u64 && slow_items[1u64].payload == 2u64
+    assert fast_items.len() == 1u64 && fast_items[0u64].payload == 3u64
+
+    // C. DropOldest: evicts oldest buffered item (`1`) so subscriber receives newest `[2, 3]`
+    let bus_do = TopicBus.new<u64>("bp.drop_oldest", TopicConfig {
+        subscriber_capacity: 2u64,
+        max_subscribers: 4u64,
+        policy: .DropOldest,
+    })?
+    defer TopicBus.close(move bus_do)
+
+    let do_sub = bus_do.subscribe()?
+    defer Subscription.close(move do_sub)
+
+    let _ = bus_do.publish(1u64, 1u64)?
+    let _ = bus_do.publish(2u64, 2u64)?
+    let rep_do = bus_do.publish(3u64, 3u64)?
+    assert rep_do.delivered == 1u64 && rep_do.dropped == 0u64 && rep_do.evicted == 1u64
+    let newest_two = do_sub.drain_buffered()
+    assert newest_two.len() == 2u64
+    assert newest_two[0u64].payload == 2u64 && newest_two[0u64].event_seq == 2u64
+    assert newest_two[1u64].payload == 3u64 && newest_two[1u64].event_seq == 3u64
+    assert bus_do.stats().total_evicted == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Storm cap (`max_subscribers`), unsubscribe cleanup, dead-slot pruning & bus close
+// ---------------------------------------------------------------------------
+
+test "topic_bus enforces max_subscribers storm cap, prunes closed subs, and rejects operations after close" {
+    let bus = TopicBus.new<u64>("storm.cap", TopicConfig {
+        subscriber_capacity: 4u64,
+        max_subscribers: 2u64,
+        policy: .DropNewest,
+    })?
+    defer TopicBus.close(move bus)
+
+    let s1 = bus.subscribe()?
+    let s2 = try {
+        bus.subscribe()?
+    } catch {
+        e => {
+            Subscription.close(move s1)
+            fail e
+        }
+    }
+
+    let cap_hit = try {
+        let s3_bad = bus.subscribe()?
+        Subscription.close(move s3_bad)
+        false
+    } catch {
+        CytokineError.MaxSubscribersReached { max } => max == 2u64
+        e => {
+            Subscription.close(move s1)
+            Subscription.close(move s2)
+            fail e
+        }
+    }
+    assert cap_hit
+
+    // Explicit `unsubscribe` frees slot immediately
+    assert bus.unsubscribe(move s1)
+    assert bus.stats().active_subscribers == 1u64
+
+    // Re-subscribe succeeds now
+    let s3 = try {
+        bus.subscribe()?
+    } catch {
+        e => {
+            Subscription.close(move s2)
+            fail e
+        }
+    }
+    defer Subscription.close(move s3)
+    assert bus.stats().active_subscribers == 2u64
+
+    // Direct `Subscription.close` without calling `unsubscribe` is auto-pruned on next publish
+    Subscription.close(move s2)
+    let rep = bus.publish(42u64, 100u64)?
+    assert rep.closed_removed == 1u64 && rep.delivered == 1u64
+    assert bus.stats().active_subscribers == 1u64
+    assert bus.stats().total_closed_removed == 1u64
+
+    // Shutting down bus marks `is_closed()` and causes subsequent subscribe/publish to fail `BusClosed`
+    bus.shutdown()
+    assert bus.is_closed()
+
+    let pub_closed = try {
+        let _ = bus.publish(99u64, 200u64)?
+        false
+    } catch {
+        CytokineError.BusClosed => true
+        _ => ?
+    }
+    assert pub_closed
+
+    let sub_closed = try {
+        let sx = bus.subscribe()?
+        Subscription.close(move sx)
+        false
+    } catch {
+        CytokineError.BusClosed => true
+        _ => ?
+    }
+    assert sub_closed
+
+    // Buffered event 42 is still readable before channel reports BusClosed
+    let got42 = s3.try_recv()?
+    match got42 {
+        .Some(env) => assert env.payload == 42u64
+        .None => assert false
+    }
+    let rx_closed = try {
+        let _ = s3.try_recv()?
+        false
+    } catch {
+        CytokineError.BusClosed => true
+        _ => ?
+    }
+    assert rx_closed
+}
+
+// ---------------------------------------------------------------------------
+// 5. Immediate CancelToken wakeup & BusClosed wakeup on `Subscription.recv_timeout`
+//    and `TopicBus.publish_timeout` (ZERO sleep)
+// ---------------------------------------------------------------------------
+
+test "subscription recv_timeout wakes immediately on CancelToken and on TopicBus.shutdown without waiting 60s" {
+    provide { std.tasks.PoolTasks } {
+        // Part A: CancelToken wakes a 60s recv_timeout immediately with CytokineError.Cancelled
+        let bus = TopicBus.new<u64>("cancel.wakeup", TopicConfig {
+            subscriber_capacity: 4u64,
+            max_subscribers: 4u64,
+            policy: .DropNewest,
+        })?
+        defer TopicBus.close(move bus)
+
+        let sub = bus.subscribe()?
+        defer Subscription.close(move sub)
+        let h_sub = sub.handle()
+        let h_bus = bus.handle()
+        let waiter_ready = std.sync.WaitFlag.new()
+        let got_cancelled = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let t_waiter = fork {
+                waiter_ready.notify_all()
+                let cancelled = try {
+                    let _ = h_sub.recv_timeout(60_000_000_000u64)?
+                    false
+                } catch {
+                    CytokineError.Cancelled => true
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } => false
+                }
+                got_cancelled.store(cancelled, .Release)
+            }
+            let t_canceller = fork {
+                let _ = waiter_ready.wait_timeout(5_000_000_000u64)
+                tok.cancel()
+            }
+            std.tasks.Task.join_ok(move t_waiter)
+            std.tasks.Task.join_ok(move t_canceller)
+        }
+        std.sync.WaitFlag.close(move waiter_ready)
+        assert got_cancelled.load(.Acquire)
+
+        // Part B: TopicBus.shutdown wakes a 60s recv_timeout immediately with CytokineError.BusClosed
+        let shutdown_ready = std.sync.WaitFlag.new()
+        let got_bus_closed = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let t_wait2 = fork {
+                shutdown_ready.notify_all()
+                let closed = try {
+                    let _ = h_sub.recv_timeout(60_000_000_000u64)?
+                    false
+                } catch {
+                    CytokineError.BusClosed => true
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                }
+                got_bus_closed.store(closed, .Release)
+            }
+            let t_shut = fork {
+                let _ = shutdown_ready.wait_timeout(5_000_000_000u64)
+                h_bus.shutdown()
+            }
+            std.tasks.Task.join_ok(move t_wait2)
+            std.tasks.Task.join_ok(move t_shut)
+        }
+        std.sync.WaitFlag.close(move shutdown_ready)
+        assert got_bus_closed.load(.Acquire)
+    }
+}
+
+test "publish_timeout delivers when room frees and returns SendTimedOut on saturated subscriber without deadlock" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("timed.delivery", TopicConfig {
+            subscriber_capacity: 1u64,
+            max_subscribers: 4u64,
+            policy: .DropNewest,
+        })?
+        defer TopicBus.close(move bus)
+
+        let sub = bus.subscribe()?
+        defer Subscription.close(move sub)
+
+        // Fill capacity=1 queue
+        let _ = bus.publish(1u64, 1u64)?
+
+        // Zero-timeout publish_timeout fails immediately with SendTimedOut
+        let timed_out = try {
+            let _ = bus.publish_timeout(2u64, .None, 2u64, 0u64)?
+            false
+        } catch {
+            CytokineError.SendTimedOut { subscriber_id, timeout_ns } => subscriber_id == sub.id() && timeout_ns == 0u64
+            _ => ?
+        }
+        assert timed_out
+
+        // Consumer pops strictly the first event so timed publish succeeds cleanly across threads
+        let pub_ready = std.sync.WaitFlag.new()
+        let pub_ok = std.sync.Atomic.new<bool>(false)
+        let first_payload = std.sync.Atomic.new<u64>(0u64)
+        let h_bus = bus.handle()
+        let h_sub = sub.handle()
+
+        scope {
+            let t_prod = fork {
+                pub_ready.notify_all()
+                let ok = try {
+                    let rep = h_bus.publish_timeout(2u64, .None, 2u64, 5_000_000_000u64)?
+                    rep.delivered == 1u64
+                } catch {
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                }
+                pub_ok.store(ok, .Release)
+            }
+            let t_cons = fork {
+                let _ = pub_ready.wait_timeout(5_000_000_000u64)
+                let popped = try {
+                    h_sub.try_recv()?
+                } catch {
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => .None
+                }
+                match popped {
+                    .Some(env) => first_payload.store(env.payload, .Release)
+                    .None => ()
+                }
+            }
+            std.tasks.Task.join_ok(move t_prod)
+            std.tasks.Task.join_ok(move t_cons)
+        }
+        std.sync.WaitFlag.close(move pub_ready)
+
+        assert pub_ok.load(.Acquire)
+        assert first_payload.load(.Acquire) == 1u64
+        let second = sub.try_recv()?
+        match second {
+            .Some(env) => assert env.payload == 2u64
+            .None => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Concurrent PoolTasks multi-producer / multi-consumer fan-out stress
+// ---------------------------------------------------------------------------
+
+test "concurrent PoolTasks multi-producer fan-out delivers every event with monotonic sequences and zero loss" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("stress.fanout", TopicConfig {
+            subscriber_capacity: 128u64,
+            max_subscribers: 8u64,
+            policy: .FailFast,
+        })?
+        defer TopicBus.close(move bus)
+
+        let s1 = bus.subscribe()?
+        defer Subscription.close(move s1)
+        let s2 = bus.subscribe()?
+        defer Subscription.close(move s2)
+
+        let producers = 4u64
+        let per_producer = 25u64
+        let expected_total = producers * per_producer
+
+        let p_errors = std.sync.Atomic.new<u64>(0u64)
+        let c1_count = std.sync.Atomic.new<u64>(0u64)
+        let c2_count = std.sync.Atomic.new<u64>(0u64)
+        let c1_mono = std.sync.Atomic.new<bool>(true)
+        let c2_mono = std.sync.Atomic.new<bool>(true)
+
+        let h_bus = bus.handle()
+        let h_s1 = s1.handle()
+        let h_s2 = s2.handle()
+
+        scope {
+            let t_p1 = fork {
+                for k in 0u64..per_producer {
+                    let ok = try {
+                        let _ = h_bus.publish(1000u64 + k, k)?
+                        true
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                    }
+                    if !ok { let _ = p_errors.fetch_add(1u64, .AcqRel) }
+                }
+            }
+            let t_p2 = fork {
+                for k in 0u64..per_producer {
+                    let ok = try {
+                        let _ = h_bus.publish(2000u64 + k, k)?
+                        true
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                    }
+                    if !ok { let _ = p_errors.fetch_add(1u64, .AcqRel) }
+                }
+            }
+            let t_p3 = fork {
+                for k in 0u64..per_producer {
+                    let ok = try {
+                        let _ = h_bus.publish(3000u64 + k, k)?
+                        true
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                    }
+                    if !ok { let _ = p_errors.fetch_add(1u64, .AcqRel) }
+                }
+            }
+            let t_p4 = fork {
+                for k in 0u64..per_producer {
+                    let ok = try {
+                        let _ = h_bus.publish(4000u64 + k, k)?
+                        true
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                    }
+                    if !ok { let _ = p_errors.fetch_add(1u64, .AcqRel) }
+                }
+            }
+
+            let t_c1 = fork {
+                let got = 0u64
+                let last_seq = 0u64
+                while got < expected_total {
+                    let ev = try {
+                        h_s1.recv_timeout(5_000_000_000u64)?
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => .None
+                    }
+                    match ev {
+                        .Some(env) => {
+                            if env.event_seq <= last_seq {
+                                c1_mono.store(false, .Release)
+                            }
+                            last_seq = env.event_seq
+                            got = got + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                c1_count.store(got, .Release)
+            }
+
+            let t_c2 = fork {
+                let got = 0u64
+                let last_seq = 0u64
+                while got < expected_total {
+                    let ev = try {
+                        h_s2.recv_timeout(5_000_000_000u64)?
+                    } catch {
+                        CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => .None
+                    }
+                    match ev {
+                        .Some(env) => {
+                            if env.event_seq <= last_seq {
+                                c2_mono.store(false, .Release)
+                            }
+                            last_seq = env.event_seq
+                            got = got + 1u64
+                        }
+                        .None => break
+                    }
+                }
+                c2_count.store(got, .Release)
+            }
+
+            std.tasks.Task.join_ok(move t_p1)
+            std.tasks.Task.join_ok(move t_p2)
+            std.tasks.Task.join_ok(move t_p3)
+            std.tasks.Task.join_ok(move t_p4)
+            std.tasks.Task.join_ok(move t_c1)
+            std.tasks.Task.join_ok(move t_c2)
+        }
+
+        assert p_errors.load(.Acquire) == 0u64
+        assert c1_count.load(.Acquire) == expected_total
+        assert c2_count.load(.Acquire) == expected_total
+        assert c1_mono.load(.Acquire)
+        assert c2_mono.load(.Acquire)
+
+        let st = bus.stats()
+        assert st.total_published == expected_total
+        assert st.total_fanout_attempts == expected_total * 2u64
+        assert st.total_delivered == expected_total * 2u64
+        assert st.total_dropped == 0u64
+        assert st.next_seq == expected_total + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. VM `std.Tape` Property Tests: sequence monotonicity & BusStats conservation
+// ---------------------------------------------------------------------------
+
+test "prop: DropNewest and DropOldest satisfy monotonic event_seq and exact BusStats conservation" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let policy_pick = t.pick(2u64)
+    let policy = if policy_pick == 0u64 { BackpressurePolicy.DropNewest } else { BackpressurePolicy.DropOldest }
+    let cap = t.pick(6u64) + 1u64
+    let steps = t.pick(32u64) + 1u64
+
+    let bus = TopicBus.new<u64>("prop.conservation", TopicConfig {
+        subscriber_capacity: cap,
+        max_subscribers: 4u64,
+        policy,
+    })?
+    defer TopicBus.close(move bus)
+
+    let s1 = bus.subscribe()?
+    defer Subscription.close(move s1)
+    let s2 = bus.subscribe()?
+    defer Subscription.close(move s2)
+
+    let prev_seq = 0u64
+    let s1_received = 0u64
+    let s2_received = 0u64
+    let s1_last_seq = 0u64
+    let s2_last_seq = 0u64
+
+    for step in 0u64..steps {
+        let op = t.pick(4u64)
+        if op <= 1u64 {
+            let rep = bus.publish(step, step * 10u64)?
+            assert rep.event_seq > prev_seq
+            assert rep.delivered + rep.dropped == 2u64
+            prev_seq = rep.event_seq
+        } else if op == 2u64 {
+            match s1.try_recv()? {
+                .Some(env) => {
+                    assert env.event_seq > s1_last_seq
+                    s1_last_seq = env.event_seq
+                    s1_received = s1_received + 1u64
+                }
+                .None => ()
+            }
+        } else {
+            match s2.try_recv()? {
+                .Some(env) => {
+                    assert env.event_seq > s2_last_seq
+                    s2_last_seq = env.event_seq
+                    s2_received = s2_received + 1u64
+                }
+                .None => ()
+            }
+        }
+
+        let st = bus.stats()
+        assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+        assert st.total_fanout_attempts == st.total_published * 2u64
+        assert st.next_seq == st.total_published + 1u64
+    }
+
+    // Drain both subscribers and verify exact end-to-end delivery + eviction conservation!
+    let rem1 = s1.drain_buffered()
+    for i in 0u64..rem1.len() {
+        assert rem1[i].event_seq > s1_last_seq
+        s1_last_seq = rem1[i].event_seq
+        s1_received = s1_received + 1u64
+    }
+    let rem2 = s2.drain_buffered()
+    for i in 0u64..rem2.len() {
+        assert rem2[i].event_seq > s2_last_seq
+        s2_last_seq = rem2[i].event_seq
+        s2_received = s2_received + 1u64
+    }
+
+    let final_st = bus.stats()
+    assert final_st.total_fanout_attempts == final_st.total_delivered + final_st.total_dropped
+    assert s1_received + s2_received + final_st.total_evicted == final_st.total_delivered
+    assert s1_received + s2_received + final_st.total_evicted + final_st.total_dropped == final_st.total_published * 2u64
+}
+
+test "prop: FailFast never loses or partially delivers events and preserves gapless event_seq" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cap = t.pick(5u64) + 1u64
+    let steps = t.pick(24u64) + 1u64
+
+    let bus = TopicBus.new<u64>("prop.failfast", TopicConfig {
+        subscriber_capacity: cap,
+        max_subscribers: 4u64,
+        policy: .FailFast,
+    })?
+    defer TopicBus.close(move bus)
+
+    let s1 = bus.subscribe()?
+    defer Subscription.close(move s1)
+    let s2 = bus.subscribe()?
+    defer Subscription.close(move s2)
+
+    let accepted = 0u64
+    let r1 = 0u64
+    let r2 = 0u64
+
+    for step in 0u64..steps {
+        let op = t.pick(3u64)
+        if op == 0u64 {
+            let full_before = s1.buffered() >= cap || s2.buffered() >= cap
+            let ok = try {
+                let rep = bus.publish(step, step)?
+                assert rep.event_seq == accepted + 1u64
+                assert rep.delivered == 2u64 && rep.dropped == 0u64 && rep.evicted == 0u64
+                true
+            } catch {
+                CytokineError.TopicFull { .. } => false
+                _ => ?
+            }
+            assert ok == !full_before
+            if ok {
+                accepted = accepted + 1u64
+            }
+        } else if op == 1u64 {
+            if s1.try_recv()? is .Some(env) {
+                r1 = r1 + 1u64
+                assert env.event_seq == r1
+            }
+        } else {
+            if s2.try_recv()? is .Some(env) {
+                r2 = r2 + 1u64
+                assert env.event_seq == r2
+            }
+        }
+    }
+
+    r1 = r1 + s1.drain_buffered().len()
+    r2 = r2 + s2.drain_buffered().len()
+    assert r1 == accepted
+    assert r2 == accepted
+    let st = bus.stats()
+    assert st.total_published == accepted
+    assert st.total_delivered == accepted * 2u64
+    assert st.total_dropped == 0u64
+    assert st.next_seq == accepted + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multi-handle sharing, handle accessors, zero-timeout recv, and
+//    publish_timeout cancellation/shutdown deadlock-freedom
+// ---------------------------------------------------------------------------
+
+test "topic_bus share/release refcounting, envelope helpers, and handle accessors work cleanly" {
+    let cfg = TopicConfig {
+        subscriber_capacity: 4u64,
+        max_subscribers: 4u64,
+        policy: .DropNewest,
+    }
+    let bus1 = TopicBus.new<u64>("handles.demo", cfg)?
+    defer TopicBus.close(move bus1)
+    assert bus1.config() == cfg
+
+    // Sharing mints a second ref; releasing it does NOT shut down the bus while bus1 is live
+    let sub = bus1.subscribe()?
+    defer Subscription.close(move sub)
+    {
+        let bus2 = bus1.share()
+        defer TopicBus.release(move bus2)
+        let _ = bus2.publish(7u64, 50u64)?
+    }
+    assert !bus1.is_closed()
+
+    // Envelope helpers: EventEnvelope.new + with_seq
+    let cid = heme.core.CorrelationId.parse("corr-handle-1")?
+    let raw_env = EventEnvelope.new(0u64, bus1.topic(), .Some(cid), 75u64, 11u64)
+    let stamped = EventEnvelope.with_seq(move raw_env, 99u64)
+    assert stamped.event_seq == 99u64 && stamped.payload == 11u64
+    assert stamped.correlation_str() == .Some("corr-handle-1")
+
+    // TopicBusHandle & SubscriptionHandle accessors + zero-timeout recv_timeout
+    let h_bus = bus1.handle()
+    let h_sub = sub.handle()
+    assert !h_bus.is_closed()
+    assert h_sub.id() == sub.id()
+    assert h_sub.capacity() == 4u64
+    assert h_sub.buffered() == 1u64
+    assert !h_sub.is_closed()
+
+    let cid2 = heme.core.CorrelationId.parse("corr-handle-ctx")?
+    let ctx = heme.plasma.RequestContext.new(move cid2, test_sip_key())
+    let rep_ctx = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+        h_bus.publish_from_ctx(13u64, 80u64)?
+    }
+    assert rep_ctx.delivered == 1u64
+    assert h_bus.stats().total_published == 2u64
+
+    let first = h_sub.try_recv()?
+    match first {
+        .Some(env) => assert env.payload == 7u64
+        .None => assert false
+    }
+    let second = h_sub.try_recv()?
+    match second {
+        .Some(env) => assert env.payload == 13u64 && env.correlation_str() == .Some("corr-handle-ctx")
+        .None => assert false
+    }
+
+    provide { std.tasks.PoolTasks } {
+        assert h_sub.recv_timeout(0u64)? is .None
+        assert sub.recv_timeout(0u64)? is .None
+    }
+}
+
+test "publish_timeout wakes immediately on CancelToken and on concurrent TopicBus.shutdown without mutex deadlock" {
+    provide { std.tasks.PoolTasks } {
+        // Part A: CancelToken wakes a 60s publish_timeout immediately with CytokineError.Cancelled
+        let bus1 = TopicBus.new<u64>("pub.cancel", TopicConfig {
+            subscriber_capacity: 1u64,
+            max_subscribers: 2u64,
+            policy: .DropNewest,
+        })?
+        defer TopicBus.close(move bus1)
+        let sub1 = bus1.subscribe()?
+        defer Subscription.close(move sub1)
+        let _ = bus1.publish(1u64, 1u64)?
+
+        let h_bus1 = bus1.handle()
+        let pub_started = std.sync.WaitFlag.new()
+        let got_cancelled = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let tok = std.tasks.scope_token()
+            let t_pub = fork {
+                pub_started.notify_all()
+                let cancelled = try {
+                    let _ = h_bus1.publish_timeout(2u64, .None, 2u64, 60_000_000_000u64)?
+                    false
+                } catch {
+                    CytokineError.Cancelled => true
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.BusClosed | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } => false
+                }
+                got_cancelled.store(cancelled, .Release)
+            }
+            let t_cancel = fork {
+                let _ = pub_started.wait_timeout(5_000_000_000u64)
+                tok.cancel()
+            }
+            std.tasks.Task.join_ok(move t_pub)
+            std.tasks.Task.join_ok(move t_cancel)
+        }
+        std.sync.WaitFlag.close(move pub_started)
+        assert got_cancelled.load(.Acquire)
+
+        // Part B: Concurrent TopicBus.shutdown wakes a 60s publish_timeout without deadlocking the bus mutex
+        let bus2 = TopicBus.new<u64>("pub.shutdown", TopicConfig {
+            subscriber_capacity: 1u64,
+            max_subscribers: 2u64,
+            policy: .DropNewest,
+        })?
+        defer TopicBus.close(move bus2)
+        let sub2 = bus2.subscribe()?
+        defer Subscription.close(move sub2)
+        let _ = bus2.publish(1u64, 1u64)?
+
+        let h_bus2 = bus2.handle()
+        let pub2_started = std.sync.WaitFlag.new()
+        let got_closed = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let t_pub2 = fork {
+                pub2_started.notify_all()
+                let closed = try {
+                    let _ = h_bus2.publish_timeout(2u64, .None, 2u64, 60_000_000_000u64)?
+                    false
+                } catch {
+                    CytokineError.BusClosed => true
+                    CytokineError.InvalidConfig { .. } | CytokineError.TopicFull { .. } | CytokineError.SubscriberClosed { .. } | CytokineError.MaxSubscribersReached { .. } | CytokineError.SendTimedOut { .. } | CytokineError.Cancelled => false
+                }
+                got_closed.store(closed, .Release)
+            }
+            let t_shut2 = fork {
+                let _ = pub2_started.wait_timeout(5_000_000_000u64)
+                h_bus2.shutdown()
+            }
+            std.tasks.Task.join_ok(move t_pub2)
+            std.tasks.Task.join_ok(move t_shut2)
+        }
+        std.sync.WaitFlag.close(move pub2_started)
+        assert got_closed.load(.Acquire)
+    }
+}
+
+test "prop: TopicConfig.validate enforces exact capacity and max_subscribers ceilings and EventEnvelope.with_seq preserves metadata" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cap = t.pick(MAX_SUBSCRIBER_CAPACITY + 16u64)
+    let subs = t.pick(MAX_SUBSCRIBERS + 16u64)
+    let policy_idx = t.pick(3u64)
+    let policy = if policy_idx == 0u64 {
+        BackpressurePolicy.FailFast
+    } else if policy_idx == 1u64 {
+        BackpressurePolicy.DropNewest
+    } else {
+        BackpressurePolicy.DropOldest
+    }
+
+    let expected_ok = cap >= 1u64
+        && cap <= MAX_SUBSCRIBER_CAPACITY
+        && subs >= 1u64
+        && subs <= MAX_SUBSCRIBERS
+
+    let valid = try {
+        TopicConfig.validate(TopicConfig {
+            subscriber_capacity: cap,
+            max_subscribers: subs,
+            policy,
+        })?
+        true
+    } catch {
+        CytokineError.InvalidConfig { .. } => false
+        _ => ?
+    }
+    assert valid == expected_ok
+
+    let topic = heme.core.ComponentId.parse("events.prop")?
+    let seq1 = t.pick(10_000u64)
+    let seq2 = t.pick(10_000u64)
+    let ts = t.pick(1_000_000u64)
+    let payload = t.pick(1_000_000u64)
+    let env = EventEnvelope.new(seq1, topic, .None, ts, payload)
+    let updated = EventEnvelope.with_seq(move env, seq2)
+    assert updated.event_seq == seq2
+    assert updated.topic_str() == "events.prop"
+    assert updated.published_at_ns == ts
+    assert updated.payload == payload
+}

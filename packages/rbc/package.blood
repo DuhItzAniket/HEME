@@ -1,0 +1,27 @@
+/// Bounded length-prefixed wire framing, IEEE CRC-32 integrity-checked envelopes,
+/// incremental streaming frame decoding, and ordered chunked payload reassembly for
+/// Project HEME (`namespace heme.rbc`).
+///
+/// Plain-English engineering summary: implements a deterministic, zero-capability binary
+/// framing codec (`HME1`, 22-byte big-endian header with IEEE CRC-32 covering header and
+/// payload), a slow-loris-safe incremental `FrameDecoder` with strict `max_buffer_bytes`
+/// limits, an ordered chunk splitter and `ChunkAssembler` bounded by `heme.core.ByteLimit`
+/// and `max_chunks`, and validated `heme.core.CorrelationId` / `heme.plasma.RequestContext`
+/// frame propagation. Pure `caps: []`, `test_caps: []`, zero FFI, zero `std.Unsafe`.
+///
+/// Biological rationale (`ADR-0005` / `NAMING_RATIONALE.md` #01): erythrocytes (red blood
+/// cells) are high-throughput, fixed-capacity transport carriers; `heme.rbc` maps that role
+/// to bounded, checksummed binary payload frames without biological senescence or payload-type
+/// restrictions.
+Package {
+    name: "heme.rbc"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+    ]
+    test_deps: []
+}

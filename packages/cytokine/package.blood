@@ -1,0 +1,26 @@
+/// Bounded, typed in-process publish/subscribe event bus and signaling primitives for
+/// Project HEME (`namespace heme.cytokine`).
+///
+/// Plain-English engineering summary: provides thread-safe bounded typed fan-out topics
+/// (`TopicBus<E>`) and compiler-enforced linear channel subscriptions (`Subscription<E>`)
+/// with explicit backpressure policies (`FailFast`, `DropNewest`, `DropOldest`), storm-cap
+/// subscriber bounds (`max_subscribers`), `heme.plasma.Ctx` correlation propagation
+/// (`EventEnvelope<E>`), and cancellation-safe timed receives (`recv_timeout`) — with zero
+/// stored capturing closures (`ADR-0002`), zero host capabilities (`caps: []`), zero FFI,
+/// and zero `std.Unsafe`.
+///
+/// Biological rationale (`ADR-0005` / `NAMING_RATIONALE.md` #32): cytokines coordinate
+/// intercellular signaling; `heme.cytokine` maps that role to strictly typed, capacity-bounded
+/// in-process fan-out topics while explicitly forbidding unbounded "cytokine storm" growth.
+Package {
+    name: "heme.cytokine"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+    ]
+    test_deps: []
+}

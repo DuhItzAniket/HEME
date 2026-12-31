@@ -1,0 +1,1519 @@
+/// Exhaustive unit, boundary, overflow/0/MAX, sustained-backoff/recovery, Vegas queue-depth,
+/// multi-tenant HashDoS/attenuation, linear-lease conservation, `@budget(max_heap_allocs: 0)`
+/// hot-path, and VM `std.Tape` property tests for `heme.t_reg` (zero `sleep()`).
+namespace heme.t_reg
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ])
+}
+
+priv fn bp_or_trap(raw: u64) -> heme.core.BasisPoints fails { heme.core.CoreError } {
+    heme.core.BasisPoints.new(raw)?
+}
+
+priv fn expect_aimd_complete_ok(mut lim: AimdLimiter, move lease: ConcurrencyLease, rtt_ns: u64) {
+    try {
+        lim.complete_ok(move lease, rtt_ns)?
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => {
+            assert false
+        }
+    }
+}
+
+priv fn expect_vegas_complete_ok(mut lim: VegasLimiter, move lease: ConcurrencyLease, rtt_ns: u64) {
+    try {
+        lim.complete_ok(move lease, rtt_ns)?
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => {
+            assert false
+        }
+    }
+}
+
+priv fn expect_aimd_push(mut lim: AimdLimiter, mut out: Vec<ConcurrencyLease>) {
+    match lim.try_acquire() {
+        .Ok(lease) => out.push_linear(move lease)
+        .Err(_) => assert false
+    }
+}
+
+priv fn expect_vegas_push(mut lim: VegasLimiter, mut out: Vec<ConcurrencyLease>) {
+    match lim.try_acquire() {
+        .Ok(lease) => out.push_linear(move lease)
+        .Err(_) => assert false
+    }
+}
+
+priv fn expect_gov_refill(mut gov: QuotaGovernor, tenant_id: str, tokens: u64) {
+    try {
+        gov.refill_tenant(tenant_id, tokens)?
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot-path helpers (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_aimd_and_vegas(
+    mut aimd: AimdLimiter,
+    mut vegas: VegasLimiter,
+) -> bool {
+    let ok = true
+
+    // AIMD hot path: acquire -> complete_ok (grow), acquire -> complete_dropped (backoff), acquire -> cancel
+    match aimd.try_acquire() {
+        .Ok(lease) => {
+            let step_ok = try {
+                aimd.complete_ok(move lease, 10_000u64)?
+                true
+            } catch {
+                TregError.InvalidSample => false
+                TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => false
+            }
+            if !step_ok { ok = false }
+        }
+        .Err(_) => { ok = false }
+    }
+    match aimd.try_acquire() {
+        .Ok(lease) => aimd.complete_dropped(move lease)
+        .Err(_) => { ok = false }
+    }
+    match aimd.try_acquire() {
+        .Ok(lease) => aimd.cancel(move lease)
+        .Err(_) => { ok = false }
+    }
+    let a_st = aimd.stats()
+    if aimd.in_flight() != 0u64 || aimd.limit() != a_st.limit || aimd.available() != a_st.limit {
+        ok = false
+    }
+
+    // Vegas hot path: acquire -> complete_ok (queue estimate), acquire -> complete_dropped, acquire -> cancel
+    match vegas.try_acquire() {
+        .Ok(lease) => {
+            let step_ok = try {
+                vegas.complete_ok(move lease, 10_000u64)?
+                true
+            } catch {
+                TregError.InvalidSample => false
+                TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => false
+            }
+            if !step_ok { ok = false }
+        }
+        .Err(_) => { ok = false }
+    }
+    match vegas.try_acquire() {
+        .Ok(lease) => vegas.complete_dropped(move lease)
+        .Err(_) => { ok = false }
+    }
+    match vegas.try_acquire() {
+        .Ok(lease) => vegas.cancel(move lease)
+        .Err(_) => { ok = false }
+    }
+    let v_st = vegas.stats()
+    if vegas.in_flight() != 0u64 || vegas.limit() != v_st.limit || vegas.min_rtt_ns() != 10_000u64 {
+        ok = false
+    }
+
+    // Error classification hot path
+    let cls_ok = heme.core.ClassifyError.error_class(TregError.LimitReached { limit: 1u64, in_flight: 1u64 }) == .Overloaded
+        && heme.core.ClassifyError.is_retryable(TregError.LimitReached { limit: 1u64, in_flight: 1u64 })
+        && !heme.core.ClassifyError.is_retryable(TregError.QuotaExceeded { requested: 5u64, available: 1u64 })
+        && heme.core.ClassifyError.error_class(TregError.AttenuationWidening) == .Forbidden
+
+    ok && cls_ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_quota_hot_path(
+    mut gov: QuotaGovernor,
+    bad_long_id: str,
+) -> bool {
+    let ok = true
+
+    // SSO tenant ID ("tenant-a" <= 23 bytes) admit + complete_with_actual + cancel
+    match gov.try_admit("tenant-a", 10u64) {
+        .Ok(lease) => {
+            let used = gov.complete_with_actual(move lease, 6u64)
+            if used != 6u64 { ok = false }
+        }
+        .Err(_) => { ok = false }
+    }
+    match gov.try_admit("tenant-a", 5u64) {
+        .Ok(lease) => gov.cancel(move lease)
+        .Err(_) => { ok = false }
+    }
+    match gov.try_admit("tenant-a", 4u64) {
+        .Ok(lease) => gov.complete(move lease)
+        .Err(_) => { ok = false }
+    }
+
+    // Rejecting a >23-byte malformed tenant ID must perform zero heap allocations
+    match gov.try_admit(bad_long_id, 1u64) {
+        .Ok(lease) => {
+            gov.cancel(move lease)
+            ok = false
+        }
+        .Err(err) => {
+            if err != TregError.InvalidTenantId { ok = false }
+        }
+    }
+
+    // Rejecting an unknown valid tenant ID must perform zero heap allocations
+    match gov.try_admit("missing-tenant-00000000000000", 1u64) {
+        .Ok(lease) => {
+            gov.cancel(move lease)
+            ok = false
+        }
+        .Err(err) => {
+            if err != TregError.UnknownTenant { ok = false }
+        }
+    }
+
+    let gs = gov.stats()
+    if gs.global_in_flight != 0u64 || !gov.contains_tenant("tenant-a") {
+        ok = false
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy & overflow-free arithmetic tests
+// ---------------------------------------------------------------------------
+
+test "treg_error ClassifyError mapping, codes, and HemeError conversion" {
+    let e_cfg = TregError.InvalidConfig
+    let e_tid = TregError.InvalidTenantId
+    let e_lim = TregError.LimitReached { limit: 16u64, in_flight: 16u64 }
+    let e_quo = TregError.QuotaExceeded { requested: 50u64, available: 10u64 }
+    let e_reg = TregError.TenantRegistryFull { max_tenants: 64u64 }
+    let e_unk = TregError.UnknownTenant
+    let e_dup = TregError.DuplicateTenant
+    let e_smp = TregError.InvalidSample
+    let e_att = TregError.AttenuationWidening
+
+    assert heme.core.ClassifyError.error_class(e_cfg) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_tid) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_smp) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(e_lim) == .Overloaded
+    assert heme.core.ClassifyError.error_class(e_reg) == .Overloaded
+    assert heme.core.ClassifyError.error_class(e_quo) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(e_unk) == .NotFound
+    assert heme.core.ClassifyError.error_class(e_dup) == .Conflict
+    assert heme.core.ClassifyError.error_class(e_att) == .Forbidden
+
+    assert heme.core.is_error_retryable(e_lim)
+    assert heme.core.is_error_retryable(e_reg)
+    assert !heme.core.is_error_retryable(e_cfg)
+    assert !heme.core.is_error_retryable(e_quo)
+    assert !heme.core.is_error_retryable(e_att)
+    assert !heme.core.is_error_retryable(e_unk)
+
+    assert e_cfg.code() == "TREG_INVALID_CONFIG"
+    assert e_tid.code() == "TREG_INVALID_TENANT_ID"
+    assert e_lim.code() == "TREG_LIMIT_REACHED"
+    assert e_quo.code() == "TREG_QUOTA_EXCEEDED"
+    assert e_reg.code() == "TREG_TENANT_REGISTRY_FULL"
+    assert e_unk.code() == "TREG_UNKNOWN_TENANT"
+    assert e_dup.code() == "TREG_DUPLICATE_TENANT"
+    assert e_smp.code() == "TREG_INVALID_SAMPLE"
+    assert e_att.code() == "TREG_ATTENUATION_WIDENING"
+
+    let he = e_quo.to_heme_error("tenant token budget exhausted")
+    assert he.class == .BudgetExceeded
+    assert he.code == "TREG_QUOTA_EXCEEDED"
+    assert he.http_status() == 429u16
+    assert !he.is_retryable()
+
+    let he_att = e_att.to_heme_error("widening denied")
+    assert he_att.class == .Forbidden
+    assert he_att.origin == .Security
+    assert he_att.http_status() == 403u16
+}
+
+test "mul_div_floor_u64 handles 0, u64.MAX, and overflow boundaries without trapping" {
+    assert mul_div_floor_u64(0u64, 100u64, 7u64) == 0u64
+    assert mul_div_floor_u64(100u64, 0u64, 7u64) == 0u64
+    assert mul_div_floor_u64(100u64, 200u64, 0u64) == 0u64
+    assert mul_div_floor_u64(10u64, 25u64, 4u64) == 62u64
+
+    // Large products exceeding u64.MAX compute exact integer floor with zero overflow
+    assert mul_div_floor_u64(3u64, std.u64.MAX - 1u64, std.u64.MAX) == 2u64
+    assert mul_div_floor_u64(1_000_000u64, std.u64.MAX - 1u64, std.u64.MAX) == 999_999u64
+    assert mul_div_floor_u64(std.u64.MAX, std.u64.MAX, std.u64.MAX) == std.u64.MAX
+    assert mul_div_floor_u64(std.u64.MAX, 1u64, std.u64.MAX) == 1u64
+    assert mul_div_floor_u64(std.u64.MAX - 1u64, std.u64.MAX - 1u64, std.u64.MAX) == std.u64.MAX - 2u64
+    // Overflowing true quotient saturates cleanly at std.u64.MAX
+    assert mul_div_floor_u64(std.u64.MAX, 2u64, 1u64) == std.u64.MAX
+    assert mul_div_floor_u64(std.u64.MAX, std.u64.MAX, 2u64) == std.u64.MAX
+}
+
+// ---------------------------------------------------------------------------
+// 2. AimdLimiter tests (config validation, backoff/recovery, edges, stale epochs)
+// ---------------------------------------------------------------------------
+
+test "aimd_limiter rejects invalid configurations fail-closed and accepts extreme valid bounds" {
+    let bp_half = bp_or_trap(5_000u64)?
+    let bp_zero = bp_or_trap(0u64)?
+    let bp_full = bp_or_trap(10_000u64)?
+
+    // Zero min_limit
+    let r1 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(0u64, 1u64, 10u64, bp_half, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r1
+
+    // min_limit > initial_limit
+    let r2 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(10u64, 5u64, 20u64, bp_half, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r2
+
+    // initial_limit > max_limit
+    let r3 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(1u64, 25u64, 20u64, bp_half, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r3
+
+    // max_limit > MAX_CONCURRENCY_LIMIT
+    let r4 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(1u64, 1u64, MAX_CONCURRENCY_LIMIT + 1u64, bp_half, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r4
+
+    // backoff_bps == 0 or == 10_000 rejected
+    let r5 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_zero, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r5
+
+    let r6 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_full, 100u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r6
+
+    // rtt_threshold_ns == 0 rejected
+    let r7 = try {
+        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_half, 0u64)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r7
+
+    // increase_step == 0 or > max_limit, and min_utilization_bps > 10_000 rejected
+    let r8 = try {
+        let _ = AimdLimiter.new(AimdConfig {
+            min_limit: 1u64,
+            initial_limit: 2u64,
+            max_limit: 4u64,
+            backoff_bps: bp_half,
+            rtt_threshold_ns: 100u64,
+            increase_step: 0u64,
+            min_utilization_bps: 0u64,
+        })?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r8
+
+    let r9 = try {
+        let _ = AimdLimiter.new(AimdConfig {
+            min_limit: 1u64,
+            initial_limit: 2u64,
+            max_limit: 4u64,
+            backoff_bps: bp_half,
+            rtt_threshold_ns: 100u64,
+            increase_step: 5u64,
+            min_utilization_bps: 0u64,
+        })?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r9
+
+    let r10 = try {
+        let _ = AimdLimiter.new(AimdConfig {
+            min_limit: 1u64,
+            initial_limit: 2u64,
+            max_limit: 4u64,
+            backoff_bps: bp_half,
+            rtt_threshold_ns: 100u64,
+            increase_step: 1u64,
+            min_utilization_bps: 10_001u64,
+        })?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r10
+
+    // Valid tight bound (1..=1) and valid extreme ceiling (MAX_CONCURRENCY_LIMIT, u64.MAX threshold)
+    let tight = AimdLimiter.new(AimdConfig.new(1u64, 1u64, 1u64, bp_half, 1u64)?)?
+    assert tight.limit() == 1u64 && tight.in_flight() == 0u64
+    let wide = AimdLimiter.new(AimdConfig.new(1u64, MAX_CONCURRENCY_LIMIT, MAX_CONCURRENCY_LIMIT, bp_or_trap(9_999u64)?, std.u64.MAX)?)?
+    assert wide.limit() == MAX_CONCURRENCY_LIMIT
+    assert wide.config().rtt_threshold_ns == std.u64.MAX
+}
+
+test "aimd_limiter sustained RTT spike triggers multiplicative backoff and recovers additively" {
+    let bp_80 = bp_or_trap(8_000u64)?
+    let cfg = AimdConfig.new(2u64, 10u64, 14u64, bp_80, 50_000_000u64)?
+    let lim = AimdLimiter.new(cfg)?
+
+    // Saturate all 10 initial slots; 11th rejects with LimitReached
+    let held = Vec.new_linear<ConcurrencyLease>()
+    for i in 0u64..10u64 {
+        match lim.try_acquire() {
+            .Ok(lease) => {
+                assert lease.in_flight_at_acquire() == i + 1u64
+                assert lease.limit_at_acquire() == 10u64
+                held.push_linear(move lease)
+            }
+            .Err(_) => assert false
+        }
+    }
+    assert lim.in_flight() == 10u64 && lim.available() == 0u64
+
+    let saturated = match lim.try_acquire() {
+        .Ok(lease) => {
+            lim.cancel(move lease)
+            false
+        }
+        .Err(err) => err == TregError.LimitReached { limit: 10u64, in_flight: 10u64 }
+    }
+    assert saturated
+    assert lim.stats().total_rejected == 1u64
+
+    // Sustained RTT spike (200ms > 50ms threshold) drives limit down multiplicatively:
+    // 10 -> 8 -> 6 -> 4 -> 3 -> 2 (clamped at min_limit = 2)
+    let spike_rtts: [u64; 6] = [
+        200_000_000u64,
+        200_000_000u64,
+        200_000_000u64,
+        200_000_000u64,
+        200_000_000u64,
+        std.u64.MAX,
+    ]
+    let expected_limits: [u64; 6] = [8u64, 6u64, 4u64, 3u64, 2u64, 2u64]
+    for i in 0u64..6u64 {
+        try {
+            let lease = held.pop_linear()?
+            expect_aimd_complete_ok(mut lim, move lease, spike_rtts[i])
+        } catch {
+            std.NotFound => assert false
+        }
+        assert lim.limit() == expected_limits[i]
+    }
+    // While 4 leases are still in flight and limit is 2, available == 0 and new acquire fails
+    assert lim.in_flight() == 4u64 && lim.available() == 0u64
+    let still_blocked = match lim.try_acquire() {
+        .Ok(lease) => {
+            lim.cancel(move lease)
+            false
+        }
+        .Err(err) => err == TregError.LimitReached { limit: 2u64, in_flight: 4u64 }
+    }
+    assert still_blocked
+
+    // Drain remaining 4 held leases via cancel (does not alter limit)
+    Vec.drain_with(move held) { move lease =>
+        lim.cancel(move lease)
+    }
+    assert lim.in_flight() == 0u64 && lim.limit() == 2u64
+
+    // Recovery phase: healthy completions (10ms <= 50ms) grow limit 2 -> 3 -> ... -> 14 (clamped)
+    for step in 0u64..15u64 {
+        let lease = lim.acquire()?
+        lim.complete_ok(move lease, 10_000_000u64)?
+        let want = if 2u64 + step + 1u64 > 14u64 { 14u64 } else { 2u64 + step + 1u64 }
+        assert lim.limit() == want
+    }
+    assert lim.limit() == 14u64 && lim.in_flight() == 0u64
+
+    // Drop triggers immediate multiplicative backoff: floor(14 * 8000 / 10000) = 11
+    let drop_lease = lim.acquire()?
+    lim.complete_dropped(move drop_lease)
+    assert lim.limit() == 11u64 && lim.in_flight() == 0u64
+
+    let st = lim.stats()
+    assert st.peak_in_flight == 10u64
+    assert st.total_dropped == 1u64
+    assert st.total_cancelled == 4u64
+    assert st.total_backoffs == 7u64
+    assert st.min_rtt_ns == 10_000_000u64
+}
+
+test "aimd_limiter utilization gating, zero-RTT invalid sample conservation, and reset stale-epoch safety" {
+    let cfg = AimdConfig {
+        min_limit: 2u64,
+        initial_limit: 10u64,
+        max_limit: 20u64,
+        backoff_bps: bp_or_trap(5_000u64)?,
+        rtt_threshold_ns: 100u64,
+        increase_step: 2u64,
+        min_utilization_bps: 5_000u64,
+    }
+    let lim = AimdLimiter.new(cfg)?
+
+    // 1 in-flight out of limit 10 = 10% < 50% utilization -> limit stays 10
+    let l1 = lim.acquire()?
+    lim.complete_ok(move l1, 50u64)?
+    assert lim.limit() == 10u64
+
+    // 5 in-flight out of limit 10 = 50% >= 50% -> limit expands by increase_step (10 -> 12)
+    let batch = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..5u64 {
+        expect_aimd_push(mut lim, mut batch)
+    }
+    try {
+        let top = batch.pop_linear()?
+        expect_aimd_complete_ok(mut lim, move top, 50u64)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.limit() == 12u64 && lim.in_flight() == 4u64
+
+    // rtt_ns == 0 fails InvalidSample while STILL releasing in_flight cleanly (4 -> 3)
+    let got_invalid = false
+    try {
+        let zero_lease = batch.pop_linear()?
+        got_invalid = try {
+            lim.complete_ok(move zero_lease, 0u64)?
+            false
+        } catch {
+            TregError.InvalidSample => true
+            TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => false
+        }
+    } catch {
+        std.NotFound => assert false
+    }
+    assert got_invalid
+    assert lim.in_flight() == 3u64 && lim.limit() == 12u64
+
+    // Reset bumps epoch and clears in_flight; stale leases from old epoch cannot corrupt new state
+    let old_epoch = lim.epoch()
+    lim.reset()
+    assert lim.epoch() > old_epoch && lim.in_flight() == 0u64 && lim.limit() == 10u64
+
+    try {
+        let stale1 = batch.pop_linear()?
+        lim.complete_dropped(move stale1)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.limit() == 10u64 && lim.in_flight() == 0u64
+
+    Vec.drain_with(move batch) { move stale =>
+        expect_aimd_complete_ok(mut lim, move stale, 999_999u64)
+    }
+    assert lim.limit() == 10u64 && lim.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. VegasLimiter tests (config, queue contraction/expansion, probe decay, edges)
+// ---------------------------------------------------------------------------
+
+test "vegas_limiter rejects invalid configurations fail-closed" {
+    let bp_drop = bp_or_trap(7_500u64)?
+    let bp_decay = bp_or_trap(5_000u64)?
+    let bp_zero = bp_or_trap(0u64)?
+    let bp_full = bp_or_trap(10_000u64)?
+
+    // alpha == beta and alpha > beta rejected
+    let r1 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 4u64, 4u64, 10u64, bp_drop, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r1
+
+    let r2 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 6u64, 4u64, 10u64, bp_drop, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r2
+
+    // probe_interval == 0 rejected
+    let r3 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 0u64, bp_drop, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r3
+
+    // drop_backoff_bps == 0 or == 10_000 rejected
+    let r4 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_zero, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r4
+
+    let r5 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_full, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r5
+
+    // min_limit == 0, initial > max, decrease_step == 0 rejected
+    let r6 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(0u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r6
+
+    let r7 = try {
+        let _ = VegasLimiter.new(VegasConfig.new(1u64, 60u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r7
+
+    let r8 = try {
+        let _ = VegasLimiter.new(VegasConfig {
+            min_limit: 1u64,
+            initial_limit: 10u64,
+            max_limit: 50u64,
+            alpha: 2u64,
+            beta: 6u64,
+            probe_interval: 10u64,
+            increase_step: 1u64,
+            decrease_step: 0u64,
+            drop_backoff_bps: bp_drop,
+            probe_decay_bps: bp_decay,
+        })?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert r8
+}
+
+test "vegas_limiter queue-depth expansion, deadband hold, contraction, drop backoff, and u64.MAX RTT" {
+    let cfg = VegasConfig.new(
+        2u64,
+        10u64,
+        20u64,
+        2u64,
+        6u64,
+        100u64,
+        bp_or_trap(7_500u64)?,
+        bp_or_trap(5_000u64)?,
+    )?
+    let lim = VegasLimiter.new(cfg)?
+
+    // Establish min_rtt_ns = 10_000_000 (10ms) with 10 in-flight leases
+    let held = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..10u64 {
+        expect_vegas_push(mut lim, mut held)
+    }
+    assert lim.in_flight() == 10u64
+
+    // 1. Shallow queue: rtt = 10ms -> queue = 10 * 0 / 10 = 0 <= alpha (2) -> limit expands 10 -> 11
+    try {
+        let l1 = held.pop_linear()?
+        expect_vegas_complete_ok(mut lim, move l1, 10_000_000u64)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.min_rtt_ns() == 10_000_000u64
+    assert lim.last_queue_estimate() == 0u64
+    assert lim.limit() == 11u64
+
+    // Re-top up to 11 in-flight
+    expect_vegas_push(mut lim, mut held)
+    expect_vegas_push(mut lim, mut held)
+    assert lim.in_flight() == 11u64
+
+    // 2. Deadband: rtt = 18ms -> queue = floor(11 * 8 / 18) = 4, alpha (2) < 4 < beta (6) -> holds at 11
+    try {
+        let l2 = held.pop_linear()?
+        expect_vegas_complete_ok(mut lim, move l2, 18_000_000u64)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.last_queue_estimate() == 4u64
+    assert lim.limit() == 11u64
+
+    // 3. Deep queue: in_flight = 10, rtt = 40ms -> queue = floor(10 * 30 / 40) = 7 >= beta (6) -> contracts 11 -> 10
+    try {
+        let l3 = held.pop_linear()?
+        expect_vegas_complete_ok(mut lim, move l3, 40_000_000u64)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.last_queue_estimate() == 7u64
+    assert lim.limit() == 10u64
+
+    // 4. Extreme RTT = std.u64.MAX (in_flight = 9, min_rtt = 10ms) -> queue = 8 >= beta (6) -> contracts 10 -> 9, zero overflow!
+    try {
+        let l4 = held.pop_linear()?
+        expect_vegas_complete_ok(mut lim, move l4, std.u64.MAX)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.last_queue_estimate() == 8u64
+    assert lim.limit() == 9u64
+
+    // 5. rtt_ns == 0 fails InvalidSample without dividing by zero or leaking in_flight (8 -> 7)
+    let bad_zero = false
+    try {
+        let l5 = held.pop_linear()?
+        bad_zero = try {
+            lim.complete_ok(move l5, 0u64)?
+            false
+        } catch {
+            TregError.InvalidSample => true
+            TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => false
+        }
+    } catch {
+        std.NotFound => assert false
+    }
+    assert bad_zero
+    assert lim.in_flight() == 7u64 && lim.limit() == 9u64
+
+    // 6. Dropped lease applies multiplicative backoff: floor(9 * 7500 / 10000) = 6
+    try {
+        let l6 = held.pop_linear()?
+        lim.complete_dropped(move l6)
+    } catch {
+        std.NotFound => assert false
+    }
+    assert lim.limit() == 6u64 && lim.in_flight() == 6u64
+
+    Vec.drain_with(move held) { move lease =>
+        lim.cancel(move lease)
+    }
+    assert lim.in_flight() == 0u64
+
+    // Cross-limiter lease protection: an AIMD lease passed to Vegas.complete_ok fails InvalidSample
+    let aimd = AimdLimiter.new(AimdConfig.new(1u64, 4u64, 8u64, bp_or_trap(8_000u64)?, 1_000u64)?)?
+    let wrong_lease = aimd.acquire()?
+    let cross_rejected = try {
+        lim.complete_ok(move wrong_lease, 10_000_000u64)?
+        false
+    } catch {
+        TregError.InvalidSample => true
+        _ => ?
+    }
+    assert cross_rejected
+    assert lim.in_flight() == 0u64
+}
+
+test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in" {
+    // 50% blend decay every 4 samples
+    let cfg_blend = VegasConfig.new(
+        1u64,
+        8u64,
+        16u64,
+        1u64,
+        4u64,
+        4u64,
+        bp_or_trap(7_500u64)?,
+        bp_or_trap(5_000u64)?,
+    )?
+    let lim = VegasLimiter.new(cfg_blend)?
+
+    // Window 1: sample 1 sets min_rtt = 10_000; samples 2..4 are 30_000 -> window_min is still 10_000 (no decay yet)
+    let a = lim.acquire()?
+    lim.complete_ok(move a, 10_000u64)?
+    for _ in 0u64..3u64 {
+        let l = lim.acquire()?
+        lim.complete_ok(move l, 30_000u64)?
+    }
+    assert lim.min_rtt_ns() == 10_000u64 && lim.total_probe_decays() == 0u64
+
+    // Window 2: all 4 samples are 30_000 -> window_min = 30_000 > 10_000 -> 50% decay moves min_rtt 10_000 -> 20_000
+    for _ in 0u64..4u64 {
+        let l = lim.acquire()?
+        lim.complete_ok(move l, 30_000u64)?
+    }
+    assert lim.min_rtt_ns() == 20_000u64 && lim.total_probe_decays() == 1u64
+
+    // Window 3: all 4 samples are 30_000 -> 50% decay moves min_rtt 20_000 -> 25_000
+    for _ in 0u64..4u64 {
+        let l = lim.acquire()?
+        lim.complete_ok(move l, 30_000u64)?
+    }
+    assert lim.min_rtt_ns() == 25_000u64 && lim.total_probe_decays() == 2u64
+
+    // Full reset probe_decay_bps = 10_000 jumps directly to window_min
+    let cfg_full = VegasConfig.new(
+        1u64,
+        8u64,
+        16u64,
+        1u64,
+        4u64,
+        2u64,
+        bp_or_trap(7_500u64)?,
+        bp_or_trap(10_000u64)?,
+    )?
+    let lim_full = VegasLimiter.new(cfg_full)?
+    let f1 = lim_full.acquire()?
+    lim_full.complete_ok(move f1, 10_000u64)?
+    let f2 = lim_full.acquire()?
+    lim_full.complete_ok(move f2, 40_000u64)?
+    assert lim_full.min_rtt_ns() == 10_000u64
+    let f3 = lim_full.acquire()?
+    lim_full.complete_ok(move f3, 40_000u64)?
+    let f4 = lim_full.acquire()?
+    lim_full.complete_ok(move f4, 40_000u64)?
+    assert lim_full.min_rtt_ns() == 40_000u64 && lim_full.total_probe_decays() == 1u64
+
+    // probe_decay_bps = 0 disables upward decay
+    let cfg_none = VegasConfig.new(
+        1u64,
+        8u64,
+        16u64,
+        1u64,
+        4u64,
+        2u64,
+        bp_or_trap(7_500u64)?,
+        bp_or_trap(0u64)?,
+    )?
+    let lim_none = VegasLimiter.new(cfg_none)?
+    let n1 = lim_none.acquire()?
+    lim_none.complete_ok(move n1, 10_000u64)?
+    for _ in 0u64..5u64 {
+        let l = lim_none.acquire()?
+        lim_none.complete_ok(move l, 50_000u64)?
+    }
+    assert lim_none.min_rtt_ns() == 10_000u64 && lim_none.total_probe_decays() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. QuotaGovernor tests (multi-tenant isolation, HashDoS, attenuation, leases)
+// ---------------------------------------------------------------------------
+
+test "quota_governor config validation, tenant ID validation, and TenantRegistryFull HashDoS defense" {
+    let key = test_sip_key()
+
+    let bad_zero_t = try {
+        let _ = QuotaGovernor.new(key, 0u64, 10u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero_t
+
+    let bad_huge_t = try {
+        let _ = QuotaGovernor.new(key, MAX_TENANTS + 1u64, 10u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_huge_t
+
+    let bad_zero_g = try {
+        let _ = QuotaGovernor.new(key, 4u64, 0u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero_g
+
+    let bad_pol = try {
+        let _ = TenantPolicy.new(0u64, 100u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_pol
+
+    let bad_pol_tok = try {
+        let _ = TenantPolicy.new(4u64, 0u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_pol_tok
+
+    let gov = QuotaGovernor.new(key, 3u64, 10u64)?
+    let pol = TenantPolicy.new(4u64, 100u64)?
+
+    // Reject malformed tenant IDs (empty, CRLF, NUL, whitespace, overlong)
+    let bad_empty = try {
+        gov.register_tenant("", pol)?
+        false
+    } catch {
+        TregError.InvalidTenantId => true
+        _ => ?
+    }
+    assert bad_empty
+
+    let bad_crlf = try {
+        gov.register_tenant("tenant\r\ninject", pol)?
+        false
+    } catch {
+        TregError.InvalidTenantId => true
+        _ => ?
+    }
+    assert bad_crlf
+
+    let bad_nul = try {
+        gov.register_tenant("tenant\0bad", pol)?
+        false
+    } catch {
+        TregError.InvalidTenantId => true
+        _ => ?
+    }
+    assert bad_nul
+
+    let overlong_buf = std.bytes.Bytes.with_capacity(MAX_TENANT_ID_BYTES + 1u64)
+    for _ in 0u64..(MAX_TENANT_ID_BYTES + 1u64) { overlong_buf.push_byte('a') }
+    let overlong = overlong_buf.to_str()?
+    let bad_len = try {
+        gov.register_tenant(overlong, pol)?
+        false
+    } catch {
+        TregError.InvalidTenantId => true
+        _ => ?
+    }
+    assert bad_len
+
+    // Register up to max_tenants = 3
+    gov.register_tenant("tenant-1", pol)?
+    gov.register_tenant("tenant-2", pol)?
+    gov.register_tenant("tenant-3", pol)?
+    assert gov.tenant_count() == 3u64 && gov.max_tenants() == 3u64
+
+    // Duplicate fails DuplicateTenant
+    let dup = try {
+        gov.register_tenant("tenant-1", pol)?
+        false
+    } catch {
+        TregError.DuplicateTenant => true
+        _ => ?
+    }
+    assert dup
+
+    // HashDoS / cardinality-flood defense: 64 attacker tenant IDs all fail TenantRegistryFull
+    for i in 0u64..64u64 {
+        let atk = "attacker-unique-$i"
+        let full = try {
+            gov.register_tenant(atk, pol)?
+            false
+        } catch {
+            TregError.TenantRegistryFull { max_tenants } => max_tenants == 3u64
+            _ => ?
+        }
+        assert full
+    }
+    assert gov.tenant_count() == 3u64
+    assert gov.stats().total_rejected_registry == 64u64
+}
+
+test "quota_governor multi-tenant isolation, global cap, monotonic attenuation, and linear lease conservation" {
+    let gov = QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
+    let p_noisy = TenantPolicy.new(2u64, 50u64)?
+    let p_good = TenantPolicy.new(3u64, 200u64)?
+    gov.register_tenant("noisy", p_noisy)?
+    gov.register_tenant("good", p_good)?
+
+    // Saturate "noisy" concurrency (2 in-flight) using a linear Vec so all leases clean up cleanly
+    let noisy_leases = Vec.new_linear<TenantLease>()
+    match gov.try_admit("noisy", 20u64) {
+        .Ok(n1) => {
+            assert n1.tenant_id() == "noisy" && n1.reserved_cost() == 20u64
+            noisy_leases.push_linear(move n1)
+        }
+        .Err(_) => assert false
+    }
+    match gov.try_admit("noisy", 20u64) {
+        .Ok(n2) => noisy_leases.push_linear(move n2)
+        .Err(_) => assert false
+    }
+
+    let noisy_blocked = match gov.try_admit("noisy", 1u64) {
+        .Ok(lease) => { gov.cancel(move lease); false }
+        .Err(err) => err == TregError.LimitReached { limit: 2u64, in_flight: 2u64 }
+    }
+    assert noisy_blocked
+
+    // "good" remains isolated and admits 2 leases (bringing global_in_flight to 4 == global_limit)
+    let good_leases = Vec.new_linear<TenantLease>()
+    let good_old_epoch = 0u64
+    match gov.try_admit("good", 30u64) {
+        .Ok(g1) => {
+            good_old_epoch = g1.epoch()
+            good_leases.push_linear(move g1)
+        }
+        .Err(_) => assert false
+    }
+    match gov.try_admit("good", 30u64) {
+        .Ok(g2) => good_leases.push_linear(move g2)
+        .Err(_) => assert false
+    }
+    assert gov.global_in_flight() == 4u64
+
+    // 3rd lease for "good" hits global cap (limit = 4) even though "good" has per-tenant capacity 3
+    let global_blocked = match gov.try_admit("good", 10u64) {
+        .Ok(lease) => { gov.cancel(move lease); false }
+        .Err(err) => err == TregError.LimitReached { limit: 4u64, in_flight: 4u64 }
+    }
+    assert global_blocked
+    assert gov.stats().total_rejected_global == 1u64
+
+    // Cancel n2 (cost 20 refunded), complete n1 normally (cost 20 stays spent -> remaining = 30)
+    try {
+        let n2 = noisy_leases.pop_linear()?
+        gov.cancel(move n2)
+    } catch {
+        std.NotFound => assert false
+    }
+    Vec.drain_with(move noisy_leases) { move n1 =>
+        gov.complete(move n1)
+    }
+
+    let noisy_st = match gov.tenant_stats("noisy") {
+        .Some(st) => st
+        .None => {
+            assert false
+            TenantStats {
+                max_in_flight: 0u64,
+                in_flight: 0u64,
+                peak_in_flight: 0u64,
+                budget_capacity: 0u64,
+                budget_remaining: 0u64,
+                budget_spent: 0u64,
+                total_admitted: 0u64,
+                total_rejected_concurrency: 0u64,
+                total_rejected_quota: 0u64,
+                total_completed: 0u64,
+                total_cancelled: 0u64,
+            }
+        }
+    }
+    assert noisy_st.in_flight == 0u64
+    assert noisy_st.budget_remaining == 30u64 && noisy_st.budget_spent == 20u64
+
+    // Request exceeding remaining budget fails QuotaExceeded without altering in_flight or budget
+    let quota_hit = match gov.try_admit("noisy", 31u64) {
+        .Ok(lease) => { gov.cancel(move lease); false }
+        .Err(err) => err == TregError.QuotaExceeded { requested: 31u64, available: 30u64 }
+    }
+    assert quota_hit
+
+    // complete_with_actual refunds unused cost and clamps actual > reserved without underflow
+    match gov.try_admit("good", 50u64) {
+        .Ok(g3) => {
+            let used1 = gov.complete_with_actual(move g3, 15u64)
+            assert used1 == 15u64
+        }
+        .Err(_) => assert false
+    }
+    match gov.try_admit("good", 10u64) {
+        .Ok(g4) => {
+            let used2 = gov.complete_with_actual(move g4, std.u64.MAX)
+            assert used2 == 10u64
+        }
+        .Err(_) => assert false
+    }
+
+    // Monotonic attenuation: tightening succeeds, widening fails AttenuationWidening
+    let att_ok = try {
+        gov.attenuate_tenant("good", 1u64, 150u64)?
+        true
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => false
+    }
+    assert att_ok
+
+    let widen_conc = try {
+        gov.attenuate_tenant("good", 2u64, 150u64)?
+        false
+    } catch {
+        TregError.AttenuationWidening => true
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample => false
+    }
+    assert widen_conc
+
+    let widen_tok = try {
+        gov.attenuate_tenant("good", 1u64, 151u64)?
+        false
+    } catch {
+        TregError.AttenuationWidening => true
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample => false
+    }
+    assert widen_tok
+
+    let att_g_ok = try {
+        gov.attenuate_global_limit(3u64)?
+        true
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => false
+    }
+    assert att_g_ok
+
+    let widen_global = try {
+        gov.attenuate_global_limit(4u64)?
+        false
+    } catch {
+        TregError.AttenuationWidening => true
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample => false
+    }
+    assert widen_global
+
+    // Because "good" still has 2 leases in flight after attenuation to max_in_flight = 1,
+    // new admission is blocked until both drain cleanly back to 0!
+    let post_att_blocked = match gov.try_admit("good", 0u64) {
+        .Ok(lease) => { gov.cancel(move lease); false }
+        .Err(err) => err == TregError.LimitReached { limit: 1u64, in_flight: 2u64 }
+    }
+    assert post_att_blocked
+
+    // Removing "good" while old leases are live, then re-registering "good", must ignore stale leases!
+    assert gov.remove_tenant("good")
+    assert gov.global_in_flight() == 0u64
+    let rereg_ok = try {
+        gov.register_tenant("good", TenantPolicy.new(2u64, 100u64)?)?
+        true
+    } catch {
+        TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => false
+    }
+    assert rereg_ok
+
+    match gov.try_admit("good", 10u64) {
+        .Ok(fresh) => {
+            assert fresh.epoch() > good_old_epoch
+            // Drain stale leases from old registration; MUST NOT corrupt fresh registration!
+            Vec.drain_with(move good_leases) { move stale =>
+                gov.cancel(move stale)
+            }
+            assert gov.global_in_flight() == 1u64
+            match gov.tenant_stats("good") {
+                .Some(st) => assert st.in_flight == 1u64 && st.budget_remaining == 90u64
+                .None => assert false
+            }
+            gov.complete(move fresh)
+        }
+        .Err(_) => {
+            Vec.drain_with(move good_leases) { move stale =>
+                gov.cancel(move stale)
+            }
+            assert false
+        }
+    }
+
+    gov.refill_tenant("good", 500u64)?
+    match gov.tenant_stats("good") {
+        .Some(st) => assert st.in_flight == 0u64 && st.budget_remaining == 100u64
+        .None => assert false
+    }
+    assert gov.global_in_flight() == 0u64
+}
+
+test "quota_governor u64.MAX token budget, zero-cost admission, and TenantPolicy.with_budget/attenuate edges" {
+    let max_budget = heme.core.TokenBudget.new(std.u64.MAX)?
+    let pol = TenantPolicy.with_budget(2u64, max_budget)?
+    assert pol.max_in_flight == 2u64 && pol.budget.capacity() == std.u64.MAX
+
+    // Value-level TenantPolicy.attenuate checks
+    let narrowed = TenantPolicy.attenuate(pol, 1u64, 1_000u64)?
+    assert narrowed.max_in_flight == 1u64 && narrowed.budget.capacity() == 1_000u64
+
+    let bad_zero_att = try {
+        let _ = TenantPolicy.attenuate(narrowed, 0u64, 500u64)?
+        false
+    } catch {
+        TregError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero_att
+
+    let bad_widen_att = try {
+        let _ = TenantPolicy.attenuate(narrowed, 1u64, 1_001u64)?
+        false
+    } catch {
+        TregError.AttenuationWidening => true
+        _ => ?
+    }
+    assert bad_widen_att
+
+    let gov = QuotaGovernor.new(test_sip_key(), 4u64, 4u64)?
+    gov.register_tenant("heavy-tenant", pol)?
+
+    // Zero-cost admission consumes concurrency slot without touching TokenBudget
+    let l0 = gov.admit("heavy-tenant", 0u64)?
+    match gov.tenant_stats("heavy-tenant") {
+        .Some(st) => assert st.in_flight == 1u64 && st.budget_remaining == std.u64.MAX
+        .None => assert false
+    }
+    gov.complete(move l0)
+
+    // Full std.u64.MAX cost reservation, cancellation refund, and saturation refill never trap
+    let lmax = gov.admit("heavy-tenant", std.u64.MAX)?
+    match gov.tenant_stats("heavy-tenant") {
+        .Some(st) => assert st.in_flight == 1u64 && st.budget_remaining == 0u64 && st.budget_spent == std.u64.MAX
+        .None => assert false
+    }
+    gov.cancel(move lmax)
+    match gov.tenant_stats("heavy-tenant") {
+        .Some(st) => assert st.in_flight == 0u64 && st.budget_remaining == std.u64.MAX && st.budget_spent == 0u64
+        .None => assert false
+    }
+    gov.refill_tenant("heavy-tenant", std.u64.MAX)?
+    match gov.tenant_stats("heavy-tenant") {
+        .Some(st) => assert st.budget_remaining == std.u64.MAX
+        .None => assert false
+    }
+
+    // Unknown tenant operations fail UnknownTenant
+    let unk_refill = try {
+        gov.refill_tenant("does-not-exist", 10u64)?
+        false
+    } catch {
+        TregError.UnknownTenant => true
+        _ => ?
+    }
+    assert unk_refill
+
+    let unk_att = try {
+        gov.attenuate_tenant("does-not-exist", 1u64, 10u64)?
+        false
+    } catch {
+        TregError.UnknownTenant => true
+        _ => ?
+    }
+    assert unk_att
+    assert !gov.remove_tenant("does-not-exist")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot paths on AimdLimiter, VegasLimiter, and QuotaGovernor (@budget max_heap_allocs: 0)" {
+    let aimd = AimdLimiter.new(AimdConfig.new(1u64, 8u64, 16u64, bp_or_trap(8_000u64)?, 50_000u64)?)?
+    let vegas = VegasLimiter.new(VegasConfig.new(1u64, 8u64, 16u64, 2u64, 6u64, 10u64, bp_or_trap(7_500u64)?, bp_or_trap(5_000u64)?)?)?
+    assert check_zero_alloc_aimd_and_vegas(mut aimd, mut vegas)
+
+    let gov = QuotaGovernor.new(test_sip_key(), 8u64, 16u64)?
+    gov.register_tenant("tenant-a", TenantPolicy.new(8u64, 1_000u64)?)?
+    // >23-byte invalid tenant ID proves rejection never clones onto the heap
+    let bad_long = "abcdefghijklmnopqrstuvwxyz012345\r\nX-Injected: true"
+    assert check_zero_alloc_quota_hot_path(mut gov, bad_long)
+}
+
+// ---------------------------------------------------------------------------
+// 6. VM `std.Tape` Property-Based Tests (bounds + linear lease conservation)
+// ---------------------------------------------------------------------------
+
+test "property: aimd_limiter preserves [min_limit, max_limit] and exact in_flight conservation" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let min_l = tape.pick(8u64) + 1u64
+    let span_lo = tape.pick(16u64)
+    let span_hi = tape.pick(16u64)
+    let init_l = min_l + span_lo
+    let max_l = init_l + span_hi
+    let backoff_raw = tape.pick(9_999u64) + 1u64
+    let backoff = bp_or_trap(backoff_raw)?
+    let threshold = tape.pick(100_000u64) + 1u64
+    let step = tape.pick(max_l) + 1u64
+    let util = tape.pick(10_001u64)
+
+    let cfg = AimdConfig {
+        min_limit: min_l,
+        initial_limit: init_l,
+        max_limit: max_l,
+        backoff_bps: backoff,
+        rtt_threshold_ns: threshold,
+        increase_step: step,
+        min_utilization_bps: util,
+    }
+    let lim = AimdLimiter.new(cfg)?
+    let live = Vec.new_linear<ConcurrencyLease>()
+    let steps = tape.pick(48u64) + 8u64
+
+    for _ in 0u64..steps {
+        let act = tape.pick(7u64)
+        if act == 0u64 || act == 1u64 || act == 2u64 {
+            match lim.try_acquire() {
+                .Ok(lease) => live.push_linear(move lease)
+                .Err(err) => assert err is .LimitReached { .. }
+            }
+        } else if act == 3u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                let rtt_mode = tape.pick(6u64)
+                let rtt: u64 = if rtt_mode == 0u64 {
+                    0u64
+                } else if rtt_mode == 1u64 {
+                    std.u64.MAX
+                } else {
+                    tape.pick(threshold * 2u64) + 1u64
+                }
+                let _ = try {
+                    lim.complete_ok(move lease, rtt)?
+                    assert rtt > 0u64
+                    true
+                } catch {
+                    TregError.InvalidSample => {
+                        assert rtt == 0u64
+                        false
+                    }
+                    TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => {
+                        assert false
+                        false
+                    }
+                }
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 4u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                lim.complete_dropped(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 5u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                lim.cancel(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 6u64 {
+            lim.reset()
+        }
+
+        assert lim.limit() >= min_l && lim.limit() <= max_l
+        assert lim.in_flight() <= max_l
+    }
+
+    // Drain every remaining linear lease; in_flight MUST return to exactly 0
+    Vec.drain_with(move live) { move lease =>
+        lim.cancel(move lease)
+    }
+    assert lim.in_flight() == 0u64
+    assert lim.limit() >= min_l && lim.limit() <= max_l
+}
+
+test "property: vegas_limiter preserves [min_limit, max_limit], zero traps, and in_flight == 0 after drain" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let min_l = tape.pick(8u64) + 1u64
+    let init_l = min_l + tape.pick(12u64)
+    let max_l = init_l + tape.pick(16u64)
+    let alpha = tape.pick(6u64)
+    let beta = alpha + tape.pick(8u64) + 1u64
+    let probe_iv = tape.pick(8u64) + 1u64
+    let drop_bp = bp_or_trap(tape.pick(9_999u64) + 1u64)?
+    let decay_bp = bp_or_trap(tape.pick(10_001u64))?
+
+    let cfg = VegasConfig.new(min_l, init_l, max_l, alpha, beta, probe_iv, drop_bp, decay_bp)?
+    let lim = VegasLimiter.new(cfg)?
+    let live = Vec.new_linear<ConcurrencyLease>()
+    let steps = tape.pick(48u64) + 8u64
+
+    for _ in 0u64..steps {
+        let act = tape.pick(7u64)
+        if act == 0u64 || act == 1u64 || act == 2u64 {
+            match lim.try_acquire() {
+                .Ok(lease) => live.push_linear(move lease)
+                .Err(err) => assert err is .LimitReached { .. }
+            }
+        } else if act == 3u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                let rtt_mode = tape.pick(6u64)
+                let rtt: u64 = if rtt_mode == 0u64 {
+                    0u64
+                } else if rtt_mode == 1u64 {
+                    std.u64.MAX
+                } else {
+                    tape.pick(1_000_000u64) + 1u64
+                }
+                let _ = try {
+                    lim.complete_ok(move lease, rtt)?
+                    assert rtt > 0u64
+                    assert lim.last_queue_estimate() <= max_l
+                    true
+                } catch {
+                    TregError.InvalidSample => {
+                        assert rtt == 0u64
+                        false
+                    }
+                    TregError.InvalidConfig | TregError.InvalidTenantId | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.AttenuationWidening => {
+                        assert false
+                        false
+                    }
+                }
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 4u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                lim.complete_dropped(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 5u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                lim.cancel(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 6u64 {
+            lim.reset()
+        }
+
+        assert lim.limit() >= min_l && lim.limit() <= max_l
+        assert lim.in_flight() <= max_l
+    }
+
+    Vec.drain_with(move live) { move lease =>
+        lim.cancel(move lease)
+    }
+    assert lim.in_flight() == 0u64
+    assert lim.limit() >= min_l && lim.limit() <= max_l
+}
+
+test "property: quota_governor conserves global/per-tenant in_flight, budgets, and cardinality caps" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_t = tape.pick(3u64) + 1u64
+    let global_max = tape.pick(12u64) + 1u64
+    let gov = QuotaGovernor.new(test_sip_key(), max_t, global_max)?
+    let names: [str; 3] = ["t-alpha", "t-beta", "t-gamma"]
+
+    for i in 0u64..max_t {
+        let cap_if = tape.pick(6u64) + 1u64
+        let cap_tok = tape.pick(200u64) + 1u64
+        gov.register_tenant(names[i], TenantPolicy.new(cap_if, cap_tok)?)?
+    }
+
+    let live = Vec.new_linear<TenantLease>()
+    let steps = tape.pick(48u64) + 8u64
+    for _ in 0u64..steps {
+        let idx = tape.pick(max_t)
+        let tid = names[idx]
+        let act = tape.pick(6u64)
+
+        if act == 0u64 || act == 1u64 {
+            let cost = tape.pick(80u64)
+            match gov.try_admit(tid, cost) {
+                .Ok(lease) => live.push_linear(move lease)
+                .Err(err) => assert err is .LimitReached { .. } || err is .QuotaExceeded { .. }
+            }
+        } else if act == 2u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                gov.complete(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 3u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                let actual = tape.pick(120u64)
+                let reserved = lease.reserved_cost()
+                let used = gov.complete_with_actual(move lease, actual)
+                assert used <= reserved
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 4u64 && live.len() > 0u64 {
+            try {
+                let lease = live.pop_linear()?
+                gov.cancel(move lease)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 5u64 {
+            let refill = tape.pick(50u64)
+            expect_gov_refill(mut gov, tid, refill)
+        }
+
+        // Verify exact global == sum(per-tenant in_flight) and exact budget conservation
+        let sum_if = 0u64
+        for j in 0u64..max_t {
+            match gov.tenant_stats(names[j]) {
+                .Some(st) => {
+                    assert st.budget_spent + st.budget_remaining == st.budget_capacity
+                    assert st.budget_remaining <= st.budget_capacity
+                    sum_if = sum_if + st.in_flight
+                }
+                .None => assert false
+            }
+        }
+        assert gov.tenant_count() <= max_t
+        assert gov.global_in_flight() == sum_if
+        assert gov.global_in_flight() <= gov.global_limit()
+    }
+
+    // Drain every remaining TenantLease; both global and per-tenant in_flight MUST return to 0
+    Vec.drain_with(move live) { move lease =>
+        gov.cancel(move lease)
+    }
+    assert gov.global_in_flight() == 0u64
+    for j in 0u64..max_t {
+        match gov.tenant_stats(names[j]) {
+            .Some(st) => assert st.in_flight == 0u64
+            .None => assert false
+        }
+    }
+}

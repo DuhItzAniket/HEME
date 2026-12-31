@@ -1,0 +1,28 @@
+/// Default-deny, explicit-deny-wins authorization policy engine, tenant-isolation guard,
+/// secret-free audit records, and capability-attenuation bridge for Project HEME
+/// (`namespace heme.immune`).
+///
+/// Plain-English engineering summary: evaluates closed-ADT RBAC/ABAC `PolicyRule` sets in
+/// O(1) per role/subject via keyed `std.SecureMap` (HashDoS-safe, bounded cardinality) with
+/// strict default-deny, explicit-deny-wins across all rule orderings, mandatory tenant
+/// isolation, `heme.plasma.Ctx` integration, `pub shareable service Authz` (defaulting to
+/// fail-closed `Authz.DenyAll`), and bridges into `heme.capabilities` witnesses and linear
+/// leases. Pure zero-capability library (`caps: []`, `test_caps: []`), zero FFI, zero
+/// `std.Unsafe`.
+///
+/// Naming rationale (`ADR-0005` / `NAMING_RATIONALE.md` #02): plain security umbrella facade
+/// replacing rejected `heme.wbc`, enforcing host-defense trust boundaries between
+/// authenticated principals ("self") and unauthorized actions.
+Package {
+    name: "heme.immune"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+    ]
+    test_deps: []
+}

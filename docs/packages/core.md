@@ -326,7 +326,9 @@ try {
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/core/src/core_tests.blood` enforces Blood's `@budget(max_heap_allocs: 0)` gate on `ErrorClass` checks, `HealthStatus` inspection/combination, saturating/deadline math, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, `BasisPoints`, and **all** `CorrelationId`/`RequestId`/`ComponentId` rejection paths (including strings exceeding Blood's 23-byte SSO threshold, proving no heap clone occurs before validation succeeds).
 - **Zero-Copy Views:** `CorrelationId.as_str`, `RequestId.as_str`, and `ComponentId.as_str` return `view str from { id }` without copying.
 - **Value Semantics:** `ErrorClass`, `ErrorSeverity`, `FaultOrigin`, `CoreError`, `HealthStatus`, `ReadinessState`, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, and `BasisPoints` are `@derive(Copy)` stack values with zero heap indirection.
-- **Benchmarks Status:** Authoritative `blood bench` latency/throughput measurements (`bench_correlation_id_parse_valid`, `bench_classify_error`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated or estimated here.
+- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_core_basis_points_ratio`: **0.57 ns** median / **0.58 ns** p95 (`0.0` allocs, `0.0` heap B) vs. plain `u64` division baseline `bench_baseline_u64_div` (**1.02 ns** median / **1.03 ns** p95, `0.0` allocs) — ~1.77x faster by avoiding hardware division.
+  - `bench_core_id_parse`: **14.52 ns** median / **14.85 ns** p95 (`0.0` allocs, `0.0` heap B) vs. raw ASCII scan baseline `bench_baseline_str_scan` (**14.35 ns** median / **14.64 ns** p95, `0.0` allocs) — `+0.17 ns` (+1.2%) overhead for full header-safe validation.
 
 ---
 

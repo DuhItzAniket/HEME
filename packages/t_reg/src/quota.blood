@@ -1,0 +1,492 @@
+/// Multi-tenant bounded concurrency and cost-unit governor (`QuotaGovernor`) with HashDoS-safe
+/// `std.SecureMap` storage, strict `max_tenants` cardinality capping, monotonic attenuation, and
+/// compiler-enforced non-leakable linear `TenantLease` admission handles.
+namespace heme.t_reg
+
+priv fn is_tenant_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == ':'
+        || b == '-'
+}
+
+/// Validates a tenant identifier (`1..=128` safe ASCII bytes `[A-Za-z0-9._:-]`), performing
+/// zero heap allocations on rejection.
+priv fn validate_tenant_id(tenant_id: str) fails { TregError } {
+    let n = tenant_id.len()
+    if n == 0u64 || n > MAX_TENANT_ID_BYTES {
+        fail TregError.InvalidTenantId
+    }
+    for i in 0u64..n {
+        if !is_tenant_id_byte(tenant_id.byte(i)) {
+            fail TregError.InvalidTenantId
+        }
+    }
+}
+
+priv fn make_token_budget(capacity: u64) -> heme.core.TokenBudget fails { TregError } {
+    try {
+        heme.core.TokenBudget.new(capacity)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => {
+            fail TregError.InvalidConfig
+        }
+    }
+}
+
+priv fn narrow_token_budget(
+    budget: heme.core.TokenBudget,
+    child_max: u64,
+) -> heme.core.TokenBudget fails { TregError } {
+    try {
+        budget.narrow(child_max)?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => {
+            fail TregError.InvalidConfig
+        }
+    }
+}
+
+/// Validated per-tenant concurrency ceiling and cost-unit `TokenBudget` policy.
+@derive(Copy, Eq, Show)
+pub struct TenantPolicy {
+    pub max_in_flight: u64
+    pub budget: heme.core.TokenBudget
+}
+
+/// Constructs a validated `TenantPolicy` with `1 <= max_in_flight <= MAX_CONCURRENCY_LIMIT`
+/// and a full `TokenBudget` of `token_capacity >= 1`.
+pub fn TenantPolicy.new(max_in_flight: u64, token_capacity: u64) -> TenantPolicy fails { TregError } {
+    if max_in_flight == 0u64 || max_in_flight > MAX_CONCURRENCY_LIMIT {
+        fail TregError.InvalidConfig
+    }
+    let budget = make_token_budget(token_capacity)?
+    TenantPolicy { max_in_flight, budget }
+}
+
+/// Constructs a validated `TenantPolicy` wrapping an existing `heme.core.TokenBudget`.
+pub fn TenantPolicy.with_budget(
+    max_in_flight: u64,
+    budget: heme.core.TokenBudget,
+) -> TenantPolicy fails { TregError } {
+    if max_in_flight == 0u64 || max_in_flight > MAX_CONCURRENCY_LIMIT {
+        fail TregError.InvalidConfig
+    }
+    TenantPolicy { max_in_flight, budget }
+}
+
+/// Monotonically narrows `parent` to `(max_in_flight, max_tokens)`.
+/// Fails `TregError.InvalidConfig` if either bound is `0`, or `TregError.AttenuationWidening`
+/// if either bound exceeds `parent`'s configured ceiling (never widens authority).
+pub fn TenantPolicy.attenuate(
+    parent: TenantPolicy,
+    max_in_flight: u64,
+    max_tokens: u64,
+) -> TenantPolicy fails { TregError } {
+    if max_in_flight == 0u64 || max_tokens == 0u64 {
+        fail TregError.InvalidConfig
+    }
+    if max_in_flight > parent.max_in_flight || max_tokens > parent.budget.capacity() {
+        fail TregError.AttenuationWidening
+    }
+    let next_budget = narrow_token_budget(parent.budget, max_tokens)?
+    TenantPolicy {
+        max_in_flight,
+        budget: next_budget,
+    }
+}
+
+/// Point-in-time snapshot of a single tenant's concurrency and budget counters.
+@derive(Eq, Show)
+pub struct TenantStats {
+    pub max_in_flight: u64
+    pub in_flight: u64
+    pub peak_in_flight: u64
+    pub budget_capacity: u64
+    pub budget_remaining: u64
+    pub budget_spent: u64
+    pub total_admitted: u64
+    pub total_rejected_concurrency: u64
+    pub total_rejected_quota: u64
+    pub total_completed: u64
+    pub total_cancelled: u64
+}
+
+/// Point-in-time snapshot of global `QuotaGovernor` capacity and rejection counters.
+@derive(Copy, Eq, Show)
+pub struct GovernorStats {
+    pub tenant_count: u64
+    pub max_tenants: u64
+    pub global_limit: u64
+    pub global_in_flight: u64
+    pub total_rejected_registry: u64
+    pub total_rejected_global: u64
+}
+
+/// Compiler-enforced non-leakable linear admission lease minted by `QuotaGovernor.try_admit`.
+///
+/// Every `TenantLease` MUST be explicitly consumed via `QuotaGovernor.complete`,
+/// `QuotaGovernor.complete_with_actual`, or `QuotaGovernor.cancel`, ensuring per-tenant and
+/// global `in_flight` counts and reserved cost units can never drift or leak.
+pub linear struct TenantLease {
+    priv tenant_id: str
+    priv epoch: u64
+    priv reserved_cost: u64
+}
+
+/// Borrows the tenant identifier owning this lease without allocating.
+pub fn TenantLease.tenant_id(lease: TenantLease) -> view str from { lease } {
+    lease.tenant_id
+}
+
+/// Returns the cost units reserved when this lease was admitted.
+pub fn TenantLease.reserved_cost(lease: TenantLease) -> u64 {
+    lease.reserved_cost
+}
+
+/// Returns the tenant registration epoch active when this lease was minted.
+pub fn TenantLease.epoch(lease: TenantLease) -> u64 {
+    lease.epoch
+}
+
+priv struct TenantEntry {
+    pub policy: TenantPolicy
+    pub epoch: u64
+    pub in_flight: u64
+    pub peak_in_flight: u64
+    pub total_admitted: u64
+    pub total_rejected_concurrency: u64
+    pub total_rejected_quota: u64
+    pub total_completed: u64
+    pub total_cancelled: u64
+}
+
+priv fn entry_to_stats(e: TenantEntry) -> TenantStats {
+    TenantStats {
+        max_in_flight: e.policy.max_in_flight,
+        in_flight: e.in_flight,
+        peak_in_flight: e.peak_in_flight,
+        budget_capacity: e.policy.budget.capacity(),
+        budget_remaining: e.policy.budget.remaining(),
+        budget_spent: e.policy.budget.spent(),
+        total_admitted: e.total_admitted,
+        total_rejected_concurrency: e.total_rejected_concurrency,
+        total_rejected_quota: e.total_rejected_quota,
+        total_completed: e.total_completed,
+        total_cancelled: e.total_cancelled,
+    }
+}
+
+/// Multi-tenant bounded concurrency and cost-unit governor backed by keyed `std.SecureMap`
+/// (SipHash-1-3) with strict `max_tenants` and `global_max_in_flight` ceilings defending against
+/// HashDoS, noisy-neighbor starvation, and unbounded registry growth.
+pub struct QuotaGovernor {
+    priv tenants: std.SecureMap<str, TenantEntry>
+    priv max_tenants: u64
+    priv global_max_in_flight: u64
+    priv global_in_flight: u64
+    priv next_epoch: u64
+    priv total_rejected_registry: u64
+    priv total_rejected_global: u64
+}
+
+/// Constructs a `QuotaGovernor` keyed with caller-supplied `key`, bounded to
+/// `1 <= max_tenants <= MAX_TENANTS` and `1 <= global_max_in_flight <= MAX_CONCURRENCY_LIMIT`.
+pub fn QuotaGovernor.new(
+    key: std.crypto.SipKey,
+    max_tenants: u64,
+    global_max_in_flight: u64,
+) -> QuotaGovernor fails { TregError } {
+    if max_tenants == 0u64 || max_tenants > MAX_TENANTS {
+        fail TregError.InvalidConfig
+    }
+    if global_max_in_flight == 0u64 || global_max_in_flight > MAX_CONCURRENCY_LIMIT {
+        fail TregError.InvalidConfig
+    }
+    QuotaGovernor {
+        tenants: heme.core.secure_map_with_key<str, TenantEntry>(key),
+        max_tenants,
+        global_max_in_flight,
+        global_in_flight: 0u64,
+        next_epoch: 1u64,
+        total_rejected_registry: 0u64,
+        total_rejected_global: 0u64,
+    }
+}
+
+pub fn QuotaGovernor.tenant_count(gov: QuotaGovernor) -> u64 {
+    gov.tenants.len()
+}
+
+pub fn QuotaGovernor.max_tenants(gov: QuotaGovernor) -> u64 {
+    gov.max_tenants
+}
+
+pub fn QuotaGovernor.global_limit(gov: QuotaGovernor) -> u64 {
+    gov.global_max_in_flight
+}
+
+pub fn QuotaGovernor.global_in_flight(gov: QuotaGovernor) -> u64 {
+    gov.global_in_flight
+}
+
+pub fn QuotaGovernor.contains_tenant(gov: QuotaGovernor, tenant_id: str) -> bool {
+    gov.tenants.contains_str(tenant_id)
+}
+
+/// Returns global governor statistics (zero heap allocations).
+pub fn QuotaGovernor.stats(gov: QuotaGovernor) -> GovernorStats {
+    GovernorStats {
+        tenant_count: gov.tenants.len(),
+        max_tenants: gov.max_tenants,
+        global_limit: gov.global_max_in_flight,
+        global_in_flight: gov.global_in_flight,
+        total_rejected_registry: gov.total_rejected_registry,
+        total_rejected_global: gov.total_rejected_global,
+    }
+}
+
+/// Returns a snapshot of `tenant_id`'s current state, or `.None` if unregistered.
+pub fn QuotaGovernor.tenant_stats(gov: QuotaGovernor, tenant_id: str) -> Option<TenantStats> {
+    match gov.tenants.get_view_str(tenant_id) {
+        .Some(entry) => .Some(entry_to_stats(entry))
+        .None => .None
+    }
+}
+
+/// Registers a new tenant with `policy`.
+/// Fails `TregError.InvalidTenantId` on malformed IDs, `TregError.DuplicateTenant` if already
+/// registered, `TregError.InvalidConfig` if `policy.max_in_flight` is invalid, or
+/// `TregError.TenantRegistryFull` when `tenant_count >= max_tenants` (HashDoS/OOM protection).
+pub fn QuotaGovernor.register_tenant(
+    mut gov: QuotaGovernor,
+    tenant_id: str,
+    policy: TenantPolicy,
+) fails { TregError } {
+    validate_tenant_id(tenant_id)?
+    if policy.max_in_flight == 0u64 || policy.max_in_flight > MAX_CONCURRENCY_LIMIT {
+        fail TregError.InvalidConfig
+    }
+    if gov.tenants.contains_str(tenant_id) {
+        fail TregError.DuplicateTenant
+    }
+    if gov.tenants.len() >= gov.max_tenants {
+        gov.total_rejected_registry = heme.core.saturating_add_u64(gov.total_rejected_registry, 1u64)
+        fail TregError.TenantRegistryFull { max_tenants: gov.max_tenants }
+    }
+    let epoch = gov.next_epoch
+    gov.next_epoch = heme.core.saturating_add_u64(gov.next_epoch, 1u64)
+    let entry = TenantEntry {
+        policy,
+        epoch,
+        in_flight: 0u64,
+        peak_in_flight: 0u64,
+        total_admitted: 0u64,
+        total_rejected_concurrency: 0u64,
+        total_rejected_quota: 0u64,
+        total_completed: 0u64,
+        total_cancelled: 0u64,
+    }
+    gov.tenants.insert(tenant_id.clone(), move entry)
+}
+
+/// Monotonically narrows an existing tenant's concurrency ceiling and cost-unit budget ceiling.
+/// Fails `TregError.UnknownTenant` if absent, `TregError.InvalidConfig` on zero bounds, or
+/// `TregError.AttenuationWidening` if either bound attempts to widen the tenant's current policy.
+pub fn QuotaGovernor.attenuate_tenant(
+    mut gov: QuotaGovernor,
+    tenant_id: str,
+    max_in_flight: u64,
+    max_tokens: u64,
+) fails { TregError } {
+    validate_tenant_id(tenant_id)?
+    match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(idx) => {
+            let vals = gov.tenants.values_view_mut()
+            let narrowed = TenantPolicy.attenuate(vals[idx].policy, max_in_flight, max_tokens)?
+            vals[idx].policy = narrowed
+        }
+        .None => fail TregError.UnknownTenant
+    }
+}
+
+/// Monotonically tightens the global in-flight ceiling (`1 <= new_global_max <= current`).
+/// Fails `TregError.InvalidConfig` if `0` or `TregError.AttenuationWidening` if widening.
+pub fn QuotaGovernor.attenuate_global_limit(
+    mut gov: QuotaGovernor,
+    new_global_max: u64,
+) fails { TregError } {
+    if new_global_max == 0u64 {
+        fail TregError.InvalidConfig
+    }
+    if new_global_max > gov.global_max_in_flight {
+        fail TregError.AttenuationWidening
+    }
+    gov.global_max_in_flight = new_global_max
+}
+
+/// Refills up to `tokens` cost units into `tenant_id`'s `TokenBudget` (clamped at capacity).
+pub fn QuotaGovernor.refill_tenant(
+    mut gov: QuotaGovernor,
+    tenant_id: str,
+    tokens: u64,
+) fails { TregError } {
+    validate_tenant_id(tenant_id)?
+    match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(idx) => {
+            let vals = gov.tenants.values_view_mut()
+            vals[idx].policy.budget.refund(tokens)
+        }
+        .None => fail TregError.UnknownTenant
+    }
+}
+
+/// Removes `tenant_id` from `gov`, returning `true` if present.
+/// Subtracts any active `in_flight` count of the removed tenant from `global_in_flight`; any
+/// outstanding `TenantLease`s from the removed registration are ignored cleanly when consumed.
+pub fn QuotaGovernor.remove_tenant(mut gov: QuotaGovernor, tenant_id: str) -> bool {
+    match gov.tenants.remove(tenant_id) {
+        .Some(entry) => {
+            gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, entry.in_flight)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Attempts to admit one operation of `cost` units for `tenant_id`, returning a compiler-enforced
+/// `linear TenantLease` on admission.
+///
+/// Enforces all three gates atomically without leaking partial state on failure:
+/// 1. Tenant existence & identifier validation (`InvalidTenantId` / `UnknownTenant`).
+/// 2. Global concurrency ceiling (`LimitReached`).
+/// 3. Per-tenant concurrency ceiling (`LimitReached`) and `TokenBudget` (`QuotaExceeded`).
+pub fn QuotaGovernor.try_admit(
+    mut gov: QuotaGovernor,
+    tenant_id: str,
+    cost: u64,
+) -> Result<TenantLease, TregError> {
+    let valid = try {
+        validate_tenant_id(tenant_id)?
+        true
+    } catch {
+        TregError.InvalidTenantId => false
+        TregError.InvalidConfig | TregError.LimitReached { .. } | TregError.QuotaExceeded { .. } | TregError.TenantRegistryFull { .. } | TregError.UnknownTenant | TregError.DuplicateTenant | TregError.InvalidSample | TregError.AttenuationWidening => false
+    }
+    if !valid {
+        return .Err(TregError.InvalidTenantId)
+    }
+    let idx: u64 = match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(i) => i
+        .None => return .Err(TregError.UnknownTenant)
+    }
+    if gov.global_in_flight >= gov.global_max_in_flight {
+        gov.total_rejected_global = heme.core.saturating_add_u64(gov.total_rejected_global, 1u64)
+        return .Err(TregError.LimitReached {
+            limit: gov.global_max_in_flight,
+            in_flight: gov.global_in_flight,
+        })
+    }
+    let vals = gov.tenants.values_view_mut()
+    if vals[idx].in_flight >= vals[idx].policy.max_in_flight {
+        vals[idx].total_rejected_concurrency = heme.core.saturating_add_u64(vals[idx].total_rejected_concurrency, 1u64)
+        return .Err(TregError.LimitReached {
+            limit: vals[idx].policy.max_in_flight,
+            in_flight: vals[idx].in_flight,
+        })
+    }
+    if !vals[idx].policy.budget.try_spend(cost) {
+        vals[idx].total_rejected_quota = heme.core.saturating_add_u64(vals[idx].total_rejected_quota, 1u64)
+        return .Err(TregError.QuotaExceeded {
+            requested: cost,
+            available: vals[idx].policy.budget.remaining(),
+        })
+    }
+    vals[idx].in_flight = vals[idx].in_flight + 1u64
+    if vals[idx].in_flight > vals[idx].peak_in_flight {
+        vals[idx].peak_in_flight = vals[idx].in_flight
+    }
+    vals[idx].total_admitted = heme.core.saturating_add_u64(vals[idx].total_admitted, 1u64)
+    let epoch = vals[idx].epoch
+    gov.global_in_flight = gov.global_in_flight + 1u64
+    .Ok(TenantLease {
+        tenant_id: tenant_id.clone(),
+        epoch,
+        reserved_cost: cost,
+    })
+}
+
+/// Effect-style admission helper failing `TregError` on rejection.
+pub fn QuotaGovernor.admit(
+    mut gov: QuotaGovernor,
+    tenant_id: str,
+    cost: u64,
+) -> TenantLease fails { TregError } {
+    match QuotaGovernor.try_admit(mut gov, tenant_id, cost) {
+        .Ok(lease) => lease
+        .Err(err) => fail err
+    }
+}
+
+/// Consumes `lease` after full execution, releasing its concurrency slot while keeping
+/// `reserved_cost` spent. Stale or removed-tenant leases are consumed harmlessly.
+pub fn QuotaGovernor.complete(mut gov: QuotaGovernor, move lease: TenantLease) {
+    let TenantLease { tenant_id, epoch, .. } = move lease
+    match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(idx) => {
+            let vals = gov.tenants.values_view_mut()
+            if vals[idx].epoch == epoch {
+                vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
+                vals[idx].total_completed = heme.core.saturating_add_u64(vals[idx].total_completed, 1u64)
+                gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Consumes `lease`, clamps `actual_cost` to `reserved_cost`, refunds any unused cost units
+/// (`reserved_cost - used`) back to the tenant's `TokenBudget`, and releases the concurrency slot.
+pub fn QuotaGovernor.complete_with_actual(
+    mut gov: QuotaGovernor,
+    move lease: TenantLease,
+    actual_cost: u64,
+) -> u64 {
+    let TenantLease { tenant_id, epoch, reserved_cost } = move lease
+    let used = if actual_cost > reserved_cost { reserved_cost } else { actual_cost }
+    let unused = reserved_cost - used
+    match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(idx) => {
+            let vals = gov.tenants.values_view_mut()
+            if vals[idx].epoch == epoch {
+                vals[idx].policy.budget.refund(unused)
+                vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
+                vals[idx].total_completed = heme.core.saturating_add_u64(vals[idx].total_completed, 1u64)
+                gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+            }
+        }
+        .None => ()
+    }
+    used
+}
+
+/// Consumes `lease` without executing, refunding its full `reserved_cost` back to the tenant's
+/// `TokenBudget` and releasing its concurrency slot cleanly.
+pub fn QuotaGovernor.cancel(mut gov: QuotaGovernor, move lease: TenantLease) {
+    let TenantLease { tenant_id, epoch, reserved_cost } = move lease
+    match gov.tenants.index_of_str_opt(tenant_id) {
+        .Some(idx) => {
+            let vals = gov.tenants.values_view_mut()
+            if vals[idx].epoch == epoch {
+                vals[idx].policy.budget.refund(reserved_cost)
+                vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
+                vals[idx].total_cancelled = heme.core.saturating_add_u64(vals[idx].total_cancelled, 1u64)
+                gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
+            }
+        }
+        .None => ()
+    }
+}

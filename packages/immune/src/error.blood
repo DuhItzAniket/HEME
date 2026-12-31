@@ -1,0 +1,98 @@
+/// Error taxonomy, cardinality ceilings, and cryptographic provenance verification for
+/// Project HEME's authorization and trust-boundary engine (`namespace heme.immune`).
+///
+/// Plain-English engineering summary: defines `ImmuneError` (mapped onto
+/// `heme.core.ClassifyError` with stable codes and HTTP status conversions), hard bounds
+/// (`MAX_RULES`, `MAX_ROLES`, `MAX_REQUEST_ROLES`) preventing policy-engine HashDoS/OOM,
+/// and `CryptoProvenance` enforcing `ADR-0006` production cryptography gates.
+namespace heme.immune
+
+/// Maximum total policy rules permitted inside a single `PolicyEngine`.
+pub const MAX_RULES: u64 = 2_048
+
+/// Maximum distinct role keys permitted inside a `PolicyEngine` role index.
+pub const MAX_ROLES: u64 = 1_024
+
+/// Maximum number of roles accepted on a single `AuthzRequest`.
+pub const MAX_REQUEST_ROLES: u64 = 64
+
+/// Maximum byte length for a `rule_id`, role name, or subject identifier.
+pub const MAX_IDENT_BYTES: u64 = 128
+
+/// Maximum byte length for an action name (`ActionPattern` / `AuthzRequest.action`).
+pub const MAX_ACTION_BYTES: u64 = 64
+
+/// Maximum byte length for a resource string or `ResourcePattern`.
+pub const MAX_RESOURCE_BYTES: u64 = 256
+
+/// Typed failure modes returned by `heme.immune` policy validation, evaluation, and enforcement.
+@derive(Eq, Show)
+pub enum ImmuneError {
+    /// Invalid engine configuration (e.g., zero or out-of-range rule/role caps).
+    InvalidConfig { reason: str }
+    /// Malformed policy rule, duplicate `rule_id`, invalid pattern, or disallowed provenance.
+    InvalidPolicy { reason: str }
+    /// Inserting a rule would exceed the engine's configured `max_rules` ceiling.
+    RuleLimitExceeded { max: u64 }
+    /// Inserting a new role key would exceed the engine's configured `max_roles` ceiling.
+    RoleLimitExceeded { max: u64 }
+    /// Request was explicitly denied by a `PolicyEffect.Deny` rule or fell through to default deny.
+    AccessDenied { rule_id: str, reason: str }
+    /// Principal's tenant did not match the requested `target_tenant` under tenant-isolated rules.
+    TenantMismatch { principal_tenant: str, target_tenant: str }
+    /// Required authenticated `PrincipalRef` was absent from `heme.plasma.Ctx` or empty.
+    PrincipalMissing
+    /// Request resource or action failed strict lexical/traversal/control-byte validation.
+    ResourceInvalid { reason: str }
+}
+
+impl heme.core.ClassifyError for ImmuneError {
+    fn error_class(e: ImmuneError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig { .. } | .InvalidPolicy { .. } | .ResourceInvalid { .. } => .InvalidInput
+            .RuleLimitExceeded { .. } | .RoleLimitExceeded { .. } => .BudgetExceeded
+            .PrincipalMissing => .Unauthorized
+            .AccessDenied { .. } | .TenantMismatch { .. } => .Forbidden
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn ImmuneError.code(e: ImmuneError) -> str {
+    match e {
+        .InvalidConfig { .. } => "IMMUNE_INVALID_CONFIG"
+        .InvalidPolicy { .. } => "IMMUNE_INVALID_POLICY"
+        .RuleLimitExceeded { .. } => "IMMUNE_RULE_LIMIT_EXCEEDED"
+        .RoleLimitExceeded { .. } => "IMMUNE_ROLE_LIMIT_EXCEEDED"
+        .AccessDenied { .. } => "IMMUNE_ACCESS_DENIED"
+        .TenantMismatch { .. } => "IMMUNE_TENANT_MISMATCH"
+        .PrincipalMissing => "IMMUNE_PRINCIPAL_MISSING"
+        .ResourceInvalid { .. } => "IMMUNE_RESOURCE_INVALID"
+    }
+}
+
+/// Converts an `ImmuneError` into a sanitized cross-module `heme.core.HemeError`.
+pub fn ImmuneError.to_heme_error(e: ImmuneError, move detail: str) -> heme.core.HemeError {
+    let code = ImmuneError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Explicit provenance witness distinguishing audited production crypto/TLS backends
+/// (`pkg/crypto/awslc` + `pkg/tls/awslc`) from unaudited test-only implementations (`ADR-0006`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CryptoProvenance {
+    /// Audited production cryptographic backend (e.g., AWS-LC FFI wired at application root).
+    AuditedProduction
+    /// Pure-Blood unaudited implementation allowed strictly in tests / non-production sandboxes.
+    UnauditedTestOnly
+}
+
+/// Fail-closed production guard rejecting `CryptoProvenance.UnauditedTestOnly` (`ADR-0006`).
+pub fn require_audited_crypto(provenance: CryptoProvenance) fails { ImmuneError } {
+    match provenance {
+        .AuditedProduction => ()
+        .UnauditedTestOnly => fail ImmuneError.InvalidPolicy {
+            reason: "unaudited cryptographic backend is prohibited in production (ADR-0006)",
+        }
+    }
+}

@@ -1,0 +1,69 @@
+/// Pure zero-capability service discovery, health-aware endpoint registry, and load balancing
+/// algorithms (P2C+EWMA, smooth Weighted Round-Robin, keyed Rendezvous consistent hashing)
+/// for Project HEME (`namespace heme.chemokine`).
+///
+/// Biological basis (`NAMING_RATIONALE.md` #33): chemokines establish directional concentration
+/// gradients that guide circulating cells toward sites of need without central locks; similarly,
+/// `heme.chemokine` steers requests toward low-latency, high-capacity, zone-local endpoints using
+/// deterministic integer load gradients and consistent hashing.
+namespace heme.chemokine
+
+/// Maximum number of endpoints permitted in a single `EndpointRegistry` (`INV`: HashDoS / OOM bound).
+pub const MAX_ENDPOINTS: u64 = 4_096u64
+
+/// Maximum allowed static weight per endpoint (`1..=10_000`).
+pub const MAX_ENDPOINT_WEIGHT: u64 = 10_000u64
+
+/// Maximum allowed byte length for an endpoint `address` string.
+pub const MAX_ADDRESS_BYTES: u64 = 256u64
+
+/// Maximum allowed byte length for an endpoint `zone` identifier.
+pub const MAX_ZONE_BYTES: u64 = 64u64
+
+/// Default EWMA smoothing factor in basis points (`2_000` bps = `20.00%` weight on each new RTT sample).
+pub const DEFAULT_EWMA_DECAY_BPS: u64 = 2_000u64
+
+/// Safe ceiling for stored EWMA RTT (`10^12` ns = 1,000 s) ensuring `(active + 1) * ewma_rtt_ns`
+/// and fixed-point EWMA updates never overflow `u64`.
+pub const MAX_SAFE_EWMA_RTT_NS: u64 = 1_000_000_000_000u64
+
+/// Typed error taxonomy returned by `EndpointRegistry` and load-balancing selectors.
+@derive(Copy, Eq, Show)
+pub enum ChemokineError {
+    InvalidConfig
+    InvalidEndpoint
+    NoHealthyEndpoints
+    RegistryFull { max_endpoints: u64 }
+    EndpointNotFound
+    DuplicateEndpoint
+}
+
+impl heme.core.ClassifyError for ChemokineError {
+    fn error_class(e: ChemokineError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .InvalidEndpoint => .InvalidInput
+            .NoHealthyEndpoints => .Transient
+            .RegistryFull { .. } => .BudgetExceeded
+            .EndpointNotFound => .NotFound
+            .DuplicateEndpoint => .Conflict
+        }
+    }
+}
+
+/// Stable machine-readable error code for `ChemokineError`.
+pub fn ChemokineError.code(e: ChemokineError) -> str {
+    match e {
+        .InvalidConfig => "CHEMO_INVALID_CONFIG"
+        .InvalidEndpoint => "CHEMO_INVALID_ENDPOINT"
+        .NoHealthyEndpoints => "CHEMO_NO_HEALTHY_ENDPOINTS"
+        .RegistryFull { .. } => "CHEMO_REGISTRY_FULL"
+        .EndpointNotFound => "CHEMO_ENDPOINT_NOT_FOUND"
+        .DuplicateEndpoint => "CHEMO_DUPLICATE_ENDPOINT"
+    }
+}
+
+/// Converts `e` into a cross-module `heme.core.HemeError`.
+pub fn ChemokineError.to_heme_error(e: ChemokineError, move detail: str) -> heme.core.HemeError {
+    let code = ChemokineError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}

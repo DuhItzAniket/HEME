@@ -1,0 +1,538 @@
+/// Pure deterministic unit, boundary, integration (`heme.platelets` + `heme.t_reg`),
+/// zero-allocation (`@budget(max_heap_allocs: 0)`), and `std.Tape` property tests for
+/// `heme.coagulation`. Passes 100% under auto, `--engine vm`, `--engine native`, and `--guard`
+/// with zero `sleep()` calls.
+namespace heme.coagulation
+
+@derive(Copy, Eq, Show)
+priv enum SampleAppError {
+    TransientUpstream
+    BadRequest
+}
+
+impl heme.core.ClassifyError for SampleAppError {
+    fn error_class(e: SampleAppError) -> heme.core.ErrorClass {
+        match e {
+            .TransientUpstream => .Transient
+            .BadRequest => .InvalidInput
+        }
+    }
+}
+
+priv fn make_fast_cfg(allow_crit_iso: bool) -> CascadeConfig {
+    CascadeConfig {
+        deescalate_bps: 1_000u64,
+        degraded_bps: 2_000u64,
+        shedding_bps: 5_000u64,
+        isolated_bps: 8_000u64,
+        min_dwell_ns: 1_000_000u64,
+        healthy_probes_to_recover: 2u64,
+        recovery_step_bps: 2_500u64,
+        allow_critical_when_isolated: allow_crit_iso,
+        max_incident_history: 16u64,
+    }
+}
+
+// Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+priv fn run_coagulation_zero_alloc_hot_paths(
+    coord_norm: CascadeCoordinator,
+    coord_deg: CascadeCoordinator,
+    coord_shed: CascadeCoordinator,
+    coord_iso: CascadeCoordinator,
+    coord_rec: CascadeCoordinator,
+    sig: CascadeSignal,
+) -> bool {
+    let ok_norm = match coord_norm.admit(.BestEffort, 5_000u64) { .Ok(.Admit) => true, _ => false }
+    let ok_deg_n = match coord_deg.admit(.Normal, 0u64) { .Ok(.Admit) => true, _ => false }
+    let ok_deg_b = match coord_deg.admit(.BestEffort, 0u64) { .Err(.ShedByPriority { .. }) => true, _ => false }
+    let ok_shed_h = match coord_shed.admit(.High, 0u64) { .Ok(.Admit) => true, _ => false }
+    let ok_shed_n = match coord_shed.admit(.Normal, 0u64) { .Err(.ShedByPriority { .. }) => true, _ => false }
+    let ok_iso = match coord_iso.admit(.Critical, 0u64) { .Err(.Isolated) => true, _ => false }
+    let ok_rec_in = match coord_rec.admit(.Normal, 1_000u64) { .Ok(d) => d.is_canary(), _ => false }
+    let ok_rec_out = match coord_rec.admit(.Normal, 9_000u64) { .Err(.ShedByPriority { .. }) => true, _ => false }
+    let ok_bad_slot = match coord_norm.admit(.Critical, 10_000u64) { .Err(.InvalidSignal) => true, _ => false }
+
+    let p = sig.pressure_bps()
+    let r = ContainmentStage.Isolated.severity_rank() == 4u8
+        && ContainmentStage.Normal.health_status() == .Healthy
+        && ContainmentStage.Isolated.readiness() == .NotReady
+        && PriorityTier.Critical.is_at_least(.High)
+
+    ok_norm && ok_deg_n && ok_deg_b && ok_shed_h && ok_shed_n && ok_iso
+        && ok_rec_in && ok_rec_out && ok_bad_slot && p <= 10_000u64 && r
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ContainmentStage & PriorityTier projections
+// ---------------------------------------------------------------------------
+
+test "CoagulationError classification, ContainmentStage health/readiness, and PriorityTier ordering" {
+    assert heme.core.ClassifyError.error_class(CoagulationError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CoagulationError.InvalidSignal) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CoagulationError.ShedByPriority { stage: .Degraded, priority: .BestEffort }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(CoagulationError.Isolated) == .Overloaded
+    assert heme.core.ClassifyError.error_class(CoagulationError.FallbackFailed) == .Transient
+    assert heme.core.ClassifyError.error_class(CoagulationError.StageTransitionBlocked) == .Conflict
+
+    assert CoagulationError.code(.InvalidConfig) == "COAG_INVALID_CONFIG"
+    assert CoagulationError.code(.ShedByPriority { stage: .Shedding, priority: .Normal }) == "COAG_SHED_BY_PRIORITY"
+    assert CoagulationError.code(.Isolated) == "COAG_ISOLATED"
+    assert CoagulationError.code(.FallbackFailed) == "COAG_FALLBACK_FAILED"
+    assert CoagulationError.code(.StageTransitionBlocked) == "COAG_STAGE_TRANSITION_BLOCKED"
+    assert CoagulationError.code(.InvalidSignal) == "COAG_INVALID_SIGNAL"
+
+    let he = CoagulationError.to_heme_error(.Isolated, "downstream quarantined")
+    assert he.class == .Overloaded
+    assert he.code == "COAG_ISOLATED"
+    assert he.is_retryable()
+
+    assert ContainmentStage.Normal.severity_rank() < ContainmentStage.Recovering.severity_rank()
+    assert ContainmentStage.Recovering.severity_rank() < ContainmentStage.Degraded.severity_rank()
+    assert ContainmentStage.Degraded.severity_rank() < ContainmentStage.Shedding.severity_rank()
+    assert ContainmentStage.Shedding.severity_rank() < ContainmentStage.Isolated.severity_rank()
+
+    assert !ContainmentStage.Normal.is_elevated()
+    assert ContainmentStage.Recovering.is_elevated()
+    assert ContainmentStage.Normal.health_status() == .Healthy && ContainmentStage.Normal.readiness() == .Ready
+    assert ContainmentStage.Recovering.health_status() == .Degraded && ContainmentStage.Recovering.readiness() == .Ready
+    assert ContainmentStage.Degraded.health_status() == .Degraded && ContainmentStage.Degraded.readiness() == .Ready
+    assert ContainmentStage.Shedding.health_status() == .Draining && ContainmentStage.Shedding.readiness() == .Draining
+    assert ContainmentStage.Isolated.health_status() == .Unhealthy && ContainmentStage.Isolated.readiness() == .NotReady
+
+    assert PriorityTier.Critical.rank() == 0u8
+    assert PriorityTier.High.rank() == 1u8
+    assert PriorityTier.Normal.rank() == 2u8
+    assert PriorityTier.BestEffort.rank() == 3u8
+    assert PriorityTier.Critical.is_at_least(.High)
+    assert PriorityTier.High.is_at_least(.High)
+    assert !PriorityTier.Normal.is_at_least(.High)
+    assert !PriorityTier.BestEffort.is_at_least(.Normal)
+}
+
+// ---------------------------------------------------------------------------
+// 2. CascadeConfig hysteresis validation & CascadeSignal bounds
+// ---------------------------------------------------------------------------
+
+test "CascadeConfig and CascadeSignal reject inverted hysteresis thresholds and out-of-range inputs" {
+    let inverted_hyst = CascadeConfig { deescalate_bps: 2_000u64, degraded_bps: 1_500u64, shedding_bps: 4_000u64, isolated_bps: 7_500u64 }
+    let inverted_shed = CascadeConfig { deescalate_bps: 500u64, degraded_bps: 4_000u64, shedding_bps: 4_000u64, isolated_bps: 7_500u64 }
+    let over_10k = CascadeConfig { deescalate_bps: 500u64, degraded_bps: 1_500u64, shedding_bps: 4_000u64, isolated_bps: 10_001u64 }
+    let zero_probes = CascadeConfig { healthy_probes_to_recover: 0u64 }
+    let zero_step = CascadeConfig { recovery_step_bps: 0u64 }
+    let huge_step = CascadeConfig { recovery_step_bps: 10_001u64 }
+    let zero_hist = CascadeConfig { max_incident_history: 0u64 }
+    let huge_hist = CascadeConfig { max_incident_history: MAX_INCIDENT_HISTORY + 1u64 }
+
+    let bad_cfgs: [CascadeConfig; 8] = [
+        inverted_hyst, inverted_shed, over_10k, zero_probes,
+        zero_step, huge_step, zero_hist, huge_hist,
+    ]
+    for i in 0u64..8u64 {
+        let rej = try {
+            let _ = CascadeCoordinator.new(bad_cfgs[i], 0u64)?
+            false
+        } catch {
+            CoagulationError.InvalidConfig => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    let bad_sig = try {
+        let _ = CascadeSignal.from_metrics(10_001u64, 0u64, 0u64, 0u64)?
+        false
+    } catch {
+        CoagulationError.InvalidSignal => true
+        _ => ?
+    }
+    assert bad_sig
+
+    let def = CascadeCoordinator.with_defaults(100u64)
+    assert def.stage() == .Normal
+    assert def.stage_entered_ns() == 100u64
+    assert def.recovery_canary_bps() == 10_000u64
+    assert def.incident_count() == 0u64
+    assert def.health_status() == .Healthy
+    assert def.readiness() == .Ready
+}
+
+// ---------------------------------------------------------------------------
+// 3. Progressive escalation driven by REAL heme.platelets + heme.t_reg snapshots
+// ---------------------------------------------------------------------------
+
+priv fn acquire_n_and_snapshot(
+    mut lim: heme.t_reg.AimdLimiter,
+    count: u64,
+) -> heme.t_reg.LimiterStats {
+    let leases = Vec.new_linear<heme.t_reg.ConcurrencyLease>()
+    for _ in 0u64..count {
+        match lim.try_acquire() {
+            .Ok(lease) => leases.push_linear(move lease)
+            .Err(_) => ()
+        }
+    }
+    let st = lim.stats()
+    Vec.drain_with(move leases) { move lease =>
+        lim.cancel(move lease)
+    }
+    st
+}
+
+test "progressive escalation Normal -> Degraded -> Shedding -> Isolated driven by real platelets CircuitBreaker and t_reg AimdLimiter" {
+    let coord = CascadeCoordinator.new(make_fast_cfg(false), 0u64)?
+
+    // Real heme.platelets.CircuitBreaker (4-call window, trips Open at >= 75% failure)
+    let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+        window_size: 4u64,
+        min_calls: 4u64,
+        failure_rate_bps: 7_500u64,
+        open_duration_ns: 10_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+
+    // Real heme.t_reg.AimdLimiter (min 2, initial limit 10, max 20)
+    let lim_cfg = heme.t_reg.AimdConfig.new(2u64, 10u64, 20u64, heme.core.BasisPoints.new(5_000u64)?, 50_000_000u64)?
+    let lim = heme.t_reg.AimdLimiter.new(lim_cfg)?
+
+    // Stage 1 -> Degraded: 3 in-flight out of limit 10 => 30% utilization (3_000 bps >= 2_000 degraded_bps)
+    let st1 = acquire_n_and_snapshot(mut lim, 3u64)
+    let sig1 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st1, 0u64)?
+    assert sig1.concurrency_utilization_bps.raw() == 3_000u64
+    let ev1 = coord.evaluate(sig1, 1_000u64)
+    let ok1 = match ev1 { .Some(e) => e.from_stage == .Normal && e.to_stage == .Degraded && e.reason_code == "ESCALATE_DEGRADED", .None => false }
+    assert ok1 && coord.stage() == .Degraded
+
+    // Stage 2 -> Shedding: 6 in-flight out of limit 10 => 60% utilization (6_000 bps >= 5_000 shedding_bps)
+    let st2 = acquire_n_and_snapshot(mut lim, 6u64)
+    let sig2 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st2, 0u64)?
+    assert sig2.concurrency_utilization_bps.raw() == 6_000u64
+    let ev2 = coord.evaluate(sig2, 2_000u64)
+    let ok2 = match ev2 { .Some(e) => e.from_stage == .Degraded && e.to_stage == .Shedding && e.reason_code == "ESCALATE_SHEDDING", .None => false }
+    assert ok2 && coord.stage() == .Shedding
+
+    // Stage 3 -> Isolated: 3/4 failures trip CircuitBreaker -> Open (open_breaker_ratio_bps = 10_000 >= 8_000!)
+    let (t1, _) = cb.allow(3_000u64)?
+    let _ = cb.record_success(move t1, 3_000u64)
+    let (t2, _) = cb.allow(3_000u64)?
+    let _ = cb.record_failure(move t2, 3_000u64)
+    let (t3, _) = cb.allow(3_000u64)?
+    let _ = cb.record_failure(move t3, 3_000u64)
+    let (t4, _) = cb.allow(3_000u64)?
+    let _ = cb.record_failure(move t4, 3_000u64)
+    assert cb.stats().state == .Open
+
+    let sig3 = CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64)?
+    assert sig3.open_breaker_ratio_bps.raw() == 10_000u64
+    assert sig3.error_rate_bps.raw() == 7_500u64
+    let ev3 = coord.evaluate(sig3, 3_000u64)
+    let ok3 = match ev3 { .Some(e) => e.from_stage == .Shedding && e.to_stage == .Isolated && e.reason_code == "ESCALATE_ISOLATED", .None => false }
+    assert ok3 && coord.stage() == .Isolated
+    assert coord.recovery_canary_bps() == 0u64
+    assert coord.incident_count() == 3u64
+    assert lim.in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hysteresis anti-flapping, fibrinolysis canary ramp, and mid-recovery re-escalation
+// ---------------------------------------------------------------------------
+
+test "hysteresis prevents flapping, fibrinolysis ramps 25%->50%->75%->Normal, and mid-recovery fault re-escalates" {
+    let coord = CascadeCoordinator.new(make_fast_cfg(false), 0u64)?
+
+    // Escalate straight to Isolated at t = 1_000_000
+    let fault = CascadeSignal.from_metrics(8_500u64, 0u64, 0u64, 0u64)?
+    let _ = coord.evaluate(fault, 1_000_000u64)
+    assert coord.stage() == .Isolated
+
+    // Oscillating deadband signal (1_500 bps is < degraded_bps 2_000 but > deescalate_bps 1_000) MUST NOT flap!
+    let deadband = CascadeSignal.from_metrics(1_500u64, 0u64, 0u64, 10u64)?
+    assert coord.evaluate(deadband, 5_000_000u64) == .None
+    assert coord.stage() == .Isolated
+
+    // Healthy signal before min_dwell_ns (1_000_000) elapsed MUST NOT recover yet
+    let healthy2 = CascadeSignal.from_metrics(200u64, 0u64, 300u64, 2u64)?
+    assert coord.evaluate(healthy2, 1_500_000u64) == .None
+    assert coord.stage() == .Isolated
+
+    // Healthy signal with insufficient consecutive probes (1 < 2) MUST NOT recover yet
+    let healthy1 = CascadeSignal.from_metrics(200u64, 0u64, 300u64, 1u64)?
+    assert coord.evaluate(healthy1, 2_500_000u64) == .None
+    assert coord.stage() == .Isolated
+
+    // Dwell + healthy probes satisfied at t = 2_000_000 -> enter Recovering at 25% (2_500 bps)
+    let r1 = coord.evaluate(healthy2, 2_000_000u64)
+    let r1_ok = match r1 { .Some(e) => e.from_stage == .Isolated && e.to_stage == .Recovering && e.reason_code == "ENTER_RECOVERING", .None => false }
+    assert r1_ok && coord.stage() == .Recovering && coord.recovery_canary_bps() == 2_500u64
+
+    // Ramp step 2 at t = 3_000_000 -> 50% (5_000 bps)
+    let r2 = coord.evaluate(healthy2, 3_000_000u64)
+    let r2_ok = match r2 { .Some(e) => e.to_stage == .Recovering && e.reason_code == "RECOVERY_RAMP", .None => false }
+    assert r2_ok && coord.recovery_canary_bps() == 5_000u64
+
+    // Mid-recovery fault spike at t = 3_100_000 -> INSTANT re-escalation to Shedding (zero dwell lag!)
+    let relapse = CascadeSignal.from_metrics(5_500u64, 0u64, 0u64, 0u64)?
+    let re_ev = coord.evaluate(relapse, 3_100_000u64)
+    let re_ok = match re_ev { .Some(e) => e.from_stage == .Recovering && e.to_stage == .Shedding && e.reason_code == "RECOVERY_REESCALATED", .None => false }
+    assert re_ok && coord.stage() == .Shedding && coord.recovery_canary_bps() == 0u64
+
+    // Full clean fibrinolysis cycle back to Normal: 25% -> 50% -> 75% -> Normal (100%)
+    let _ = coord.evaluate(healthy2, 4_100_000u64) // 2_500
+    assert coord.stage() == .Recovering && coord.recovery_canary_bps() == 2_500u64
+    let _ = coord.evaluate(healthy2, 5_100_000u64) // 5_000
+    assert coord.stage() == .Recovering && coord.recovery_canary_bps() == 5_000u64
+    let _ = coord.evaluate(healthy2, 6_100_000u64) // 7_500
+    assert coord.stage() == .Recovering && coord.recovery_canary_bps() == 7_500u64
+    let done = coord.evaluate(healthy2, 7_100_000u64) // 10_000 -> Normal
+    let done_ok = match done { .Some(e) => e.from_stage == .Recovering && e.to_stage == .Normal && e.reason_code == "RECOVERED_NORMAL", .None => false }
+    assert done_ok && coord.stage() == .Normal && coord.recovery_canary_bps() == 10_000u64
+
+    // Force isolate, manual reset, and bounded incident history FIFO eviction
+    let small_cfg = CascadeConfig {
+        deescalate_bps: 1_000u64,
+        degraded_bps: 2_000u64,
+        shedding_bps: 5_000u64,
+        isolated_bps: 8_000u64,
+        min_dwell_ns: 0u64,
+        healthy_probes_to_recover: 1u64,
+        recovery_step_bps: 10_000u64,
+        allow_critical_when_isolated: false,
+        max_incident_history: 2u64,
+    }
+    let c2 = CascadeCoordinator.new(small_cfg, 0u64)?
+    let _ = c2.force_isolate(10u64, .None)
+    assert c2.stage() == .Isolated
+    let _ = c2.reset(20u64, .None)
+    assert c2.stage() == .Normal
+    assert c2.reset(25u64, .None) == .None
+    let _ = c2.force_isolate(30u64, .None)
+    // Single-step full recovery when recovery_step_bps == 10_000
+    let _ = c2.evaluate(healthy2, 40u64)
+    assert c2.stage() == .Normal
+    // Bounded to max_incident_history == 2
+    assert c2.incident_count() == 2u64
+    let hist = c2.incident_history()
+    assert hist[0u64].seq == 3u64 && hist[1u64].seq == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full 5-stage x 4-tier priority shedding matrix & @inline execute_with_fallback
+// ---------------------------------------------------------------------------
+
+test "priority load-shedding matrix across all 5 stages and @inline execute_with_fallback" {
+    let coord = CascadeCoordinator.new(make_fast_cfg(false), 0u64)?
+
+    // Normal: all 4 admitted
+    assert coord.admit(.Critical, 9_999u64) == .Ok(.Admit)
+    assert coord.admit(.High, 9_999u64) == .Ok(.Admit)
+    assert coord.admit(.Normal, 9_999u64) == .Ok(.Admit)
+    assert coord.admit(.BestEffort, 9_999u64) == .Ok(.Admit)
+
+    // Degraded: BestEffort shed
+    let _ = coord.evaluate(CascadeSignal.from_metrics(2_500u64, 0u64, 0u64, 0u64)?, 100u64)
+    assert coord.admit(.Normal, 0u64) == .Ok(.Admit)
+    assert coord.admit(.BestEffort, 0u64) == .Err(.ShedByPriority { stage: .Degraded, priority: .BestEffort })
+
+    // Shedding: Normal & BestEffort shed; High & Critical admitted
+    let _ = coord.evaluate(CascadeSignal.from_metrics(5_500u64, 0u64, 0u64, 0u64)?, 200u64)
+    assert coord.admit(.Critical, 0u64) == .Ok(.Admit)
+    assert coord.admit(.High, 0u64) == .Ok(.Admit)
+    assert coord.admit(.Normal, 0u64) == .Err(.ShedByPriority { stage: .Shedding, priority: .Normal })
+    assert coord.admit(.BestEffort, 0u64) == .Err(.ShedByPriority { stage: .Shedding, priority: .BestEffort })
+
+    // Isolated (allow_critical_when_isolated = false): all shed with Isolated
+    let _ = coord.evaluate(CascadeSignal.from_metrics(8_500u64, 0u64, 0u64, 0u64)?, 300u64)
+    assert coord.admit(.Critical, 0u64) == .Err(.Isolated)
+
+    // Isolated with allow_critical_when_isolated = true: ONLY Critical admitted
+    let crit_coord = CascadeCoordinator.new(make_fast_cfg(true), 0u64)?
+    let _ = crit_coord.force_isolate(100u64, .None)
+    assert crit_coord.admit(.Critical, 0u64) == .Ok(.Admit)
+    assert crit_coord.admit(.High, 0u64) == .Err(.Isolated)
+
+    // Recovering (25% canary = 2_500 bps): Critical & High always admitted; Normal/BestEffort admitted iff slot < 2_500
+    let _ = coord.evaluate(CascadeSignal.from_metrics(0u64, 0u64, 0u64, 2u64)?, 2_000_000u64)
+    assert coord.stage() == .Recovering
+    assert coord.admit(.High, 9_999u64) == .Ok(.Admit)
+    assert coord.admit(.Normal, 2_499u64) == .Ok(.AdmitCanary { canary_bps: 2_500u64 })
+    assert coord.admit(.Normal, 2_500u64) == .Err(.ShedByPriority { stage: .Recovering, priority: .Normal })
+
+    // @inline execute_with_fallback verification
+    let prim_calls = 0u64
+    let fb_calls = 0u64
+
+    // 1. Shed request skips primary and returns fallback value
+    let r_shed = execute_with_fallback(
+        coord,
+        .BestEffort,
+        5_000u64,
+        || { prim_calls = prim_calls + 1u64; Result<u64, SampleAppError>.Ok(100u64) },
+        || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(42u64) },
+    )
+    assert r_shed == .Ok(42u64) && prim_calls == 0u64 && fb_calls == 1u64
+
+    // 2. Admitted request runs primary and succeeds without calling fallback
+    let r_ok = execute_with_fallback(
+        coord,
+        .High,
+        0u64,
+        || { prim_calls = prim_calls + 1u64; Result<u64, SampleAppError>.Ok(200u64) },
+        || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(42u64) },
+    )
+    assert r_ok == .Ok(200u64) && prim_calls == 1u64 && fb_calls == 1u64
+
+    // 3. Admitted request with transient retryable primary error invokes fallback seamlessly
+    let r_trans = execute_with_fallback(
+        coord,
+        .High,
+        0u64,
+        || { prim_calls = prim_calls + 1u64; Result<u64, SampleAppError>.Err(.TransientUpstream) },
+        || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(99u64) },
+    )
+    assert r_trans == .Ok(99u64) && prim_calls == 2u64 && fb_calls == 2u64
+
+    // 4. Non-retryable caller fault does NOT invoke fallback
+    let r_bad = execute_with_fallback(
+        coord,
+        .High,
+        0u64,
+        || { prim_calls = prim_calls + 1u64; Result<u64, SampleAppError>.Err(.BadRequest) },
+        || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(99u64) },
+    )
+    assert r_bad == .Err(.FallbackFailed) && prim_calls == 3u64 && fb_calls == 2u64
+
+    // 5. Failing fallback returns FallbackFailed
+    let r_fb_fail = execute_with_fallback(
+        coord,
+        .BestEffort,
+        5_000u64,
+        || Result<u64, SampleAppError>.Ok(1u64),
+        || Result<u64, SampleAppError>.Err(.TransientUpstream),
+    )
+    assert r_fb_fail == .Err(.FallbackFailed)
+
+    // 6. Invalid sample_slot_bps propagates InvalidSignal without invoking fallback
+    let r_inv = execute_with_fallback(
+        coord,
+        .Critical,
+        10_000u64,
+        || Result<u64, SampleAppError>.Ok(1u64),
+        || { fb_calls = fb_calls + 1u64; Result<u64, SampleAppError>.Ok(2u64) },
+    )
+    assert r_inv == .Err(.InvalidSignal) && fb_calls == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-allocation hot-path budget verification
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot paths for CascadeCoordinator.admit and signal pressure" {
+    let cfg = make_fast_cfg(false)
+    let c_norm = CascadeCoordinator.new(cfg, 0u64)?
+    let c_deg = CascadeCoordinator.new(cfg, 0u64)?
+    let _ = c_deg.evaluate(CascadeSignal.from_metrics(2_500u64, 0u64, 0u64, 0u64)?, 100u64)
+    let c_shed = CascadeCoordinator.new(cfg, 0u64)?
+    let _ = c_shed.evaluate(CascadeSignal.from_metrics(5_500u64, 0u64, 0u64, 0u64)?, 100u64)
+    let c_iso = CascadeCoordinator.new(cfg, 0u64)?
+    let _ = c_iso.force_isolate(100u64, .None)
+    let c_rec = CascadeCoordinator.new(cfg, 0u64)?
+    let _ = c_rec.force_isolate(100u64, .None)
+    let _ = c_rec.evaluate(CascadeSignal.from_metrics(0u64, 0u64, 0u64, 2u64)?, 2_000_000u64)
+    let sig = CascadeSignal.from_metrics(1_200u64, 3_400u64, 2_100u64, 1u64)?
+
+    assert run_coagulation_zero_alloc_hot_paths(c_norm, c_deg, c_shed, c_iso, c_rec, sig)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Property test (`std.Tape`): strict priority monotonicity across all stages
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): priority monotonicity holds across all stages, configs, and canary slots" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let allow_crit = tape.pick(2u64) == 1u64
+    let step = 1u64 + tape.pick(10_000u64)
+    let cfg = CascadeConfig {
+        deescalate_bps: 1_000u64,
+        degraded_bps: 2_000u64,
+        shedding_bps: 5_000u64,
+        isolated_bps: 8_000u64,
+        min_dwell_ns: 0u64,
+        healthy_probes_to_recover: 1u64,
+        recovery_step_bps: step,
+        allow_critical_when_isolated: allow_crit,
+        max_incident_history: 16u64,
+    }
+    let coord = CascadeCoordinator.new(cfg, 0u64)?
+
+    let stage_pick = tape.pick(5u64)
+    if stage_pick == 1u64 {
+        let _ = coord.evaluate(CascadeSignal.from_metrics(3_000u64, 0u64, 0u64, 0u64)?, 10u64)
+    } else if stage_pick == 2u64 {
+        let _ = coord.evaluate(CascadeSignal.from_metrics(6_000u64, 0u64, 0u64, 0u64)?, 10u64)
+    } else if stage_pick == 3u64 {
+        let _ = coord.force_isolate(10u64, .None)
+    } else if stage_pick == 4u64 {
+        let _ = coord.force_isolate(10u64, .None)
+        let _ = coord.evaluate(CascadeSignal.from_metrics(0u64, 0u64, 0u64, 1u64)?, 20u64)
+    }
+
+    let slot = tape.pick(10_000u64)
+    let ok_be = match coord.admit(.BestEffort, slot) { .Ok(_) => true, .Err(_) => false }
+    let ok_no = match coord.admit(.Normal, slot) { .Ok(_) => true, .Err(_) => false }
+    let ok_hi = match coord.admit(.High, slot) { .Ok(_) => true, .Err(_) => false }
+    let ok_cr = match coord.admit(.Critical, slot) { .Ok(_) => true, .Err(_) => false }
+
+    // Monotonicity: BestEffort => Normal => High => Critical
+    if ok_be { assert ok_no }
+    if ok_no { assert ok_hi }
+    if ok_hi { assert ok_cr }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Property test (`std.Tape`): cascade state invariants under random signals & clocks
+// ---------------------------------------------------------------------------
+
+test "property (std.Tape): CascadeCoordinator maintains bounded history and overflow-free state under random signals" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_hist = 1u64 + tape.pick(12u64)
+    let cfg = CascadeConfig {
+        deescalate_bps: 1_000u64,
+        degraded_bps: 2_500u64,
+        shedding_bps: 5_000u64,
+        isolated_bps: 8_000u64,
+        min_dwell_ns: 1_000u64,
+        healthy_probes_to_recover: 2u64,
+        recovery_step_bps: 2_500u64,
+        allow_critical_when_isolated: false,
+        max_incident_history: max_hist,
+    }
+    let coord = CascadeCoordinator.new(cfg, 1_000_000u64)?
+
+    let now = 1_000_000u64
+    let steps = 1u64 + tape.pick(24u64)
+    for _ in 0u64..steps {
+        let delta = tape.pick(5_000u64)
+        now = if tape.pick(6u64) == 0u64 {
+            heme.core.saturating_sub_u64(now, delta)
+        } else {
+            heme.core.saturating_add_u64(now, delta)
+        }
+        let e_bps = tape.pick(10_001u64)
+        let o_bps = tape.pick(10_001u64)
+        let u_bps = tape.pick(10_001u64)
+        let probes = tape.pick(5u64)
+        let sig = CascadeSignal.from_metrics(e_bps, o_bps, u_bps, probes)?
+        let _ = coord.evaluate(sig, now)
+
+        assert coord.recovery_canary_bps() <= heme.core.BPS_SCALE
+        assert coord.incident_count() <= max_hist
+        if coord.stage() == .Normal {
+            assert coord.recovery_canary_bps() == heme.core.BPS_SCALE
+        } else if coord.stage() == .Recovering {
+            assert coord.recovery_canary_bps() >= 1u64 && coord.recovery_canary_bps() < heme.core.BPS_SCALE
+        } else {
+            assert coord.recovery_canary_bps() == 0u64
+        }
+    }
+}

@@ -1,0 +1,728 @@
+/// Comprehensive unit, boundary, zero-allocation (`@budget(max_heap_allocs: 0)`), adversarial
+/// (`ADV-NEU-01`..`06`, covering `INV-NEU-01`..`08` from `docs/security/THREAT_MODEL_IMMUNE.md`),
+/// and `std.Tape` fuzz property tests for `heme.neutrophil`. Strictly pure (`caps: []`, zero `sleep()`).
+namespace heme.neutrophil
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x21u8, 0x43u8, 0x65u8, 0x87u8, 0xA9u8, 0xCBu8, 0xEDu8, 0x0Fu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xBAu8, 0xDCu8, 0xFEu8,
+    ])
+}
+
+priv fn make_utf8_with_seq(prefix: str, seq: [u8], suffix: str) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + seq.len + suffix.len())
+    buf.push_str(prefix)
+    buf.push_bytes(seq)
+    buf.push_str(suffix)
+    buf.into_str()?
+}
+
+priv fn key_with_idx(prefix: str, idx: u64) -> str {
+    let s = prefix.clone()
+    idx.show(mut s)
+    s
+}
+
+// Zero-allocation verification (`@budget(max_heap_allocs: 0)`) covering:
+// - 2,048-deep JSON nesting bomb rejection (`ADV-NEU-03`)
+// - Valid complex JSON scanning with escaped quotes & backslashes
+// - Header, SQL identifier, payload-size, control/bidi validators
+// - Repeat check on an existing client in `BoundaryRateGuard`
+@budget(max_heap_allocs: 0)
+priv fn run_neutrophil_zero_alloc_hot_paths(
+    deep_arr_bomb: str,
+    deep_obj_bomb: str,
+    deep_arr_bytes: [u8],
+    valid_json: str,
+    mut guard: BoundaryRateGuard,
+) -> bool fails { NeutrophilError } {
+    let cfg = JsonGuardConfig {
+        max_bytes: 16_384u64,
+        max_depth: 64u64,
+        max_tokens: 10_000u64,
+        max_string_bytes: 1_024u64,
+        max_object_keys: 256u64,
+    }
+
+    let bomb1 = try {
+        let _ = validate_json_complexity(deep_arr_bomb, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonDepthExceeded { max_depth } => max_depth == 64u64
+        _ => ?
+    }
+    let bomb2 = try {
+        let _ = validate_json_complexity(deep_obj_bomb, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonDepthExceeded { max_depth } => max_depth == 64u64
+        _ => ?
+    }
+    let bomb3 = try {
+        let _ = validate_json_bytes(deep_arr_bytes, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonDepthExceeded { max_depth } => max_depth == 64u64
+        _ => ?
+    }
+
+    let stats = validate_json_complexity(valid_json, cfg)?
+    validate_header_name("X-Request-Id")?
+    validate_header_value("req-12345; version=1", 256u64)?
+    validate_sql_identifier("user_orders_2026", 64u64)?
+    reject_control_chars("clean-payload-text", false)?
+    let no_bidi = !contains_bidi_override("clean-payload-text")
+
+    // Repeat check on already-registered client updates in-place with 0 heap allocations!
+    let d = guard.check_client("192.0.2.10", 1_000_000_000u64)?
+    bomb1 && bomb2 && bomb3 && stats.max_depth_seen == 2u64 && no_bidi && d.is_allowed()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy & HemeError classification bridge
+// ---------------------------------------------------------------------------
+
+test "NeutrophilError classification, error codes, and HemeError bridge" {
+    assert heme.core.ClassifyError.error_class(NeutrophilError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.PayloadTooLarge { max: 10u64, actual: 20u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.HeaderInjection { at: 3u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.ControlCharForbidden { at: 1u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.InvalidIdentifier { at: 0u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.JsonDepthExceeded { max_depth: 64u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.JsonTooManyTokens { max_tokens: 100u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.JsonStringTooLong { max_bytes: 32u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.JsonTooManyObjectKeys { max_keys: 16u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.JsonMalformed { at: 0u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(NeutrophilError.RateLimited { retry_after_ns: 500u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(NeutrophilError.ClientRegistryFull { max_clients: 8u64 }) == .BudgetExceeded
+
+    assert NeutrophilError.code(.InvalidConfig) == "NEU_INVALID_CONFIG"
+    assert NeutrophilError.code(.PayloadTooLarge { max: 1u64, actual: 2u64 }) == "NEU_PAYLOAD_TOO_LARGE"
+    assert NeutrophilError.code(.HeaderInjection { at: 0u64 }) == "NEU_HEADER_INJECTION"
+    assert NeutrophilError.code(.ControlCharForbidden { at: 0u64 }) == "NEU_CONTROL_CHAR_FORBIDDEN"
+    assert NeutrophilError.code(.InvalidIdentifier { at: 0u64 }) == "NEU_INVALID_IDENTIFIER"
+    assert NeutrophilError.code(.JsonDepthExceeded { max_depth: 64u64 }) == "NEU_JSON_DEPTH_EXCEEDED"
+    assert NeutrophilError.code(.JsonTooManyTokens { max_tokens: 10u64 }) == "NEU_JSON_TOO_MANY_TOKENS"
+    assert NeutrophilError.code(.JsonStringTooLong { max_bytes: 10u64 }) == "NEU_JSON_STRING_TOO_LONG"
+    assert NeutrophilError.code(.JsonTooManyObjectKeys { max_keys: 10u64 }) == "NEU_JSON_TOO_MANY_OBJECT_KEYS"
+    assert NeutrophilError.code(.JsonMalformed { at: 0u64 }) == "NEU_JSON_MALFORMED"
+    assert NeutrophilError.code(.RateLimited { retry_after_ns: 1u64 }) == "NEU_RATE_LIMITED"
+    assert NeutrophilError.code(.ClientRegistryFull { max_clients: 1u64 }) == "NEU_CLIENT_REGISTRY_FULL"
+
+    let he = NeutrophilError.to_heme_error(.RateLimited { retry_after_ns: 1_000u64 }, "client burst exhausted")
+    assert he.class == .Overloaded
+    assert he.code == "NEU_RATE_LIMITED"
+    assert he.is_retryable()
+}
+
+// ---------------------------------------------------------------------------
+// 2. ADV-NEU-01: RFC 9110 headers, CRLF splitting, NUL, CTL, and UTF-8 bidi overrides
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-01: header validators and control sanitizers defeat CRLF, NUL, CTL, and UTF-8 bidi overrides" {
+    // Valid RFC 9110 header names & values (including HTAB in value)
+    validate_header_name("Content-Type")?
+    validate_header_name("X-Correlation-Id_1.0!#$%&'*+^`|~")?
+    validate_header_value("application/json;\tcharset=utf-8", 256u64)?
+    validate_header_value("", 256u64)?
+
+    // Invalid header names
+    let bad_names: [str; 7] = [
+        "",
+        "Bad Name",
+        "X-Evil:injected",
+        "X-Split\r\nEvil",
+        "X-Null\0Name",
+        "X-Slash/1",
+        "X-Quote\"1",
+    ]
+    for i in 0u64..7u64 {
+        let rej = try {
+            validate_header_name(bad_names[i])?
+            false
+        } catch {
+            NeutrophilError.HeaderInjection { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // Overlong header name
+    let huge_name = std.text.repeat("a", MAX_HEADER_NAME_BYTES + 1u64)
+    let name_too_big = try {
+        validate_header_name(huge_name)?
+        false
+    } catch {
+        NeutrophilError.PayloadTooLarge { .. } => true
+        _ => ?
+    }
+    assert name_too_big
+
+    // HTTP response splitting (CRLF, bare CR, bare LF)
+    let split_vals: [str; 3] = [
+        "foo\r\nSet-Cookie: admin=1",
+        "foo\rbar",
+        "foo\nbar",
+    ]
+    for i in 0u64..3u64 {
+        let rej = try {
+            validate_header_value(split_vals[i], 256u64)?
+            false
+        } catch {
+            NeutrophilError.HeaderInjection { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // NUL (0x00), BEL (0x07), DEL (0x7F)
+    let ctl_vals: [str; 3] = ["abc\0def", "abc\x07def", "abc\x7Fdef"]
+    for i in 0u64..3u64 {
+        let rej = try {
+            validate_header_value(ctl_vals[i], 256u64)?
+            false
+        } catch {
+            NeutrophilError.ControlCharForbidden { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // UTF-8 bidirectional overrides & isolates: U+202A, U+202E (RLO), U+2066 (LRI), U+2069 (PDI), U+200F, U+061C
+    let bidi_rlo = make_utf8_with_seq("safe_", [0xE2u8, 0x80u8, 0xAEu8], "exe.txt")?
+    let bidi_lre = make_utf8_with_seq("a", [0xE2u8, 0x80u8, 0xAAu8], "b")?
+    let bidi_lri = make_utf8_with_seq("a", [0xE2u8, 0x81u8, 0xA6u8], "b")?
+    let bidi_pdi = make_utf8_with_seq("a", [0xE2u8, 0x81u8, 0xA9u8], "b")?
+    let bidi_rlm = make_utf8_with_seq("a", [0xE2u8, 0x80u8, 0x8Fu8], "b")?
+    let bidi_alm = make_utf8_with_seq("a", [0xD8u8, 0x9Cu8], "b")?
+    let c1_ctl = make_utf8_with_seq("a", [0xC2u8, 0x85u8], "b")?
+
+    assert contains_bidi_override(bidi_rlo)
+    assert contains_bidi_override(bidi_lre)
+    assert contains_bidi_override(bidi_lri)
+    assert contains_bidi_override(bidi_pdi)
+    assert contains_bidi_override(bidi_rlm)
+    assert contains_bidi_override(bidi_alm)
+    assert !contains_bidi_override("normal-ascii-and-utf8")
+
+    let bidi_list: [str; 7] = [bidi_rlo, bidi_lre, bidi_lri, bidi_pdi, bidi_rlm, bidi_alm, c1_ctl]
+    for i in 0u64..7u64 {
+        let hv_rej = try {
+            validate_header_value(bidi_list[i], 256u64)?
+            false
+        } catch {
+            NeutrophilError.ControlCharForbidden { .. } => true
+            _ => ?
+        }
+        assert hv_rej
+
+        let sr_rej = try {
+            let _ = strip_or_reject_controls(bidi_list[i], true, .Reject)?
+            false
+        } catch {
+            NeutrophilError.ControlCharForbidden { .. } => true
+            _ => ?
+        }
+        assert sr_rej
+    }
+
+    // ControlPolicy.Strip cleanly removes bidi & CTL bytes while preserving valid text
+    let stripped = strip_or_reject_controls(bidi_list[0u64], false, .Strip)?
+    assert stripped == "safe_exe.txt"
+    let stripped_ws = strip_or_reject_controls("line1\n\x07line2\0", true, .Strip)?
+    assert stripped_ws == "line1\nline2"
+    let kept = strip_or_reject_controls("ok_value", false, .Reject)?
+    assert kept == "ok_value"
+
+    // Header value config & payload ceiling checks
+    let bad_max = try { validate_header_value("ok", 0u64)?; false } catch { NeutrophilError.InvalidConfig => true, _ => ? }
+    let over_max = try { validate_header_value("abcdef", 4u64)?; false } catch { NeutrophilError.PayloadTooLarge { max, actual } => max == 4u64 && actual == 6u64, _ => ? }
+    assert bad_max && over_max
+}
+
+// ---------------------------------------------------------------------------
+// 3. ADV-NEU-02: SQL identifier safelist, payload size & capability perimeter helpers
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-02: SQL identifier safelist rejects injections and perimeter helpers compose with heme.capabilities" {
+    validate_sql_identifier("users", 64u64)?
+    validate_sql_identifier("_internal_audit_2026", 64u64)?
+    validate_sql_identifier("A", 1u64)?
+
+    let bad_idents: [str; 10] = [
+        "",
+        "users; DROP TABLE accounts--",
+        "id OR 1=1",
+        "1leading_digit",
+        "public.users",
+        "my-table",
+        "users\"",
+        "users'",
+        "bad\0name",
+        "users ",
+    ]
+    for i in 0u64..10u64 {
+        let rej = try {
+            validate_sql_identifier(bad_idents[i], 64u64)?
+            false
+        } catch {
+            NeutrophilError.InvalidIdentifier { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    let too_long = try {
+        validate_sql_identifier("abcdef", 4u64)?
+        false
+    } catch {
+        NeutrophilError.PayloadTooLarge { max, actual } => max == 4u64 && actual == 6u64
+        _ => ?
+    }
+    let bad_cfg = try {
+        validate_sql_identifier("ok", 0u64)?
+        false
+    } catch {
+        NeutrophilError.InvalidConfig => true
+        _ => ?
+    }
+    assert too_long && bad_cfg
+
+    // validate_payload_size
+    let lim = heme.core.ByteLimit.new(1024u64)?
+    validate_payload_size(1024u64, lim)?
+    let big = try {
+        validate_payload_size(1025u64, lim)?
+        false
+    } catch {
+        NeutrophilError.PayloadTooLarge { max, actual } => max == 1024u64 && actual == 1025u64
+        _ => ?
+    }
+    assert big
+
+    // Capability perimeter bridges: NetScope + FsScope
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("api.example.com")
+    let net_scope = heme.capabilities.NetScope.https_only(move hosts)?
+    let url_lim = heme.core.ByteLimit.new(256u64)?
+    let target = validate_scoped_url(net_scope, "https://api.example.com/v1/items", url_lim)?
+    assert target.host() == "api.example.com"
+
+    let bidi_url = make_utf8_with_seq("https://api.example.com/", [0xE2u8, 0x80u8, 0xAEu8], "v1")?
+    let bidi_blocked = try {
+        let _ = validate_scoped_url(net_scope, bidi_url, url_lim)?
+        false
+    } catch {
+        NeutrophilError.ControlCharForbidden { .. } => true
+        _ => ?
+    }
+    assert bidi_blocked
+
+    let fs_scope = heme.capabilities.FsScope.read_only("/srv/app", 4096u64)?
+    let safe_p = validate_scoped_read_path(fs_scope, "docs/guide.md", url_lim)?
+    assert safe_p.as_str() == "/srv/app/docs/guide.md"
+    let trav_blocked = try {
+        let _ = validate_scoped_read_path(fs_scope, "../etc/passwd", url_lim)?
+        false
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. } => true
+        _ => ?
+    }
+    assert trav_blocked
+}
+
+// ---------------------------------------------------------------------------
+// 4. ADV-NEU-03: 2,048-deep JSON nesting bomb rejected with 0 heap allocations
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-03: 2,048-deep JSON nesting bombs rejected immediately with @budget(max_heap_allocs: 0)" {
+    let deep_arr = std.text.concat(std.text.repeat("[", 2_048u64), std.text.repeat("]", 2_048u64))
+    let deep_obj = std.text.concat(std.text.repeat("{\"a\":", 2_048u64), std.text.concat("1", std.text.repeat("}", 2_048u64)))
+    let deep_arr_vec = std.bytes.of_str(deep_arr)
+    let valid = "{\"msg\":\"{\\\"[[[escaped\\\\\\\"quotes\",\"nums\":[1,-0.5e+2,true,false,null]}"
+
+    let guard = BoundaryRateGuard.per_second(test_sip_key(), 10u64, 5u64, 16u64)?
+    // Warm client entry once outside budget so steady-state repeat check verifies 0 allocs!
+    let init_d = guard.check_client("192.0.2.10", 1_000_000_000u64)?
+    assert init_d.is_allowed()
+
+    assert run_neutrophil_zero_alloc_hot_paths(deep_arr, deep_obj, deep_arr_vec.view_of(), valid, mut guard)?
+
+    // Exact boundary: depth == 64 passes, depth == 65 fails
+    let cfg = JsonGuardConfig { max_bytes: 16_384u64, max_depth: 64u64, max_tokens: 10_000u64, max_string_bytes: 1_024u64, max_object_keys: 256u64 }
+    let ok64 = std.text.concat(std.text.repeat("[", 64u64), std.text.repeat("]", 64u64))
+    let st64 = validate_json_complexity(ok64, cfg)?
+    assert st64.max_depth_seen == 64u64
+
+    let bad65 = std.text.concat(std.text.repeat("[", 65u64), std.text.repeat("]", 65u64))
+    let rej65 = try {
+        let _ = validate_json_complexity(bad65, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonDepthExceeded { max_depth } => max_depth == 64u64
+        _ => ?
+    }
+    assert rej65
+}
+
+// ---------------------------------------------------------------------------
+// 5. ADV-NEU-04: Escaped quotes, token/string/key floods, and malformed JSON edge cases
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-04: JSON complexity guard handles escaped quotes accurately and rejects bombs and malformed inputs" {
+    let cfg = JsonGuardConfig {
+        max_bytes: 4_096u64,
+        max_depth: 4u64,
+        max_tokens: 20u64,
+        max_string_bytes: 32u64,
+        max_object_keys: 5u64,
+    }
+
+    // Escaped quotes, escaped backslashes before closing quote (`\\"`), and unicode escapes do NOT distort depth!
+    let escaped_ok = "{\"k\":\"{\\\"[[[[[\",\"slash\":\"abc\\\\\",\"u\":\"\\u0041\"}"
+    let st = validate_json_complexity(escaped_ok, cfg)?
+    assert st.max_depth_seen == 1u64
+    assert st.object_keys_seen == 3u64
+    assert st.bytes_scanned == escaped_ok.len()
+
+    // Empty object, empty array, primitive roots
+    let st_obj = validate_json_complexity("{}", cfg)?
+    assert st_obj.max_depth_seen == 1u64 && st_obj.object_keys_seen == 0u64
+    let st_arr = validate_json_complexity("[]", cfg)?
+    assert st_arr.max_depth_seen == 1u64
+    let st_num = validate_json_complexity("-0.25e-3", cfg)?
+    assert st_num.max_depth_seen == 0u64 && st_num.tokens_seen == 1u64
+
+    // Token flood (> max_tokens = 20)
+    let tok_flood = "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]"
+    let tok_err = try {
+        let _ = validate_json_complexity(tok_flood, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonTooManyTokens { max_tokens } => max_tokens == 20u64
+        _ => ?
+    }
+    assert tok_err
+
+    // Oversized string (> max_string_bytes = 32)
+    let long_str = "{\"k\":\"012345678901234567890123456789012\"}"
+    let str_err = try {
+        let _ = validate_json_complexity(long_str, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonStringTooLong { max_bytes } => max_bytes == 32u64
+        _ => ?
+    }
+    assert str_err
+
+    // Object key flood (> max_object_keys = 5)
+    let key_flood = "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6}"
+    let key_err = try {
+        let _ = validate_json_complexity(key_flood, cfg)?
+        false
+    } catch {
+        NeutrophilError.JsonTooManyObjectKeys { max_keys } => max_keys == 5u64
+        _ => ?
+    }
+    assert key_err
+
+    // PayloadTooLarge (> max_bytes)
+    let small_cfg = JsonGuardConfig { max_bytes: 4u64, max_depth: 4u64, max_tokens: 10u64, max_string_bytes: 10u64, max_object_keys: 5u64 }
+    let too_big = try {
+        let _ = validate_json_complexity("[1,2,3]", small_cfg)?
+        false
+    } catch {
+        NeutrophilError.PayloadTooLarge { max, actual } => max == 4u64 && actual == 7u64
+        _ => ?
+    }
+    assert too_big
+
+    // Invalid config rejected
+    let bad_cfg = JsonGuardConfig { max_bytes: 100u64, max_depth: MAX_JSON_DEPTH_CEILING + 1u64, max_tokens: 10u64, max_string_bytes: 10u64, max_object_keys: 5u64 }
+    let cfg_err = try {
+        let _ = validate_json_complexity("{}", bad_cfg)?
+        false
+    } catch {
+        NeutrophilError.InvalidConfig => true
+        _ => ?
+    }
+    assert cfg_err
+
+    // Malformed payloads: empty, unclosed string, embedded NUL/LF in string, invalid escape,
+    // mismatched brackets, trailing commas, trailing garbage, bad literals, bad numbers
+    let malformed: [str; 17] = [
+        "",
+        "   ",
+        "\"unclosed",
+        "\"escaped quote at end\\\"",
+        "\"raw\0nul\"",
+        "\"raw\nnewline\"",
+        "\"\\x41\"",
+        "\"\\u123Z\"",
+        "[}",
+        "{]",
+        "{\"a\":[1}]",
+        "[1,]",
+        "{\"a\":1,}",
+        "{}{}",
+        "truefalse",
+        "01",
+        "1e+",
+    ]
+    for i in 0u64..17u64 {
+        let rej = try {
+            let _ = validate_json_complexity(malformed[i], cfg)?
+            false
+        } catch {
+            NeutrophilError.JsonMalformed { .. } => true
+            _ => ?
+        }
+        assert rej
+
+        // Verify byte-slice entrypoint agrees identically!
+        let bv = std.bytes.of_str(malformed[i])
+        let rej_b = try {
+            let _ = validate_json_bytes(bv.view_of(), cfg)?
+            false
+        } catch {
+            NeutrophilError.JsonMalformed { .. } => true
+            _ => ?
+        }
+        assert rej_b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. ADV-NEU-05: HashDoS-safe BoundaryRateGuard (burst/refill, max_clients, evict_idle, clock skew)
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-05: BoundaryRateGuard enforces burst/refill, max_clients HashDoS cap, evict_idle, and clock-skew safety" {
+    let key = test_sip_key()
+
+    // Invalid configs fail closed
+    let bad_max0 = try { let _ = BoundaryRateGuard.per_second(key, 10u64, 5u64, 0u64)?; false } catch { NeutrophilError.InvalidConfig => true, _ => ? }
+    let bad_max_over = try { let _ = BoundaryRateGuard.per_second(key, 10u64, 5u64, MAX_CLIENTS + 1u64)?; false } catch { NeutrophilError.InvalidConfig => true, _ => ? }
+    let bad_burst0 = try { let _ = BoundaryRateGuard.per_second(key, 10u64, 0u64, 16u64)?; false } catch { NeutrophilError.InvalidConfig => true, _ => ? }
+    assert bad_max0 && bad_max_over && bad_burst0
+
+    // 2 tokens/sec, burst 3, max_clients = 3
+    let g = BoundaryRateGuard.per_second(key, 2u64, 3u64, 3u64)?
+    assert g.is_empty() && g.len() == 0u64 && g.max_clients() == 3u64
+    assert g.available_tokens("c1", 10_000_000_000u64) == 3u64
+
+    let t0 = 10_000_000_000u64 // 10s
+    // Burst of 3 succeeds immediately
+    assert g.check_client("c1", t0)?.is_allowed()
+    assert g.check_client("c1", t0)?.is_allowed()
+    assert g.check_client("c1", t0)?.is_allowed()
+    assert g.available_tokens("c1", t0) == 0u64
+
+    // 4th call at t0 is rate-limited with retry_after_ns == 500_000_000 (0.5s at 2 tok/s)
+    let d4 = g.check_client("c1", t0)?
+    assert !d4.is_allowed()
+    let wait_ok = match d4.retry_after_ns() {
+        .Some(w) => w == 500_000_000u64
+        .None => false
+    }
+    assert wait_ok
+
+    let enf_err = try {
+        g.enforce_client("c1", t0)?
+        false
+    } catch {
+        NeutrophilError.RateLimited { retry_after_ns } => retry_after_ns == 500_000_000u64
+        _ => ?
+    }
+    assert enf_err
+
+    // Advance 500ms -> 1 token refilled
+    let t1 = t0 + 500_000_000u64
+    g.enforce_client("c1", t1)?
+    assert !g.check_client("c1", t1)?.is_allowed()
+
+    // Fill client table to exact max_clients = 3
+    assert g.check_client("c2", t0)?.is_allowed()
+    assert g.check_client("c3", t1 + 1_000_000_000u64)?.is_allowed()
+    assert g.len() == 3u64
+    assert g.contains_client("c1") && g.contains_client("c2") && g.contains_client("c3")
+
+    // 4th distinct attacker key fails closed with ClientRegistryFull!
+    let full_err = try {
+        let _ = g.check_client("attacker-4", t1 + 1_000_000_000u64)?
+        false
+    } catch {
+        NeutrophilError.ClientRegistryFull { max_clients } => max_clients == 3u64
+        _ => ?
+    }
+    assert full_err
+
+    // Backward clock skew on evict_idle and check_client never traps!
+    assert g.evict_idle(t0 - 1_000_000u64, 1_000_000_000u64) == 0u64
+    let _ = g.check_client("c1", t0 - 500_000u64)?
+
+    // Evict clients idle >= 1s at t_evict = t1 + 1_000_000_000 (c1 last seen at t1 -> 1s idle, c2 at t0 -> 1.5s idle, c3 active now)
+    let t_evict = t1 + 1_000_000_000u64
+    let evicted = g.evict_idle(t_evict, 1_000_000_000u64)
+    assert evicted == 2u64
+    assert g.len() == 1u64
+    assert g.contains_client("c3") && !g.contains_client("c1") && !g.contains_client("c2")
+
+    // Reclaimed slots accept new client cleanly
+    assert g.check_client("c4", t_evict)?.is_allowed()
+    assert g.len() == 2u64
+    assert g.remove_client("c4")
+    assert !g.remove_client("c4")
+
+    // Control char / empty / oversized client key rejected
+    let empty_k = try { let _ = g.check_client("", t_evict)?; false } catch { NeutrophilError.InvalidIdentifier { .. } => true, _ => ? }
+    let ctl_k = try { let _ = g.check_client("10.0.0.1\r\n", t_evict)?; false } catch { NeutrophilError.ControlCharForbidden { .. } => true, _ => ? }
+    let huge_k = std.text.repeat("x", MAX_CLIENT_KEY_BYTES + 1u64)
+    let big_k = try { let _ = g.check_client(huge_k, t_evict)?; false } catch { NeutrophilError.PayloadTooLarge { .. } => true, _ => ? }
+    assert empty_k && ctl_k && big_k
+
+    g.clear()
+    assert g.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 7. ADV-NEU-06: `std.Tape` fuzz property tests (VM + native + guard)
+// ---------------------------------------------------------------------------
+
+test "ADV-NEU-06 property (std.Tape): validate_json_bytes and validate_json_complexity never trap on arbitrary bytes" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cfg = JsonGuardConfig {
+        max_bytes: 256u64,
+        max_depth: 8u64,
+        max_tokens: 64u64,
+        max_string_bytes: 32u64,
+        max_object_keys: 16u64,
+    }
+
+    // 1. Raw arbitrary byte slice [0..=255] (including invalid UTF-8, NUL, brackets, escapes)
+    let n = tape.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        raw.push(tape.pick(256u64).to_u8())
+    }
+    let _ = try {
+        let st = validate_json_bytes(raw.view_of(), cfg)?
+        assert st.bytes_scanned == n
+        assert st.max_depth_seen <= cfg.max_depth
+        assert st.tokens_seen <= cfg.max_tokens
+        assert st.object_keys_seen <= cfg.max_object_keys
+        true
+    } catch {
+        NeutrophilError.PayloadTooLarge { .. }
+        | NeutrophilError.JsonDepthExceeded { .. }
+        | NeutrophilError.JsonTooManyTokens { .. }
+        | NeutrophilError.JsonStringTooLong { .. }
+        | NeutrophilError.JsonTooManyObjectKeys { .. }
+        | NeutrophilError.JsonMalformed { .. } => false
+        _ => ?
+    }
+
+    // 2. JSON-structural adversarial alphabet on `validate_json_complexity`
+    let alphabet: [u8; 28] = [
+        '{', '}', '[', ']', '"', '\\', ':', ',', ' ', '\t', '\n', '\r',
+        '0', '1', '-', '.', 'e', '+', 't', 'r', 'u', 'f', 'a', 'l',
+        's', 'n', '\0', 'x',
+    ]
+    let m = tape.pick(80u64)
+    let buf = std.bytes.Bytes.with_capacity(m)
+    for _ in 0u64..m {
+        buf.push_byte(alphabet[tape.pick(28u64)])
+    }
+    let text = buf.into_str()?
+    let _ = try {
+        let st = validate_json_complexity(text, cfg)?
+        assert st.bytes_scanned == m
+        assert st.max_depth_seen <= cfg.max_depth
+        assert st.tokens_seen <= cfg.max_tokens
+        assert st.object_keys_seen <= cfg.max_object_keys
+        true
+    } catch {
+        NeutrophilError.PayloadTooLarge { .. }
+        | NeutrophilError.JsonDepthExceeded { .. }
+        | NeutrophilError.JsonTooManyTokens { .. }
+        | NeutrophilError.JsonStringTooLong { .. }
+        | NeutrophilError.JsonTooManyObjectKeys { .. }
+        | NeutrophilError.JsonMalformed { .. } => false
+        _ => ?
+    }
+}
+
+test "ADV-NEU-06 property (std.Tape): validate_header_value and strip_control_chars never trap and always sanitize" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 22] = [
+        'a', 'Z', '0', '-', '_', ';', '=', ' ', '\t', '\r', '\n', '\0',
+        0x01u8, 0x07u8, 0x1Fu8, 0x7Fu8, ':', '/', '.', '?', '&', '!',
+    ]
+    let n = tape.pick(64u64)
+    let buf = std.bytes.Bytes.with_capacity(n + 3u64)
+    for _ in 0u64..n {
+        buf.push_byte(alphabet[tape.pick(22u64)])
+    }
+    // Randomly inject a UTF-8 RLO bidi override (U+202E)
+    if tape.pick(3u64) == 0u64 {
+        buf.push_bytes([0xE2u8, 0x80u8, 0xAEu8])
+    }
+    let s = buf.into_str()?
+
+    let accepted = try {
+        validate_header_value(s, 256u64)?
+        true
+    } catch {
+        NeutrophilError.HeaderInjection { .. }
+        | NeutrophilError.ControlCharForbidden { .. }
+        | NeutrophilError.PayloadTooLarge { .. } => false
+        _ => ?
+    }
+    if accepted {
+        assert !contains_bidi_override(s)
+        for i in 0u64..s.len() {
+            let b = s.byte(i)
+            assert b != '\r' && b != '\n' && b != 0x00u8 && b != 0x7Fu8
+            assert b >= 0x20u8 || b == 0x09u8
+        }
+    }
+
+    // Stripped output MUST ALWAYS pass reject_control_chars(..., false) and validate_header_value!
+    let cleaned = strip_control_chars(s, false)
+    reject_control_chars(cleaned, false)?
+    validate_header_value(cleaned, 256u64)?
+}
+
+test "ADV-NEU-06 property (std.Tape): BoundaryRateGuard never exceeds max_clients across arbitrary keys and timestamps" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_c = 1u64 + tape.pick(8u64)
+    let g = BoundaryRateGuard.per_second(test_sip_key(), 5u64, 3u64, max_c)?
+
+    let steps = 1u64 + tape.pick(24u64)
+    let now = 1_000_000_000u64
+    for _ in 0u64..steps {
+        let delta = tape.pick(2_000_000_000u64)
+        now = if tape.pick(5u64) == 0u64 {
+            heme.core.saturating_sub_u64(now, delta)
+        } else {
+            heme.core.saturating_add_u64(now, delta)
+        }
+        let cid = key_with_idx("client-", tape.pick(12u64))
+        let _ = try {
+            let _ = g.check_client(cid, now)?
+            true
+        } catch {
+            NeutrophilError.ClientRegistryFull { max_clients } => {
+                assert max_clients == max_c
+                assert g.len() == max_c
+                false
+            }
+            _ => ?
+        }
+        assert g.len() <= max_c
+        if tape.pick(6u64) == 0u64 {
+            let _ = g.evict_idle(now, 1_000_000_000u64)
+            assert g.len() <= max_c
+        }
+    }
+}

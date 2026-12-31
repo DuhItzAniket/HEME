@@ -1,0 +1,324 @@
+/// Pure deterministic load-balancing algorithms for `heme.chemokine`:
+/// 1. `select_p2c_ewma`: Power-of-Two-Choices comparing overflow-free EWMA load scores with zone preference.
+/// 2. `select_weighted_round_robin`: Nginx-style Smooth Weighted Round-Robin (`WrrCursor`) without burst clumping.
+/// 3. `select_rendezvous_hash` / `select_rendezvous_hash_in_zone`: Keyed SipHash-1-3 Highest-Random-Weight
+///    (Rendezvous) consistent hashing using pure integer fixed-point `-ln(U)` weighting (zero floats, zero allocs).
+namespace heme.chemokine
+
+/// SplitMix64 bit-mixing step for deterministic P2C candidate selection from an explicit `seed`.
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Counts leading zero bits of a non-zero `u64` (`0..=63`) without hardware intrinsics or floats.
+priv fn clz_nonzero_u64(v: u64) -> u64 {
+    let n = 0u64
+    let x = v
+    if (x & 0xFFFF_FFFF_0000_0000u64) == 0u64 { n = n + 32u64; x = x << 32u64 }
+    if (x & 0xFFFF_0000_0000_0000u64) == 0u64 { n = n + 16u64; x = x << 16u64 }
+    if (x & 0xFF00_0000_0000_0000u64) == 0u64 { n = n + 8u64; x = x << 8u64 }
+    if (x & 0xF000_0000_0000_0000u64) == 0u64 { n = n + 4u64; x = x << 4u64 }
+    if (x & 0xC000_0000_0000_0000u64) == 0u64 { n = n + 2u64; x = x << 2u64 }
+    if (x & 0x8000_0000_0000_0000u64) == 0u64 { n = n + 1u64 }
+    n
+}
+
+/// Computes an overflow-free pure integer weighted Rendezvous (HRW) score proportional to
+/// `weight / -ln(h / 2^64)` using a 17-point piecewise-linear Q16 `ln(1 + f)` table (zero floats,
+/// zero heap allocations, strictly positive denominator).
+priv fn weighted_hrw_score(hash_word: u64, weight: u64) -> u64 {
+    let h = if hash_word == 0u64 { 1u64 } else { hash_word }
+    let k = clz_nonzero_u64(h)
+    let shifted = h << k
+    // Top bit of `shifted` is 1; next 4 bits pick `[idx, idx+1]` and next 8 bits interpolate.
+    let frac_idx = (shifted >> 59u64) & 15u64
+    let sub = (shifted >> 51u64) & 255u64
+    let ln_tbl_q16: [u64; 17] = [
+        0u64, 3974u64, 7719u64, 11262u64,
+        14624u64, 17822u64, 20872u64, 23785u64,
+        26573u64, 29246u64, 31812u64, 34280u64,
+        36657u64, 38949u64, 41162u64, 43301u64,
+        45426u64,
+    ]
+    let lo = ln_tbl_q16[frac_idx]
+    let hi = ln_tbl_q16[frac_idx + 1u64]
+    let ln_frac = lo + ((hi - lo) * sub) / 256u64
+    // `LN2_Q16 = round(ln(2) * 65536) = 45426`.
+    let raw_neg_ln = (k + 1u64) * 45426u64 - ln_frac
+    let denom = if raw_neg_ln == 0u64 { 1u64 } else { raw_neg_ln }
+    let eff_weight = if weight == 0u64 { 1u64 } else if weight > MAX_ENDPOINT_WEIGHT { MAX_ENDPOINT_WEIGHT } else { weight }
+    (eff_weight * 1_000_000_000_000u64) / denom
+}
+
+/// Computes the keyed SipHash-1-3 rendezvous hash word for `(ep_id, rk_hash)` with zero allocations.
+@overflow(wrap)
+priv fn hrw_pair_hash(ep_id: str, rk_hash: u64, sip_key: std.crypto.SipKey) -> u64 {
+    let ep_hash = std.SipHash.sip_hash(ep_id, sip_key)
+    let mixed = (rk_hash ^ ep_hash) + (ep_hash * 0x9E3779B97F4A7C15u64)
+    sip_key.hash13_le(mixed, 8u64)
+}
+
+/// Selects an endpoint via Power-of-Two-Choices (P2C) comparing EWMA-weighted load scores
+/// `(active + 1) * max(ewma_rtt_ns, 1) / weight` (zero heap allocations, 100% deterministic for `seed`).
+///
+/// Automatically skips unhealthy/ejected endpoints, prefers `preferred_zone` whenever at least one
+/// healthy endpoint exists in that zone, and falls back to all healthy endpoints otherwise.
+pub fn select_p2c_ewma(
+    registry: EndpointRegistry,
+    preferred_zone: str,
+    seed: u64,
+) -> view Endpoint from { registry } fails { ChemokineError } {
+    let vals = registry.endpoints_view()
+    let n = vals.len()
+    let has_pref = preferred_zone.len() > 0u64
+
+    let zone_count = 0u64
+    let total_count = 0u64
+    for i in 0u64..n {
+        if vals[i].is_routable() {
+            total_count = total_count + 1u64
+            if has_pref && vals[i].zone == preferred_zone {
+                zone_count = zone_count + 1u64
+            }
+        }
+    }
+    if total_count == 0u64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    let use_zone = has_pref && zone_count > 0u64
+    let pool = if use_zone { zone_count } else { total_count }
+
+    if pool == 1u64 {
+        for i in 0u64..n {
+            if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+                return vals[i]
+            }
+        }
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    let h1 = mix64(seed)
+    let r1 = h1 % pool
+    let h2 = mix64(h1)
+    let r2_raw = h2 % (pool - 1u64)
+    let r2 = if r2_raw >= r1 { r2_raw + 1u64 } else { r2_raw }
+
+    let idx1 = n
+    let idx2 = n
+    let seen = 0u64
+    for i in 0u64..n {
+        if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            if seen == r1 {
+                idx1 = i
+            } else if seen == r2 {
+                idx2 = i
+            }
+            seen = seen + 1u64
+            if idx1 < n && idx2 < n {
+                break
+            }
+        }
+    }
+    if idx1 >= n || idx2 >= n {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    let score1 = vals[idx1].load_score()
+    let score2 = vals[idx2].load_score()
+    if score2 < score1 {
+        vals[idx2]
+    } else {
+        vals[idx1]
+    }
+}
+
+/// Cursor state for Nginx-style Smooth Weighted Round-Robin (`select_weighted_round_robin`).
+/// Pre-size via `WrrCursor.with_capacity` for zero heap allocations on steady-state selections.
+pub struct WrrCursor {
+    priv current_weights: Vec<i64>
+    priv selections: u64
+}
+
+/// Creates an empty `WrrCursor` that grows lazily to match the registry size.
+pub fn WrrCursor.new() -> WrrCursor {
+    WrrCursor {
+        current_weights: Vec.new(),
+        selections: 0u64,
+    }
+}
+
+/// Creates a `WrrCursor` pre-sized for `capacity` endpoints (zero allocations during steady-state routing).
+pub fn WrrCursor.with_capacity(capacity: u64) -> WrrCursor {
+    let cw: Vec<i64> = Vec.with_capacity(capacity)
+    for _ in 0u64..capacity {
+        cw.push(0i64)
+    }
+    WrrCursor {
+        current_weights: cw,
+        selections: 0u64,
+    }
+}
+
+/// Resets accumulated smooth WRR weights and selection count to zero without freeing capacity.
+pub fn WrrCursor.reset(mut c: WrrCursor) {
+    for i in 0u64..c.current_weights.len() {
+        c.current_weights[i] = 0i64
+    }
+    c.selections = 0u64
+}
+
+/// Total number of selections made through `c` since creation or last `reset`.
+pub fn WrrCursor.selections(c: WrrCursor) -> u64 {
+    c.selections
+}
+
+/// Selects a routable endpoint using Nginx-style Smooth Weighted Round-Robin:
+/// interleaves weighted selections evenly (e.g. weights `(5, 1, 1)` produce `A, A, B, A, C, A, A`
+/// instead of clumping `A` five times in a row). Zero heap allocations once `cursor` is sized.
+pub fn select_weighted_round_robin(
+    registry: EndpointRegistry,
+    mut cursor: WrrCursor,
+) -> view Endpoint from { registry } fails { ChemokineError } {
+    select_weighted_round_robin_in_zone(registry, "", mut cursor)?
+}
+
+/// Zone-aware variant of `select_weighted_round_robin`: runs Nginx-style Smooth Weighted
+/// Round-Robin over `preferred_zone` when at least one healthy endpoint exists in that zone,
+/// falling back across all zones otherwise. Zero heap allocations once `cursor` is sized.
+pub fn select_weighted_round_robin_in_zone(
+    registry: EndpointRegistry,
+    preferred_zone: str,
+    mut cursor: WrrCursor,
+) -> view Endpoint from { registry } fails { ChemokineError } {
+    let vals = registry.endpoints_view()
+    let n = vals.len()
+    if n == 0u64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    if cursor.current_weights.len() < n {
+        let extra = n - cursor.current_weights.len()
+        cursor.current_weights.reserve(extra)
+        for _ in 0u64..extra {
+            cursor.current_weights.push(0i64)
+        }
+    } else if cursor.current_weights.len() > n {
+        for i in n..cursor.current_weights.len() {
+            cursor.current_weights[i] = 0i64
+        }
+    }
+
+    let has_pref = preferred_zone.len() > 0u64
+    let zone_count = 0u64
+    let total_count = 0u64
+    for i in 0u64..n {
+        if vals[i].is_routable() {
+            total_count = total_count + 1u64
+            if has_pref && vals[i].zone == preferred_zone {
+                zone_count = zone_count + 1u64
+            }
+        }
+    }
+    if total_count == 0u64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+    let use_zone = has_pref && zone_count > 0u64
+
+    let total_weight: i64 = 0i64
+    let best_idx = n
+    let best_weight: i64 = 0i64
+
+    for i in 0u64..n {
+        if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            let w = vals[i].weight.to_i64()
+            let updated = cursor.current_weights[i] + w
+            cursor.current_weights[i] = updated
+            total_weight = total_weight + w
+            if best_idx == n || updated > best_weight {
+                best_idx = i
+                best_weight = updated
+            }
+        } else {
+            cursor.current_weights[i] = 0i64
+        }
+    }
+
+    if best_idx >= n || total_weight <= 0i64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    cursor.current_weights[best_idx] = cursor.current_weights[best_idx] - total_weight
+    cursor.selections = heme.core.saturating_add_u64(cursor.selections, 1u64)
+    vals[best_idx]
+}
+
+/// Selects a routable endpoint via Highest-Random-Weight (Rendezvous) consistent hashing using
+/// keyed SipHash-1-3 (`sip_key`, HashDoS-safe) weighted by `ep.weight` (zero heap allocations,
+/// zero floating point). Adding or removing 1 endpoint moves ONLY keys assigned to that endpoint.
+pub fn select_rendezvous_hash(
+    registry: EndpointRegistry,
+    sip_key: std.crypto.SipKey,
+    routing_key: str,
+) -> view Endpoint from { registry } fails { ChemokineError } {
+    select_rendezvous_hash_in_zone(registry, "", sip_key, routing_key)?
+}
+
+/// Zone-aware variant of `select_rendezvous_hash`: runs weighted HRW over `preferred_zone` when
+/// at least one healthy endpoint exists in `preferred_zone`, falling back globally otherwise.
+pub fn select_rendezvous_hash_in_zone(
+    registry: EndpointRegistry,
+    preferred_zone: str,
+    sip_key: std.crypto.SipKey,
+    routing_key: str,
+) -> view Endpoint from { registry } fails { ChemokineError } {
+    let vals = registry.endpoints_view()
+    let n = vals.len()
+    let has_pref = preferred_zone.len() > 0u64
+
+    let zone_count = 0u64
+    let total_count = 0u64
+    for i in 0u64..n {
+        if vals[i].is_routable() {
+            total_count = total_count + 1u64
+            if has_pref && vals[i].zone == preferred_zone {
+                zone_count = zone_count + 1u64
+            }
+        }
+    }
+    if total_count == 0u64 {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+
+    let use_zone = has_pref && zone_count > 0u64
+    let rk_hash = std.SipHash.sip_hash(routing_key, sip_key)
+
+    let best_idx = n
+    let best_score = 0u64
+    let best_hash = 0u64
+
+    for i in 0u64..n {
+        if vals[i].is_routable() && (!use_zone || vals[i].zone == preferred_zone) {
+            let h = hrw_pair_hash(vals[i].id.as_str(), rk_hash, sip_key)
+            let score = weighted_hrw_score(h, vals[i].weight)
+            if best_idx == n
+                || score > best_score
+                || (score == best_score && h > best_hash)
+                || (score == best_score && h == best_hash && std.text.cmp(vals[i].id.as_str(), vals[best_idx].id.as_str()) == .Greater)
+            {
+                best_idx = i
+                best_score = score
+                best_hash = h
+            }
+        }
+    }
+
+    if best_idx >= n {
+        fail ChemokineError.NoHealthyEndpoints
+    }
+    vals[best_idx]
+}
