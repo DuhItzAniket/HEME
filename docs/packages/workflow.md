@@ -277,7 +277,8 @@ try {
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** [`packages/workflow/src/workflow_tests.blood`](../../packages/workflow/src/workflow_tests.blood) enforces `@budget(max_heap_allocs: 0)` on `validate_workflow_id` (including `> 23`-byte rejection paths), `validate_step_name`, `WorkflowConfig.{new, with_tighter_deadline}`, `WorkflowStatus.{is_terminal, is_active}`, and `WorkflowError` classification.
 - **Zero-Copy Inspection:** `WorkflowRun.{workflow_id, output_of, journal, completed_steps}` and `WorkflowJournal.{workflow_id, events}` return borrowed views (`view str`, `[CompletedStep]`, `[JournalEvent]`) without copying.
 - **O(1) Keyed Step Deduplication:** `WorkflowRun` indexes committed outputs in `std.SecureMap` bounded by `MAX_STEPS = 256`, bounding both lookup time and memory per workflow.
-- **Benchmarks Status (Honest Pending Disclosure):** Dedicated `blood bench` microbenchmarks for `heme.workflow` (`bench_workflow_step_replay`, `bench_fold_journal`, `bench_compensate_lifo`) are **pending a Phase 4 clean-Clang Linux CI benchmark run** (per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark latency numbers are fabricated or estimated here.
+- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
+  - `bench_workflow_replay_cached_step` (`WorkflowRun.resume` cloning & folding a 4-step `WorkflowJournal` + replaying all 4 cached `execute_step` calls with `0` side-effect executions): **257.61 ns** median (`261.59 ns` p95, `5.0` allocs/iter, `1,064.0` heap B/iter, `1.0` buffer copy/iter — `~64.4 ns` amortized per replayed step including full journal resume).
 
 ---
 
