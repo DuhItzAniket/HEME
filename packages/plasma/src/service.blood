@@ -1,0 +1,86 @@
+/// Compile-time shareable request context service (`heme.plasma.Ctx`) and composable layers.
+///
+/// Plain-English summary: exposes the active `RequestContext` via Blood's statically resolved
+/// `service` / `layer` / `provide` mechanism so handlers, resilience wrappers, and `std.tasks`
+/// child workers read correlation IDs, deadlines, spans, and baggage with zero dynamic casts.
+namespace heme.plasma
+
+/// Shareable compile-time service exposing the active request context across lexical scopes
+/// and `std.tasks` `fork` / `par_map` worker boundaries.
+pub shareable service Ctx {
+    fn current() -> RequestContext
+    fn correlation_id() -> heme.core.CorrelationId
+    fn request_id() -> Option<heme.core.RequestId>
+    fn deadline_ns() -> Option<u64>
+    fn span_context() -> Option<std.log.SpanContext>
+    fn is_cancel_detached() -> bool
+    fn principal() -> Option<PrincipalRef>
+    fn baggage_get(key: str) -> Option<str>
+    fn baggage_get_redacted(key: str) -> Option<std.Redacted<str>>
+}
+
+/// Scoped context layer providing `ctx` to all callees (and `fork` workers) inside `provide`.
+/// Inner `provide { Ctx.Scoped(move child) }` blocks shadow outer scopes and automatically
+/// restore the outer layer on block exit.
+pub layer Ctx.Scoped(move ctx: RequestContext): Ctx {
+    fn current() -> RequestContext { ctx.clone() }
+    fn correlation_id() -> heme.core.CorrelationId { ctx.correlation_id.clone() }
+    fn request_id() -> Option<heme.core.RequestId> { ctx.request_id.clone() }
+    fn deadline_ns() -> Option<u64> { ctx.deadline_ns }
+    fn span_context() -> Option<std.log.SpanContext> { ctx.span }
+    fn is_cancel_detached() -> bool { ctx.cancel_detached }
+    fn principal() -> Option<PrincipalRef> { ctx.principal.clone() }
+    fn baggage_get(key: str) -> Option<str> { ctx.baggage.get_cloned(key) }
+    fn baggage_get_redacted(key: str) -> Option<std.Redacted<str>> { ctx.baggage.get_redacted(key) }
+}
+
+/// Wrapping middleware layer stripping request cancellation (`without_cancel` semantics)
+/// while forwarding correlation ID, request ID, deadline, span, principal, and baggage.
+/// Ideal for post-response audit, metrics, or telemetry flushes.
+pub layer Ctx.Detached: Ctx needs { Ctx } {
+    fn current() -> RequestContext { Ctx.current().detach_cancellation() }
+    fn is_cancel_detached() -> bool { true }
+    ..
+}
+
+/// Wrapping middleware layer monotonically narrowing the active deadline to `min(outer, candidate_ns)`
+/// while forwarding all other metadata unchanged.
+pub layer Ctx.WithDeadline(candidate_ns: u64): Ctx needs { Ctx } {
+    fn current() -> RequestContext { Ctx.current().with_tighter_deadline(candidate_ns) }
+    fn deadline_ns() -> Option<u64> {
+        match Ctx.deadline_ns() {
+            .Some(cur) => .Some(if candidate_ns < cur { candidate_ns } else { cur })
+            .None => .Some(candidate_ns)
+        }
+    }
+    ..
+}
+
+/// Wrapping middleware layer overriding the active W3C `SpanContext` for a nested span
+/// while forwarding correlation ID, deadline, cancellation policy, principal, and baggage.
+pub layer Ctx.WithSpan(span: std.log.SpanContext): Ctx needs { Ctx } {
+    fn current() -> RequestContext { Ctx.current().with_span(span) }
+    fn span_context() -> Option<std.log.SpanContext> { .Some(span) }
+    ..
+}
+
+/// Returns remaining nanoseconds until the ambient context's deadline (`.None` if unbounded).
+pub fn current_remaining_ns(now_ns: u64) -> Option<u64> needs { Ctx } {
+    match Ctx.deadline_ns() {
+        .Some(dl) => .Some(heme.core.remaining_ns(now_ns, dl))
+        .None => .None
+    }
+}
+
+/// Returns `true` iff the ambient context has a deadline and `now_ns >= deadline_ns`.
+pub fn current_is_expired(now_ns: u64) -> bool needs { Ctx } {
+    match Ctx.deadline_ns() {
+        .Some(dl) => heme.core.is_expired(now_ns, dl)
+        .None => false
+    }
+}
+
+/// Returns `true` iff the ambient context is NOT detached and `token` has been cancelled.
+pub fn current_is_cancelled_with(token: std.tasks.CancelToken) -> bool needs { Ctx, std.tasks.Tasks } {
+    if Ctx.is_cancel_detached() { false } else { token.is_cancelled() }
+}
