@@ -1,0 +1,66 @@
+/// Functional verification and `@budget(max_heap_allocs: 0)` enforcement for all hot-path
+/// benchmark workloads in `benchmarks/phase6_bench` (zero `sleep()`).
+namespace heme.phase6_bench
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_macrophage(qt: heme.macrophage.QuarantineTable) -> u64 {
+    step_macrophage_quarantine_check(qt, 0u64, 10_000u64)
+        + step_macrophage_quarantine_check(qt, 2u64, 10_000u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_memory(store: heme.memory.MemoryStore) -> u64 {
+    step_memory_get_view(store, 200u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_observability(m: heme.observability.HemeMetrics) -> u64 {
+    step_observability_counter_inc(m)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_antibody_replay(cache: heme.antibody.ReplayCache) -> u64 {
+    step_antibody_replay_check(cache, 0u64, 2_000u64)
+        + step_antibody_replay_check(cache, 1u64, 2_000u64)
+        + step_antibody_replay_check(cache, 2u64, 2_000u64)
+        + step_antibody_replay_check(cache, 3u64, 2_000u64)
+}
+
+test "phase6_bench macrophage and complement workloads produce exact expected outputs" {
+    let .Some(qt) = build_bench_quarantine_table() else { assert false; return }
+    assert check_zero_alloc_macrophage(qt) == 1u64
+
+    let .Some(pool) = build_bench_reclamation_pool() else { assert false; return }
+    assert step_macrophage_sweep_batch(mut pool, 5_000u64) == 40u64
+
+    let .Some(gate) = build_bench_security_gate() else { assert false; return }
+    let .Some(req_ok) = build_bench_gate_request("legit-client") else { assert false; return }
+    let .Some(req_q) = build_bench_gate_request("quarantined-bot") else { assert false; return }
+    assert step_complement_gate(mut gate, req_ok, 1_000_000_000u64) == 4u64
+    assert step_complement_gate(mut gate, req_q, 1_000u64) == 10u64
+}
+
+test "phase6_bench memory, agent, and observability workloads produce exact expected outputs" {
+    let .Some(store) = build_bench_memory_store() else { assert false; return }
+    assert check_zero_alloc_memory(store) > 0u64
+    // Budget 36 fits Summary(12) + Working(10) + Working(10) = 32 tokens, 3 items, 1 skipped redacted -> 36
+    assert step_memory_assemble_window(store, 36u64, 200u64) == 36u64
+
+    let .Some(env) = build_bench_agent_env() else { assert false; return }
+    assert step_agent_preconditions(env, "https://api.trusted.example/v1/status") == 1u64
+    assert step_agent_preconditions(env, "https://169.254.169.254/latest/meta-data/") == 2u64
+
+    let .Some(m) = build_bench_metrics() else { assert false; return }
+    defer m.close()
+    assert check_zero_alloc_observability(m) == 1u64
+    assert step_observability_prometheus_render(m) > 200u64
+}
+
+test "phase6_bench mcp and antibody workloads produce exact expected outputs" {
+    let .Some(mcp_env) = build_bench_mcp_env() else { assert false; return }
+    assert step_mcp_guard_allow(mut mcp_env, 1_000_000_000u64) > 0u64
+
+    let .Some(cache) = build_bench_replay_cache() else { assert false; return }
+    // jti-seen-01 (1) + jti-fresh-99 (0) + jti-seen-02 (1) + jti-expired-03 (0) == 2
+    assert check_zero_alloc_antibody_replay(cache) == 2u64
+}
