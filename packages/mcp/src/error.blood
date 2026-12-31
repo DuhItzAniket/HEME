@@ -1,0 +1,156 @@
+/// Capability-sandboxed Model Context Protocol (MCP) server and tool security guard
+/// layered on Blood's official sans-I/O `pkg/mcp` (`namespace heme.mcp`).
+///
+/// Plain-English engineering summary: defines the secret-free `McpError` taxonomy mapped onto
+/// `heme.core.ClassifyError` and JSON-RPC 2.0 `jsonrpc.RpcError`, along with strict default
+/// message, argument, JSON-complexity, tool-registry, and client-cardinality ceilings defending
+/// MCP tool servers against prompt-injected SSRF, filesystem jail escapes, JSON nesting bombs,
+/// cross-tenant escalation, and lease leaks.
+namespace heme.mcp
+
+/// Maximum number of distinct MCP tools registered in a single `McpToolRegistry`.
+pub const MAX_MCP_TOOLS: u64 = 256u64
+
+/// Maximum UTF-8 byte length permitted for an MCP tool name.
+pub const MAX_MCP_TOOL_NAME_BYTES: u64 = 64u64
+
+/// Maximum UTF-8 byte length permitted for an MCP call identifier.
+pub const MAX_MCP_CALL_ID_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length permitted for a single tool call's JSON arguments (`64 KiB`).
+pub const MAX_MCP_ARG_BYTES: u64 = 65_536u64
+
+/// Maximum UTF-8 byte length permitted for an inbound MCP JSON-RPC frame (`128 KiB`).
+pub const MAX_MCP_MESSAGE_BYTES: u64 = 131_072u64
+
+/// Default maximum JSON nesting depth enforced on inbound MCP tool arguments.
+pub const DEFAULT_MCP_MAX_JSON_DEPTH: u64 = 32u64
+
+/// Default maximum JSON tokens enforced on inbound MCP tool arguments.
+pub const DEFAULT_MCP_MAX_JSON_TOKENS: u64 = 4_096u64
+
+/// Default maximum JSON object keys enforced on inbound MCP tool arguments.
+pub const DEFAULT_MCP_MAX_OBJECT_KEYS: u64 = 256u64
+
+/// Default maximum single JSON string byte length enforced on inbound MCP tool arguments.
+pub const DEFAULT_MCP_MAX_STRING_BYTES: u64 = 16_384u64
+
+/// Default maximum tracked client keys in `McpGuard`'s per-client `BoundaryRateGuard`.
+pub const DEFAULT_MCP_MAX_CLIENTS: u64 = 4_096u64
+
+/// Secret-free, `Copy` error taxonomy returned by `heme.mcp` configuration, catalog validation,
+/// and guarded MCP tool dispatch. Never carries raw bearer tokens, paths, or private payloads.
+@derive(Copy, Eq, Show)
+pub enum McpError {
+    /// Invalid guard, tool policy, session, framer, or registry configuration.
+    InvalidConfig
+    /// Underlying official `pkg/mcp` validation or construction failed (e.g., invalid schema).
+    ProtocolError
+    /// Requested MCP tool name is not declared in the closed `McpToolRegistry` allowlist.
+    ToolNotRegistered
+    /// Inbound tool arguments or call identifier failed JSON-bomb, size, or control-byte checks.
+    InputUnsafe
+    /// Per-client token-bucket `BoundaryRateGuard` denied the request.
+    RateLimited { retry_after_ns: u64 }
+    /// Per-client rate-limiter registry reached its configured `max_clients` HashDoS ceiling.
+    ClientRegistryFull { max_clients: u64 }
+    /// Monotonic `heme.plasma` deadline already expired before tool execution.
+    DeadlineExceeded
+    /// Authenticated `heme.plasma.PrincipalRef` was absent when `require_principal == true`.
+    PrincipalMissing
+    /// `heme.immune.PolicyEngine` denied the tool call (explicit deny or default deny).
+    AccessDenied
+    /// Principal's tenant did not match the requested `target_tenant`.
+    TenantMismatch
+    /// `FsScope` jail check, `fs_write` gate, or `NetScope` SSRF validation denied the call.
+    CapabilityDenied
+    /// `heme.capabilities.ToolBudget` lacked call/byte quota or had expired/been revoked.
+    BudgetExhausted
+    /// `heme.t_reg.QuotaGovernor` rejected tenant concurrency or cost-unit admission.
+    QuotaExceeded
+    /// Verified tool handler failed during execution (all acquired leases were refunded).
+    ToolExecutionFailed
+}
+
+impl heme.core.ClassifyError for McpError {
+    fn error_class(e: McpError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig | .ProtocolError | .InputUnsafe => .InvalidInput
+            .PrincipalMissing => .Unauthorized
+            .AccessDenied | .TenantMismatch | .CapabilityDenied => .Forbidden
+            .ToolNotRegistered => .NotFound
+            .DeadlineExceeded => .Timeout
+            .RateLimited { .. } => .Overloaded
+            .ClientRegistryFull { .. } | .BudgetExhausted | .QuotaExceeded => .BudgetExceeded
+            .ToolExecutionFailed => .Internal
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn McpError.code(e: McpError) -> str {
+    match e {
+        .InvalidConfig => "MCP_INVALID_CONFIG"
+        .ProtocolError => "MCP_PROTOCOL_ERROR"
+        .ToolNotRegistered => "MCP_TOOL_NOT_REGISTERED"
+        .InputUnsafe => "MCP_INPUT_UNSAFE"
+        .RateLimited { .. } => "MCP_RATE_LIMITED"
+        .ClientRegistryFull { .. } => "MCP_CLIENT_REGISTRY_FULL"
+        .DeadlineExceeded => "MCP_DEADLINE_EXCEEDED"
+        .PrincipalMissing => "MCP_PRINCIPAL_MISSING"
+        .AccessDenied => "MCP_ACCESS_DENIED"
+        .TenantMismatch => "MCP_TENANT_MISMATCH"
+        .CapabilityDenied => "MCP_CAPABILITY_DENIED"
+        .BudgetExhausted => "MCP_BUDGET_EXHAUSTED"
+        .QuotaExceeded => "MCP_QUOTA_EXCEEDED"
+        .ToolExecutionFailed => "MCP_TOOL_EXECUTION_FAILED"
+    }
+}
+
+/// Converts `e` into a secret-free cross-module `heme.core.HemeError`.
+pub fn McpError.to_heme_error(e: McpError, move detail: str) -> heme.core.HemeError {
+    let code = McpError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Converts `e` into a sanitized JSON-RPC 2.0 `jsonrpc.RpcError` suitable for `mcp.Session.reply_error`
+/// without leaking internal paths, secrets, or stack traces.
+pub fn McpError.to_rpc_error(e: McpError) -> jsonrpc.RpcError {
+    match e {
+        .InvalidConfig | .ProtocolError | .InputUnsafe => jsonrpc.RpcError {
+            code: -32602i32,
+            message: "invalid MCP tool request",
+            data: .None,
+        }
+        .ToolNotRegistered => jsonrpc.RpcError {
+            code: -32601i32,
+            message: "MCP tool is not registered",
+            data: .None,
+        }
+        .PrincipalMissing => jsonrpc.RpcError {
+            code: -32001i32,
+            message: "authentication required for MCP tool call",
+            data: .None,
+        }
+        .AccessDenied | .TenantMismatch | .CapabilityDenied => jsonrpc.RpcError {
+            code: -32003i32,
+            message: "MCP tool call denied by security policy",
+            data: .None,
+        }
+        .DeadlineExceeded => jsonrpc.RpcError {
+            code: -32008i32,
+            message: "MCP tool deadline exceeded",
+            data: .None,
+        }
+        .RateLimited { .. } | .ClientRegistryFull { .. } | .BudgetExhausted | .QuotaExceeded => jsonrpc.RpcError {
+            code: -32029i32,
+            message: "MCP tool rate limit or resource budget exceeded",
+            data: .None,
+        }
+        .ToolExecutionFailed => jsonrpc.RpcError {
+            code: -32603i32,
+            message: "MCP tool execution failed",
+            data: .None,
+        }
+    }
+}

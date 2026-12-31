@@ -1,0 +1,569 @@
+/// Defense-in-depth MCP tool security guard (`McpGuard`) enforcing JSON complexity bounds,
+/// per-client rate limiting, monotonic deadlines, closed tool allowlists, default-deny tenant
+/// authorization, `FsScope`/`NetScope` capability attenuation, and compiler-enforced `linear`
+/// `CapabilityLease` & `TenantLease` accounting (`namespace heme.mcp`).
+///
+/// Plain-English engineering summary: bridges official `pkg/mcp` (`mcp.Tool.Call`,
+/// `mcp.Tool.Result`, `mcp.Session`) with HEME's frontline shield (`heme.neutrophil`),
+/// request context (`heme.plasma`), authorization engine (`heme.immune`), capability scopes &
+/// budgets (`heme.capabilities`), and multi-tenant quota governor (`heme.t_reg`) so every
+/// rejected or failed MCP tool call leaks `0` leases and executes `0` handler logic.
+namespace heme.mcp
+
+/// Caller identity, correlation, rate-limit key, deadline, and attenuated capability scopes
+/// bound to an inbound MCP session or request.
+pub struct McpCallContext {
+    pub correlation_id: heme.core.CorrelationId
+    pub client_key: str
+    pub principal: Option<heme.plasma.PrincipalRef>
+    pub roles: Vec<str>
+    pub target_tenant: Option<str>
+    pub deadline_ns: Option<u64>
+    pub fs_scope: Option<heme.capabilities.FsScope>
+    pub net_scope: Option<heme.capabilities.NetScope>
+}
+
+/// Constructs an `McpCallContext` inheriting validated `correlation_id`, `principal`, and
+/// monotonic `deadline_ns` directly from a `heme.plasma.RequestContext`.
+pub fn McpCallContext.from_request_ctx(
+    ctx: heme.plasma.RequestContext,
+    client_key: str,
+    move roles: Vec<str>,
+    move target_tenant: Option<str>,
+    move fs_scope: Option<heme.capabilities.FsScope>,
+    move net_scope: Option<heme.capabilities.NetScope>,
+) -> McpCallContext {
+    McpCallContext {
+        correlation_id: ctx.correlation_id.clone(),
+        client_key: client_key.clone(),
+        principal: ctx.principal.clone(),
+        roles,
+        target_tenant,
+        deadline_ns: ctx.deadline_ns,
+        fs_scope,
+        net_scope,
+    }
+}
+
+/// Inbound MCP tool invocation request carrying tool name, compact JSON arguments, and optional
+/// filesystem path or outbound URL targets extracted from the call.
+@derive(Eq, Show)
+pub struct McpDispatchRequest {
+    pub call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub target_path: Option<str> = .None
+    pub target_url: Option<str> = .None
+}
+
+/// Adapts an official `pkg/mcp` `mcp.Tool.Call` (yielded by `mcp.Session.feed`) into an
+/// `McpDispatchRequest` ready for `McpGuard` verification.
+pub fn McpDispatchRequest.from_mcp_call(
+    call: mcp.Tool.Call,
+    move call_id: str,
+    move target_path: Option<str>,
+    move target_url: Option<str>,
+) -> McpDispatchRequest {
+    McpDispatchRequest {
+        call_id,
+        tool_name: call.name.clone(),
+        arguments_json: call.arguments_raw.clone(),
+        target_path,
+        target_url,
+    }
+}
+
+/// Attenuated, verified capability witnesses and secret-free audit record minted ONLY after
+/// every perimeter, authorization, and scope check passes (`INV-MCP-01`..`04`).
+pub struct McpCapabilitiesWitness {
+    pub safe_path: Option<heme.capabilities.SafePath>
+    pub safe_target: Option<heme.capabilities.SafeTarget>
+    pub audit: heme.immune.AuditRecord
+    pub json_stats: heme.neutrophil.JsonGuardStats
+}
+
+/// Structured outcome returned when a guarded MCP tool handler succeeds.
+pub struct McpDispatchOutcome {
+    pub result: mcp.Tool.Result
+    pub audit: heme.immune.AuditRecord
+    pub json_stats: heme.neutrophil.JsonGuardStats
+    pub bytes_charged: u64
+    pub quota_charged: u64
+}
+
+priv struct AdmittedCall {
+    pub witness: McpCapabilitiesWitness
+    pub estimated_cost_units: u64
+    pub requires_tenant_quota: bool
+    pub tenant_id: Option<str>
+    pub arg_bytes: u64
+}
+
+priv fn validate_json_args(
+    args_json: str,
+    cfg: heme.neutrophil.JsonGuardConfig,
+) -> heme.neutrophil.JsonGuardStats fails { McpError } {
+    try {
+        heme.neutrophil.validate_json_complexity(args_json, cfg)?
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => fail McpError.InputUnsafe
+    }
+}
+
+priv fn enforce_rate_limit(
+    mut rate_guard: heme.neutrophil.BoundaryRateGuard,
+    client_key: str,
+    now_ns: u64,
+) fails { McpError } {
+    try {
+        rate_guard.enforce_client(client_key, now_ns)?
+    } catch {
+        heme.neutrophil.NeutrophilError.RateLimited { retry_after_ns } => {
+            fail McpError.RateLimited { retry_after_ns }
+        }
+        heme.neutrophil.NeutrophilError.ClientRegistryFull { max_clients } => {
+            fail McpError.ClientRegistryFull { max_clients }
+        }
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. } => fail McpError.InputUnsafe
+    }
+}
+
+priv fn authorize_tool_call(
+    engine: heme.immune.PolicyEngine,
+    call_ctx: McpCallContext,
+    action: str,
+    resource: str,
+) -> heme.immune.AuditRecord fails { McpError } {
+    let principal = match call_ctx.principal {
+        .Some(p) => p.clone()
+        .None => fail McpError.PrincipalMissing
+    }
+    try {
+        let auth_req = heme.immune.AuthzRequest.new(
+            move principal,
+            call_ctx.roles.clone(),
+            action,
+            resource,
+            call_ctx.target_tenant.clone(),
+        )?
+        engine.authorize_with_correlation(auth_req, .Some(call_ctx.correlation_id.clone()))?
+    } catch {
+        heme.immune.ImmuneError.PrincipalMissing => fail McpError.PrincipalMissing
+        heme.immune.ImmuneError.TenantMismatch { .. } => fail McpError.TenantMismatch
+        heme.immune.ImmuneError.AccessDenied { .. } => fail McpError.AccessDenied
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => fail McpError.AccessDenied
+    }
+}
+
+priv fn resolve_fs_witness(
+    fs_scope: Option<heme.capabilities.FsScope>,
+    target_path: Option<str>,
+    fs_write: bool,
+) -> heme.capabilities.SafePath fails { McpError } {
+    let scope = match fs_scope {
+        .Some(s) => s
+        .None => fail McpError.CapabilityDenied
+    }
+    let raw_path = match target_path {
+        .Some(p) => p
+        .None => fail McpError.CapabilityDenied
+    }
+    try {
+        if fs_write {
+            scope.resolve_write(raw_path)?
+        } else {
+            scope.resolve_read(raw_path)?
+        }
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail McpError.CapabilityDenied
+    }
+}
+
+priv fn resolve_net_witness(
+    net_scope: Option<heme.capabilities.NetScope>,
+    target_url: Option<str>,
+) -> heme.capabilities.SafeTarget fails { McpError } {
+    let scope = match net_scope {
+        .Some(s) => s
+        .None => fail McpError.CapabilityDenied
+    }
+    let raw_url = match target_url {
+        .Some(u) => u
+        .None => fail McpError.CapabilityDenied
+    }
+    try {
+        scope.check_url(raw_url)?
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail McpError.CapabilityDenied
+    }
+}
+
+priv fn acquire_tool_lease(
+    budget: heme.capabilities.ToolBudget,
+    bytes: u64,
+    now_ns: u64,
+) -> heme.capabilities.CapabilityLease fails { McpError } {
+    let ts_i64 = if now_ns > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        now_ns.to_i64()
+    }
+    try {
+        budget.acquire_lease(1u64, bytes, ts_i64)?
+    } catch {
+        heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired => fail McpError.BudgetExhausted
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail McpError.CapabilityDenied
+    }
+}
+
+priv fn resolve_tenant_for_quota(call_ctx: McpCallContext) -> str fails { McpError } {
+    match call_ctx.target_tenant {
+        .Some(t) => if t.len() > 0u64 { t.clone() } else { fail McpError.TenantMismatch }
+        .None => match call_ctx.principal {
+            .Some(p) => match p.tenant {
+                .Some(pt) => if pt.len() > 0u64 { pt.clone() } else { fail McpError.TenantMismatch }
+                .None => fail McpError.TenantMismatch
+            }
+            .None => fail McpError.PrincipalMissing
+        }
+    }
+}
+
+/// Capability-sandboxed MCP server tool security guard (`caps: []`, zero FFI, zero `std.Unsafe`).
+pub struct McpGuard {
+    priv config: McpGuardConfig
+    priv registry: McpToolRegistry
+    priv rate_guard: heme.neutrophil.BoundaryRateGuard
+    priv policy_engine: heme.immune.PolicyEngine
+    priv total_allowed: u64
+    priv total_denied: u64
+}
+
+/// Constructs a validated `McpGuard` composing `McpGuardConfig`, closed `McpToolRegistry`,
+/// `BoundaryRateGuard`, and default-deny `PolicyEngine`.
+pub fn McpGuard.new(
+    config: McpGuardConfig,
+    move registry: McpToolRegistry,
+    move rate_guard: heme.neutrophil.BoundaryRateGuard,
+    move policy_engine: heme.immune.PolicyEngine,
+) -> McpGuard fails { McpError } {
+    McpGuardConfig.validate(config)?
+    McpGuard {
+        config: config.clone(),
+        registry,
+        rate_guard,
+        policy_engine,
+        total_allowed: 0u64,
+        total_denied: 0u64,
+    }
+}
+
+pub fn McpGuard.config(g: McpGuard) -> view McpGuardConfig from { g } { g.config }
+pub fn McpGuard.registry(g: McpGuard) -> view McpToolRegistry from { g } { g.registry }
+pub fn McpGuard.policy_engine(g: McpGuard) -> view heme.immune.PolicyEngine from { g } { g.policy_engine }
+pub fn McpGuard.rate_guard(g: McpGuard) -> view heme.neutrophil.BoundaryRateGuard from { g } { g.rate_guard }
+pub fn McpGuard.total_allowed(g: McpGuard) -> u64 { g.total_allowed }
+pub fn McpGuard.total_denied(g: McpGuard) -> u64 { g.total_denied }
+
+/// Deterministically evicts idle clients from the embedded `BoundaryRateGuard`.
+pub fn McpGuard.evict_idle_clients(
+    mut g: McpGuard,
+    now_ns: u64,
+    idle_ttl_ns: u64,
+) -> u64 {
+    g.rate_guard.evict_idle(now_ns, idle_ttl_ns)
+}
+
+priv fn admit_pre_execution(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    now_ns: u64,
+) -> AdmittedCall fails { McpError } {
+    // 1. Call ID hygiene + zero-alloc O(n) JSON complexity / nesting-bomb shield (INV-MCP-02)
+    validate_call_id(req.call_id)?
+    let json_stats = validate_json_args(req.arguments_json, g.config.json_guard)?
+
+    // 2. Per-client token-bucket rate limit (INV-MCP-02)
+    enforce_rate_limit(mut g.rate_guard, call_ctx.client_key, now_ns)?
+
+    // 3. Monotonic request deadline check
+    match call_ctx.deadline_ns {
+        .Some(dl) => {
+            if heme.core.is_expired(now_ns, dl) {
+                fail McpError.DeadlineExceeded
+            }
+        }
+        .None => ()
+    }
+
+    // 4. Closed allowlist tool policy lookup & per-tool argument ceiling (INV-MCP-01)
+    let policy = match g.registry.get_view(req.tool_name) {
+        .Some(p) => p
+        .None => fail McpError.ToolNotRegistered
+    }
+    let arg_bytes = req.arguments_json.len()
+    if arg_bytes > policy.max_arg_bytes {
+        fail McpError.InputUnsafe
+    }
+
+    // 5. Default-deny, tenant-isolated authorization (INV-MCP-03)
+    if g.config.require_principal && call_ctx.principal is .None {
+        fail McpError.PrincipalMissing
+    }
+    let audit = authorize_tool_call(g.policy_engine, call_ctx, policy.action, policy.resource)?
+
+    // 6. Mandatory FsScope (incl. defense-in-depth on fs_write) & NetScope SSRF gates (INV-MCP-04)
+    let needs_fs = policy.requires_fs_scope || policy.fs_write || (req.target_path is .Some(_))
+    let safe_path: Option<heme.capabilities.SafePath> = if needs_fs {
+        .Some(resolve_fs_witness(call_ctx.fs_scope, req.target_path, policy.fs_write)?)
+    } else {
+        .None
+    }
+
+    let needs_net = policy.requires_net_scope || (req.target_url is .Some(_))
+    let safe_target: Option<heme.capabilities.SafeTarget> = if needs_net {
+        .Some(resolve_net_witness(call_ctx.net_scope, req.target_url)?)
+    } else {
+        .None
+    }
+
+    let tenant_id: Option<str> = if policy.requires_tenant_quota {
+        .Some(resolve_tenant_for_quota(call_ctx)?)
+    } else {
+        .None
+    }
+
+    AdmittedCall {
+        witness: McpCapabilitiesWitness {
+            safe_path,
+            safe_target,
+            audit,
+            json_stats,
+        },
+        estimated_cost_units: policy.estimated_cost_units,
+        requires_tenant_quota: policy.requires_tenant_quota,
+        tenant_id,
+        arg_bytes,
+    }
+}
+
+/// Runs all pure pre-execution security gates (JSON complexity, rate limit, deadline, closed
+/// tool allowlist, default-deny AuthZ, `FsScope`, and `NetScope` SSRF validation) without
+/// acquiring a `ToolBudget` lease or running a tool handler.
+pub fn McpGuard.authorize_and_validate(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    now_ns: u64,
+) -> McpCapabilitiesWitness fails { McpError } {
+    match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
+        .Ok(admitted) => {
+            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
+            admitted.witness
+        }
+        .Err(err) => {
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+}
+
+/// Enforces all 6 security gates (`INV-MCP-01`..`04`), acquires a compiler-checked
+/// `linear CapabilityLease` from `tool_budget` (`INV-MCP-05`), executes `handler` exactly once
+/// with the verified `McpCapabilitiesWitness`, commits the lease on `.Ok`, and releases/refunds
+/// the lease cleanly on `.Err` (`0` leaked leases).
+@inline
+pub fn McpGuard.dispatch_tool(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    tool_budget: heme.capabilities.ToolBudget,
+    now_ns: u64,
+    handler: (McpCapabilitiesWitness) -> Result<mcp.Tool.Result, McpError>,
+) -> McpDispatchOutcome fails { McpError } {
+    let admitted = match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
+        .Ok(a) => a
+        .Err(err) => {
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+
+    let lease = match try acquire_tool_lease(tool_budget, admitted.arg_bytes, now_ns) {
+        .Ok(l) => l
+        .Err(err) => {
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+
+    let audit_copy = admitted.witness.audit.clone()
+    let stats_copy = admitted.witness.json_stats
+    let exec_res = handler(admitted.witness)
+    match move exec_res {
+        .Ok(tool_result) => {
+            let bytes_charged = lease.commit_and_refund(tool_budget, admitted.arg_bytes)
+            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
+            McpDispatchOutcome {
+                result: tool_result,
+                audit: audit_copy,
+                json_stats: stats_copy,
+                bytes_charged,
+                quota_charged: 0u64,
+            }
+        }
+        .Err(err) => {
+            lease.release(tool_budget)
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+}
+
+/// Enforces all 6 security gates (`INV-MCP-01`..`04`), acquires BOTH a compiler-checked
+/// `linear CapabilityLease` from `tool_budget` AND a `linear TenantLease` from
+/// `heme.t_reg.QuotaGovernor` (`INV-MCP-05`), executes `handler` exactly once, commits both
+/// leases on `.Ok`, and refunds BOTH leases cleanly on any admission or handler failure
+/// (`0` leaked leases on every exit path).
+@inline
+pub fn McpGuard.dispatch_tool_governed(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    tool_budget: heme.capabilities.ToolBudget,
+    mut governor: heme.t_reg.QuotaGovernor,
+    now_ns: u64,
+    handler: (McpCapabilitiesWitness) -> Result<mcp.Tool.Result, McpError>,
+) -> McpDispatchOutcome fails { McpError } {
+    let admitted = match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
+        .Ok(a) => a
+        .Err(err) => {
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+
+    let tenant_id = match admitted.tenant_id {
+        .Some(t) => t
+        .None => match try resolve_tenant_for_quota(call_ctx) {
+            .Ok(t) => t
+            .Err(err) => {
+                g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+                fail err
+            }
+        }
+    }
+
+    let cap_lease = match try acquire_tool_lease(tool_budget, admitted.arg_bytes, now_ns) {
+        .Ok(l) => l
+        .Err(err) => {
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+
+    let tenant_lease = match governor.try_admit(tenant_id, admitted.estimated_cost_units) {
+        .Ok(tl) => tl
+        .Err(_) => {
+            cap_lease.release(tool_budget)
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail McpError.QuotaExceeded
+        }
+    }
+
+    let audit_copy = admitted.witness.audit.clone()
+    let stats_copy = admitted.witness.json_stats
+    let exec_res = handler(admitted.witness)
+    match move exec_res {
+        .Ok(tool_result) => {
+            let bytes_charged = cap_lease.commit_and_refund(tool_budget, admitted.arg_bytes)
+            let quota_charged = tenant_lease.reserved_cost()
+            governor.complete(move tenant_lease)
+            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
+            McpDispatchOutcome {
+                result: tool_result,
+                audit: audit_copy,
+                json_stats: stats_copy,
+                bytes_charged,
+                quota_charged,
+            }
+        }
+        .Err(err) => {
+            cap_lease.release(tool_budget)
+            governor.cancel(move tenant_lease)
+            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+            fail err
+        }
+    }
+}
+
+/// Bridges a guarded dispatch `Result<McpDispatchOutcome, McpError>` directly back into an
+/// official `mcp.Session` (`Session.reply_tool` on `.Ok`, `Session.reply_error` with a sanitized
+/// `jsonrpc.RpcError` on `.Err`).
+pub fn reply_to_session(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    move outcome: Result<McpDispatchOutcome, McpError>,
+) -> mcp.ReplyStatus {
+    match move outcome {
+        .Ok(done) => session.reply_tool(id, move done.result)
+        .Err(err) => session.reply_error(id, err.to_rpc_error())
+    }
+}

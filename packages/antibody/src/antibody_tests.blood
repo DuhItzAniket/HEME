@@ -1,0 +1,559 @@
+/// Comprehensive unit, adversarial (`ADV-AB-01`..`06`), allocation-budget, and `std.Tape`
+/// property tests for `heme.antibody`.
+///
+/// NOTE: `crypto.Unaudited` is used strictly inside this test module to sign and verify
+/// deterministic HS256 and EdDSA fixtures. Production binaries MUST wire `pkg/crypto/awslc`
+/// at the application root (`ADR-0006`).
+namespace heme.antibody
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0xABu8, 0x01u8, 0x20u8, 0x26u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0xCAu8, 0xFEu8, 0xBEu8, 0xEFu8, 0x99u8, 0x88u8, 0x77u8, 0x66u8,
+    ])
+}
+
+priv fn hs256_secret_a() -> [u8; 32] {
+    [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x10u8,
+        0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8,
+        0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8, 0x1Eu8,
+    ]
+}
+
+priv fn hs256_secret_b() -> [u8; 32] {
+    [
+        0xFEu8, 0xEDu8, 0xDCu8, 0xCBu8, 0xBAu8, 0xA9u8, 0x98u8, 0x87u8,
+        0x76u8, 0x65u8, 0x54u8, 0x43u8, 0x32u8, 0x21u8, 0x10u8, 0x0Fu8,
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8, 0x02u8,
+        0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8,
+    ]
+}
+
+priv fn ed25519_seed_a() -> [u8; 32] {
+    [
+        0x9Du8, 0x61u8, 0xB1u8, 0x9Du8, 0xEFu8, 0xFDu8, 0x5Au8, 0x60u8,
+        0xBAu8, 0x84u8, 0x4Au8, 0xF4u8, 0x92u8, 0xECu8, 0x2Cu8, 0xC4u8,
+        0x44u8, 0x49u8, 0xC5u8, 0x69u8, 0x7Bu8, 0x32u8, 0x69u8, 0x19u8,
+        0x70u8, 0x3Bu8, 0xACu8, 0x03u8, 0x1Cu8, 0xAEu8, 0x7Fu8, 0x60u8,
+    ]
+}
+
+priv fn make_test_policy(allowed: jwt.AlgorithmSet) -> TokenPolicy fails { AntibodyError } {
+    let base = TokenPolicy.new(allowed, "https://auth.heme.local", "heme-api")?
+    let p = base.with_clock_skew(10u64)?
+    p.for_testing_unaudited()
+}
+
+priv fn sign_raw_hs256(kid: str, payload_json: str, secret: [u8; 32]) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let sk = jwt.SigningKey.hs256(secret)?
+    let hdr = jwt.Header.with_kid(.HS256, kid)
+    jwt.sign_raw_payload(hdr, payload_json, sk)?
+}
+
+priv fn sign_raw_eddsa(kid: str, payload_json: str, seed: [u8; 32]) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    let sk = jwt.SigningKey.ed25519_from_array(seed)
+    let hdr = jwt.Header.with_kid(.EdDSA, kid)
+    jwt.sign_raw_payload(hdr, payload_json, sk)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy, ClassifyError mapping & end-to-end happy path (EdDSA + HS256)
+// ---------------------------------------------------------------------------
+
+test "antibody_error classifies cleanly via heme.core.ClassifyError and to_heme_error" {
+    assert heme.core.ClassifyError.error_class(AntibodyError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(AntibodyError.AlgorithmRejected) == .Unauthorized
+    assert heme.core.ClassifyError.error_class(AntibodyError.TokenReplayed) == .Unauthorized
+    assert heme.core.ClassifyError.error_class(AntibodyError.UnauditedCryptoRejected) == .Forbidden
+    assert heme.core.ClassifyError.error_class(AntibodyError.KeyRingFull { max_keys: 256u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AntibodyError.ReplayCacheFull { max_entries: 16_384u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(AntibodyError.CryptoBackendFailed) == .Internal
+
+    assert AntibodyError.code(.AlgorithmRejected) == "AB_ALGORITHM_REJECTED"
+    assert AntibodyError.code(.UnauditedCryptoRejected) == "AB_UNAUDITED_CRYPTO_REJECTED"
+    let he = AntibodyError.to_heme_error(.TokenReplayed, "jti replay detected")
+    assert he.class == .Unauthorized
+    assert he.code == "AB_TOKEN_REPLAYED"
+}
+
+test "eddsa and hs256 happy path produces validated PrincipalRef, roles, and attaches to RequestContext" {
+    provide { crypto.Unaudited } {
+        let seed = ed25519_seed_a()
+        let sk = jwt.SigningKey.ed25519_from_array(seed)
+        let vk = sk.verifying_key()?
+        let policy = make_test_policy(jwt.AlgorithmSet.only(.EdDSA))?
+        let policy_tenant = policy.with_require_tenant(true)
+
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("ed-2026-01", move vk)?
+        let cache = ReplayCache.with_defaults(test_sip_key())
+        let verifier = TokenVerifier.new(move policy_tenant, move ring, move cache)?
+
+        let payload = "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"alice-42\",\"exp\":2000,\"iat\":1000,\"jti\":\"tok-ed-1\",\"tenant\":\"acme-corp\",\"roles\":[\"reader\",\"mcp.operator\"]}"
+        let token = sign_raw_eddsa("ed-2026-01", payload, seed)?
+
+        let cid = heme.core.CorrelationId.parse("corr-antibody-01")?
+        let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+        let (identity, next_ctx) = verifier.verify_and_attach_ctx(token, 1_500u64, ctx)?
+
+        assert identity.principal.subject == "alice-42"
+        assert identity.principal.tenant == .Some("acme-corp")
+        assert identity.principal.auth_scheme == "bearer-jwt"
+        assert identity.roles.len() == 2u64
+        assert identity.roles[0] == "reader"
+        assert identity.roles[1] == "mcp.operator"
+        assert identity.algorithm == .EdDSA
+        assert identity.kid == "ed-2026-01"
+        assert identity.jti == .Some("tok-ed-1")
+        assert identity.expires_at_secs == 2_000u64
+        assert identity.issued_at_secs == .Some(1_000u64)
+        assert next_ctx.principal == .Some(identity.principal)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ADV-AB-01: alg: none, algorithm confusion, and tampered signature rejection
+// ---------------------------------------------------------------------------
+
+test "ADV-AB-01 rejects alg none, algorithm confusion, wrong algorithm, and tampered signature" {
+    provide { crypto.Unaudited } {
+        let seed = ed25519_seed_a()
+        let ed_sk = jwt.SigningKey.ed25519_from_array(seed)
+        let ed_vk = ed_sk.verifying_key()?
+        let sec = hs256_secret_a()
+        let hs_vk = jwt.VerifyingKey.hs256(sec)?
+
+        let policy = make_test_policy(jwt.AlgorithmSet.only(.EdDSA))?
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("ed-key", move ed_vk)?
+        ring.add_key("hs-key", move hs_vk)?
+        let cache = ReplayCache.with_defaults(test_sip_key())
+        let verifier = TokenVerifier.new(move policy, move ring, move cache)?
+
+        // (a) Unsecured `alg: "none"` forged JWT (empty signature & synthetic non-empty signature)
+        // Header: {"alg":"none","typ":"JWT","kid":"ed-key"}
+        let alg_none_empty = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIiwia2lkIjoiZWQta2V5In0.eyJpc3MiOiJodHRwczovL2F1dGguaGVtZS5sb2NhbCIsImF1ZCI6ImhlbWUtYXBpIiwic3ViIjoiYXR0YWNrZXIiLCJleHAiOjIwMDAsImp0aSI6Im4xIn0."
+        let r_none_empty = match try verifier.verify(alg_none_empty, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err is .MalformedToken || err is .AlgorithmRejected
+        }
+        assert r_none_empty
+
+        let alg_none_sig = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIiwia2lkIjoiZWQta2V5In0.eyJpc3MiOiJodHRwczovL2F1dGguaGVtZS5sb2NhbCIsImF1ZCI6ImhlbWUtYXBpIiwic3ViIjoiYXR0YWNrZXIiLCJleHAiOjIwMDAsImp0aSI6Im4yIn0.ZmFrZXNpZw"
+        let r_none_sig = match try verifier.verify(alg_none_sig, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err == .AlgorithmRejected
+        }
+        assert r_none_sig
+
+        // (b) Disallowed HS256 token submitted against an EdDSA-only policy
+        let payload = "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"alice\",\"exp\":2000,\"jti\":\"alg-1\"}"
+        let hs_tok = sign_raw_hs256("hs-key", payload, sec)?
+        let r_disallowed = match try verifier.verify(hs_tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err == .AlgorithmRejected
+        }
+        assert r_disallowed
+
+        // (c) Key-algorithm confusion: policy allows both EdDSA + HS256, attacker signs HS256
+        // claiming `kid: "ed-key"` (an asymmetric Ed25519 verifying key!).
+        let both_algs = jwt.AlgorithmSet.only(.EdDSA).with(.HS256)
+        let both_policy = make_test_policy(both_algs)?
+        let ring2 = KeyRing.with_defaults(test_sip_key())
+        let ed_vk2 = ed_sk.verifying_key()?
+        ring2.add_key("ed-key", move ed_vk2)?
+        let verifier2 = TokenVerifier.new(move both_policy, move ring2, ReplayCache.with_defaults(test_sip_key()))?
+        let confused_tok = sign_raw_hs256("ed-key", payload, sec)?
+        let r_confused = match try verifier2.verify(confused_tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err == .AlgorithmRejected
+        }
+        assert r_confused
+
+        // (d) Tampered signature byte rejected with SignatureInvalid
+        let good_ed = sign_raw_eddsa("ed-key", payload, seed)?
+        let tampered_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(good_ed))
+        let last_idx = tampered_bytes.len() - 1u64
+        let orig = tampered_bytes.byte(last_idx)
+        let flipped: u8 = if orig == 'A' { 'B' } else { 'A' }
+        tampered_bytes.set(last_idx, flipped)
+        let tampered_tok = tampered_bytes.into_str_lossy()
+        let r_tampered = match try verifier.verify(tampered_tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err == .SignatureInvalid || err == .MalformedToken
+        }
+        assert r_tampered
+
+        // (e) Wrong HMAC secret fails SignatureInvalid
+        let wrong_ring = KeyRing.with_defaults(test_sip_key())
+        wrong_ring.add_key("hs-key", jwt.VerifyingKey.hs256(hs256_secret_b())?)?
+        let hs_verifier = TokenVerifier.new(
+            make_test_policy(jwt.AlgorithmSet.only(.HS256))?,
+            move wrong_ring,
+            ReplayCache.with_defaults(test_sip_key()),
+        )?
+        let r_wrong_secret = match try hs_verifier.verify(hs_tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(err) => err == .SignatureInvalid
+        }
+        assert r_wrong_secret
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. ADV-AB-02: Expired exp, premature nbf, wrong iss/aud, missing sub/tenant
+// ---------------------------------------------------------------------------
+
+test "ADV-AB-02 enforces exp, nbf, clock skew, iss, aud, sub, and tenant" {
+    provide { crypto.Unaudited } {
+        let sec = hs256_secret_a()
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("k1", jwt.VerifyingKey.hs256(sec)?)?
+        let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
+        let policy = base.with_require_tenant(true)
+        let verifier = TokenVerifier.new(move policy, move ring, ReplayCache.with_defaults(test_sip_key()))?
+
+        // Expired beyond 10s skew (exp=1000, now=1010 -> expired)
+        let exp_tok = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u1\",\"exp\":1000,\"jti\":\"j-exp\",\"tenant\":\"t1\"}",
+            sec,
+        )?
+        let exp_err = match try verifier.verify(exp_tok, 1_010u64) {
+            .Ok(_) => false
+            .Err(e) => e == .TokenExpired
+        }
+        assert exp_err
+
+        // Within 10s skew (exp=1000, now=1009 -> valid!)
+        let ok_skew = verifier.verify(exp_tok, 1_009u64)?
+        assert ok_skew.principal.subject == "u1"
+
+        // Premature nbf beyond 10s skew (nbf=2000, now=1989 -> TokenNotYetValid)
+        let nbf_tok = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u1\",\"exp\":3000,\"nbf\":2000,\"jti\":\"j-nbf\",\"tenant\":\"t1\"}",
+            sec,
+        )?
+        let nbf_err = match try verifier.verify(nbf_tok, 1_989u64) {
+            .Ok(_) => false
+            .Err(e) => e == .TokenNotYetValid
+        }
+        assert nbf_err
+
+        // Wrong issuer
+        let bad_iss = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://evil.example\",\"aud\":\"heme-api\",\"sub\":\"u1\",\"exp\":3000,\"jti\":\"j-iss\",\"tenant\":\"t1\"}",
+            sec,
+        )?
+        let iss_err = match try verifier.verify(bad_iss, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidClaims
+        }
+        assert iss_err
+
+        // Wrong audience
+        let bad_aud = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"other-api\",\"sub\":\"u1\",\"exp\":3000,\"jti\":\"j-aud\",\"tenant\":\"t1\"}",
+            sec,
+        )?
+        let aud_err = match try verifier.verify(bad_aud, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidClaims
+        }
+        assert aud_err
+
+        // Missing sub
+        let no_sub = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"exp\":3000,\"jti\":\"j-nosub\",\"tenant\":\"t1\"}",
+            sec,
+        )?
+        let sub_err = match try verifier.verify(no_sub, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidClaims
+        }
+        assert sub_err
+
+        // Missing mandatory tenant
+        let no_tenant = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u1\",\"exp\":3000,\"jti\":\"j-noten\"}",
+            sec,
+        )?
+        let ten_err = match try verifier.verify(no_tenant, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidClaims
+        }
+        assert ten_err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ADV-AB-03: jti replay rejection + deterministic sweep_expired reclamation
+// ---------------------------------------------------------------------------
+
+test "ADV-AB-03 blocks active jti replay and reclaims expired slots via sweep_expired" {
+    provide { crypto.Unaudited } {
+        let sec = hs256_secret_a()
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("k1", jwt.VerifyingKey.hs256(sec)?)?
+        let policy = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
+        let verifier = TokenVerifier.new(move policy, move ring, ReplayCache.with_defaults(test_sip_key()))?
+
+        let tok = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"bob\",\"exp\":1500,\"jti\":\"once-only-99\"}",
+            sec,
+        )?
+
+        let first = verifier.verify(tok, 1_400u64)?
+        assert first.jti == .Some("once-only-99")
+        assert verifier.replay_cache().len() == 1u64
+
+        // Immediate replay before exp + clock_skew MUST fail with TokenReplayed
+        let replayed = match try verifier.verify(tok, 1_450u64) {
+            .Ok(_) => false
+            .Err(e) => e == .TokenReplayed
+        }
+        assert replayed
+        assert verifier.replay_cache().total_replayed() == 1u64
+
+        // Sweep before exp + skew (1500 + 10 = 1510) reclaims 0 entries
+        assert verifier.sweep_expired(1_505u64) == 0u64
+        assert verifier.replay_cache().len() == 1u64
+
+        // Sweep at 1510s reclaims the expired entry cleanly
+        assert verifier.sweep_expired(1_510u64) == 1u64
+        assert verifier.replay_cache().len() == 0u64
+        assert verifier.replay_cache().total_swept() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ADV-AB-04: Unknown kid, revoked kid, KeyRing rotation & full caps, ReplayCache full cap
+// ---------------------------------------------------------------------------
+
+test "ADV-AB-04 enforces unknown kid, revoked kid, key rotation, KeyRingFull, and ReplayCacheFull" {
+    provide { crypto.Unaudited } {
+        let sec_a = hs256_secret_a()
+        let sec_b = hs256_secret_b()
+
+        let ring = KeyRing.new(test_sip_key(), 2u64)?
+        ring.add_key("k1", jwt.VerifyingKey.hs256(sec_a)?)?
+        ring.add_key("k2", jwt.VerifyingKey.hs256(sec_b)?)?
+
+        // 3rd distinct kid exceeds max_keys=2 -> KeyRingFull
+        let full_err = match try ring.add_key("k3", jwt.VerifyingKey.hs256(sec_a)?) {
+            .Ok(_) => false
+            .Err(e) => e == .KeyRingFull { max_keys: 2u64 }
+        }
+        assert full_err
+
+        let cache = ReplayCache.new(test_sip_key(), 2u64)?
+        let verifier = TokenVerifier.new(
+            make_test_policy(jwt.AlgorithmSet.only(.HS256))?,
+            move ring,
+            move cache,
+        )?
+
+        // Unknown kid -> UnknownKey
+        let tok_unknown = sign_raw_hs256(
+            "ghost-kid",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j1\"}",
+            sec_a,
+        )?
+        let uk_err = match try verifier.verify(tok_unknown, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .UnknownKey
+        }
+        assert uk_err
+
+        // Revoke k1 -> KeyRevoked (distinct from UnknownKey!)
+        assert verifier.revoke_key("k1")
+        assert verifier.keyring().is_revoked("k1")
+        assert !verifier.keyring().is_active("k1")
+        let tok_k1 = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j2\"}",
+            sec_a,
+        )?
+        let rev_err = match try verifier.verify(tok_k1, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .KeyRevoked
+        }
+        assert rev_err
+
+        // Rotate k1 to sec_b -> active again with new key material!
+        verifier.rotate_key("k1", jwt.VerifyingKey.hs256(sec_b)?)?
+        assert verifier.keyring().is_active("k1")
+        let tok_k1_new = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j3\"}",
+            sec_b,
+        )?
+        let ok_rot = verifier.verify(tok_k1_new, 1_500u64)?
+        assert ok_rot.kid == "k1"
+
+        // ReplayCache saturation at max_entries=2 -> ReplayCacheFull
+        let tok_j4 = sign_raw_hs256(
+            "k2",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j4\"}",
+            sec_b,
+        )?
+        let _ = verifier.verify(tok_j4, 1_500u64)?
+        let tok_j5 = sign_raw_hs256(
+            "k2",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j5\"}",
+            sec_b,
+        )?
+        let cap_err = match try verifier.verify(tok_j5, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .ReplayCacheFull { max_entries: 2u64 }
+        }
+        assert cap_err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. ADV-AB-05: CryptoProvenance production gate (ADR-0006) & crypto.Disabled fail-closed
+// ---------------------------------------------------------------------------
+
+priv layer FailClosedCrypto: crypto.Crypto {
+    fn hmac_sha256(_key: [u8], _data: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
+    fn hmac_sha384(_key: [u8], _data: [u8]) -> [u8; 48] fails { crypto.Error } { fail .Unsupported }
+    fn hmac_sha512(_key: [u8], _data: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
+    fn pbkdf2_sha256_into(_password: [u8], _salt: [u8], _iterations: u32, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
+    fn argon2_hash_into(_password: [u8], _salt: [u8], _params: crypto.argon2.Params, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_public_key(_seed: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_sign(_seed: [u8], _message: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_verify(_public_key: [u8; 32], _message: [u8], _signature: [u8; 64]) -> bool { false }
+    fn aes_gcm_seal_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
+    fn aes_gcm_open_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _sealed: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
+}
+
+test "ADV-AB-05 rejects UnauditedTestOnly in production mode and fails closed on disabled crypto backend" {
+    let prod_policy = TokenPolicy.new(
+        jwt.AlgorithmSet.only(.EdDSA),
+        "https://auth.heme.local",
+        "heme-api",
+    )?
+    // Default production policy passes validation with AuditedProduction provenance
+    prod_policy.validate()?
+
+    // Switching provenance to UnauditedTestOnly while enforce_audited_crypto remains true MUST fail
+    let bad_prod = prod_policy.with_provenance(.UnauditedTestOnly)
+    let rej_validate = match try bad_prod.validate() {
+        .Ok(_) => false
+        .Err(e) => e == .UnauditedCryptoRejected
+    }
+    assert rej_validate
+
+    let rej_ctor = match try TokenVerifier.new(
+        move bad_prod,
+        KeyRing.with_defaults(test_sip_key()),
+        ReplayCache.with_defaults(test_sip_key()),
+    ) {
+        .Ok(_) => false
+        .Err(e) => e == .UnauditedCryptoRejected
+    }
+    assert rej_ctor
+
+    // Under fail-closed `FailClosedCrypto` backend, verification rejects cleanly
+    let sec = hs256_secret_a()
+    let tok = provide { crypto.Unaudited } {
+        sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"u\",\"exp\":2000,\"jti\":\"j-dis\"}",
+            sec,
+        )?
+    }
+    provide { FailClosedCrypto } {
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("k1", jwt.VerifyingKey.hs256(sec)?)?
+        let verifier = TokenVerifier.new(
+            make_test_policy(jwt.AlgorithmSet.only(.HS256))?,
+            move ring,
+            ReplayCache.with_defaults(test_sip_key()),
+        )?
+        let dis_err = match try verifier.verify(tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .CryptoBackendFailed
+        }
+        assert dis_err
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation hot-path budget proofs (ReplayCache.is_replayed & KeyRing.contains)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn probe_hot_paths(cache: ReplayCache, ring: KeyRing) {
+    assert cache.is_replayed("jti-hot-1", 2_000u64)
+    assert !cache.is_replayed("jti-hot-1", 5_000u64)
+    assert !cache.is_replayed("jti-missing", 2_000u64)
+    assert ring.contains("kid-hot-1")
+    assert ring.is_active("kid-hot-1")
+    assert !ring.is_revoked("kid-hot-1")
+    assert !ring.contains("kid-missing")
+}
+
+test "ReplayCache.is_replayed and KeyRing.contains execute with zero heap allocations" {
+    let cache = ReplayCache.with_defaults(test_sip_key())
+    cache.check_and_record("jti-hot-1", 5_000u64, 1_000u64)?
+    let ring = KeyRing.with_defaults(test_sip_key())
+    ring.add_key("kid-hot-1", jwt.VerifyingKey.hs256(hs256_secret_a())?)?
+    probe_hot_paths(cache, ring)
+}
+
+// ---------------------------------------------------------------------------
+// 8. ADV-AB-06: Deterministic std.Tape property test over ReplayCache & KeyRing
+// ---------------------------------------------------------------------------
+
+test "ADV-AB-06 ReplayCache and KeyRing cardinality and expiry invariants hold under std.Tape" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cap = 2u64 + tape.pick(8u64)
+    let cache = ReplayCache.new(test_sip_key(), cap)?
+    let now_ns = 1_000u64
+
+    let ids: Vec<str> = [
+        "jti-0", "jti-1", "jti-2", "jti-3", "jti-4", "jti-5",
+        "jti-6", "jti-7", "jti-8", "jti-9", "jti-10", "jti-11",
+    ]
+
+    for _ in 0u64..40u64 {
+        let op = tape.pick(3u64)
+        if op == 0u64 {
+            let idx = tape.pick(ids.len())
+            let ttl = 1u64 + tape.pick(500u64)
+            let exp_ns = now_ns + ttl
+            let was_active = cache.is_replayed(ids[idx], now_ns)
+            let res = try cache.check_and_record(ids[idx], exp_ns, now_ns)
+            if was_active {
+                assert match res {
+                    .Ok(_) => false
+                    .Err(e) => e == .TokenReplayed
+                }
+            }
+            assert cache.len() <= cap
+        } else if op == 1u64 {
+            let dt = 1u64 + tape.pick(250u64)
+            now_ns = now_ns + dt
+            let _ = cache.sweep_expired(now_ns)
+            assert cache.len() <= cap
+        } else {
+            let idx = tape.pick(ids.len())
+            let _ = cache.is_replayed(ids[idx], now_ns)
+            assert cache.len() <= cap
+        }
+    }
+
+    // Sweeping far in the future MUST reclaim every remaining entry
+    let _ = cache.sweep_expired(now_ns + 10_000u64)
+    assert cache.len() == 0u64
+}

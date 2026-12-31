@@ -1,0 +1,363 @@
+/// HashDoS-safe, cardinality-bounded `KeyRing` (JWKS key rotation & immediate wipe-on-revoke)
+/// and `ReplayCache` (bounded `jti -> exp_ns` replay defense with deterministic expiry sweep)
+/// for `heme.antibody`.
+///
+/// Plain-English engineering summary: indexes `jwt.VerifyingKey` instances and active `jti`
+/// tokens inside keyed `std.SecureMap` tables (SipHash-1-3) capped at `MAX_KEYS` (`256`) and
+/// `MAX_JTI_ENTRIES` (`16_384`), preventing HashDoS, OOM floods, unknown/revoked `kid` abuse,
+/// and stateless JWT replay within token lifetimes.
+namespace heme.antibody
+
+priv fn is_visible_ascii(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+priv fn has_dot_dot(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 {
+        return false
+    }
+    for i in 0u64..(n - 1u64) {
+        if s.byte(i) == '.' && s.byte(i + 1u64) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a JWT `kid` identifier (`1..=MAX_KID_BYTES`, printable ASCII without whitespace,
+/// control bytes, or `..` traversal sequences). Zero heap allocations.
+pub fn validate_kid(kid: str) fails { AntibodyError } {
+    let n = kid.len()
+    if n == 0u64 || n > MAX_KID_BYTES {
+        fail AntibodyError.UnknownKey
+    }
+    if has_dot_dot(kid) {
+        fail AntibodyError.UnknownKey
+    }
+    for i in 0u64..n {
+        let b = kid.byte(i)
+        if !is_visible_ascii(b) || b == '/' || b == '\\' {
+            fail AntibodyError.UnknownKey
+        }
+    }
+}
+
+/// Validates a JWT `jti` identifier (`1..=MAX_JTI_BYTES`, printable ASCII without whitespace
+/// or control bytes). Zero heap allocations.
+pub fn validate_jti(jti: str) fails { AntibodyError } {
+    let n = jti.len()
+    if n == 0u64 || n > MAX_JTI_BYTES {
+        fail AntibodyError.InvalidClaims
+    }
+    for i in 0u64..n {
+        if !is_visible_ascii(jti.byte(i)) {
+            fail AntibodyError.InvalidClaims
+        }
+    }
+}
+
+priv struct KeyEntry {
+    pub key: jwt.VerifyingKey
+    pub revoked: bool
+}
+
+/// HashDoS-safe, cardinality-bounded JWKS verifying-key ring backed by keyed `std.SecureMap`
+/// (`SipHash-1-3`) with explicit key rotation and immediate cryptographic zeroization on revoke.
+pub struct KeyRing {
+    priv entries: std.SecureMap<str, KeyEntry>
+    priv max_keys: u64
+    priv active_count: u64
+    priv revoked_count: u64
+}
+
+/// Constructs an empty `KeyRing` keyed by `sip_key` with strict ceiling `1 <= max_keys <= MAX_KEYS`.
+pub fn KeyRing.new(sip_key: std.crypto.SipKey, max_keys: u64) -> KeyRing fails { AntibodyError } {
+    if max_keys == 0u64 || max_keys > MAX_KEYS {
+        fail AntibodyError.InvalidConfig
+    }
+    KeyRing {
+        entries: heme.core.secure_map_with_key<str, KeyEntry>(sip_key),
+        max_keys,
+        active_count: 0u64,
+        revoked_count: 0u64,
+    }
+}
+
+/// Constructs an empty `KeyRing` using the default `MAX_KEYS` (`256`) ceiling.
+pub fn KeyRing.with_defaults(sip_key: std.crypto.SipKey) -> KeyRing {
+    KeyRing {
+        entries: heme.core.secure_map_with_key<str, KeyEntry>(sip_key),
+        max_keys: MAX_KEYS,
+        active_count: 0u64,
+        revoked_count: 0u64,
+    }
+}
+
+/// Total number of tracked `kid` slots (active + revoked).
+pub fn KeyRing.len(ring: KeyRing) -> u64 { ring.entries.len() }
+
+/// Number of currently active (non-revoked) verifying keys.
+pub fn KeyRing.active_len(ring: KeyRing) -> u64 { ring.active_count }
+
+/// Number of currently revoked `kid` tombstones retained to emit `KeyRevoked`.
+pub fn KeyRing.revoked_len(ring: KeyRing) -> u64 { ring.revoked_count }
+
+/// Configured hard ceiling on total tracked `kid` entries.
+pub fn KeyRing.max_keys(ring: KeyRing) -> u64 { ring.max_keys }
+
+/// Returns `true` iff no keys or tombstones are registered.
+pub fn KeyRing.is_empty(ring: KeyRing) -> bool { ring.entries.is_empty() }
+
+/// Returns `true` iff `kid` exists in `ring` (active or revoked). Zero heap allocations.
+pub fn KeyRing.contains(ring: KeyRing, kid: str) -> bool {
+    ring.entries.contains_str(kid)
+}
+
+/// Returns `true` iff `kid` is registered and active (not revoked or wiped). Zero heap allocations.
+pub fn KeyRing.is_active(ring: KeyRing, kid: str) -> bool {
+    match ring.entries.get_view_str(kid) {
+        .Some(entry) => !entry.revoked && !entry.key.is_wiped()
+        .None => false
+    }
+}
+
+/// Returns `true` iff `kid` is registered as revoked. Zero heap allocations.
+pub fn KeyRing.is_revoked(ring: KeyRing, kid: str) -> bool {
+    match ring.entries.get_view_str(kid) {
+        .Some(entry) => entry.revoked || entry.key.is_wiped()
+        .None => false
+    }
+}
+
+/// Registers a new active verifying key under `kid`.
+/// Fails closed if `kid` is malformed (`InvalidConfig`), `key` is already wiped (`InvalidConfig`),
+/// `kid` already exists (`InvalidConfig`; use `rotate_key` to replace), or `ring.len() >= max_keys`
+/// (`KeyRingFull`).
+pub fn KeyRing.add_key(
+    mut ring: KeyRing,
+    kid: str,
+    move key: jwt.VerifyingKey,
+) fails { AntibodyError } {
+    let valid_kid = try {
+        validate_kid(kid)?
+        true
+    } catch {
+        AntibodyError.UnknownKey => false
+        _ => ?
+    }
+    if !valid_kid || key.is_wiped() {
+        fail AntibodyError.InvalidConfig
+    }
+    if ring.entries.contains_str(kid) {
+        fail AntibodyError.InvalidConfig
+    }
+    if ring.entries.len() >= ring.max_keys {
+        fail AntibodyError.KeyRingFull { max_keys: ring.max_keys }
+    }
+    ring.entries.insert(kid.clone(), KeyEntry { key, revoked: false })
+    ring.active_count = ring.active_count + 1u64
+}
+
+/// Rotates `kid` to `new_key`, wiping any previous key material in place. If `kid` was not yet
+/// present, inserts it subject to `max_keys` (`KeyRingFull`).
+pub fn KeyRing.rotate_key(
+    mut ring: KeyRing,
+    kid: str,
+    move new_key: jwt.VerifyingKey,
+) fails { AntibodyError } {
+    let valid_kid = try {
+        validate_kid(kid)?
+        true
+    } catch {
+        AntibodyError.UnknownKey => false
+        _ => ?
+    }
+    if !valid_kid || new_key.is_wiped() {
+        fail AntibodyError.InvalidConfig
+    }
+    match ring.entries.index_of_str_opt(kid) {
+        .Some(idx) => {
+            let vals = ring.entries.values_view_mut()
+            let was_revoked = vals[idx].revoked
+            vals[idx].key.wipe()
+            vals[idx].key = move new_key
+            vals[idx].revoked = false
+            if was_revoked {
+                ring.revoked_count = heme.core.saturating_sub_u64(ring.revoked_count, 1u64)
+                ring.active_count = ring.active_count + 1u64
+            }
+        }
+        .None => {
+            if ring.entries.len() >= ring.max_keys {
+                fail AntibodyError.KeyRingFull { max_keys: ring.max_keys }
+            }
+            ring.entries.insert(kid.clone(), KeyEntry { key: new_key, revoked: false })
+            ring.active_count = ring.active_count + 1u64
+        }
+    }
+}
+
+/// Immediately zeroizes the verifying key for `kid` and retains a revoked tombstone so future
+/// tokens naming `kid` fail with `AntibodyError.KeyRevoked`. Returns `true` iff `kid` existed
+/// and transitioned from active to revoked.
+pub fn KeyRing.revoke_key(mut ring: KeyRing, kid: str) -> bool {
+    match ring.entries.index_of_str_opt(kid) {
+        .Some(idx) => {
+            let vals = ring.entries.values_view_mut()
+            vals[idx].key.wipe()
+            if !vals[idx].revoked {
+                vals[idx].revoked = true
+                ring.active_count = heme.core.saturating_sub_u64(ring.active_count, 1u64)
+                ring.revoked_count = ring.revoked_count + 1u64
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+/// Permanently removes `kid` from `ring`, wiping its key material and freeing its capacity slot.
+/// Returns `true` iff `kid` existed.
+pub fn KeyRing.remove_key(mut ring: KeyRing, kid: str) -> bool {
+    match ring.entries.remove(kid.clone()) {
+        .Some(removed) => {
+            let entry = move removed
+            entry.key.wipe()
+            if entry.revoked {
+                ring.revoked_count = heme.core.saturating_sub_u64(ring.revoked_count, 1u64)
+            } else {
+                ring.active_count = heme.core.saturating_sub_u64(ring.active_count, 1u64)
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Resolves an active verifying key for `kid` without copying key material.
+/// Fails `AntibodyError.UnknownKey` if `kid` is malformed or absent, or
+/// `AntibodyError.KeyRevoked` if `kid` has been revoked or wiped.
+pub fn KeyRing.get_key(
+    ring: KeyRing,
+    kid: str,
+) -> view jwt.VerifyingKey from { ring } fails { AntibodyError } {
+    validate_kid(kid)?
+    match ring.entries.get_view_str(kid) {
+        .Some(entry) => {
+            if entry.revoked || entry.key.is_wiped() {
+                fail AntibodyError.KeyRevoked
+            }
+            entry.key
+        }
+        .None => fail AntibodyError.UnknownKey
+    }
+}
+
+/// HashDoS-safe, cardinality-bounded `jti` replay cache mapping `jti -> exp_ns` in a keyed
+/// `std.SecureMap` (`SipHash-1-3`) with strict fail-closed saturation and deterministic sweeping.
+pub struct ReplayCache {
+    priv entries: std.SecureMap<str, u64>
+    priv max_entries: u64
+    priv total_checked: u64
+    priv total_replayed: u64
+    priv total_swept: u64
+}
+
+/// Constructs an empty `ReplayCache` keyed by `sip_key` with ceiling `1 <= max_entries <= MAX_JTI_ENTRIES`.
+pub fn ReplayCache.new(
+    sip_key: std.crypto.SipKey,
+    max_entries: u64,
+) -> ReplayCache fails { AntibodyError } {
+    if max_entries == 0u64 || max_entries > MAX_JTI_ENTRIES {
+        fail AntibodyError.InvalidConfig
+    }
+    ReplayCache {
+        entries: heme.core.secure_map_with_key<str, u64>(sip_key),
+        max_entries,
+        total_checked: 0u64,
+        total_replayed: 0u64,
+        total_swept: 0u64,
+    }
+}
+
+/// Constructs an empty `ReplayCache` with the default `MAX_JTI_ENTRIES` (`16_384`) ceiling.
+pub fn ReplayCache.with_defaults(sip_key: std.crypto.SipKey) -> ReplayCache {
+    ReplayCache {
+        entries: heme.core.secure_map_with_key<str, u64>(sip_key),
+        max_entries: MAX_JTI_ENTRIES,
+        total_checked: 0u64,
+        total_replayed: 0u64,
+        total_swept: 0u64,
+    }
+}
+
+pub fn ReplayCache.len(cache: ReplayCache) -> u64 { cache.entries.len() }
+pub fn ReplayCache.is_empty(cache: ReplayCache) -> bool { cache.entries.is_empty() }
+pub fn ReplayCache.max_entries(cache: ReplayCache) -> u64 { cache.max_entries }
+pub fn ReplayCache.total_checked(cache: ReplayCache) -> u64 { cache.total_checked }
+pub fn ReplayCache.total_replayed(cache: ReplayCache) -> u64 { cache.total_replayed }
+pub fn ReplayCache.total_swept(cache: ReplayCache) -> u64 { cache.total_swept }
+
+/// Zero-allocation O(1) probe returning `true` iff `jti` is currently recorded and unexpired at
+/// `now_ns` (`now_ns < exp_ns`). Safe to call under `@budget(max_heap_allocs: 0)`.
+pub fn ReplayCache.is_replayed(cache: ReplayCache, jti: str, now_ns: u64) -> bool {
+    match cache.entries.get_view_str(jti) {
+        .Some(exp_ns) => now_ns < exp_ns
+        .None => false
+    }
+}
+
+/// Atomically checks whether `jti` has already been seen (failing `AntibodyError.TokenReplayed`
+/// while unexpired) and records `(jti -> exp_ns)` otherwise.
+///
+/// Fails closed with:
+/// - `AntibodyError.InvalidClaims` if `jti` fails lexical validation.
+/// - `AntibodyError.TokenExpired` if `now_ns >= exp_ns`.
+/// - `AntibodyError.TokenReplayed` if an active entry for `jti` already exists.
+/// - `AntibodyError.ReplayCacheFull` if `cache.len() >= cache.max_entries` on an unseen `jti`.
+pub fn ReplayCache.check_and_record(
+    mut cache: ReplayCache,
+    jti: str,
+    exp_ns: u64,
+    now_ns: u64,
+) fails { AntibodyError } {
+    validate_jti(jti)?
+    if now_ns >= exp_ns {
+        fail AntibodyError.TokenExpired
+    }
+    cache.total_checked = heme.core.saturating_add_u64(cache.total_checked, 1u64)
+
+    match cache.entries.index_of_str_opt(jti) {
+        .Some(idx) => {
+            let vals = cache.entries.values_view_mut()
+            if now_ns < vals[idx] {
+                cache.total_replayed = heme.core.saturating_add_u64(cache.total_replayed, 1u64)
+                fail AntibodyError.TokenReplayed
+            }
+            vals[idx] = exp_ns
+        }
+        .None => {
+            if cache.entries.len() >= cache.max_entries {
+                fail AntibodyError.ReplayCacheFull { max_entries: cache.max_entries }
+            }
+            cache.entries.insert(jti.clone(), exp_ns)
+        }
+    }
+}
+
+/// Deterministically reclaims every `jti` entry whose expiration `exp_ns <= now_ns` and returns
+/// the number of reclaimed slots.
+pub fn ReplayCache.sweep_expired(mut cache: ReplayCache, now_ns: u64) -> u64 {
+    let before = cache.entries.len()
+    cache.entries.retain(|_, exp_ns| now_ns < exp_ns)
+    let swept = before - cache.entries.len()
+    cache.total_swept = heme.core.saturating_add_u64(cache.total_swept, swept)
+    swept
+}
+
+/// Clears all tracked `jti` entries while preserving allocated capacity and `SipKey`.
+pub fn ReplayCache.clear(mut cache: ReplayCache) {
+    cache.entries.clear()
+}
