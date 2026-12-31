@@ -66,7 +66,7 @@ test "HTTP 404, 413 payload ceiling, missing principal 403, IPv6-mapped SSRF 403
             )
             assert res_413.status == 413u16
 
-            // Missing principal header fails closed with 403 IMM_PRINCIPAL_MISSING
+            // Missing principal header fails closed with 401 Unauthorized (IMM_PRINCIPAL_MISSING)
             let res_no_princ = http.call_req(
                 http.TestReq.post("/api/v1/orders")
                     .header("X-Client-Key", "client-anon")
@@ -74,7 +74,7 @@ test "HTTP 404, 413 payload ceiling, missing principal 403, IPv6-mapped SSRF 403
                     .body_json("{\"tenant\":\"tenant-a\",\"item\":\"x\",\"quantity\":1}"),
                 cfg,
             )
-            assert res_no_princ.status == 403u16
+            assert res_no_princ.status == 401u16
 
             // Explicit deny role (`suspended`) overrides everything with 403
             let res_susp = http.call_req(

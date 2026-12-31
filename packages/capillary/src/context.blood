@@ -125,15 +125,31 @@ pub fn validate_json_body(
     }
 }
 
-/// Maps an optional `X-Priority` header onto `heme.coagulation.PriorityTier`.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, lower_b: str) -> bool {
+    if a.len() != lower_b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != lower_b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Maps an optional `X-Priority` header case-insensitively onto `heme.coagulation.PriorityTier`.
 pub fn parse_priority_header(raw: Option<str>) -> heme.coagulation.PriorityTier {
     match raw {
         .Some(v) => {
-            if v == "critical" {
+            if eq_ascii_ci(v, "critical") {
                 .Critical
-            } else if v == "high" {
+            } else if eq_ascii_ci(v, "high") {
                 .High
-            } else if v == "best-effort" {
+            } else if eq_ascii_ci(v, "best-effort") {
                 .BestEffort
             } else {
                 .Normal
@@ -143,14 +159,53 @@ pub fn parse_priority_header(raw: Option<str>) -> heme.coagulation.PriorityTier 
     }
 }
 
-/// Extracts and validates HEME HTTP headers (`X-Client-Key`, `X-Correlation-Id`, `traceparent`,
-/// `X-Subject`, `X-Tenant`, `X-Role`, `X-Priority`) into a bounded `heme.plasma.RequestContext`.
-pub fn extract_request_context(
+/// Splits a comma-separated `X-Role` header into individual trimmed non-empty role names.
+pub fn parse_roles_header(raw: str) -> Vec<str> {
+    let roles: Vec<str> = Vec.new()
+    let n = raw.len()
+    let pos = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && raw.byte(end) != ',' {
+            end = end + 1u64
+        }
+        let lo = pos
+        let hi = end
+        while lo < hi && (raw.byte(lo) == ' ' || raw.byte(lo) == '\t') {
+            lo = lo + 1u64
+        }
+        while hi > lo && (raw.byte(hi - 1u64) == ' ' || raw.byte(hi - 1u64) == '\t') {
+            hi = hi - 1u64
+        }
+        if hi > lo {
+            let buf = std.bytes.Bytes.with_capacity(hi - lo)
+            for i in lo..hi {
+                buf.push_byte(raw.byte(i))
+            }
+            let part = buf.into_str_lossy()
+            roles.push(part)
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1u64
+    }
+    roles
+}
+
+/// Extracts and validates HEME HTTP headers into a bounded `heme.plasma.RequestContext`.
+///
+/// Security (`CORE-D4`): `X-Subject`, `X-Tenant`, and `X-Role` identity headers are promoted into
+/// `RequestContext.principal` and `roles` ONLY when `trust_proxy_headers == true` (for services
+/// behind a verified mTLS/gateway terminator); when `false` (default), callers must authenticate
+/// explicitly (e.g. via `heme.antibody`).
+pub fn extract_request_context_with_policy(
     req: http.Request,
     sip_key: std.crypto.SipKey,
     now_ns: u64,
     default_timeout_ns: u64,
     max_header_bytes: u64,
+    trust_proxy_headers: bool,
 ) -> ExtractedContext fails { CapillaryError } {
     let client_hdr = validate_optional_header(req, "X-Client-Key", max_header_bytes)?
     let corr_hdr = validate_optional_header(req, "X-Correlation-Id", max_header_bytes)?
@@ -214,41 +269,45 @@ pub fn extract_request_context(
         }
     }
 
-    match subj_hdr {
-        .Some(subj) => {
-            let princ = try {
-                heme.plasma.PrincipalRef.new(subj, tenant_hdr, "verified-header")?
-            } catch {
-                heme.plasma.PlasmaError.InvalidPrincipal
-                | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
-                | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
-                | heme.plasma.PlasmaError.KeyTooLong { .. }
-                | heme.plasma.PlasmaError.ValueTooLong { .. }
-                | heme.plasma.PlasmaError.InvalidKey
-                | heme.plasma.PlasmaError.SensitiveKeyRejected
-                | heme.plasma.PlasmaError.InvalidValue
-                | heme.plasma.PlasmaError.DeadlineWidened { .. }
-                | heme.plasma.PlasmaError.InvalidTraceparent
-                | heme.plasma.PlasmaError.InvalidBaggageHeader => {
-                    fail CapillaryError.InvalidContext {
-                        code: "PLASMA_INVALID_PRINCIPAL",
-                        detail: "invalid principal header",
+    let roles: Vec<str> = Vec.new()
+    if trust_proxy_headers {
+        match subj_hdr {
+            .Some(subj) => {
+                let princ = try {
+                    heme.plasma.PrincipalRef.new(subj, tenant_hdr, "trusted-proxy-header")?
+                } catch {
+                    heme.plasma.PlasmaError.InvalidPrincipal
+                    | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+                    | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+                    | heme.plasma.PlasmaError.KeyTooLong { .. }
+                    | heme.plasma.PlasmaError.ValueTooLong { .. }
+                    | heme.plasma.PlasmaError.InvalidKey
+                    | heme.plasma.PlasmaError.SensitiveKeyRejected
+                    | heme.plasma.PlasmaError.InvalidValue
+                    | heme.plasma.PlasmaError.DeadlineWidened { .. }
+                    | heme.plasma.PlasmaError.InvalidTraceparent
+                    | heme.plasma.PlasmaError.InvalidBaggageHeader => {
+                        fail CapillaryError.InvalidContext {
+                            code: "PLASMA_INVALID_PRINCIPAL",
+                            detail: "invalid principal header",
+                        }
                     }
                 }
+                ctx = ctx.with_principal(move princ)
             }
-            ctx = ctx.with_principal(move princ)
+            .None => ()
         }
-        .None => ()
+        match role_hdr {
+            .Some(r) => {
+                roles = parse_roles_header(r)
+            }
+            .None => ()
+        }
     }
 
     let client_key = match client_hdr {
         .Some(k) => k
         .None => "default-client"
-    }
-    let roles: Vec<str> = Vec.new()
-    match role_hdr {
-        .Some(r) => roles.push(r)
-        .None => ()
     }
 
     ExtractedContext {
@@ -258,6 +317,19 @@ pub fn extract_request_context(
         priority: parse_priority_header(prio_hdr),
         traceparent_echo: tp_echo,
     }
+}
+
+/// Safe-by-default context extractor (`trust_proxy_headers == false`): validates headers,
+/// `X-Correlation-Id`, `traceparent`, and `X-Priority` without promoting unsigned proxy identity
+/// headers into `PrincipalRef`.
+pub fn extract_request_context(
+    req: http.Request,
+    sip_key: std.crypto.SipKey,
+    now_ns: u64,
+    default_timeout_ns: u64,
+    max_header_bytes: u64,
+) -> ExtractedContext fails { CapillaryError } {
+    extract_request_context_with_policy(req, sip_key, now_ns, default_timeout_ns, max_header_bytes, false)?
 }
 
 /// Attaches `X-Correlation-Id` and (when present on `ctx`) formatted W3C `traceparent` headers

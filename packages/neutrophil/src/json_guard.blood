@@ -71,7 +71,100 @@ priv fn is_valid_json_escape(b: u8) -> bool {
         || b == 't'
 }
 
+priv fn hex_val(b: u8) -> u16 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u16()
+    } else if b >= 'a' && b <= 'f' {
+        (10u8 + (b - 'a')).to_u16()
+    } else {
+        (10u8 + (b - 'A')).to_u16()
+    }
+}
+
+priv fn parse_hex4_bytes(bytes: [u8], pos: u64) -> u16 fails { NeutrophilError } {
+    if pos + 3u64 >= bytes.len {
+        fail NeutrophilError.JsonMalformed { at: pos }
+    }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1u64]
+    let b2 = bytes[pos + 2u64]
+    let b3 = bytes[pos + 3u64]
+    if !is_hex_digit(b0) || !is_hex_digit(b1) || !is_hex_digit(b2) || !is_hex_digit(b3) {
+        fail NeutrophilError.JsonMalformed { at: pos }
+    }
+    (hex_val(b0) << 12u16) | (hex_val(b1) << 8u16) | (hex_val(b2) << 4u16) | hex_val(b3)
+}
+
+priv fn parse_hex4_str(text: str, pos: u64) -> u16 fails { NeutrophilError } {
+    if pos + 3u64 >= text.len() {
+        fail NeutrophilError.JsonMalformed { at: pos }
+    }
+    let b0 = text.byte(pos)
+    let b1 = text.byte(pos + 1u64)
+    let b2 = text.byte(pos + 2u64)
+    let b3 = text.byte(pos + 3u64)
+    if !is_hex_digit(b0) || !is_hex_digit(b1) || !is_hex_digit(b2) || !is_hex_digit(b3) {
+        fail NeutrophilError.JsonMalformed { at: pos }
+    }
+    (hex_val(b0) << 12u16) | (hex_val(b1) << 8u16) | (hex_val(b2) << 4u16) | hex_val(b3)
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// Validates one multi-byte UTF-8 sequence starting at `bytes[i]` (`bytes[i] >= 0x80`),
+/// rejecting overlong encodings, UTF-16 surrogates (`U+D800..=U+DFFF`), and codepoints
+/// above `U+10FFFF` (`SEC-17`). Returns the sequence byte length (`2`, `3`, or `4`).
+priv fn validate_utf8_seq_bytes(bytes: [u8], i: u64) -> u64 fails { NeutrophilError } {
+    let n = bytes.len
+    let b0 = bytes[i]
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if i + 1u64 >= n || !is_utf8_cont(bytes[i + 1u64]) {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        return 2u64
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if i + 2u64 >= n {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        let b1 = bytes[i + 1u64]
+        let b2 = bytes[i + 2u64]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        return 3u64
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if i + 3u64 >= n {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        let b1 = bytes[i + 1u64]
+        let b2 = bytes[i + 2u64]
+        let b3 = bytes[i + 3u64]
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) || !is_utf8_cont(b3) {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+            fail NeutrophilError.JsonMalformed { at: i }
+        }
+        return 4u64
+    }
+    fail NeutrophilError.JsonMalformed { at: i }
+}
+
 /// Scans a JSON string literal starting at the opening `"` byte `start` inside `bytes`.
+/// Enforces strict RFC 8259 UTF-8 validity and UTF-16 surrogate-pair validity (`SEC-17`).
 /// Returns the byte offset immediately after the closing `"`. Zero heap allocations.
 priv fn scan_json_string_bytes(bytes: [u8], start: u64, max_string_bytes: u64) -> u64 fails { NeutrophilError } {
     let n = bytes.len
@@ -92,14 +185,8 @@ priv fn scan_json_string_bytes(bytes: [u8], start: u64, max_string_bytes: u64) -
             }
             let esc = bytes[i]
             if esc == 'u' {
-                if i + 4u64 >= n {
-                    fail NeutrophilError.JsonMalformed { at: i }
-                }
-                if !is_hex_digit(bytes[i + 1u64])
-                    || !is_hex_digit(bytes[i + 2u64])
-                    || !is_hex_digit(bytes[i + 3u64])
-                    || !is_hex_digit(bytes[i + 4u64])
-                {
+                let unit = parse_hex4_bytes(bytes, i + 1u64)?
+                if unit >= 0xDC00u16 && unit <= 0xDFFFu16 {
                     fail NeutrophilError.JsonMalformed { at: i }
                 }
                 content_bytes = content_bytes + 6u64
@@ -107,6 +194,20 @@ priv fn scan_json_string_bytes(bytes: [u8], start: u64, max_string_bytes: u64) -
                     fail NeutrophilError.JsonStringTooLong { max_bytes: max_string_bytes }
                 }
                 i = i + 5u64
+                if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
+                    if i + 5u64 >= n || bytes[i] != '\\' || bytes[i + 1u64] != 'u' {
+                        fail NeutrophilError.JsonMalformed { at: i }
+                    }
+                    let low = parse_hex4_bytes(bytes, i + 2u64)?
+                    if low < 0xDC00u16 || low > 0xDFFFu16 {
+                        fail NeutrophilError.JsonMalformed { at: i }
+                    }
+                    content_bytes = content_bytes + 6u64
+                    if content_bytes > max_string_bytes {
+                        fail NeutrophilError.JsonStringTooLong { max_bytes: max_string_bytes }
+                    }
+                    i = i + 6u64
+                }
             } else if is_valid_json_escape(esc) {
                 content_bytes = content_bytes + 2u64
                 if content_bytes > max_string_bytes {
@@ -116,6 +217,13 @@ priv fn scan_json_string_bytes(bytes: [u8], start: u64, max_string_bytes: u64) -
             } else {
                 fail NeutrophilError.JsonMalformed { at: i }
             }
+        } else if b >= 0x80u8 {
+            let seq_len = validate_utf8_seq_bytes(bytes, i)?
+            content_bytes = content_bytes + seq_len
+            if content_bytes > max_string_bytes {
+                fail NeutrophilError.JsonStringTooLong { max_bytes: max_string_bytes }
+            }
+            i = i + seq_len
         } else {
             content_bytes = content_bytes + 1u64
             if content_bytes > max_string_bytes {
@@ -388,14 +496,8 @@ priv fn scan_json_string_str(text: str, start: u64, max_string_bytes: u64) -> u6
             }
             let esc = text.byte(i)
             if esc == 'u' {
-                if i + 4u64 >= n {
-                    fail NeutrophilError.JsonMalformed { at: i }
-                }
-                if !is_hex_digit(text.byte(i + 1u64))
-                    || !is_hex_digit(text.byte(i + 2u64))
-                    || !is_hex_digit(text.byte(i + 3u64))
-                    || !is_hex_digit(text.byte(i + 4u64))
-                {
+                let unit = parse_hex4_str(text, i + 1u64)?
+                if unit >= 0xDC00u16 && unit <= 0xDFFFu16 {
                     fail NeutrophilError.JsonMalformed { at: i }
                 }
                 content_bytes = content_bytes + 6u64
@@ -403,6 +505,20 @@ priv fn scan_json_string_str(text: str, start: u64, max_string_bytes: u64) -> u6
                     fail NeutrophilError.JsonStringTooLong { max_bytes: max_string_bytes }
                 }
                 i = i + 5u64
+                if unit >= 0xD800u16 && unit <= 0xDBFFu16 {
+                    if i + 5u64 >= n || text.byte(i) != '\\' || text.byte(i + 1u64) != 'u' {
+                        fail NeutrophilError.JsonMalformed { at: i }
+                    }
+                    let low = parse_hex4_str(text, i + 2u64)?
+                    if low < 0xDC00u16 || low > 0xDFFFu16 {
+                        fail NeutrophilError.JsonMalformed { at: i }
+                    }
+                    content_bytes = content_bytes + 6u64
+                    if content_bytes > max_string_bytes {
+                        fail NeutrophilError.JsonStringTooLong { max_bytes: max_string_bytes }
+                    }
+                    i = i + 6u64
+                }
             } else if is_valid_json_escape(esc) {
                 content_bytes = content_bytes + 2u64
                 if content_bytes > max_string_bytes {
@@ -660,4 +776,69 @@ pub fn validate_json_complexity(text: str, cfg: JsonGuardConfig) -> JsonGuardSta
         tokens_seen,
         object_keys_seen,
     }
+}
+
+priv fn check_no_dup_keys_value(
+    mut p: std.json.Pull,
+    depth: u64,
+    max_depth: u64,
+) fails { NeutrophilError, std.json.Bad } {
+    if depth > max_depth {
+        fail NeutrophilError.JsonDepthExceeded { max_depth }
+    }
+    match p.peek_kind()? {
+        .Object => {
+            p.enter_object()?
+            let seen: std.BTreeSet<str> = std.BTreeSet.new()
+            while true {
+                let .Some(raw_key) = p.next_field_key()? else { break }
+                let decoded_key = if raw_key.find_byte_opt('\\') is .Some(_) {
+                    std.json.key_str(raw_key)?
+                } else {
+                    try {
+                        std.bytes.to_str(raw_key)?
+                    } catch {
+                        std.Malformed { at } => fail NeutrophilError.JsonMalformed { at }
+                    }
+                }
+                if !seen.insert(move decoded_key) {
+                    fail NeutrophilError.JsonMalformed { at: p.offset() }
+                }
+                check_no_dup_keys_value(mut p, depth + 1u64, max_depth)?
+            }
+        }
+        .Array => {
+            p.enter_array()?
+            while true {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                check_no_dup_keys_value(mut p, depth + 1u64, max_depth)?
+            }
+        }
+        .Str | .Number | .Bool | .Null => p.skip_value()?
+    }
+}
+
+/// Validates that `text` is a single RFC 8259 JSON **object** passing every `JsonGuardConfig`
+/// complexity, UTF-8, and UTF-16 surrogate bound AND containing zero duplicate keys (including
+/// Unicode-escaped equivalents such as `"path"` vs `"\u0070ath"`) at any nesting level (`SEC-17`).
+pub fn validate_json_object_no_dup_keys(
+    text: str,
+    cfg: JsonGuardConfig,
+) -> JsonGuardStats fails { NeutrophilError } {
+    let stats = validate_json_complexity(text, cfg)?
+    let raw: [u8] = text
+    try {
+        let p = std.json.Pull.with_surrogates(raw, .Reject)
+        if !(p.peek_kind()? is .Object) {
+            fail NeutrophilError.JsonMalformed { at: p.offset() }
+        }
+        check_no_dup_keys_value(mut p, 0u64, cfg.max_depth)?
+        if !p.at_end() {
+            fail NeutrophilError.JsonMalformed { at: p.offset() }
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail NeutrophilError.JsonMalformed { at }
+        _ => ?
+    }
+    stats
 }

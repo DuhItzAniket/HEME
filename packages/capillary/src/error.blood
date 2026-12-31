@@ -36,6 +36,7 @@ pub enum CapillaryError {
     PayloadTooLarge { code: str, detail: str }
     JsonRejected { code: str, detail: str }
     InvalidContext { code: str, detail: str }
+    Unauthorized { code: str, detail: str }
     RateLimited { code: str, detail: str, retry_after_ns: u64 }
     AuthzDenied { code: str, detail: str }
     EgressDenied { code: str, detail: str }
@@ -45,11 +46,12 @@ pub enum CapillaryError {
 impl heme.core.ClassifyError for CapillaryError {
     fn error_class(e: CapillaryError) -> heme.core.ErrorClass {
         match e {
-            .InvalidConfig { .. }
-            | .HeaderRejected { .. }
+            .InvalidConfig { .. } => .Internal
+            .HeaderRejected { .. }
             | .PayloadTooLarge { .. }
             | .JsonRejected { .. }
             | .InvalidContext { .. } => .InvalidInput
+            .Unauthorized { .. } => .Unauthorized
             .RateLimited { .. } | .ServiceUnavailable { .. } => .Overloaded
             .AuthzDenied { .. } | .EgressDenied { .. } => .Forbidden
         }
@@ -64,6 +66,7 @@ pub fn CapillaryError.code(e: CapillaryError) -> str {
         .PayloadTooLarge { code, .. } => code.clone()
         .JsonRejected { code, .. } => code.clone()
         .InvalidContext { code, .. } => code.clone()
+        .Unauthorized { code, .. } => code.clone()
         .RateLimited { code, .. } => code.clone()
         .AuthzDenied { code, .. } => code.clone()
         .EgressDenied { code, .. } => code.clone()
@@ -71,13 +74,14 @@ pub fn CapillaryError.code(e: CapillaryError) -> str {
     }
 }
 
-/// Returns the canonical HTTP status code for `e` (`400`, `403`, `413`, `429`, or `503`).
+/// Returns the canonical HTTP status code for `e` (`400`, `401`, `403`, `413`, `429`, `500`, or `503`).
 pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
     match e {
-        .InvalidConfig { .. }
-        | .HeaderRejected { .. }
+        .InvalidConfig { .. } => 500u16
+        .HeaderRejected { .. }
         | .JsonRejected { .. }
         | .InvalidContext { .. } => 400u16
+        .Unauthorized { .. } => 401u16
         .PayloadTooLarge { .. } => 413u16
         .RateLimited { .. } => 429u16
         .AuthzDenied { .. } | .EgressDenied { .. } => 403u16
@@ -85,10 +89,20 @@ pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
     }
 }
 
-/// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
+/// Converts `e` into a structured `heme.core.HemeError` carrying `detail` and preserving
+/// `retry_after_ms` for `RateLimited` failures.
 pub fn CapillaryError.to_heme_error(e: CapillaryError, move detail: str) -> heme.core.HemeError {
-    let cls = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.new(cls, CapillaryError.code(e), move detail)
+    match e {
+        .RateLimited { code, retry_after_ns, .. } => {
+            let ms = heme.core.saturating_add_u64(retry_after_ns, 999_999u64) / 1_000_000u64
+            let clamped_ms = if ms == 0u64 && retry_after_ns > 0u64 { 1u64 } else { ms }
+            heme.core.HemeError.overloaded(code.clone(), move detail, .Some(clamped_ms))
+        }
+        _ => {
+            let cls = heme.core.ClassifyError.error_class(e)
+            heme.core.HemeError.new(cls, CapillaryError.code(e), move detail)
+        }
+    }
 }
 
 /// Rounds `wait_ns` upward into whole RFC 9110 `Retry-After` seconds (`>= 1`).
@@ -108,11 +122,12 @@ priv fn u64_to_decimal(n: u64) -> str {
 /// `Retry-After` header automatically on `429 RateLimited`).
 pub fn error_to_http_response(err: CapillaryError) -> http.Response {
     match err {
-        .InvalidConfig { detail } => http.Response.error_json(400u16, "CAPILLARY_INVALID_CONFIG", detail)
+        .InvalidConfig { detail } => http.Response.error_json(500u16, "CAPILLARY_INVALID_CONFIG", detail)
         .HeaderRejected { code, detail } => http.Response.error_json(400u16, code, detail)
         .PayloadTooLarge { code, detail } => http.Response.error_json(413u16, code, detail)
         .JsonRejected { code, detail } => http.Response.error_json(400u16, code, detail)
         .InvalidContext { code, detail } => http.Response.error_json(400u16, code, detail)
+        .Unauthorized { code, detail } => http.Response.error_json(401u16, code, detail)
         .RateLimited { code, detail, retry_after_ns } => {
             let secs = retry_after_seconds(retry_after_ns)
             http.Response.error_json(429u16, code, detail)

@@ -53,21 +53,8 @@ pub struct ToolSpec {
     pub estimated_cost_units: u64
 }
 
-/// Constructs a validated `ToolSpec`, checking `tool_name`, `heme.immune` `action`/`resource`
-/// syntax, and `1 <= max_arg_bytes <= MAX_TOOL_ARG_BYTES`.
-pub fn ToolSpec.new(
-    tool_name: str,
-    action: str,
-    resource: str,
-    max_arg_bytes: u64,
-    caps: ToolCapabilities,
-    estimated_cost_units: u64,
-) -> ToolSpec fails { AgentError } {
-    validate_tool_name(tool_name)?
-    if max_arg_bytes == 0u64 || max_arg_bytes > MAX_TOOL_ARG_BYTES {
-        fail AgentError.InvalidConfig
-    }
-    let valid_auth_fields = try {
+priv fn validate_tool_auth_fields(action: str, resource: str) -> bool {
+    try {
         heme.immune.validate_action(action)?
         heme.immune.validate_resource(resource)?
         true
@@ -81,7 +68,26 @@ pub fn ToolSpec.new(
         | heme.immune.ImmuneError.PrincipalMissing
         | heme.immune.ImmuneError.ResourceInvalid { .. } => false
     }
-    if !valid_auth_fields {
+}
+
+/// Constructs a validated `ToolSpec`, checking `tool_name`, `heme.immune` `action`/`resource`
+/// syntax, `estimated_cost_units > 0` (`SEC-13`), and `1 <= max_arg_bytes <= MAX_TOOL_ARG_BYTES`.
+pub fn ToolSpec.new(
+    tool_name: str,
+    action: str,
+    resource: str,
+    max_arg_bytes: u64,
+    caps: ToolCapabilities,
+    estimated_cost_units: u64,
+) -> ToolSpec fails { AgentError } {
+    validate_tool_name(tool_name)?
+    if max_arg_bytes == 0u64
+        || max_arg_bytes > MAX_TOOL_ARG_BYTES
+        || estimated_cost_units == 0u64
+    {
+        fail AgentError.InvalidConfig
+    }
+    if !validate_tool_auth_fields(action, resource) {
         fail AgentError.InvalidConfig
     }
     ToolSpec {
@@ -146,10 +152,21 @@ pub fn ToolRegistry.get_view(reg: ToolRegistry, tool_name: str) -> Option<view T
     reg.entries.get_view_str(tool_name)
 }
 
-/// Registers a validated `ToolSpec`, rejecting duplicates or capacity overflow fail-closed.
+/// Registers a validated `ToolSpec`, re-validating every security field (including `action`,
+/// `resource`, `estimated_cost_units > 0`, and `fs_write => requires_fs_scope`) so direct
+/// struct literals cannot bypass constructor validation (`SEC-13` / `SEC-24` / `BB-11`).
 pub fn ToolRegistry.register(mut reg: ToolRegistry, move spec: ToolSpec) fails { AgentError } {
     validate_tool_name(spec.tool_name)?
-    if spec.max_arg_bytes == 0u64 || spec.max_arg_bytes > MAX_TOOL_ARG_BYTES {
+    if spec.max_arg_bytes == 0u64
+        || spec.max_arg_bytes > MAX_TOOL_ARG_BYTES
+        || spec.estimated_cost_units == 0u64
+    {
+        fail AgentError.InvalidConfig
+    }
+    if spec.fs_write && !spec.requires_fs_scope {
+        fail AgentError.InvalidConfig
+    }
+    if !validate_tool_auth_fields(spec.action, spec.resource) {
         fail AgentError.InvalidConfig
     }
     if reg.entries.contains_str(spec.tool_name) {

@@ -193,6 +193,8 @@ test "quarantine_table escalates exponentially, respects max_duration_ns, and ex
         base_duration_ns: 1_000u64,
         max_duration_ns: 3_500u64,
         backoff_factor: 2u64,
+        strike_ttl_ns: 5_000u64,
+        history_ttl_ns: 5_000u64,
     }
     let qt = QuarantineTable.new(test_sip_key(), cfg)?
     assert qt.is_empty() && !qt.is_quarantined("attacker-1", 100u64)
@@ -224,14 +226,65 @@ test "quarantine_table escalates exponentially, respects max_duration_ns, and ex
     assert !qt.release("attacker-1")
     assert !qt.is_quarantined("attacker-1", 4_000u64)
 
-    // Immediate quarantine + sweep_expired reclaims cooled-down subjects while keeping warnings
+    // Immediate quarantine + sweep_expired retains history until history_ttl_ns (5_000),
+    // while active quarantine ends immediately at 8_500!
     let _ = qt.record_violation("warn-only", "MINOR", 5_000u64)?
     let imm = qt.quarantine_immediately("severe-1", "RCE_PROBE", 9_999u64, 5_000u64)?
     assert imm == .Quarantined { strikes: 1u64, quarantine_count: 1u64, expires_at_ns: 8_500u64 }
-    assert qt.sweep_expired(8_499u64) == 0u64
-    assert qt.sweep_expired(8_500u64) == 1u64
+    assert qt.is_quarantined("severe-1", 8_499u64)
     assert !qt.is_quarantined("severe-1", 8_500u64)
+    assert qt.sweep_expired(8_500u64) == 0u64
+    // At t = 10_000, warn-only expired (5_000 + strike_ttl 5_000) while severe-1 history remains until 13_500
+    assert qt.sweep_expired(10_000u64) == 1u64
     assert qt.len() == 1u64
+    // At t = 13_500 (8_500 + history_ttl 5_000), severe-1 history sweeps cleanly
+    assert qt.sweep_expired(13_500u64) == 1u64
+    assert qt.is_empty()
+}
+
+test "regression SEC-07: sub-threshold strikes TTL-expire, backoff history survives cooldown, and record_violation auto-sweeps" {
+    let cfg = QuarantineConfig {
+        max_subjects: 3u64,
+        strike_threshold: 2u64,
+        base_duration_ns: 1_000u64,
+        max_duration_ns: 8_000u64,
+        backoff_factor: 2u64,
+        strike_ttl_ns: 500u64,
+        history_ttl_ns: 5_000u64,
+    }
+    let qt = QuarantineTable.new(test_sip_key(), cfg)?
+
+    // Fill entire table with 3 sub-threshold 1-strike bots at t = 100
+    let _ = qt.record_violation("bot-0", "PROBE", 100u64)?
+    let _ = qt.record_violation("bot-1", "PROBE", 100u64)?
+    let _ = qt.record_violation("bot-2", "PROBE", 100u64)?
+    assert qt.len() == 3u64
+
+    // At t = 200 (< strike_ttl 500), table is full -> QuarantineTableFull
+    let full_now = try {
+        let _ = qt.record_violation("bot-3", "PROBE", 200u64)?
+        false
+    } catch {
+        MacrophageError.QuarantineTableFull { max } => max == 3u64
+        _ => ?
+    }
+    assert full_now
+
+    // At t = 700 (>= 100 + strike_ttl 500), record_violation AUTO-SWEEPS stale bots and succeeds!
+    let s1 = qt.record_violation("repeat-attacker", "BOMB", 700u64)?
+    assert s1 == .Clear { strikes: 1u64 }
+    assert qt.len() == 1u64
+
+    // Strike 2 -> 1st quarantine (base = 1_000 -> until 1_800)
+    let q1 = qt.record_violation("repeat-attacker", "BOMB", 800u64)?
+    assert q1 == .Quarantined { strikes: 2u64, quarantine_count: 1u64, expires_at_ns: 1_800u64 }
+
+    // Cooldown ends at t = 2_000: sweep_expired preserves backoff history (< 1_800 + 5_000)
+    assert !qt.is_quarantined("repeat-attacker", 2_000u64)
+    assert qt.sweep_expired(2_000u64) == 0u64
+    // Repeat offense at t = 2_000 escalates to 2x duration (2_000 -> until 4_000)!
+    let q2 = qt.record_violation("repeat-attacker", "BOMB", 2_000u64)?
+    assert q2 == .Quarantined { strikes: 3u64, quarantine_count: 2u64, expires_at_ns: 4_000u64 }
 }
 
 test "quarantine_table enforces max_subjects HashDoS cap, u64.MAX saturation, and 0-alloc lookup" {

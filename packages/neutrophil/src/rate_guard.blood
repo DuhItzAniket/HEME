@@ -47,9 +47,10 @@ priv fn validate_client_key(client_key: str) fails { NeutrophilError } {
 }
 
 priv fn map_decision(d: ratelimit.Decision) -> RateDecision {
-    match d.retry_after_ns() {
-        .None => .Allowed
-        .Some(wait_ns) => .Limited { retry_after_ns: wait_ns }
+    match d {
+        .Allowed => .Allowed
+        .Denied { retry_after_ns } => .Limited { retry_after_ns }
+        .ExceedsBurst => .Limited { retry_after_ns: std.u64.MAX }
     }
 }
 
@@ -141,7 +142,18 @@ pub fn BoundaryRateGuard.check_client_n(
         }
         .None => {
             if g.clients.len() >= g.max_clients {
-                fail NeutrophilError.ClientRegistryFull { max_clients: g.max_clients }
+                // Reclaim strictly past, fully-refilled buckets before denying (`SEC-19`),
+                // without ever resetting depleted or zero-rate buckets.
+                let cfg = g.config
+                let unlimited = cfg.rate.is_unlimited()
+                let burst = cfg.burst
+                g.clients.retain(|_, entry| {
+                    !(now_ns > entry.last_seen_ns
+                        && (unlimited || entry.limiter.available_tokens(now_ns) >= burst))
+                })
+                if g.clients.len() >= g.max_clients {
+                    fail NeutrophilError.ClientRegistryFull { max_clients: g.max_clients }
+                }
             }
             let lim = ratelimit.Limiter.new(g.config)
             let dec = lim.check_n(now_ns, weight)
@@ -190,15 +202,20 @@ pub fn BoundaryRateGuard.available_tokens(
 }
 
 /// Evicts every tracked client whose idle duration `elapsed_ns(last_seen_ns, now_ns) >= idle_ttl_ns`
-/// and returns the number of reclaimed client entries.
+/// **AND** whose bucket has fully refilled (`available_tokens(now_ns) >= config.burst`, never
+/// resetting depleted or zero-rate buckets, `SEC-19`). Returns the number of reclaimed entries.
 pub fn BoundaryRateGuard.evict_idle(
     mut g: BoundaryRateGuard,
     now_ns: u64,
     idle_ttl_ns: u64,
 ) -> u64 {
     let before = g.clients.len()
+    let unlimited = g.config.rate.is_unlimited()
+    let burst = g.config.burst
     g.clients.retain(|_, entry| {
-        heme.core.elapsed_ns(entry.last_seen_ns, now_ns) < idle_ttl_ns
+        let idle = heme.core.elapsed_ns(entry.last_seen_ns, now_ns) >= idle_ttl_ns
+        let full = unlimited || entry.limiter.available_tokens(now_ns) >= burst
+        !(idle && full)
     })
     before - g.clients.len()
 }

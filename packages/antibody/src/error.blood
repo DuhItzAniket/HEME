@@ -36,6 +36,12 @@ pub const MAX_ROLES_PER_TOKEN: u64 = 64u64
 /// Maximum byte length permitted for `iss`, `aud`, `sub`, or `tenant` claim strings.
 pub const MAX_CLAIM_BYTES: u64 = 128u64
 
+/// Default maximum permitted token lifetime (`exp - now`, 24 hours) bounding `ReplayCache` pinning.
+pub const DEFAULT_MAX_TOKEN_LIFETIME_SECS: u64 = 86_400u64
+
+/// Hard ceiling for `TokenPolicy.max_token_lifetime_secs` (365 days).
+pub const MAX_TOKEN_LIFETIME_SECS_CEILING: u64 = 31_536_000u64
+
 /// Secret-free, `Copy` error taxonomy returned by `heme.antibody` key rings, replay caches,
 /// and JWT verification pipelines. Never embeds raw bearer token bytes or key material.
 @derive(Copy, Eq, Show)

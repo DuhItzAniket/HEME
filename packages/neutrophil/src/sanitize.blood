@@ -34,12 +34,16 @@ priv fn is_ident_cont(b: u8) -> bool {
 }
 
 /// Returns byte length (`2` or `3`) if `s` starting at byte `i` begins a forbidden Unicode
-/// bidirectional override/isolate/mark or C1 control UTF-8 sequence, or `0` otherwise:
+/// bidirectional override/isolate/mark, invisible zero-width/BOM, line/paragraph separator, or
+/// C1 control UTF-8 sequence, or `0` otherwise (`SEC-21`):
 /// - C1 controls `U+0080..=U+009F`: `0xC2 0x80..=0x9F`
 /// - Arabic Letter Mark `U+061C`: `0xD8 0x9C`
+/// - Zero-width formatters `U+200B..=U+200D`: `0xE2 0x80 0x8B..=0x8D`
 /// - LRM/RLM `U+200E..=U+200F`: `0xE2 0x80 0x8E..=0x8F`
+/// - Line/Paragraph Separators `U+2028..=U+2029`: `0xE2 0x80 0xA8..=0xA9`
 /// - Bidi overrides `U+202A..=U+202E`: `0xE2 0x80 0xAA..=0xAE`
 /// - Bidi isolates `U+2066..=U+2069`: `0xE2 0x81 0xA6..=0xA9`
+/// - BOM / ZWNBSP `U+FEFF`: `0xEF 0xBB 0xBF`
 priv fn forbidden_utf8_seq_len(s: str, i: u64) -> u64 {
     let n = s.len()
     let b0 = s.byte(i)
@@ -55,10 +59,16 @@ priv fn forbidden_utf8_seq_len(s: str, i: u64) -> u64 {
     } else if b0 == 0xE2u8 && i + 2u64 < n {
         let b1 = s.byte(i + 1u64)
         let b2 = s.byte(i + 2u64)
-        if b1 == 0x80u8 && ((b2 >= 0xAAu8 && b2 <= 0xAEu8) || b2 == 0x8Eu8 || b2 == 0x8Fu8) {
+        if b1 == 0x80u8
+            && ((b2 >= 0x8Bu8 && b2 <= 0x8Fu8) || (b2 >= 0xA8u8 && b2 <= 0xAEu8))
+        {
             return 3u64
         }
         if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+            return 3u64
+        }
+    } else if b0 == 0xEFu8 && i + 2u64 < n {
+        if s.byte(i + 1u64) == 0xBBu8 && s.byte(i + 2u64) == 0xBFu8 {
             return 3u64
         }
     }
@@ -107,9 +117,9 @@ pub fn validate_header_name(name: str) fails { NeutrophilError } {
     }
 }
 
-/// Validates an HTTP header field value against RFC 9110 §5.5 (`<= max_bytes`), rejecting
-/// CR (`\r`), LF (`\n`), NUL (`0x00`), ASCII/C1 control bytes, DEL (`0x7F`), and Unicode
-/// bidirectional override/isolate sequences (`U+202A..=U+202E`, `U+2066..=U+2069`). Zero allocations.
+/// Validates an HTTP header field value against strict RFC 9110 §5.5 printable ASCII
+/// (`0x20..=0x7E` plus internal `0x09`, `<= max_bytes`, no leading/trailing OWS, no CR/LF/NUL/CTL,
+/// and no non-ASCII bytes or Unicode separators/bidi controls, `SEC-21`). Zero allocations.
 pub fn validate_header_value(value: str, max_bytes: u64) fails { NeutrophilError } {
     if max_bytes == 0u64 || max_bytes > MAX_HEADER_VALUE_BYTES {
         fail NeutrophilError.InvalidConfig
@@ -118,16 +128,23 @@ pub fn validate_header_value(value: str, max_bytes: u64) fails { NeutrophilError
     if n > max_bytes {
         fail NeutrophilError.PayloadTooLarge { max: max_bytes, actual: n }
     }
+    if n > 0u64 {
+        let first = value.byte(0u64)
+        if first == ' ' || first == '\t' {
+            fail NeutrophilError.HeaderInjection { at: 0u64 }
+        }
+        let last = value.byte(n - 1u64)
+        if last == ' ' || last == '\t' {
+            fail NeutrophilError.HeaderInjection { at: n - 1u64 }
+        }
+    }
     let i = 0u64
     while i < n {
         let b = value.byte(i)
         if b == '\r' || b == '\n' {
             fail NeutrophilError.HeaderInjection { at: i }
         }
-        if b == 0x00u8 || (b < 0x20u8 && b != 0x09u8) || b == 0x7Fu8 {
-            fail NeutrophilError.ControlCharForbidden { at: i }
-        }
-        if forbidden_utf8_seq_len(value, i) > 0u64 {
+        if b == 0x00u8 || (b < 0x20u8 && b != 0x09u8) || b >= 0x7Fu8 {
             fail NeutrophilError.ControlCharForbidden { at: i }
         }
         i = i + 1u64

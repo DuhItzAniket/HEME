@@ -348,3 +348,58 @@ test "ADV-CAP-08 property: ToolBudget and linear CapabilityLease conserve calls 
         assert spent_bytes + b.remaining_bytes() == max_bytes
     }
 }
+
+
+test "SEC-15: CapabilityLease rejects cross-budget refund inflation and parent.revoke cascades to carved/narrowed children" {
+    let parent = ToolBudget.new(10u64, 1_000u64, .None)
+    let other = ToolBudget.new(10u64, 1_000u64, .None)
+    assert parent.budget_id() != other.budget_id()
+
+    // Spend 1 lease on `other`
+    let other_l = other.acquire_lease(1u64, 200u64, 100i64)?
+    let _ = other_l.commit(200u64)
+    assert other.remaining_calls() == 9u64
+    assert other.remaining_bytes() == 800u64
+
+    // Acquire lease from `parent`, release/commit_and_refund/revoke against `other`: MUST NOT inflate or revoke `other`!
+    let p_l1 = parent.acquire_lease(1u64, 200u64, 100i64)?
+    p_l1.release(other)
+    assert other.remaining_calls() == 9u64
+    assert other.remaining_bytes() == 800u64
+
+    let p_l2 = parent.acquire_lease(2u64, 200u64, 100i64)?
+    let _ = p_l2.commit_and_refund(other, 0u64)
+    assert other.remaining_bytes() == 800u64
+
+    let p_l3 = parent.acquire_lease(3u64, 100u64, 100i64)?
+    p_l3.revoke(other)
+    assert !other.is_revoked()
+
+    // Carve and narrow parent-linked scoped children from `parent`, then revoke `parent` -> cascades!
+    let child_carved = parent.carve_scoped(2u64, 200u64, .None)?
+    let child_narrow = parent.narrow_scoped(2u64, 200u64, .None)?
+
+    // Revoking `child_narrow` MUST NOT revoke `parent` or `child_carved`
+    child_narrow.revoke()
+    assert child_narrow.is_revoked()
+    assert !parent.is_revoked()
+    assert !child_carved.is_revoked()
+
+    // Valid scoped lease before parent revocation works & refunds cleanly
+    let sl = child_carved.acquire_lease(1u64, 50u64, 100i64)?
+    sl.release_scoped(child_carved)
+    assert child_carved.remaining_calls() == 2u64
+
+    // Revoking `parent` immediately revokes `child_carved`!
+    parent.revoke()
+    assert parent.is_revoked()
+    assert child_carved.is_revoked()
+    let r_child = try child_carved.acquire_lease(1u64, 10u64, 100i64)
+    assert match r_child {
+        .Ok(lease) => {
+            lease.release_scoped(child_carved)
+            false
+        }
+        .Err(e) => e == .LeaseExpired
+    }
+}

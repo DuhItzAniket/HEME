@@ -32,6 +32,8 @@ priv fn build_test_gate(
         base_duration_ns: 10_000u64,
         max_duration_ns: 100_000u64,
         backoff_factor: 2u64,
+        strike_ttl_ns: 20_000u64,
+        history_ttl_ns: 20_000u64,
     }
     let qt = heme.macrophage.QuarantineTable.new(key, q_cfg)?
     let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, burst, 64u64)?
@@ -187,13 +189,13 @@ test "security_gate allows clean authorized requests and propagates plasma Reque
 test "security_gate escalates repeated ingress/authz attacks into quarantine and blocks at stage 1" {
     let gate = build_test_gate(3u64, 20u64)?
 
-    // Strike 1: CRLF header injection blocked at IngressSanitize (stage 2)
+    // Strike 1: CRLF header injection blocked at IngressSanitize (after Stage 1 Quarantine + Stage 2 RateLimit)
     let r_crlf = make_clean_req("svc-evil", "acme", "orders/ord-1")?
         .with_header("X-Bad", "ok\r\nX-Injected: 1")
     let t1 = gate.evaluate(r_crlf, 1_000u64)
     assert t1.verdict == .DeniedIngress
     assert t1.stopped_at == .IngressSanitize
-    assert t1.stages_passed == 1u64
+    assert t1.stages_passed == 2u64
     assert !t1.escalated_to_quarantine && t1.strike_count == 1u64
     assert !gate.is_quarantined("svc-evil", 1_000u64)
 
@@ -244,14 +246,13 @@ test "security_gate escalates repeated ingress/authz attacks into quarantine and
     assert st_mid.blocked_quarantined == 1u64
     assert st_mid.escalations_triggered == 1u64
 
-    // After cooldown expires (t = 11_100), sweep_expired reclaims quarantine and clean request succeeds!
-    let (q_swept, _) = gate.sweep_expired(11_100u64, 1_000_000_000u64)
-    assert q_swept == 1u64
+    // After cooldown expires (t = 11_100), clean request succeeds immediately; after history_ttl_ns (31_100), sweep reclaims!
     assert !gate.is_quarantined("svc-evil", 11_100u64)
-
     let r_recovered = make_clean_req("svc-evil", "acme", "orders/ord-5")?
     let t_ok = gate.enforce(r_recovered, 11_100u64)?
     assert t_ok.verdict.is_allowed() && t_ok.stages_passed == 4u64
+    let (q_swept, _) = gate.sweep_expired(31_100u64, 1_000_000_000u64)
+    assert q_swept == 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -348,4 +349,124 @@ test "prop: SecurityGate never false-allows hostile requests and preserves exact
         let st = gate.stats()
         assert st.total_evaluated == st.total_allowed + st.blocked_quarantined + st.blocked_ingress + st.blocked_rate_limit + st.blocked_authz
     }
+}
+
+test "regression SEC-06/SEC-08/BB-07: long client_key rejected, 8192 header cap, RateLimit before JSON scan, dual subject quarantine, QuarantineTableFull" {
+    let key = test_sip_key()
+
+    // SEC-08a: Header cap > 8_192 rejected at GateConfig.validate() (aligned with neutrophil)
+    let bad_hdr_cfg = GateConfig {
+        max_headers: 16u64,
+        max_header_value_bytes: 16_384u64,
+        json_guard: heme.neutrophil.JsonGuardConfig {},
+        escalate_on_ingress_violation: true,
+        escalate_on_rate_limit: false,
+        escalate_on_authz_denial: true,
+    }
+    let bad_hdr_rej = try {
+        bad_hdr_cfg.validate()?
+        false
+    } catch {
+        ComplementError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_hdr_rej
+
+    // SEC-06 / BB-07: 150-byte client_key fails closed immediately before Stage 1 (cannot evade quarantine)
+    let gate = build_test_gate(2u64, 2u64)?
+    let long_key = std.text.repeat("a", 150u64)
+    let p_ok = heme.plasma.PrincipalRef.new("svc-long", .Some("acme"), "mtls")?
+    let long_req = GateRequest {
+        client_key: long_key,
+        principal: move p_ok,
+        roles: make_roles("writer"),
+        action: "orders:write",
+        resource: "orders/1",
+        target_tenant: .Some("acme"),
+        headers: Vec.new<HeaderPair>(),
+        body_json: .Some("{\"ok\":1}"),
+        correlation_id: .None,
+    }
+    let tr_long = gate.evaluate(long_req, 1_000u64)
+    assert tr_long.verdict == .DeniedIngress && tr_long.stages_passed == 0u64 && tr_long.reason_code == "MACROPHAGE_INVALID_KEY"
+
+    // SEC-08b: O(1) RateLimit runs BEFORE O(n) JSON scanning (burst = 2: 2 bombs consume burst, 3rd bomb hits RateLimit!)
+    let bomb = make_json_bomb(24u64)
+    let b1 = make_clean_req("svc-flood", "acme", "orders/1")?.with_json_body(bomb)
+    let b2 = make_clean_req("svc-flood", "acme", "orders/2")?.with_json_body(bomb)
+    let b3 = make_clean_req("svc-flood", "acme", "orders/3")?.with_json_body(bomb)
+    assert gate.evaluate(b1, 2_000u64).verdict == .DeniedIngress
+    // Strike 2 escalates svc-flood into quarantine; test another client with threshold=10 for pure rate-limit ordering
+    let gate_rl = build_test_gate(10u64, 2u64)?
+    let _ = gate_rl.evaluate(b2, 2_000u64)
+    let _ = gate_rl.evaluate(b3, 2_000u64)
+    let b4 = make_clean_req("svc-flood", "acme", "orders/4")?.with_json_body(bomb)
+    let tr_rl = gate_rl.evaluate(b4, 2_000u64)
+    assert tr_rl.stopped_at == .RateLimit && tr_rl.stages_passed == 1u64
+
+    // SEC-08c: Rotating client_key with already-quarantined principal.subject still blocks at Stage 1!
+    let p_rot = heme.plasma.PrincipalRef.new("svc-evil-subj", .Some("acme"), "mtls")?
+    let gate_rot = build_test_gate(2u64, 20u64)?
+    let atk1 = GateRequest {
+        client_key: "ip-1",
+        principal: p_rot.clone(),
+        roles: make_roles("writer"),
+        action: "orders:write",
+        resource: "orders/restricted/1",
+        target_tenant: .Some("acme"),
+        headers: Vec.new<HeaderPair>(),
+        body_json: .Some("{}"),
+        correlation_id: .None,
+    }
+    let atk2 = GateRequest {
+        client_key: "ip-2",
+        principal: p_rot.clone(),
+        roles: make_roles("writer"),
+        action: "orders:write",
+        resource: "orders/restricted/2",
+        target_tenant: .Some("acme"),
+        headers: Vec.new<HeaderPair>(),
+        body_json: .Some("{}"),
+        correlation_id: .None,
+    }
+    let _ = gate_rot.evaluate(atk1, 3_000u64)
+    let tr_q = gate_rot.evaluate(atk2, 3_010u64)
+    assert tr_q.escalated_to_quarantine
+    // Now rotate to brand-new ip-3 with clean request for same principal "svc-evil-subj" -> Stage 1 QuarantineCheck!
+    let atk3 = GateRequest {
+        client_key: "ip-3",
+        principal: move p_rot,
+        roles: make_roles("writer"),
+        action: "orders:write",
+        resource: "orders/ok",
+        target_tenant: .Some("acme"),
+        headers: Vec.new<HeaderPair>(),
+        body_json: .Some("{}"),
+        correlation_id: .None,
+    }
+    let tr_stage1 = gate_rot.evaluate(atk3, 3_020u64)
+    assert tr_stage1.stopped_at == .QuarantineCheck && tr_stage1.stages_passed == 0u64
+
+    // SEC-06b: QuarantineTableFull propagates fail-closed from enforce() instead of being swallowed
+    let tiny_qt = heme.macrophage.QuarantineTable.new(key, heme.macrophage.QuarantineConfig {
+        max_subjects: 1u64,
+        strike_threshold: 1u64,
+        base_duration_ns: 10_000u64,
+        max_duration_ns: 10_000u64,
+        backoff_factor: 1u64,
+        strike_ttl_ns: 10_000u64,
+        history_ttl_ns: 10_000u64,
+    })?
+    let tiny_rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 10u64, 16u64)?
+    let tiny_pol = heme.immune.PolicyEngine.with_defaults(key)
+    let tiny_gate = SecurityGate.new(GateConfig {}, move tiny_qt, move tiny_rl, move tiny_pol)?
+    let _ = tiny_gate.evaluate(make_clean_req("sub-1", "acme", "orders/1")?, 1_000u64)
+    let full_err = try {
+        let _ = tiny_gate.enforce(make_clean_req("sub-2", "acme", "orders/1")?, 1_000u64)?
+        false
+    } catch {
+        ComplementError.QuarantineTableFull { max } => max == 1u64
+        _ => ?
+    }
+    assert full_err
 }

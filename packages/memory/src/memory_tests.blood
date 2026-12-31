@@ -225,7 +225,7 @@ test "redacted secrets mask in Show, stay hidden from plain views, and never ent
         "tenant-sec",
         "oauth-token",
         std.Redacted.new(raw_secret.clone()),
-        PutOptions.new(.Summary, 10_000u64)?.with_tokens(10u64),
+        PutOptions.new(.Summary, 10_000u64)?.with_tokens(12u64),
         100u64,
     )?
 
@@ -443,13 +443,13 @@ test "assemble_context_window is deterministic across distinct SipKeys and obeys
     s1.put("acme", "sum-hi", "summary high", PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 10u64)?
     s1.put("acme", "work-hi", "working high", PutOptions.new(.Working, 9_000u64)?.with_tokens(10u64), 10u64)?
     s1.put("acme", "huge-mid", "too big for tail", PutOptions.new(.Working, 7_000u64)?.with_tokens(50u64), 10u64)?
-    s1.put("acme", "fit-tail", "fits remaining 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
+    s1.put("acme", "fit-tail", "fits 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
 
     s2.put("acme", "ep-low", "episodic low", PutOptions.new(.Episodic, 2_000u64)?.with_tokens(8u64), 10u64)?
     s2.put("acme", "sum-hi", "summary high", PutOptions.new(.Summary, 9_000u64)?.with_tokens(10u64), 10u64)?
     s2.put("acme", "work-hi", "working high", PutOptions.new(.Working, 9_000u64)?.with_tokens(10u64), 10u64)?
     s2.put("acme", "huge-mid", "too big for tail", PutOptions.new(.Working, 7_000u64)?.with_tokens(50u64), 10u64)?
-    s2.put("acme", "fit-tail", "fits remaining 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
+    s2.put("acme", "fit-tail", "fits 5", PutOptions.new(.Working, 4_000u64)?.with_tokens(5u64), 10u64)?
 
     let w1 = assemble_context_window(s1, "acme", 25u64, 20u64)?
     let w2 = assemble_context_window(s2, "acme", 25u64, 20u64)?
@@ -544,7 +544,7 @@ test "overwrite accounting, redacted-to-plain transitions, put_redacted_from_ctx
 
 test "zero-allocation hot path for tenant_stats, store_stats, and get_view (@budget)" {
     let store = MemoryStore.with_defaults(mem_sip_key())
-    store.put("hot-tenant", "k-hot", "payload-value", PutOptions.working()?.with_tokens(4u64), 100u64)?
+    store.put("hot-tenant", "k-hot", "payload-value", PutOptions.working()?.with_tokens(6u64), 100u64)?
     let acc = hot_lookup_and_stats(store, "hot-tenant", "k-hot", 150u64)
     assert acc > 0u64
 }
@@ -587,12 +587,13 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
         let op = tape.pick(5u64)
         if op == 0u64 || op == 1u64 {
             let imp = tape.pick(10_001u64)
-            let toks = tape.pick(max_tokens) + 1u64
             let kind = match tape.pick(3u64) {
                 0u64 => MemoryKind.Working
                 1u64 => MemoryKind.Episodic
                 _ => MemoryKind.Summary
             }
+            let min_t = 6u64
+            let toks = if max_tokens > min_t { min_t + tape.pick(max_tokens - min_t + 1u64) } else { max_tokens }
             let opts = PutOptions.new(kind, imp)?.with_tokens(toks)
             let use_ttl = tape.pick(2u64) == 1u64
             let final_opts = if use_ttl { opts.with_ttl(now_ns, tape.pick(36u64) + 5u64)? } else { opts }
@@ -604,7 +605,7 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
                     store.put(tid, k, val, move final_opts, now_ns)?
                     true
                 } catch {
-                    MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    MemoryError.InvalidConfig | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
                     _ => ?
                 }
             } else {
@@ -613,7 +614,7 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
                     store.put_redacted(tid, k, std.Redacted.new(sec), move final_opts, now_ns)?
                     true
                 } catch {
-                    MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    MemoryError.InvalidConfig | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
                     _ => ?
                 }
             }
@@ -656,5 +657,133 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
                 assert !str_contains(win.items[wi].content, "SECRET_MARKER_")
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Wave 6B Red-Team Regression Tests (SEC-11, SEC-23)
+// ---------------------------------------------------------------------------
+
+test "SEC-11a: with_tokens(0) and under-reported token estimates below byte floor are rejected fail-closed" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+
+    // with_tokens(0) MUST fail InvalidConfig (cannot pack megabytes into a 100-token window!)
+    let zero_tok_rejected = try {
+        store.put("t1", "k1", "some non-empty payload text", PutOptions.working()?.with_tokens(0u64), 100u64)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert zero_tok_rejected
+
+    // Under-reported token estimate (1 token for 40 bytes -> floor is ceil(42/4) = 11) MUST fail InvalidConfig
+    let under_tok_rejected = try {
+        store.put("t1", "k1", "0123456789012345678901234567890123456789", PutOptions.working()?.with_tokens(1u64), 100u64)?
+        false
+    } catch {
+        MemoryError.InvalidConfig => true
+        _ => ?
+    }
+    assert under_tok_rejected
+    assert store.tenant_count() == 0u64
+}
+
+test "SEC-11b: delete, expired get, and sweep_expired drop emptied tenant partitions preventing zombie exhaustion" {
+    let cfg = MemoryConfig.new(2u64, 4u64, 1_024u64, 256u64, 256u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+
+    // Fill max_tenants = 2 with short-TTL entries
+    store.put("t1", "k1", "v1", PutOptions.working()?.with_ttl(100u64, 50u64)?, 100u64)?
+    store.put("t2", "k2", "v2", PutOptions.working()?.with_ttl(100u64, 50u64)?, 100u64)?
+    assert store.tenant_count() == 2u64
+
+    // Sweep expired at t=200 MUST drop both empty partitions so tenant_count == 0 and new tenants succeed!
+    let swept = store.sweep_expired(200u64)
+    assert swept == 2u64
+    assert store.tenant_count() == 0u64
+
+    // Test delete dropping empty partition + expired get dropping empty partition
+    store.put("t3", "k3", "v3", PutOptions.working()?, 210u64)?
+    store.put("t4", "k4", "v4", PutOptions.working()?.with_ttl(210u64, 10u64)?, 210u64)?
+    assert store.tenant_count() == 2u64
+
+    assert store.delete("t3", "k3")?
+    assert store.tenant_count() == 1u64 && !store.has_tenant("t3")
+
+    let got_exp = try {
+        let _ = store.get("t4", "k4", 250u64)?
+        false
+    } catch {
+        MemoryError.Expired { .. } => true
+        _ => ?
+    }
+    assert got_exp
+    assert store.tenant_count() == 0u64 && !store.has_tenant("t4")
+
+    // New tenant t5 succeeds cleanly with zero zombie partitions blocking it!
+    store.put("t5", "k5", "v5", PutOptions.working()?, 260u64)?
+    assert store.tenant_count() == 1u64
+}
+
+test "SEC-23: plaintext put rejects sensitive keys, ctx delete/clear enforces tenant isolation, and merge sort scales cleanly" {
+    let key = mem_sip_key()
+    let store = MemoryStore.with_defaults(key)
+
+    // Plaintext put rejects credential keys (must use put_redacted!)
+    for bad_k in ["api_key", "authorization", "user_token", "bearer", "jwt"] {
+        let rej = try {
+            store.put("t1", bad_k, "secret-value", PutOptions.working()?, 100u64)?
+            false
+        } catch {
+            MemoryError.InvalidKey => true
+            _ => ?
+        }
+        assert rej
+    }
+    // Redacted put accepts sensitive keys cleanly
+    store.put_redacted("t1", "api_key", std.Redacted.new("sk_live_secret"), PutOptions.working()?, 100u64)?
+
+    // Context-bound delete_from_ctx & clear_tenant_from_ctx block cross-tenant attempts!
+    let cid = heme.core.CorrelationId.parse("corr-sec23")?
+    let p_a = heme.plasma.PrincipalRef.new("agent-a", .Some("t1"), "jwt")?
+    let ctx_a = heme.plasma.RequestContext.new(move cid, key).with_principal(move p_a)
+
+    store.put_from_ctx(ctx_a, .Some("t1"), "note1", "hello", PutOptions.working()?, 110u64)?
+    store.put("t2", "note2", "other", PutOptions.working()?, 110u64)?
+
+    let cross_del = try {
+        let _ = store.delete_from_ctx(ctx_a, "t2", "note2")?
+        false
+    } catch {
+        MemoryError.CrossTenantDenied => true
+        _ => ?
+    }
+    assert cross_del
+
+    let cross_clr = try {
+        let _ = store.clear_tenant_from_ctx(ctx_a, "t2")?
+        false
+    } catch {
+        MemoryError.CrossTenantDenied => true
+        _ => ?
+    }
+    assert cross_clr
+    assert store.has_tenant("t2")
+
+    // Authorized delete_from_ctx & clear_tenant_from_ctx succeed for own tenant t1
+    assert store.delete_from_ctx(ctx_a, "t1", "note1")?
+    assert store.clear_tenant_from_ctx(ctx_a, "t1")? == 1u64
+    assert !store.has_tenant("t1") && store.has_tenant("t2")
+
+    // Verify O(N log N) merge sort deterministic ordering across 64 entries of varying importance
+    for i in 0u64..64u64 {
+        let imp = ((i * 997u64) % 10_000u64)
+        store.put("t-sort", "item-$i", "body-$i", PutOptions.new(.Working, imp)?, 300u64 + i)?
+    }
+    let w = assemble_context_window(store, "t-sort", 10_000u64, 500u64)?
+    assert w.len() == 64u64
+    for i in 1u64..64u64 {
+        assert w.items[i - 1u64].importance_bps.raw() >= w.items[i].importance_bps.raw()
     }
 }

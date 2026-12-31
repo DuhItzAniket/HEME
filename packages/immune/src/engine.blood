@@ -78,13 +78,76 @@ pub fn PolicyEngine.rule_id_at(engine: PolicyEngine, idx: u64) -> Option<view st
     .Some(engine.rules[idx].rule_id)
 }
 
+priv fn validate_rule_fields(rule: PolicyRule) fails { ImmuneError } {
+    validate_identifier(rule.rule_id)?
+    if rule.effect == .Deny && rule.require_same_tenant {
+        fail ImmuneError.InvalidPolicy { reason: "Deny rules must have require_same_tenant == false (explicit deny applies unconditionally)" }
+    }
+    match rule.matcher {
+        .Role { name } => validate_identifier(name)?
+        .Subject { name } => validate_identifier(name)?
+        .Any => ()
+    }
+    match rule.action {
+        .Any => ()
+        .Exact { value } => {
+            try {
+                validate_action(value)?
+            } catch {
+                ImmuneError.ResourceInvalid { reason } => fail ImmuneError.InvalidPolicy { reason: reason.clone() }
+                _ => ?
+            }
+        }
+    }
+    match rule.resource {
+        .Any => ()
+        .Exact { value } => {
+            try {
+                validate_resource(value)?
+            } catch {
+                ImmuneError.ResourceInvalid { reason } => fail ImmuneError.InvalidPolicy { reason: reason.clone() }
+                _ => ?
+            }
+        }
+        .Prefix { prefix } => {
+            let n = prefix.len()
+            if n < 2u64 || n > MAX_RESOURCE_BYTES {
+                fail ImmuneError.InvalidPolicy { reason: "prefix pattern must be non-empty and end with '/' or ':'" }
+            }
+            let last = prefix.byte(n - 1u64)
+            if last != '/' && last != ':' {
+                fail ImmuneError.InvalidPolicy { reason: "prefix pattern must end with '/' or ':'" }
+            }
+            let base_buf = std.bytes.Bytes.with_capacity(n - 1u64)
+            base_buf.push_str_range(prefix, 0u64, n - 1u64)
+            let base_str = try {
+                base_buf.into_str()?
+            } catch {
+                std.Malformed { .. } => fail ImmuneError.InvalidPolicy { reason: "invalid UTF-8 in prefix" }
+            }
+            let base_last = base_str.byte(base_str.len() - 1u64)
+            if base_last == '/' || base_last == ':' {
+                fail ImmuneError.InvalidPolicy { reason: "prefix base must not end with '/' or ':'" }
+            }
+            try {
+                validate_resource(base_str)?
+            } catch {
+                ImmuneError.ResourceInvalid { reason } => fail ImmuneError.InvalidPolicy { reason: reason.clone() }
+                _ => ?
+            }
+        }
+    }
+}
+
 /// Registers a validated `PolicyRule` into `engine`, updating keyed `SecureMap` indices.
-/// Fails closed on duplicate `rule_id`, `RuleLimitExceeded`, or `RoleLimitExceeded`.
+/// Re-validates every field of `rule` (catching unvalidated struct literals) and fails closed
+/// on duplicate `rule_id`, `Deny` with `require_same_tenant: true`, `RuleLimitExceeded`, or
+/// `RoleLimitExceeded`.
 pub fn PolicyEngine.add_rule(
     mut engine: PolicyEngine,
     move rule: PolicyRule,
 ) fails { ImmuneError } {
-    validate_identifier(rule.rule_id)?
+    validate_rule_fields(rule)?
     if engine.rules.len() >= engine.cfg.max_rules {
         fail ImmuneError.RuleLimitExceeded { max: engine.cfg.max_rules }
     }
@@ -153,9 +216,42 @@ priv fn tenant_matches(principal_tenant: Option<str>, target_tenant: Option<str>
     }
 }
 
-priv fn is_request_lexically_valid(req: AuthzRequest) -> bool {
-    if req.principal.subject.len() == 0u64 || req.roles.len() > MAX_REQUEST_ROLES {
+priv fn is_safe_principal_or_tenant(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > heme.plasma.MAX_PRINCIPAL_FIELD_BYTES {
         return false
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_request_lexically_valid(req: AuthzRequest) -> bool {
+    if !is_safe_principal_or_tenant(req.principal.subject) || req.roles.len() > MAX_REQUEST_ROLES {
+        return false
+    }
+    match req.principal.tenant {
+        .Some(t) => if !is_safe_principal_or_tenant(t) { return false }
+        .None => ()
+    }
+    match req.target_tenant {
+        .Some(t) => if !is_safe_principal_or_tenant(t) { return false }
+        .None => ()
+    }
+    for i in 0u64..req.roles.len() {
+        let r_ok = try {
+            validate_identifier(req.roles[i])?
+            true
+        } catch {
+            ImmuneError.InvalidPolicy { .. } | ImmuneError.InvalidConfig { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.AccessDenied { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing | ImmuneError.ResourceInvalid { .. } => false
+        }
+        if !r_ok {
+            return false
+        }
     }
     let act_ok = try {
         validate_action(req.action)?
@@ -198,12 +294,10 @@ priv fn scan_rule_indices(
         }
         match rule.effect {
             .Deny => {
-                if !rule.require_same_tenant || same_tenant {
-                    // Explicit deny ALWAYS wins; preserve lowest rule index deterministically.
-                    deny_idx = match deny_idx {
-                        .Some(prev) => .Some(if ridx < prev { ridx } else { prev })
-                        .None => .Some(ridx)
-                    }
+                // Explicit deny ALWAYS wins unconditionally regardless of `require_same_tenant` (INV-IMM-02).
+                deny_idx = match deny_idx {
+                    .Some(prev) => .Some(if ridx < prev { ridx } else { prev })
+                    .None => .Some(ridx)
                 }
             }
             .Allow => {
@@ -454,29 +548,37 @@ pub layer Authz.FromEngine(move engine: PolicyEngine): Authz {
 // Capability-attenuation bridges (`heme.immune` + `heme.capabilities`)
 // ---------------------------------------------------------------------------
 
-/// Authorizes `req` against `engine` FIRST (fail-closed) and then mints a jailed read-only
-/// `heme.capabilities.SafePath` witness via `fs_scope.resolve_read`.
+/// Resolves `rel_path` through `fs_scope.resolve_read` FIRST, binds `req.resource` strictly to
+/// `safe_path.relative()` (preventing `/./` normalization differentials or resource/path mismatch),
+/// and then authorizes `req` fail-closed against `engine`.
 pub fn authorize_fs_read(
     engine: PolicyEngine,
     req: AuthzRequest,
     fs_scope: heme.capabilities.FsScope,
     rel_path: str,
 ) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
-    let audit = engine.authorize(req)?
     let safe_path = fs_scope.resolve_read(rel_path)?
+    if req.resource != safe_path.relative() {
+        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal canonical SafePath.relative()" }
+    }
+    let audit = engine.authorize(req)?
     (audit, safe_path)
 }
 
-/// Authorizes `req` against `engine` FIRST (fail-closed) and then mints a jailed read-write
-/// `heme.capabilities.SafePath` witness via `fs_scope.resolve_write`.
+/// Resolves `rel_path` through `fs_scope.resolve_write` FIRST, binds `req.resource` strictly to
+/// `safe_path.relative()` (preventing `/./` normalization differentials or resource/path mismatch),
+/// and then authorizes `req` fail-closed against `engine`.
 pub fn authorize_fs_write(
     engine: PolicyEngine,
     req: AuthzRequest,
     fs_scope: heme.capabilities.FsScope,
     rel_path: str,
 ) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
-    let audit = engine.authorize(req)?
     let safe_path = fs_scope.resolve_write(rel_path)?
+    if req.resource != safe_path.relative() {
+        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal canonical SafePath.relative()" }
+    }
+    let audit = engine.authorize(req)?
     (audit, safe_path)
 }
 
