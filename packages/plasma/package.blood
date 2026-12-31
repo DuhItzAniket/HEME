@@ -1,0 +1,18 @@
+/// Typed request and execution context propagation for Project HEME (`namespace heme.plasma`).
+///
+/// Plain-English engineering summary: carries immutable/copy-on-derive ambient request metadata
+/// (correlation/request identifiers, W3C `std.log.SpanContext`, monotonic deadlines, cancellation
+/// tokens, principal references, and HashDoS-safe bounded baggage with `std.Redacted<str>` secret
+/// protection) across compile-time `service`/`layer` boundaries (`heme.plasma.Ctx`).
+/// Zero host capabilities (`caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.plasma"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+    ]
+    test_deps: []
+}

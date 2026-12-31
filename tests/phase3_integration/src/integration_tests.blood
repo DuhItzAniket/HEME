@@ -1,0 +1,735 @@
+/// Cross-package Phase 3 integration tests verifying end-to-end composition across all five
+/// Phase 3 packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, and
+/// `heme.platelets`). All tests are deterministic under `std.sys.Clock.Test`,
+/// `std.sys.Signals.Test`, and `std.tasks.PoolTasks` with ZERO wall-clock `sleep()` calls.
+namespace heme.phase3_integration
+
+/// Unified classified integration error spanning capability denials and downstream faults.
+@derive(Eq, Show)
+priv enum IntegrationError {
+    Capability { code: str, class: heme.core.ErrorClass }
+    DownstreamTransient
+    DownstreamPermanent
+}
+
+impl heme.core.ClassifyError for IntegrationError {
+    fn error_class(e: IntegrationError) -> heme.core.ErrorClass {
+        match e {
+            .Capability { class, .. } => class
+            .DownstreamTransient => .Transient
+            .DownstreamPermanent => .InvalidInput
+        }
+    }
+}
+
+priv fn integration_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x05u8,
+    ])
+}
+
+priv fn map_cap_err(err: heme.capabilities.CapError) -> IntegrationError {
+    IntegrationError.Capability {
+        code: heme.capabilities.CapError.code(err),
+        class: heme.core.ClassifyError.error_class(err),
+    }
+}
+
+priv fn enter_work_is_refused(coord: heme.lifecycle.DrainCoordinator) -> bool {
+    match coord.enter_work() {
+        .None => true
+        .Some(guard) => {
+            coord.finish_work(move guard)
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Full five-package request flow
+// (`plasma` deadline narrowing -> `capabilities` attenuation & linear lease ->
+//  `platelets` bulkhead/breaker/retry -> `lifecycle` DAG & linear DrainGuard)
+// ---------------------------------------------------------------------------
+
+test "integration: full five-package request flow narrows context, attenuates caps, retries transient fault, and drains" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        // 1. Lifecycle startup/shutdown DAG planning
+        let drain_ms = heme.lifecycle.DEFAULT_DRAIN_TIMEOUT_MS
+        let specs: Vec<heme.lifecycle.ComponentSpec> = Vec.new()
+        specs.push(heme.lifecycle.ComponentSpec.new("storage", Vec.new<str>(), drain_ms)?)
+        let net_deps: Vec<str> = Vec.new()
+        net_deps.push("storage")
+        specs.push(heme.lifecycle.ComponentSpec.new("gateway", move net_deps, drain_ms)?)
+        let api_deps: Vec<str> = Vec.new()
+        api_deps.push("gateway")
+        specs.push(heme.lifecycle.ComponentSpec.new("api", move api_deps, drain_ms)?)
+
+        let graph = heme.lifecycle.LifecycleGraph.build(specs)?
+        let start_names = graph.start_names()
+        let stop_names = graph.shutdown_names()
+        assert start_names.len() == 3u64
+        assert start_names[0u64] == "storage" && start_names[2u64] == "api"
+        assert stop_names[0u64] == "api" && stop_names[2u64] == "storage"
+
+        let coord = heme.lifecycle.DrainCoordinator.new()
+        coord.mark_starting()?
+        coord.mark_ready()?
+        assert coord.health() == .Healthy && coord.readiness() == .Ready
+
+        // 2. Monotonic plasma RequestContext deadline narrowing + secret-safe baggage
+        let now_ns = std.sys.Clock.now()
+        let parent_dl = heme.core.deadline_at(now_ns, 5_000_000_000u64)
+        let child_dl = heme.core.deadline_at(now_ns, 2_000_000_000u64)
+        let secret_val = "integration-secret-token-42"
+
+        let parent_ctx = heme.plasma.RequestContext.new(
+            heme.core.CorrelationId.parse("corr-int-001")?,
+            integration_sip_key(),
+        )
+            .with_request_id(heme.core.RequestId.parse("req-int-001")?)
+            .with_tighter_deadline(parent_dl)
+            .with_baggage("tenant", "beta")?
+            .with_redacted_baggage("auth_token", std.Redacted.new(secret_val.clone()))?
+
+        // Attempting to widen deadline fails closed with PlasmaError.DeadlineWidened
+        let widen_failed = try {
+            let _ = parent_ctx.with_narrowed_deadline(heme.core.deadline_at(now_ns, 9_000_000_000u64))?
+            false
+        } catch {
+            heme.plasma.PlasmaError.DeadlineWidened { .. } => true
+            _ => ?
+        }
+        assert widen_failed
+
+        let child_ctx = parent_ctx.with_narrowed_deadline(child_dl)?
+        let hdr = heme.plasma.format_baggage_header(child_ctx.baggage)
+        assert std.text.contains(hdr, "tenant=beta")
+        assert !std.text.contains(hdr, "auth_token")
+        assert !std.text.contains(hdr, secret_val)
+
+        // 3. Monotonic capability attenuation + ToolBudget carving
+        let root_fs = heme.capabilities.FsScope.read_write("/srv/data", 1_048_576u64)?
+        let ro_fs = heme.capabilities.FsScope.attenuate(root_fs, "exports", .ReadOnly, 32_768u64)?
+        let widen_fs_failed = try {
+            let _ = heme.capabilities.FsScope.attenuate(ro_fs, "", .ReadWrite, 32_768u64)?
+            false
+        } catch {
+            heme.capabilities.CapError.AttenuationWidening => true
+            _ => ?
+        }
+        assert widen_fs_failed
+
+        let allowed_hosts: Vec<str> = Vec.new()
+        allowed_hosts.push("ingest.example.com")
+        let allowed_ports: Vec<u16> = Vec.new()
+        allowed_ports.push(443u16)
+        let net_scope = heme.capabilities.NetScope.attenuate(
+            heme.capabilities.NetScope.public_https_only(),
+            move allowed_hosts,
+            move allowed_ports,
+            false,
+        )?
+
+        let parent_budget = heme.capabilities.ToolBudget.new(5u64, 8_192u64, .Some(child_dl.to_i64()))
+        let child_budget = heme.capabilities.ToolBudget.carve(parent_budget, 2u64, 4_096u64, .Some(child_dl.to_i64()))?
+        assert parent_budget.remaining_calls() == 3u64
+        assert parent_budget.remaining_bytes() == 4_096u64
+
+        // 4. Resilience pipeline (`Bulkhead -> CircuitBreaker -> Timeout -> Retry`) inside DrainGuard + Ctx
+        let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 10_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+        let shared_cb = std.sync.Shared.new_mutex<heme.platelets.CircuitBreaker>(move cb)
+        defer std.sync.Shared.release_mutex(move shared_cb)
+
+        let bh = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+
+        let limiter = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let sched = schedule.recurs(3u64)
+        let retry_budget = schedule.RetryBudget.new(50u64, 1u64)
+        let pcfg = heme.platelets.PipelineConfig {
+            per_attempt_timeout_ns: 500_000_000u64,
+            total_timeout_ns: 5_000_000_000u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        let public_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8]))
+        let attempts = std.sync.Atomic.new<u64>(0u64)
+        let now_i64 = now_ns.to_i64()
+
+        let outcome = provide { heme.plasma.Ctx.Scoped(move child_ctx) } {
+            assert heme.plasma.Ctx.deadline_ns() == .Some(child_dl)
+            assert heme.plasma.Ctx.baggage_get("tenant") == .Some("beta")
+            assert heme.plasma.Ctx.baggage_get("auth_token") is .None
+            assert heme.plasma.Ctx.baggage_get_redacted("auth_token") is .Some(_)
+
+            let guard = match coord.enter_work() {
+                .Some(g) => g
+                .None => {
+                    assert false
+                    fail heme.lifecycle.LifecycleError.InvalidConfig { reason: "unexpected drain" }
+                }
+            }
+            defer coord.finish_work(move guard)
+            assert coord.in_flight() == 1u64
+
+            heme.platelets.execute_resilient_in_ctx(
+                pcfg,
+                limiter,
+                shared_cb,
+                bh,
+                sched,
+                retry_budget,
+                7u64,
+            ) {
+                let n = attempts.fetch_add(1u64, .AcqRel) + 1u64
+                try {
+                    let safe_path = ro_fs.resolve_read("2026/report.json")?
+                    let safe_target = net_scope.check_url("https://ingest.example.com/v1/upload")?
+                    net_scope.check_resolved_ip(public_ip)?
+                    let lease = child_budget.acquire_lease(101u64, 1024u64, now_i64)?
+                    if n == 1u64 {
+                        lease.release(child_budget)
+                        Result<u64, IntegrationError>.Err(.DownstreamTransient)
+                    } else {
+                        let witness_ok = safe_path.as_str() == "/srv/data/exports/2026/report.json"
+                            && safe_target.host() == "ingest.example.com"
+                        if !witness_ok {
+                            lease.release(child_budget)
+                            Result<u64, IntegrationError>.Err(.DownstreamPermanent)
+                        } else {
+                            let used = lease.commit_and_refund(child_budget, 256u64)
+                            Result<u64, IntegrationError>.Ok(used)
+                        }
+                    }
+                } catch {
+                    cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+                }
+            }?
+        }
+
+        assert outcome == .Ok(256u64)
+        assert attempts.load(.Acquire) == 2u64
+        assert child_budget.remaining_calls() == 1u64
+        assert child_budget.remaining_bytes() == 3_840u64
+        assert bh.available() == 2u64
+        assert coord.in_flight() == 0u64
+
+        // 5. Graceful drain & LIFO stop
+        coord.begin_drain()?
+        assert coord.readiness() == .Draining
+        assert enter_work_is_refused(coord)
+        assert coord.wait_drained(1_000_000_000u64)
+        coord.mark_stopped()?
+        assert coord.phase() == .Stopped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Security attack isolation (`CapError` -> non-retryable,
+//             zero RetryBudget burn, zero CircuitBreaker pollution)
+// ---------------------------------------------------------------------------
+
+test "integration: SSRF, DNS-rebinding, redirect, and path-traversal CapErrors never burn retries or trip CircuitBreaker" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let fs_scope = heme.capabilities.FsScope.read_only("/srv/sandbox", 4_096u64)?
+        let allowed_hosts: Vec<str> = Vec.new()
+        allowed_hosts.push("api.example.com")
+        let net_scope = heme.capabilities.NetScope.https_only(move allowed_hosts)?
+
+        let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 8u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 10_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+        let shared_cb = std.sync.Shared.new_mutex<heme.platelets.CircuitBreaker>(move cb)
+        defer std.sync.Shared.release_mutex(move shared_cb)
+
+        let bh = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+
+        let sched = schedule.recurs(5u64)
+        let retry_budget = schedule.RetryBudget.new(100u64, 1u64)
+        let pcfg = heme.platelets.PipelineConfig {
+            per_attempt_timeout_ns: 500_000_000u64,
+            total_timeout_ns: 2_000_000_000u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        // 1. SSRF URLs (IMDS IPv4, obfuscated hex loopback, plaintext HTTP redirect, disallowed host)
+        let ssrf_urls: [str; 4] = [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0x7f000001/admin",
+            "http://api.example.com/v1/downgrade",
+            "https://evil.example.org/exfil",
+        ]
+        for i in 0u64..4u64 {
+            let target_url = ssrf_urls[i]
+            let calls = std.sync.Atomic.new<u64>(0u64)
+            let res = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 11u64) {
+                let _ = calls.fetch_add(1u64, .AcqRel)
+                try {
+                    let _ = net_scope.check_url(target_url)?
+                    Result<u64, IntegrationError>.Ok(1u64)
+                } catch {
+                    cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+                }
+            }?
+            assert res is .Err(.Capability { class: .Forbidden, .. })
+            assert calls.load(.Acquire) == 1u64
+        }
+
+        // 2. Post-DNS rebinding check (`10.0.0.1` RFC1918 private IP) & HTTP redirect SSRF hop
+        let rebind_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 1u8]))
+        let rebind_calls = std.sync.Atomic.new<u64>(0u64)
+        let rebind_res = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 12u64) {
+            let _ = rebind_calls.fetch_add(1u64, .AcqRel)
+            try {
+                let _ = net_scope.check_url("https://api.example.com/v1/data")?
+                net_scope.check_resolved_ip(rebind_ip)?
+                Result<u64, IntegrationError>.Ok(1u64)
+            } catch {
+                cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+            }
+        }?
+        assert rebind_res == .Err(.Capability { code: "CAP_PRIVATE_IP_BLOCKED", class: .Forbidden })
+        assert rebind_calls.load(.Acquire) == 1u64
+
+        let redir_calls = std.sync.Atomic.new<u64>(0u64)
+        let redir_res = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 13u64) {
+            let _ = redir_calls.fetch_add(1u64, .AcqRel)
+            try {
+                let _ = net_scope.check_redirect("https://127.0.0.1/secret")?
+                Result<u64, IntegrationError>.Ok(1u64)
+            } catch {
+                cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+            }
+        }?
+        assert redir_res == .Err(.Capability { code: "CAP_PRIVATE_IP_BLOCKED", class: .Forbidden })
+        assert redir_calls.load(.Acquire) == 1u64
+
+        // 3. Path traversal, Windows reserved device name, and ReadOnly write violation
+        let bad_paths: [str; 3] = ["../../etc/passwd", "CON.txt", "nested/.."]
+        for i in 0u64..3u64 {
+            let path = bad_paths[i]
+            let calls = std.sync.Atomic.new<u64>(0u64)
+            let res = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 14u64) {
+                let _ = calls.fetch_add(1u64, .AcqRel)
+                try {
+                    let _ = fs_scope.resolve_read(path)?
+                    Result<u64, IntegrationError>.Ok(1u64)
+                } catch {
+                    cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+                }
+            }?
+            assert res is .Err(.Capability { .. })
+            assert calls.load(.Acquire) == 1u64
+        }
+
+        let ro_calls = std.sync.Atomic.new<u64>(0u64)
+        let ro_res = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 15u64) {
+            let _ = ro_calls.fetch_add(1u64, .AcqRel)
+            try {
+                let _ = fs_scope.resolve_write("ok.txt")?
+                Result<u64, IntegrationError>.Ok(1u64)
+            } catch {
+                cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+            }
+        }?
+        assert ro_res == .Err(.Capability { code: "CAP_READ_ONLY_VIOLATION", class: .Forbidden })
+        assert ro_calls.load(.Acquire) == 1u64
+
+        // ALL 10 adversarial capability errors MUST leave RetryBudget untouched (100) AND
+        // leave the downstream CircuitBreaker completely healthy (Closed, 0 failures, 0 total)!
+        assert retry_budget.available() == 100u64
+        let st = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+        assert st.state == .Closed
+        assert st.window_total == 0u64
+        assert st.window_failures == 0u64
+        assert bh.available() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: CircuitBreaker trip -> fail-fast -> Clock.Test HalfOpen recovery
+//             + expired plasma.Ctx deadline short-circuit
+// ---------------------------------------------------------------------------
+
+test "integration: transient faults trip CircuitBreaker, fail fast, recover via Clock.Test HalfOpen probe, and honor Ctx deadline" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 20_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+        let shared_cb = std.sync.Shared.new_mutex<heme.platelets.CircuitBreaker>(move cb)
+        defer std.sync.Shared.release_mutex(move shared_cb)
+
+        let bh = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+
+        let budget = heme.capabilities.ToolBudget.new(10u64, 10_000u64, .None)
+        let sched = schedule.recurs(4u64)
+        let retry_budget = schedule.RetryBudget.new(100u64, 1u64)
+        let pcfg = heme.platelets.PipelineConfig {
+            per_attempt_timeout_ns: 500_000_000u64,
+            total_timeout_ns: 2_000_000_000u64,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        // 1. Two transient downstream failures trip CircuitBreaker mid-retry-loop (attempt 3 aborts Open!)
+        let trip_calls = std.sync.Atomic.new<u64>(0u64)
+        let tripped = try {
+            let _ = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 21u64) {
+                let _ = trip_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, IntegrationError>.Err(.DownstreamTransient)
+            }?
+            false
+        } catch {
+            heme.platelets.PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == 20_000u64
+            _ => ?
+        }
+        assert tripped
+        assert trip_calls.load(.Acquire) == 2u64
+
+        // 2. Subsequent call fails fast with 0 downstream calls and 0 ToolBudget consumption
+        let fast_fail_calls = std.sync.Atomic.new<u64>(0u64)
+        let still_open = try {
+            let _ = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 22u64) {
+                let _ = fast_fail_calls.fetch_add(1u64, .AcqRel)
+                try {
+                    let lease = budget.acquire_lease(1u64, 100u64, 0i64)?
+                    let _ = lease.commit(100u64)
+                    Result<u64, IntegrationError>.Ok(1u64)
+                } catch {
+                    cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+                }
+            }?
+            false
+        } catch {
+            heme.platelets.PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == 20_000u64
+            _ => ?
+        }
+        assert still_open
+        assert fast_fail_calls.load(.Acquire) == 0u64
+        assert budget.remaining_calls() == 10u64
+
+        // 3. Advance virtual clock past cool-down -> HalfOpen failing probe re-opens breaker!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20_000i64 })
+        let probe_fail_calls = std.sync.Atomic.new<u64>(0u64)
+        let reopened = try {
+            let _ = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 23u64) {
+                let _ = probe_fail_calls.fetch_add(1u64, .AcqRel)
+                Result<u64, IntegrationError>.Err(.DownstreamTransient)
+            }?
+            false
+        } catch {
+            heme.platelets.PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == 20_000u64
+            _ => ?
+        }
+        assert reopened
+        assert probe_fail_calls.load(.Acquire) == 1u64
+
+        // 4. Advance virtual clock again -> HalfOpen probe succeeds -> breaker returns to Closed!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20_000i64 })
+        let recovered = heme.platelets.execute_resilient(pcfg, shared_cb, bh, sched, retry_budget, 24u64) {
+            try {
+                let lease = budget.acquire_lease(2u64, 256u64, 0i64)?
+                let used = lease.commit_and_refund(budget, 128u64)
+                Result<u64, IntegrationError>.Ok(used)
+            } catch {
+                cap_err => Result<u64, IntegrationError>.Err(map_cap_err(cap_err))
+            }
+        }?
+        assert recovered == .Ok(128u64)
+        let st_closed = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+        assert st_closed.state == .Closed
+        assert budget.remaining_calls() == 9u64
+        assert budget.remaining_bytes() == 9_872u64
+
+        // 5. Expired plasma.Ctx deadline aborts before Bulkhead/CircuitBreaker/ToolBudget
+        let expired_ctx = heme.plasma.RequestContext.new(
+            heme.core.CorrelationId.parse("corr-expired-001")?,
+            integration_sip_key(),
+        ).with_tighter_deadline(std.sys.Clock.now())
+
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let expired_calls = std.sync.Atomic.new<u64>(0u64)
+        let expired_aborted = provide { heme.plasma.Ctx.Scoped(move expired_ctx) } {
+            try {
+                let _ = heme.platelets.execute_resilient_in_ctx(
+                    pcfg,
+                    unlim,
+                    shared_cb,
+                    bh,
+                    sched,
+                    retry_budget,
+                    25u64,
+                ) {
+                    let _ = expired_calls.fetch_add(1u64, .AcqRel)
+                    Result<u64, IntegrationError>.Ok(1u64)
+                }?
+                false
+            } catch {
+                heme.platelets.PlateletError.Timeout { .. } => true
+                _ => ?
+            }
+        }
+        assert expired_aborted
+        assert expired_calls.load(.Acquire) == 0u64
+        assert bh.available() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Concurrent graceful drain under PoolTasks with Bulkhead + DrainGuard
+//             + immediate CancelToken wakeup on queued waiter (ZERO sleep)
+// ---------------------------------------------------------------------------
+
+test "integration: concurrent PoolTasks drain completes in-flight Bulkhead+DrainGuard work while cancelling queued waiters immediately" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let coord = heme.lifecycle.DrainCoordinator.new()
+        coord.mark_starting()?
+        coord.mark_ready()?
+
+        let bh = heme.platelets.Bulkhead.new(2u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        let h_bh = bh.handle()
+
+        let w1_entered = std.sync.WaitFlag.new()
+        let w2_entered = std.sync.WaitFlag.new()
+        let queued_started = std.sync.WaitFlag.new()
+        let release_active = std.sync.WaitFlag.new()
+
+        let active_completed = std.sync.Atomic.new<u64>(0u64)
+        let active_errors = std.sync.Atomic.new<u64>(0u64)
+        let saw_two_in_flight = std.sync.Atomic.new<bool>(false)
+        let saw_zero_avail = std.sync.Atomic.new<bool>(false)
+        let drain_began = std.sync.Atomic.new<bool>(false)
+        let queued_got_cancelled = std.sync.Atomic.new<bool>(false)
+        let drain_rejected_new = std.sync.Atomic.new<bool>(false)
+        let drain_succeeded = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            // Two active workers hold both Bulkhead permits AND two linear DrainGuards
+            let t_w1 = fork {
+                match coord.enter_work() {
+                    .Some(guard) => {
+                        defer coord.finish_work(move guard)
+                        let got = try {
+                            let permit = h_bh.try_acquire()?
+                            defer heme.platelets.BulkheadHandle.release(h_bh, move permit)
+                            w1_entered.notify_all()
+                            let _ = release_active.wait_timeout(5_000_000_000u64)
+                            let _ = active_completed.fetch_add(1u64, .AcqRel)
+                            true
+                        } catch {
+                            heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.Cancelled | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                        }
+                        if !got {
+                            let _ = active_errors.fetch_add(1u64, .AcqRel)
+                        }
+                    }
+                    .None => {
+                        let _ = active_errors.fetch_add(1u64, .AcqRel)
+                    }
+                }
+            }
+
+            let t_w2 = fork {
+                match coord.enter_work() {
+                    .Some(guard) => {
+                        defer coord.finish_work(move guard)
+                        let got = try {
+                            let permit = h_bh.try_acquire()?
+                            defer heme.platelets.BulkheadHandle.release(h_bh, move permit)
+                            w2_entered.notify_all()
+                            let _ = release_active.wait_timeout(5_000_000_000u64)
+                            let _ = active_completed.fetch_add(1u64, .AcqRel)
+                            true
+                        } catch {
+                            heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.Cancelled | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                        }
+                        if !got {
+                            let _ = active_errors.fetch_add(1u64, .AcqRel)
+                        }
+                    }
+                    .None => {
+                        let _ = active_errors.fetch_add(1u64, .AcqRel)
+                    }
+                }
+            }
+
+            // Coordinator task orchestrating queued waiter cancellation + graceful drain
+            let t_coord = fork {
+                let _ = w1_entered.wait_timeout(5_000_000_000u64)
+                let _ = w2_entered.wait_timeout(5_000_000_000u64)
+                saw_two_in_flight.store(coord.in_flight() == 2u64, .Release)
+                saw_zero_avail.store(h_bh.available() == 0u64, .Release)
+
+                // Nested scope holds a queued Bulkhead waiter with a 60s timeout; cancelling its
+                // CancelToken MUST wake it immediately with `PlateletError.Cancelled`!
+                scope {
+                    let queued_tok = std.tasks.scope_token()
+                    let t_queued = fork {
+                        queued_started.notify_all()
+                        let cancelled = try {
+                            let p = h_bh.acquire_timeout(60_000_000_000u64)?
+                            heme.platelets.BulkheadHandle.release(h_bh, move p)
+                            false
+                        } catch {
+                            heme.platelets.PlateletError.Cancelled => true
+                            heme.platelets.PlateletError.InvalidConfig | heme.platelets.PlateletError.CircuitOpen { .. } | heme.platelets.PlateletError.HalfOpenSaturated | heme.platelets.PlateletError.BulkheadFull { .. } | heme.platelets.PlateletError.BulkheadClosed | heme.platelets.PlateletError.RateLimited { .. } | heme.platelets.PlateletError.Timeout { .. } | heme.platelets.PlateletError.HedgeBudgetExhausted | heme.platelets.PlateletError.RegistryFull { .. } => false
+                        }
+                        queued_got_cancelled.store(cancelled, .Release)
+                    }
+
+                    let t_cancel = fork {
+                        let _ = queued_started.wait_timeout(5_000_000_000u64)
+                        let began = coord.request_drain()
+                        drain_began.store(began, .Release)
+                        drain_rejected_new.store(enter_work_is_refused(coord), .Release)
+                        queued_tok.cancel()
+                    }
+
+                    std.tasks.Task.join_ok(move t_queued)
+                    std.tasks.Task.join_ok(move t_cancel)
+                }
+
+                // Release both active workers so their linear DrainGuards and BulkheadPermits finish cleanly
+                release_active.notify_all()
+                let ok = coord.wait_drained(5_000_000_000u64)
+                drain_succeeded.store(ok, .Release)
+            }
+
+            std.tasks.Task.join_ok(move t_w1)
+            std.tasks.Task.join_ok(move t_w2)
+            std.tasks.Task.join_ok(move t_coord)
+        }
+
+        std.sync.WaitFlag.close(move w1_entered)
+        std.sync.WaitFlag.close(move w2_entered)
+        std.sync.WaitFlag.close(move queued_started)
+        std.sync.WaitFlag.close(move release_active)
+
+        assert active_errors.load(.Acquire) == 0u64
+        assert saw_two_in_flight.load(.Acquire)
+        assert saw_zero_avail.load(.Acquire)
+        assert drain_began.load(.Acquire)
+        assert queued_got_cancelled.load(.Acquire)
+        assert drain_rejected_new.load(.Acquire)
+        assert drain_succeeded.load(.Acquire)
+        assert active_completed.load(.Acquire) == 2u64
+        assert coord.in_flight() == 0u64
+        assert bh.available() == 2u64
+
+        coord.mark_stopped()?
+        assert coord.phase() == .Stopped
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: OS signal shutdown bridge (`Signals.Test`) + context-aware
+//             supervision (`supervise_in_context` + `Ctx.Detached` + `Ctx.WithDeadline`)
+// ---------------------------------------------------------------------------
+
+test "integration: SIGTERM signal bridges to DrainCoordinator + CancelSource and supervises workers with plasma Ctx" {
+    provide { std.sys.Clock.Test, std.sys.Signals.Test, std.tasks.PoolTasks } {
+        let coord = heme.lifecycle.DrainCoordinator.new()
+        coord.mark_starting()?
+        coord.mark_ready()?
+        let shared_coord = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move coord)
+        defer std.sync.Shared.release(move shared_coord)
+
+        let cancel_src = std.tasks.CancelSource.new()
+        defer cancel_src.close()
+        let cancel_tok = cancel_src.token()
+
+        // 1. Open watcher, inject SIGTERM, verify watch_shutdown_watcher triggers Draining + CancelSource
+        let watcher = heme.lifecycle.open_shutdown_watcher()?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let sig = heme.lifecycle.watch_shutdown_watcher(
+            move watcher,
+            shared_coord,
+            cancel_src,
+            .Some(1_000_000_000u64),
+        )?
+        assert sig == .Some(std.sys.Signal.Term)
+        assert cancel_tok.is_cancelled()
+
+        let phase_after_sig = shared_coord.with { c => c.phase() }
+        assert phase_after_sig == .Draining
+
+        // 2. Context-aware supervisor stops immediately on propagated cancellation
+        let sup_cfg = heme.lifecycle.SupervisorConfig {
+            policy: .Transient,
+            strategy: .OneForOne,
+            max_restarts: 3u64,
+            window_ns: 60_000_000_000u64,
+            base_backoff_ns: 1_000_000u64,
+            max_backoff_ns: 10_000_000u64,
+        }
+        let base_ctx = heme.plasma.RequestContext.new(
+            heme.core.CorrelationId.parse("corr-sup-001")?,
+            integration_sip_key(),
+        ).with_tighter_deadline(heme.core.deadline_at(std.sys.Clock.now(), 5_000_000u64))
+
+        let sup_cancelled = provide { heme.plasma.Ctx.Scoped(move base_ctx) } {
+            try {
+                let _ = heme.lifecycle.supervise_in_context("ingest-worker", sup_cfg, cancel_tok) { _ =>
+                    Result<(), IntegrationError>.Ok(())
+                }?
+                false
+            } catch {
+                heme.lifecycle.LifecycleError.Cancelled { worker } => worker == "ingest-worker"
+                _ => ?
+            }
+        }
+        assert sup_cancelled
+
+        // 3. Detached cleanup context ignores parent CancelToken while still enforcing deadline expiry
+        let cleanup_runs = std.sync.Atomic.new<u64>(0u64)
+        let detached_ctx = heme.plasma.RequestContext.new(
+            heme.core.CorrelationId.parse("corr-cleanup-001")?,
+            integration_sip_key(),
+        ).with_tighter_deadline(heme.core.deadline_at(std.sys.Clock.now(), 3_000_000u64))
+
+        let detached_expired = provide { heme.plasma.Ctx.Scoped(move detached_ctx) } {
+            provide { heme.plasma.Ctx.Detached } {
+                assert !heme.plasma.current_is_cancelled_with(cancel_tok)
+                try {
+                    let _ = heme.lifecycle.supervise_in_context("cleanup-worker", sup_cfg, cancel_tok) { _ =>
+                        let _ = cleanup_runs.fetch_add(1u64, .AcqRel)
+                        Result<(), IntegrationError>.Err(.DownstreamTransient)
+                    }?
+                    false
+                } catch {
+                    heme.lifecycle.LifecycleError.DeadlineExceeded { worker } => worker == "cleanup-worker"
+                    _ => ?
+                }
+            }
+        }
+        assert detached_expired
+        assert cleanup_runs.load(.Acquire) >= 1u64
+
+        // Finalize drain cleanly
+        let drained = shared_coord.with { c => c.wait_drained(1_000_000_000u64) }
+        assert drained
+    }
+}

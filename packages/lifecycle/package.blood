@@ -1,0 +1,23 @@
+/// Application lifecycle orchestration, dependency-ordered startup/shutdown planning,
+/// graceful in-flight draining, OS signal bridging, and bounded OTP-style supervision
+/// for Project HEME (`namespace heme.lifecycle`).
+///
+/// Plain-English engineering summary: validates acyclic component startup/shutdown DAGs
+/// (Kahn topological sort + LIFO shutdown), enforces atomic lifecycle phase transitions
+/// mapped to `heme.core.HealthStatus`/`ReadinessState`, tracks active in-flight work with
+/// non-leakable `linear DrainGuard` handles and zero-FD `WaitFlag` wakeup, bridges OS
+/// termination signals (`SIGINT`/`SIGTERM`), and runs bounded sliding-window restart
+/// supervisors integrated with `std.tasks` and `heme.plasma.Ctx`.
+/// Minimal capabilities (`caps: [.Clock, .Process, .Scheduler]`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.lifecycle"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Process, .Scheduler]
+    test_caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+    ]
+    test_deps: []
+}

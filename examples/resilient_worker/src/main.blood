@@ -1,0 +1,547 @@
+/// End-to-end Phase 3 resilient worker example demonstrating all five core HEME packages
+/// operating together: `heme.lifecycle` startup/shutdown DAG planning and graceful drain,
+/// `heme.capabilities` attenuated filesystem/network/budget policies with `linear CapabilityLease`,
+/// `heme.plasma` request context and redacted `SecureMap` baggage propagation, `heme.platelets`
+/// circuit-breaker + bulkhead + retry pipeline, and `heme.core` typed error classification.
+namespace heme.resilient_worker
+
+/// Domain error returned by individual worker job executions and classified for `heme.platelets`.
+@derive(Eq, Show)
+pub enum WorkerError {
+    UpstreamTransient { attempt: u64 }
+    CapabilityDenied { code: str, class: heme.core.ErrorClass }
+    InvalidJob { reason: str }
+}
+
+impl heme.core.ClassifyError for WorkerError {
+    fn error_class(e: WorkerError) -> heme.core.ErrorClass {
+        match e {
+            .UpstreamTransient { .. } => .Transient
+            .CapabilityDenied { class, .. } => class
+            .InvalidJob { .. } => .InvalidInput
+        }
+    }
+}
+
+/// Top-level setup or pipeline failure surfaced by `run_worker_scenario`.
+@derive(Eq, Show)
+pub struct DemoError {
+    pub stage: str
+    pub detail: str
+}
+
+/// Deterministic structured summary emitted by `run_worker_scenario` and rendered by `main`.
+@derive(Eq, Show)
+pub struct WorkerReport {
+    pub service_name: str
+    pub start_order: Vec<str>
+    pub shutdown_order: Vec<str>
+    pub correlation_id: str
+    pub tenant: str
+    pub secret_hidden_from_plain_get: bool
+    pub secret_hidden_from_header: bool
+    pub ingest_attempts: u64
+    pub ingest_committed_bytes: u64
+    pub ssrf_blocked_code: str
+    pub ssrf_attempts: u64
+    pub traversal_blocked_code: str
+    pub traversal_attempts: u64
+    pub budget_remaining_calls: u64
+    pub budget_remaining_bytes: u64
+    pub breaker_state: heme.platelets.BreakerState
+    pub breaker_failures: u64
+    pub bulkhead_available: u64
+    pub rejected_after_drain: bool
+    pub drained_cleanly: bool
+    pub final_phase: heme.lifecycle.LifecyclePhase
+}
+
+priv fn worker_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8, 0x98u8,
+        0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8, 0x10u8,
+    ])
+}
+
+priv fn make_demo_err(stage: str, detail: str) -> DemoError {
+    DemoError { stage: stage.clone(), detail: detail.clone() }
+}
+
+priv fn wrap_cap_error(err: heme.capabilities.CapError) -> WorkerError {
+    let class = heme.core.ClassifyError.error_class(err)
+    let code = heme.capabilities.CapError.code(err)
+    WorkerError.CapabilityDenied { code, class }
+}
+
+priv fn enter_work_refused(coord: heme.lifecycle.DrainCoordinator) -> bool {
+    match coord.enter_work() {
+        .None => true
+        .Some(guard) => {
+            coord.finish_work(move guard)
+            false
+        }
+    }
+}
+
+priv fn join_names(names: Vec<str>, sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..names.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(names[i])
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "(invalid-utf8)"
+    }
+}
+
+/// Runs the complete five-package HEME worker scenario using ambient `Clock` and `Tasks`
+/// services (zero wall-clock sleeps; deterministic under `std.sys.Clock.Test` and `PoolTasks`).
+pub fn run_worker_scenario() -> WorkerReport needs { std.sys.Clock, std.tasks.Tasks } fails { DemoError } {
+    // 1. Metadata & Lifecycle DAG planning (`heme.core` + `heme.lifecycle`)
+    let meta = try {
+        let comp_id = heme.core.ComponentId.parse("resilient-worker")?
+        heme.core.ServiceMeta.new(move comp_id, "0.1.0", "demo")?
+    } catch {
+        e => fail make_demo_err("meta", "$e")
+    }
+
+    let drain_ms = heme.lifecycle.DEFAULT_DRAIN_TIMEOUT_MS
+    let specs: Vec<heme.lifecycle.ComponentSpec> = Vec.new()
+    let c_config = try {
+        heme.lifecycle.ComponentSpec.new("config", Vec.new<str>(), drain_ms)?
+    } catch {
+        e => fail make_demo_err("dag.config", "$e")
+    }
+    let deps_cfg: Vec<str> = Vec.new()
+    deps_cfg.push("config")
+    let c_caps = try {
+        heme.lifecycle.ComponentSpec.new("capabilities", deps_cfg.clone(), drain_ms)?
+    } catch {
+        e => fail make_demo_err("dag.capabilities", "$e")
+    }
+    let c_plasma = try {
+        heme.lifecycle.ComponentSpec.new("plasma", move deps_cfg, drain_ms)?
+    } catch {
+        e => fail make_demo_err("dag.plasma", "$e")
+    }
+    let deps_platelets: Vec<str> = Vec.new()
+    deps_platelets.push("plasma")
+    let c_platelets = try {
+        heme.lifecycle.ComponentSpec.new("platelets", move deps_platelets, drain_ms)?
+    } catch {
+        e => fail make_demo_err("dag.platelets", "$e")
+    }
+    let deps_worker: Vec<str> = Vec.new()
+    deps_worker.push("capabilities")
+    deps_worker.push("platelets")
+    let c_worker = try {
+        heme.lifecycle.ComponentSpec.new("worker", move deps_worker, drain_ms)?
+    } catch {
+        e => fail make_demo_err("dag.worker", "$e")
+    }
+    specs.push(move c_config)
+    specs.push(move c_caps)
+    specs.push(move c_plasma)
+    specs.push(move c_platelets)
+    specs.push(move c_worker)
+
+    let graph = try {
+        heme.lifecycle.LifecycleGraph.build(specs)?
+    } catch {
+        e => fail make_demo_err("dag.build", "$e")
+    }
+    let start_order = graph.start_names()
+    let shutdown_order = graph.shutdown_names()
+
+    let coord = heme.lifecycle.DrainCoordinator.new()
+    try {
+        coord.mark_starting()?
+        coord.mark_ready()?
+    } catch {
+        e => fail make_demo_err("lifecycle.start", "$e")
+    }
+    if coord.health() != .Healthy || coord.readiness() != .Ready {
+        fail make_demo_err("lifecycle.ready", "coordinator did not reach Healthy/Ready")
+    }
+
+    // 2. Monotonic capability attenuation (`heme.capabilities`)
+    let now_ns = std.sys.Clock.now()
+    let req_deadline_ns = heme.core.deadline_at(now_ns, 5_000_000_000u64)
+
+    let fs_scope = try {
+        let root_fs = heme.capabilities.FsScope.read_write("/srv/worker", 1_048_576u64)?
+        heme.capabilities.FsScope.attenuate(root_fs, "reports", .ReadOnly, 65_536u64)?
+    } catch {
+        e => fail make_demo_err("capabilities.fs", "$e")
+    }
+
+    let net_scope = try {
+        let root_net = heme.capabilities.NetScope.public_https_only()
+        let allowed_hosts: Vec<str> = Vec.new()
+        allowed_hosts.push("api.example.com")
+        let allowed_ports: Vec<u16> = Vec.new()
+        allowed_ports.push(443u16)
+        heme.capabilities.NetScope.attenuate(root_net, move allowed_hosts, move allowed_ports, false)?
+    } catch {
+        e => fail make_demo_err("capabilities.net", "$e")
+    }
+
+    let worker_budget = try {
+        let root_budget = heme.capabilities.ToolBudget.new(8u64, 16_384u64, .Some(req_deadline_ns.to_i64()))
+        heme.capabilities.ToolBudget.carve(root_budget, 4u64, 8_192u64, .Some(req_deadline_ns.to_i64()))?
+    } catch {
+        e => fail make_demo_err("capabilities.budget", "$e")
+    }
+
+    // 3. Request context & secret-safe redacted `SecureMap` baggage (`heme.plasma`)
+    let secret_token = "demo-worker-credential-01"
+    let ctx = try {
+        let cid = heme.core.CorrelationId.parse("corr-worker-001")?
+        let rid = heme.core.RequestId.parse("req-batch-001")?
+        let span = heme.plasma.parse_traceparent(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        )?
+        let principal = heme.plasma.PrincipalRef.new("svc-ingestor", .Some("acme"), "mtls")?
+        let base = heme.plasma.RequestContext.new(move cid, worker_sip_key())
+            .with_request_id(move rid)
+            .with_span(span)
+            .with_principal(move principal)
+            .with_tighter_deadline(req_deadline_ns)
+        let with_tenant = base.with_baggage("tenant", "acme")?
+        with_tenant.with_redacted_baggage("api_token", std.Redacted.new(secret_token.clone()))?
+    } catch {
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => fail make_demo_err("plasma.core_id", "invalid correlation or request id")
+        e => fail make_demo_err("plasma.ctx", "$e")
+    }
+
+    // Verify outbound W3C header never leaks redacted secret
+    let outbound_baggage_hdr = heme.plasma.format_baggage_header(ctx.baggage)
+    let secret_hidden_from_header = !std.text.contains(outbound_baggage_hdr, secret_token)
+        && !std.text.contains(outbound_baggage_hdr, "api_token")
+
+    // 4. Resilience primitives (`heme.platelets`: CircuitBreaker + linear Bulkhead + Pipeline)
+    let cb = try {
+        heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+            window_size: 4u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 10_000_000u64,
+            half_open_max_probes: 1u64,
+            half_open_successes_to_close: 1u64,
+        })?
+    } catch {
+        e => fail make_demo_err("platelets.breaker", "$e")
+    }
+    let shared_cb = std.sync.Shared.new_mutex<heme.platelets.CircuitBreaker>(move cb)
+    defer std.sync.Shared.release_mutex(move shared_cb)
+
+    let bulkhead = try {
+        heme.platelets.Bulkhead.new(2u64)?
+    } catch {
+        e => fail make_demo_err("platelets.bulkhead", "$e")
+    }
+    defer heme.platelets.Bulkhead.close(move bulkhead)
+
+    let limiter = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+    let sched = schedule.recurs(3u64)
+    let retry_budget = schedule.RetryBudget.new(100u64, 1u64)
+    let pcfg = heme.platelets.PipelineConfig {
+        per_attempt_timeout_ns: 1_000_000_000u64,
+        total_timeout_ns: 4_000_000_000u64,
+        bulkhead_wait_ns: 0u64,
+        retry_cost: 10u64,
+    }
+
+    let now_i64 = now_ns.to_i64()
+    let resolved_public_ip = std.sys.IpAddr.V4(
+        std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8])
+    )
+
+    let (
+        corr_str,
+        tenant_str,
+        secret_hidden_plain,
+        ingest_attempts_val,
+        ingest_bytes,
+        ssrf_code,
+        ssrf_attempts_val,
+        trav_code,
+        trav_attempts_val,
+    ) = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+        let corr_val = heme.plasma.Ctx.correlation_id().as_str().to_owned()
+        let tenant_val = heme.plasma.Ctx.baggage_get("tenant") ?? "unknown"
+        let plain_hidden = heme.plasma.Ctx.baggage_get("api_token") is .None
+            && heme.plasma.Ctx.baggage_get_redacted("api_token") is .Some(_)
+
+        // Job 1: guarded by linear DrainGuard; attempt 1 hits transient upstream fault and
+        // refunds its linear CapabilityLease, attempt 2 succeeds and commits 512 bytes.
+        let guard1 = match coord.enter_work() {
+            .Some(g) => g
+            .None => fail make_demo_err("lifecycle.job1", "coordinator refused job 1 while Ready")
+        }
+        let ingest_attempts = std.sync.Atomic.new<u64>(0u64)
+        let job1_res = try {
+            defer coord.finish_work(move guard1)
+            heme.platelets.execute_resilient_in_ctx(
+                pcfg,
+                limiter,
+                shared_cb,
+                bulkhead,
+                sched,
+                retry_budget,
+                42u64,
+            ) {
+                let attempt = ingest_attempts.fetch_add(1u64, .AcqRel) + 1u64
+                try {
+                    let safe_file = fs_scope.resolve_read("daily/summary.json")?
+                    let safe_url = net_scope.check_url("https://api.example.com/v1/ingest")?
+                    net_scope.check_resolved_ip(resolved_public_ip)?
+                    let lease = worker_budget.acquire_lease(1u64, 1024u64, now_i64)?
+                    if attempt == 1u64 {
+                        // Transient upstream error: release linear lease so call + bytes refund cleanly.
+                        lease.release(worker_budget)
+                        Result<u64, WorkerError>.Err(.UpstreamTransient { attempt })
+                    } else {
+                        let expected_ok = safe_file.as_str() == "/srv/worker/reports/daily/summary.json"
+                            && safe_url.host() == "api.example.com"
+                            && safe_url.port() == 443u16
+                        if !expected_ok {
+                            lease.release(worker_budget)
+                            Result<u64, WorkerError>.Err(.InvalidJob { reason: "witness mismatch" })
+                        } else {
+                            let committed = lease.commit_and_refund(worker_budget, 512u64)
+                            Result<u64, WorkerError>.Ok(committed)
+                        }
+                    }
+                } catch {
+                    cap_err => Result<u64, WorkerError>.Err(wrap_cap_error(cap_err))
+                }
+            }?
+        } catch {
+            e => fail make_demo_err("platelets.job1", "$e")
+        }
+        let committed_bytes = match job1_res {
+            .Ok(n) => n
+            .Err(err) => fail make_demo_err("job1.failed", "$err")
+        }
+
+        // Job 2: SSRF attack targeting cloud IMDS `169.254.169.254` -> blocked fail-closed as
+        // `.Forbidden` with 0 retries and 0 circuit-breaker failures.
+        let guard2 = match coord.enter_work() {
+            .Some(g) => g
+            .None => fail make_demo_err("lifecycle.job2", "coordinator refused job 2 while Ready")
+        }
+        let ssrf_attempts = std.sync.Atomic.new<u64>(0u64)
+        let job2_res = try {
+            defer coord.finish_work(move guard2)
+            heme.platelets.execute_resilient_in_ctx(
+                pcfg,
+                limiter,
+                shared_cb,
+                bulkhead,
+                sched,
+                retry_budget,
+                43u64,
+            ) {
+                let _ = ssrf_attempts.fetch_add(1u64, .AcqRel)
+                try {
+                    let _ = net_scope.check_url("https://169.254.169.254/latest/meta-data/")?
+                    Result<u64, WorkerError>.Ok(0u64)
+                } catch {
+                    cap_err => Result<u64, WorkerError>.Err(wrap_cap_error(cap_err))
+                }
+            }?
+        } catch {
+            e => fail make_demo_err("platelets.job2", "$e")
+        }
+        let blocked_ssrf_code = match job2_res {
+            .Err(.CapabilityDenied { code, .. }) => code
+            _ => fail make_demo_err("job2.expected_denial", "SSRF probe was not denied")
+        }
+
+        // Job 3: path traversal escape `../../etc/passwd` -> blocked fail-closed as `.Forbidden`
+        // with 0 retries and 0 circuit-breaker failures.
+        let guard3 = match coord.enter_work() {
+            .Some(g) => g
+            .None => fail make_demo_err("lifecycle.job3", "coordinator refused job 3 while Ready")
+        }
+        let trav_attempts = std.sync.Atomic.new<u64>(0u64)
+        let job3_res = try {
+            defer coord.finish_work(move guard3)
+            heme.platelets.execute_resilient_in_ctx(
+                pcfg,
+                limiter,
+                shared_cb,
+                bulkhead,
+                sched,
+                retry_budget,
+                44u64,
+            ) {
+                let _ = trav_attempts.fetch_add(1u64, .AcqRel)
+                try {
+                    let _ = fs_scope.resolve_read("../../etc/passwd")?
+                    Result<u64, WorkerError>.Ok(0u64)
+                } catch {
+                    cap_err => Result<u64, WorkerError>.Err(wrap_cap_error(cap_err))
+                }
+            }?
+        } catch {
+            e => fail make_demo_err("platelets.job3", "$e")
+        }
+        let blocked_trav_code = match job3_res {
+            .Err(.CapabilityDenied { code, .. }) => code
+            _ => fail make_demo_err("job3.expected_denial", "path traversal was not denied")
+        }
+
+        (
+            corr_val,
+            tenant_val,
+            plain_hidden,
+            ingest_attempts.load(.Acquire),
+            committed_bytes,
+            blocked_ssrf_code,
+            ssrf_attempts.load(.Acquire),
+            blocked_trav_code,
+            trav_attempts.load(.Acquire),
+        )
+    }
+
+    // 5. Inspect breaker & bulkhead health before graceful drain
+    let cb_stats = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
+    let bh_avail = bulkhead.available()
+
+    // 6. Graceful shutdown & drain (`heme.lifecycle`)
+    try {
+        coord.begin_drain()?
+    } catch {
+        e => fail make_demo_err("lifecycle.drain", "$e")
+    }
+    let rejected_after_drain = enter_work_refused(coord)
+    let drained_cleanly = coord.wait_drained(1_000_000_000u64)
+    try {
+        coord.mark_stopped()?
+    } catch {
+        e => fail make_demo_err("lifecycle.stop", "$e")
+    }
+
+    WorkerReport {
+        service_name: meta.name.as_str().to_owned(),
+        start_order,
+        shutdown_order,
+        correlation_id: corr_str,
+        tenant: tenant_str,
+        secret_hidden_from_plain_get: secret_hidden_plain,
+        secret_hidden_from_header,
+        ingest_attempts: ingest_attempts_val,
+        ingest_committed_bytes: ingest_bytes,
+        ssrf_blocked_code: ssrf_code,
+        ssrf_attempts: ssrf_attempts_val,
+        traversal_blocked_code: trav_code,
+        traversal_attempts: trav_attempts_val,
+        budget_remaining_calls: worker_budget.remaining_calls(),
+        budget_remaining_bytes: worker_budget.remaining_bytes(),
+        breaker_state: cb_stats.state,
+        breaker_failures: cb_stats.window_failures,
+        bulkhead_available: bh_avail,
+        rejected_after_drain,
+        drained_cleanly,
+        final_phase: coord.phase(),
+    }
+}
+
+priv fn breaker_state_label(s: heme.platelets.BreakerState) -> str {
+    match s {
+        .Closed => "Closed"
+        .Open => "Open"
+        .HalfOpen => "HalfOpen"
+    }
+}
+
+priv fn phase_label(p: heme.lifecycle.LifecyclePhase) -> str {
+    match p {
+        .Created => "Created"
+        .Starting => "Starting"
+        .Ready => "Ready"
+        .Draining => "Draining"
+        .Stopped => "Stopped"
+        .Failed => "Failed"
+    }
+}
+
+/// Renders a concise, deterministic, secret-free status report suitable for stdout.
+pub fn format_worker_report(r: WorkerReport) -> str {
+    let start_csv = join_names(r.start_order, " -> ")
+    let stop_csv = join_names(r.shutdown_order, " -> ")
+    let out = std.bytes.Bytes.new()
+    out.push_str("[heme.resilient_worker] service=")
+    out.push_str(r.service_name)
+    out.push_str(" startup=[")
+    out.push_str(start_csv)
+    out.push_str("]\n")
+
+    out.push_str("[heme.resilient_worker] context correlation=")
+    out.push_str(r.correlation_id)
+    out.push_str(" tenant=")
+    out.push_str(r.tenant)
+    let hidden_ok = r.secret_hidden_from_plain_get && r.secret_hidden_from_header
+    out.push_str(" secret_redacted=$hidden_ok\n")
+
+    let ingest_att = r.ingest_attempts
+    let ingest_bytes = r.ingest_committed_bytes
+    let rem_calls = r.budget_remaining_calls
+    let rem_bytes = r.budget_remaining_bytes
+    out.push_str("[heme.resilient_worker] job.ingest status=ok attempts=$ingest_att committed_bytes=$ingest_bytes budget_rem_calls=$rem_calls budget_rem_bytes=$rem_bytes\n")
+
+    let ssrf_att = r.ssrf_attempts
+    let ssrf_code = r.ssrf_blocked_code
+    out.push_str("[heme.resilient_worker] job.ssrf status=blocked code=$ssrf_code attempts=$ssrf_att\n")
+
+    let trav_att = r.traversal_attempts
+    let trav_code = r.traversal_blocked_code
+    out.push_str("[heme.resilient_worker] job.traversal status=blocked code=$trav_code attempts=$trav_att\n")
+
+    let cb_state = breaker_state_label(r.breaker_state)
+    let cb_fails = r.breaker_failures
+    let bh_avail = r.bulkhead_available
+    out.push_str("[heme.resilient_worker] platelets breaker=$cb_state window_failures=$cb_fails bulkhead_available=$bh_avail\n")
+
+    let rej = r.rejected_after_drain
+    let drained = r.drained_cleanly
+    let final_ph = phase_label(r.final_phase)
+    out.push_str("[heme.resilient_worker] lifecycle drain_rejected_new=$rej drained=$drained phase=$final_ph shutdown=[")
+    out.push_str(stop_csv)
+    out.push_str("]\n")
+
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "[heme.resilient_worker] formatting error\n"
+    }
+}
+
+/// Program entry point running the five-package worker scenario on `PoolTasks` and writing
+/// concise deterministic status lines to stdout before exiting `0`.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let report = run_worker_scenario()?
+            let rendered = format_worker_report(report)
+            std.sys.Stdio.write_out(rendered)?
+            0u8
+        } catch {
+            DemoError { stage, detail } => {
+                std.sys.Stdio.eprintln("resilient_worker: failed at $stage: $detail")
+                1u8
+            }
+            std.sys.IoError { kind, .. } => {
+                let msg = std.sys.IoKind.message(kind)
+                std.sys.Stdio.eprintln("resilient_worker: stdio error: $msg")
+                2u8
+            }
+        }
+    }
+}

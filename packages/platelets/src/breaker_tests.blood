@@ -1,0 +1,738 @@
+/// Pure unit, boundary, adversarial (`ADV-PLT-01`, `02`, `03`, `08`, `09`), `BreakerRegistry`
+/// (`INV-PLT-08`), `pkg/verify` finite-state model-checking, and `std.Tape` property tests
+/// for `heme.platelets` (`PlateletError`, `CircuitBreaker`, `BreakerTicket`, `BreakerRegistry`).
+/// Strictly pure (`caps: []` runtime behavior, zero `sleep()`, VM-safe).
+namespace heme.platelets
+
+// ---------------------------------------------------------------------------
+// Zero-allocation verification helper (`ADV-PLT-09`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_breaker_hot_path(mut cb: CircuitBreaker) -> bool {
+    let ok1 = try {
+        let (t1, _) = cb.allow(100u64)?
+        let _ = cb.record_success(move t1, 110u64)
+        let (t2, _) = cb.allow(120u64)?
+        let _ = cb.record_failure(move t2, 130u64)
+        let (t3, _) = cb.allow(140u64)?
+        cb.record_ignored(move t3)
+        let _ = cb.state(150u64)
+        let st = cb.stats()
+        st.window_total == 2u64 && st.window_failures == 1u64
+    } catch {
+        PlateletError.InvalidConfig | PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated | PlateletError.BulkheadFull { .. } | PlateletError.BulkheadClosed | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.Cancelled | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => false
+    }
+
+    let cls_ok = heme.core.ClassifyError.error_class(PlateletError.CircuitOpen { retry_after_ns: 10u64 }) == .Overloaded
+        && heme.core.ClassifyError.error_class(PlateletError.Timeout { limit_ns: 5u64 }) == .Timeout
+        && heme.core.ClassifyError.error_class(PlateletError.Cancelled) == .Cancelled
+        && heme.core.ClassifyError.error_class(PlateletError.InvalidConfig) == .InvalidInput
+        && heme.core.is_error_retryable(PlateletError.CircuitOpen { retry_after_ns: 10u64 })
+
+    ok1 && cls_ok
+}
+
+// ---------------------------------------------------------------------------
+// PlateletError classification & secret-free telemetry (`INV-PLT-09`)
+// ---------------------------------------------------------------------------
+
+test "platelet_error classifies accurately via heme.core.ClassifyError and HemeError" {
+    assert heme.core.ClassifyError.error_class(PlateletError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlateletError.Timeout { limit_ns: 100u64 }) == .Timeout
+    assert heme.core.ClassifyError.error_class(PlateletError.Cancelled) == .Cancelled
+    assert heme.core.ClassifyError.error_class(PlateletError.BulkheadClosed) == .Internal
+    assert heme.core.ClassifyError.error_class(PlateletError.CircuitOpen { retry_after_ns: 5_000_000u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(PlateletError.HalfOpenSaturated) == .Overloaded
+    assert heme.core.ClassifyError.error_class(PlateletError.BulkheadFull { max_concurrent: 4u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(PlateletError.RateLimited { retry_after_ns: 2_000_000u64 }) == .Overloaded
+    assert heme.core.ClassifyError.error_class(PlateletError.HedgeBudgetExhausted) == .Overloaded
+    assert heme.core.ClassifyError.error_class(PlateletError.RegistryFull { max_entries: 16u64 }) == .Overloaded
+
+    let he_open = PlateletError.CircuitOpen { retry_after_ns: 5_000_000u64 }.to_heme_error("downstream breaker open")
+    assert he_open.code == "PLT_CIRCUIT_OPEN"
+    assert he_open.http_status() == 429u16
+    assert he_open.retry_after_ms == .Some(5u64)
+
+    let he_cancel = PlateletError.Cancelled.to_heme_error("request cancelled")
+    assert he_cancel.code == "PLT_CANCELLED"
+    assert he_cancel.http_status() == 499u16
+    assert he_cancel.retry_after_ms == .None
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-01: CircuitBreaker & BreakerRegistry config validation (`INV-PLT-06`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-01: CircuitBreaker.new rejects all invalid configs with InvalidConfig and zero traps" {
+    let bad_cfgs: [BreakerConfig; 9] = [
+        BreakerConfig { window_size: 0u64, min_calls: 1u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: MAX_WINDOW_SIZE + 1u64, min_calls: 1u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 0u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 11u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 5u64, failure_rate_bps: 0u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 5u64, failure_rate_bps: 10_001u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 5u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 0u64, half_open_successes_to_close: 1u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 5u64, failure_rate_bps: 5000u64, open_duration_ns: 100u64, half_open_max_probes: 1u64, half_open_successes_to_close: 0u64 },
+        BreakerConfig { window_size: 10u64, min_calls: 5u64, failure_rate_bps: 5000u64, open_duration_ns: 0u64, half_open_max_probes: 1u64, half_open_successes_to_close: 1u64 },
+    ]
+    for i in 0u64..9u64 {
+        let rejected = try {
+            let _ = CircuitBreaker.new(bad_cfgs[i])?
+            false
+        } catch {
+            PlateletError.InvalidConfig => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    // Valid minimal boundary config succeeds
+    let min_ok = CircuitBreaker.new(BreakerConfig {
+        window_size: 1u64,
+        min_calls: 1u64,
+        failure_rate_bps: 10_000u64,
+        open_duration_ns: 1u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+    assert min_ok.state(0u64) == .Closed
+    assert min_ok.config().window_size == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-02: Arithmetic overflow, clock skew & large sliding-window safety (`INV-PLT-05`, `06`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-02: CircuitBreaker handles u64::MAX timestamps, backward clock skew, and large windows without traps" {
+    let cfg = BreakerConfig {
+        window_size: 4u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5000u64,
+        open_duration_ns: 1_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+    let cb = CircuitBreaker.new(cfg)?
+
+    // Trip right near `std.u64.MAX` -> `open_until_ns` saturates at `std.u64.MAX` (zero overflow trap!)
+    let (t1, _) = cb.allow(std.u64.MAX - 10u64)?
+    let tr1 = cb.record_failure(move t1, std.u64.MAX - 8u64)
+    assert tr1 == .None
+    let (t2, _) = cb.allow(std.u64.MAX - 6u64)?
+    let tr2 = cb.record_failure(move t2, std.u64.MAX - 5u64)
+    assert tr2 is .Some(BreakerTransition { from: .Closed, to: .Open, .. })
+    assert cb.stats().open_until_ns == std.u64.MAX
+
+    // Backward clock skew (`now_ns` drops sharply) computes saturating `retry_after_ns` cleanly
+    let skew_rejected = try {
+        let (tx, _) = cb.allow(1_000u64)?
+        cb.record_ignored(move tx)
+        false
+    } catch {
+        PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == std.u64.MAX - 1_000u64
+        _ => ?
+    }
+    assert skew_rejected
+
+    // At `now_ns == std.u64.MAX` (equal to saturated `open_until_ns`), breaker transitions to HalfOpen
+    assert cb.state(std.u64.MAX) == .HalfOpen
+    let (tp, tr_ho) = cb.allow(std.u64.MAX)?
+    assert tr_ho is .Some(BreakerTransition { from: .Open, to: .HalfOpen, .. })
+    let tr_cl = cb.record_success(move tp, std.u64.MAX)
+    assert tr_cl is .Some(BreakerTransition { from: .HalfOpen, to: .Closed, .. })
+
+    // Ring buffer wrap-around evicts old failures cleanly (window_size = 4, min_calls = 4, 50% threshold)
+    let cb_ring = CircuitBreaker.new(BreakerConfig {
+        window_size: 4u64,
+        min_calls: 4u64,
+        failure_rate_bps: 5000u64,
+        open_duration_ns: 100u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+    // 1 fail + 3 successes -> [1, 0, 0, 0] (25%, stays Closed)
+    let (a1, _) = cb_ring.allow(10u64)?
+    assert cb_ring.record_failure(move a1, 10u64) == .None
+    for s in 0u64..3u64 {
+        let (tk, _) = cb_ring.allow(20u64 + s)?
+        assert cb_ring.record_success(move tk, 20u64 + s) == .None
+    }
+    assert cb_ring.stats().window_total == 4u64 && cb_ring.stats().window_failures == 1u64
+    // Next success overwrites slot 0 (the old failure) -> failures drops to 0!
+    let (a5, _) = cb_ring.allow(30u64)?
+    assert cb_ring.record_success(move a5, 30u64) == .None
+    assert cb_ring.stats().window_total == 4u64 && cb_ring.stats().window_failures == 0u64
+
+    // Large valid window (100_000) at 100% failures computes exact basis-point math with zero u64 overflow
+    let cb_big = CircuitBreaker.new(BreakerConfig {
+        window_size: 100_000u64,
+        min_calls: 100_000u64,
+        failure_rate_bps: 10_000u64,
+        open_duration_ns: 1000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+    for i in 0u64..99_999u64 {
+        let (tk, _) = cb_big.allow(i)?
+        assert cb_big.record_failure(move tk, i) == .None
+    }
+    let (t_last, _) = cb_big.allow(100_000u64)?
+    let tripped = cb_big.record_failure(move t_last, 100_000u64)
+    assert tripped is .Some(BreakerTransition { from: .Closed, to: .Open, failures: 100_000u64, total: 100_000u64, .. })
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-03: HalfOpen probe saturation, cancel/ignore release & stale-epoch protection (`INV-PLT-04`)
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-03: CircuitBreaker bounds HalfOpen probes, frees ignored slots, and ignores stale-epoch tickets" {
+    let cb = CircuitBreaker.new(BreakerConfig {
+        window_size: 4u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5000u64,
+        open_duration_ns: 1000u64,
+        half_open_max_probes: 2u64,
+        half_open_successes_to_close: 2u64,
+    })?
+
+    // Force open at t = 100 (open_until = 1100)
+    let tr_force = cb.force_open(100u64)
+    assert tr_force is .Some(BreakerTransition { from: .Closed, to: .Open, .. })
+
+    // Before cool-down (t = 1099): fast-fail CircuitOpen with exact retry_after_ns == 1
+    let still_open = try {
+        let (t, _) = cb.allow(1099u64)?
+        cb.record_ignored(move t)
+        false
+    } catch {
+        PlateletError.CircuitOpen { retry_after_ns } => retry_after_ns == 1u64
+        _ => ?
+    }
+    assert still_open
+
+    // At t = 1100: fire 10 allow calls -> strictly 2 probes admitted, 8 fail HalfOpenSaturated
+    let (p1, tr_ho) = cb.allow(1100u64)?
+    assert tr_ho is .Some(BreakerTransition { from: .Open, to: .HalfOpen, .. })
+    assert p1.was_half_open()
+    let (p2, tr_none) = try {
+        cb.allow(1101u64)?
+    } catch {
+        e => {
+            cb.record_ignored(move p1)
+            fail e
+        }
+    }
+    assert tr_none == .None
+    assert p2.was_half_open()
+    assert cb.stats().half_open_in_flight == 2u64
+
+    let saturated_count = 0u64
+    for i in 0u64..8u64 {
+        let sat = try {
+            let (px, _) = cb.allow(1102u64 + i)?
+            cb.record_ignored(move px)
+            false
+        } catch {
+            PlateletError.HalfOpenSaturated => true
+            e => {
+                cb.record_ignored(move p1)
+                cb.record_ignored(move p2)
+                fail e
+            }
+        }
+        if sat {
+            saturated_count = saturated_count + 1u64
+        }
+    }
+    assert saturated_count == 8u64
+
+    // Ignoring/cancelling p1 frees 1 probe slot cleanly
+    cb.cancel(move p1)
+    assert cb.stats().half_open_in_flight == 1u64
+
+    // A replacement probe p3 can now enter
+    let (p3, _) = try {
+        cb.allow(1120u64)?
+    } catch {
+        e => {
+            cb.record_ignored(move p2)
+            fail e
+        }
+    }
+    assert cb.stats().half_open_in_flight == 2u64
+
+    // Reset breaker while p2 and p3 are still live -> epoch bumps!
+    let old_epoch = p2.epoch()
+    let tr_reset = cb.reset(1130u64)
+    assert tr_reset is .Some(BreakerTransition { from: .HalfOpen, to: .Closed, .. })
+    assert cb.epoch() > old_epoch
+
+    // Stale-epoch tickets passed to record_failure / record_success MUST NOT trip or alter the reset breaker!
+    assert cb.record_failure(move p2, 1140u64) == .None
+    assert cb.record_success(move p3, 1141u64) == .None
+    assert cb.state(1142u64) == .Closed
+    assert cb.stats().window_total == 0u64 && cb.stats().window_failures == 0u64
+
+    // Verify HalfOpen -> Open on failure, then HalfOpen -> Closed on 2 consecutive successes
+    let _ = cb.force_open(2000u64)
+    let (hp_fail, _) = cb.allow(3000u64)?
+    let tr_reopen = cb.record_failure(move hp_fail, 3010u64)
+    assert tr_reopen is .Some(BreakerTransition { from: .HalfOpen, to: .Open, .. })
+    assert cb.stats().open_until_ns == 4010u64
+
+    let (hp_ok1, _) = cb.allow(4010u64)?
+    assert cb.record_success(move hp_ok1, 4020u64) == .None
+    assert cb.state(4021u64) == .HalfOpen
+    let (hp_ok2, _) = cb.allow(4025u64)?
+    let tr_closed = cb.record_success(move hp_ok2, 4030u64)
+    assert tr_closed is .Some(BreakerTransition { from: .HalfOpen, to: .Closed, .. })
+    assert cb.state(4031u64) == .Closed
+}
+
+// ---------------------------------------------------------------------------
+// INV-PLT-08: HashDoS-safe BreakerRegistry with strict cardinality ceiling
+// ---------------------------------------------------------------------------
+
+test "breaker_registry isolates endpoints via SecureMap and enforces strict max_entries ceiling" {
+    let key = std.crypto.SipKey.from_bytes([
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+        0xefu8, 0xcdu8, 0xabu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8,
+    ])
+    let default_cfg = BreakerConfig {
+        window_size: 4u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5000u64,
+        open_duration_ns: 500u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+
+    let bad_zero = try {
+        let _ = BreakerRegistry.new(key, default_cfg, 0u64)?
+        false
+    } catch {
+        PlateletError.InvalidConfig => true
+        _ => ?
+    }
+    assert bad_zero
+
+    let reg = BreakerRegistry.new(key, default_cfg, 2u64)?
+    assert reg.len() == 0u64 && reg.max_entries() == 2u64
+
+    // Trip "payments" while keeping "catalog" Closed
+    let (tp1, _) = reg.allow("payments", 10u64)?
+    let _ = reg.record_failure("payments", move tp1, 11u64)
+    let (tp2, _) = reg.allow("payments", 12u64)?
+    let tr = reg.record_failure("payments", move tp2, 13u64)
+    assert tr is .Some(BreakerTransition { from: .Closed, to: .Open, .. })
+    assert reg.state("payments", 20u64) == .Some(.Open)
+
+    let (tc1, _) = reg.allow("catalog", 20u64)?
+    let _ = reg.record_success("catalog", move tc1, 21u64)
+    assert reg.state("catalog", 22u64) == .Some(.Closed)
+    assert reg.len() == 2u64 && reg.contains("payments") && reg.contains("catalog")
+
+    // Third unique attacker key fails closed with RegistryFull (prevents unbounded HashDoS growth!)
+    let full_hit = try {
+        let (tx, _) = reg.allow("attacker-unique-key-3", 25u64)?
+        reg.record_ignored("attacker-unique-key-3", move tx)
+        false
+    } catch {
+        PlateletError.RegistryFull { max_entries } => max_entries == 2u64
+        _ => ?
+    }
+    assert full_hit
+
+    // Removing an entry frees capacity and orphan tickets are safely consumed
+    let (orphan, _) = reg.allow("catalog", 30u64)?
+    assert reg.remove("catalog")
+    assert reg.len() == 1u64
+    let _ = reg.record_failure("catalog", move orphan, 31u64)
+
+    reg.register("search", default_cfg)?
+    assert reg.contains("search")
+    assert reg.reset("payments", 40u64) is .Some(BreakerTransition { from: .Open, to: .Closed, .. })
+    assert reg.state("payments", 41u64) == .Some(.Closed)
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-08: Exhaustive Finite-State Model Check via `pkg/verify` (`verify.spec`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BreakerModelState {
+    pub state: BreakerState
+    pub window_total: u8
+    pub window_failures: u8
+    pub half_open_in_flight: u8
+    pub half_open_successes: u8
+    pub cooled_down: bool
+    pub epoch: u8
+    pub live_closed_tickets: u8
+    pub live_half_open_tickets: u8
+    pub stale_tickets: u8
+}
+
+@derive(Copy, Eq, Show)
+priv enum BreakerAction {
+    Allow
+    RecordSuccessClosed
+    RecordFailureClosed
+    RecordSuccessHalfOpen
+    RecordFailureHalfOpen
+    RecordIgnoredHalfOpen
+    RecordStaleFailure
+    CooldownElapses
+    Reset
+    ForceOpen
+}
+
+@derive(Copy)
+priv struct BreakerModel {
+    pub cfg: BreakerConfig
+}
+
+impl verify.Model<BreakerModelState, BreakerAction> for BreakerModel {
+    fn init(_m: BreakerModel, mut out: Vec<BreakerModelState>) {
+        out.push(BreakerModelState {
+            state: .Closed,
+            window_total: 0u8,
+            window_failures: 0u8,
+            half_open_in_flight: 0u8,
+            half_open_successes: 0u8,
+            cooled_down: false,
+            epoch: 1u8,
+            live_closed_tickets: 0u8,
+            live_half_open_tickets: 0u8,
+            stale_tickets: 0u8,
+        })
+    }
+
+    fn actions(m: BreakerModel, s: BreakerModelState, mut out: Vec<BreakerAction>) {
+        if s.live_closed_tickets + s.live_half_open_tickets < 2u8 {
+            out.push(.Allow)
+        }
+        if s.live_closed_tickets > 0u8 {
+            out.push(.RecordSuccessClosed)
+            out.push(.RecordFailureClosed)
+        }
+        if s.live_half_open_tickets > 0u8 {
+            out.push(.RecordSuccessHalfOpen)
+            out.push(.RecordFailureHalfOpen)
+            out.push(.RecordIgnoredHalfOpen)
+        }
+        if s.stale_tickets > 0u8 {
+            out.push(.RecordStaleFailure)
+        }
+        if s.state == .Open && !s.cooled_down {
+            out.push(.CooldownElapses)
+        }
+        if s.state != .Closed && s.stale_tickets == 0u8 && s.epoch < 3u8 {
+            out.push(.Reset)
+        }
+        if s.state == .Closed && s.stale_tickets == 0u8 && s.epoch < 3u8 {
+            out.push(.ForceOpen)
+        }
+        let _ = m
+    }
+
+    fn step(m: BreakerModel, s: BreakerModelState, a: BreakerAction) -> Option<BreakerModelState> {
+        let next = s
+        let win_u8 = m.cfg.window_size.to_u8()
+        let max_probes_u8 = m.cfg.half_open_max_probes.to_u8()
+        let succ_close_u8 = m.cfg.half_open_successes_to_close.to_u8()
+        match a {
+            .Allow => {
+                match s.state {
+                    .Closed => {
+                        next.live_closed_tickets = s.live_closed_tickets + 1u8
+                        .Some(next)
+                    }
+                    .Open => {
+                        if !s.cooled_down {
+                            .Some(next)
+                        } else {
+                            // Open -> HalfOpen transition
+                            next.state = .HalfOpen
+                            next.cooled_down = false
+                            next.half_open_in_flight = 1u8
+                            next.half_open_successes = 0u8
+                            next.stale_tickets = if s.live_closed_tickets + s.live_half_open_tickets > 0u8 { 1u8 } else { s.stale_tickets }
+                            next.live_closed_tickets = 0u8
+                            next.live_half_open_tickets = 1u8
+                            if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                            .Some(next)
+                        }
+                    }
+                    .HalfOpen => {
+                        if s.half_open_in_flight >= max_probes_u8 {
+                            .Some(next)
+                        } else {
+                            next.half_open_in_flight = s.half_open_in_flight + 1u8
+                            next.live_half_open_tickets = s.live_half_open_tickets + 1u8
+                            .Some(next)
+                        }
+                    }
+                }
+            }
+            .RecordSuccessClosed => {
+                if s.live_closed_tickets == 0u8 { return .None }
+                next.live_closed_tickets = s.live_closed_tickets - 1u8
+                if s.state == .Closed {
+                    if s.window_total < win_u8 {
+                        next.window_total = s.window_total + 1u8
+                    } else if s.window_failures > 0u8 {
+                        next.window_failures = s.window_failures - 1u8
+                    }
+                }
+                .Some(next)
+            }
+            .RecordFailureClosed => {
+                if s.live_closed_tickets == 0u8 { return .None }
+                next.live_closed_tickets = s.live_closed_tickets - 1u8
+                if s.state == .Closed {
+                    if s.window_total < win_u8 {
+                        next.window_total = s.window_total + 1u8
+                        next.window_failures = s.window_failures + 1u8
+                    } else if s.window_failures < win_u8 {
+                        next.window_failures = s.window_failures + 1u8
+                    }
+                    if next.window_total.to_u64() >= m.cfg.min_calls
+                        && next.window_failures.to_u64() * heme.core.BPS_SCALE >= next.window_total.to_u64() * m.cfg.failure_rate_bps
+                    {
+                        next.state = .Open
+                        next.cooled_down = false
+                        next.half_open_in_flight = 0u8
+                        next.half_open_successes = 0u8
+                        next.stale_tickets = if next.live_closed_tickets > 0u8 { 1u8 } else { next.stale_tickets }
+                        next.live_closed_tickets = 0u8
+                        if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                    }
+                }
+                .Some(next)
+            }
+            .RecordSuccessHalfOpen => {
+                if s.live_half_open_tickets == 0u8 { return .None }
+                next.live_half_open_tickets = s.live_half_open_tickets - 1u8
+                if s.state == .HalfOpen {
+                    next.half_open_in_flight = if s.half_open_in_flight > 0u8 { s.half_open_in_flight - 1u8 } else { 0u8 }
+                    next.half_open_successes = s.half_open_successes + 1u8
+                    if next.half_open_successes >= succ_close_u8 {
+                        next.state = .Closed
+                        next.window_total = 0u8
+                        next.window_failures = 0u8
+                        next.half_open_in_flight = 0u8
+                        next.half_open_successes = 0u8
+                        next.stale_tickets = if next.live_half_open_tickets > 0u8 { 1u8 } else { next.stale_tickets }
+                        next.live_half_open_tickets = 0u8
+                        if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                    }
+                }
+                .Some(next)
+            }
+            .RecordFailureHalfOpen => {
+                if s.live_half_open_tickets == 0u8 { return .None }
+                next.live_half_open_tickets = s.live_half_open_tickets - 1u8
+                if s.state == .HalfOpen {
+                    next.state = .Open
+                    next.cooled_down = false
+                    next.half_open_in_flight = 0u8
+                    next.half_open_successes = 0u8
+                    next.stale_tickets = if next.live_half_open_tickets > 0u8 { 1u8 } else { next.stale_tickets }
+                    next.live_half_open_tickets = 0u8
+                    if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                }
+                .Some(next)
+            }
+            .RecordIgnoredHalfOpen => {
+                if s.live_half_open_tickets == 0u8 { return .None }
+                next.live_half_open_tickets = s.live_half_open_tickets - 1u8
+                if s.state == .HalfOpen {
+                    next.half_open_in_flight = if s.half_open_in_flight > 0u8 { s.half_open_in_flight - 1u8 } else { 0u8 }
+                }
+                .Some(next)
+            }
+            .RecordStaleFailure => {
+                if s.stale_tickets == 0u8 { return .None }
+                // Stale-epoch ticket must be a complete no-op on breaker state!
+                next.stale_tickets = s.stale_tickets - 1u8
+                .Some(next)
+            }
+            .CooldownElapses => {
+                if s.state != .Open || s.cooled_down { return .None }
+                next.cooled_down = true
+                .Some(next)
+            }
+            .Reset => {
+                next.state = .Closed
+                next.window_total = 0u8
+                next.window_failures = 0u8
+                next.half_open_in_flight = 0u8
+                next.half_open_successes = 0u8
+                next.cooled_down = false
+                next.stale_tickets = if s.live_closed_tickets + s.live_half_open_tickets > 0u8 { 1u8 } else { s.stale_tickets }
+                next.live_closed_tickets = 0u8
+                next.live_half_open_tickets = 0u8
+                if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                .Some(next)
+            }
+            .ForceOpen => {
+                next.state = .Open
+                next.cooled_down = false
+                next.half_open_in_flight = 0u8
+                next.half_open_successes = 0u8
+                next.stale_tickets = if s.live_closed_tickets + s.live_half_open_tickets > 0u8 { 1u8 } else { s.stale_tickets }
+                next.live_closed_tickets = 0u8
+                next.live_half_open_tickets = 0u8
+                if next.epoch < 3u8 { next.epoch = next.epoch + 1u8 }
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: BreakerModel, s: BreakerModelState, mut broken: Vec<verify.FailureId>) {
+        if s.window_failures > s.window_total {
+            broken.push(verify.FailureId.invariant("window_bounds", .Custom("window_failures > window_total")))
+        }
+        if s.window_total.to_u64() > m.cfg.window_size {
+            broken.push(verify.FailureId.invariant("window_bounds", .Custom("window_total > window_size")))
+        }
+        if s.half_open_in_flight.to_u64() > m.cfg.half_open_max_probes {
+            broken.push(verify.FailureId.invariant("half_open_cap", .Custom("half_open_in_flight > max_probes")))
+        }
+        if s.state == .Closed && (s.half_open_in_flight != 0u8 || s.half_open_successes != 0u8) {
+            broken.push(verify.FailureId.invariant("closed_clean", .Custom("closed state has half-open counters")))
+        }
+        if s.state == .Open && s.half_open_in_flight != 0u8 {
+            broken.push(verify.FailureId.invariant("open_clean", .Custom("open state has half-open probes")))
+        }
+    }
+}
+
+test "ADV-PLT-08: pkg/verify exhaustive finite-state model check of CircuitBreaker transitions" {
+    let model = BreakerModel {
+        cfg: BreakerConfig {
+            window_size: 3u64,
+            min_calls: 2u64,
+            failure_rate_bps: 5000u64,
+            open_duration_ns: 100u64,
+            half_open_max_probes: 2u64,
+            half_open_successes_to_close: 2u64,
+        },
+    }
+    let sp = verify.spec<BreakerModel, BreakerModelState, BreakerAction>(move model)
+    let space = sp.explore(verify.ExploreOptions {
+        name: "circuit_breaker_fsm",
+        max_states: .Some(10_000u64),
+        deadlock: true,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() >= 20u64
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-08: `std.Tape` property test against live CircuitBreaker + linear BreakerTicket
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-08 property: live CircuitBreaker preserves all invariants across randomized actions and clock skew" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let win = tape.pick(16u64) + 2u64
+    let min_c = tape.pick(win) + 1u64
+    let bps = tape.pick(10_000u64) + 1u64
+    let open_dur = tape.pick(500u64) + 1u64
+    let max_probes = tape.pick(4u64) + 1u64
+    let succ_close = tape.pick(3u64) + 1u64
+
+    let cfg = BreakerConfig {
+        window_size: win,
+        min_calls: min_c,
+        failure_rate_bps: bps,
+        open_duration_ns: open_dur,
+        half_open_max_probes: max_probes,
+        half_open_successes_to_close: succ_close,
+    }
+    let cb = CircuitBreaker.new(cfg)?
+    let live = Vec.new_linear<BreakerTicket>()
+    let now_ns = tape.pick(1_000u64)
+    let steps = tape.pick(48u64) + 8u64
+
+    for _ in 0u64..steps {
+        let act = tape.pick(7u64)
+        // Advance time or introduce backward skew without overflow
+        let dt = tape.pick(open_dur + 50u64)
+        if tape.pick(8u64) == 0u64 {
+            now_ns = heme.core.saturating_sub_u64(now_ns, dt)
+        } else {
+            now_ns = heme.core.saturating_add_u64(now_ns, dt)
+        }
+
+        if act == 0u64 || act == 1u64 {
+            let _ = try {
+                let (tk, _) = cb.allow(now_ns)?
+                live.push_linear(move tk)
+                true
+            } catch {
+                PlateletError.CircuitOpen { .. } | PlateletError.HalfOpenSaturated => false
+                PlateletError.InvalidConfig | PlateletError.BulkheadFull { .. } | PlateletError.BulkheadClosed | PlateletError.RateLimited { .. } | PlateletError.Timeout { .. } | PlateletError.Cancelled | PlateletError.HedgeBudgetExhausted | PlateletError.RegistryFull { .. } => {
+                    assert false
+                    false
+                }
+            }
+        } else if act == 2u64 && live.len() > 0u64 {
+            try {
+                let tk = live.pop_linear()?
+                let _ = cb.record_success(move tk, now_ns)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 3u64 && live.len() > 0u64 {
+            try {
+                let tk = live.pop_linear()?
+                let _ = cb.record_failure(move tk, now_ns)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 4u64 && live.len() > 0u64 {
+            try {
+                let tk = live.pop_linear()?
+                cb.record_ignored(move tk)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else if act == 5u64 {
+            let _ = cb.reset(now_ns)
+        } else {
+            let _ = cb.force_open(now_ns)
+        }
+
+        let st = cb.stats()
+        assert st.window_failures <= st.window_total
+        assert st.window_total <= win
+        assert st.half_open_in_flight <= max_probes
+        if st.state == .Open && heme.core.is_expired(now_ns, st.open_until_ns) {
+            assert cb.state(now_ns) == .HalfOpen
+        }
+    }
+
+    // Consume every remaining linear ticket cleanly
+    Vec.drain_with(move live) { move tk =>
+        cb.record_ignored(move tk)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-PLT-09 (Part 1): CircuitBreaker hot-path zero heap allocations
+// ---------------------------------------------------------------------------
+
+test "ADV-PLT-09: CircuitBreaker allow and record paths perform zero heap allocations" {
+    let cb = CircuitBreaker.new(BreakerConfig {
+        window_size: 16u64,
+        min_calls: 8u64,
+        failure_rate_bps: 5000u64,
+        open_duration_ns: 10_000u64,
+        half_open_max_probes: 2u64,
+        half_open_successes_to_close: 2u64,
+    })?
+    assert check_zero_alloc_breaker_hot_path(mut cb)
+}

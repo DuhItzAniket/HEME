@@ -1,0 +1,1039 @@
+/// Comprehensive unit, boundary, zero-allocation, adversarial (`ADV-CAP-01`..`07`, `ADV-CAP-09`),
+/// and `std.Tape` property/fuzz tests for `heme.capabilities` (`CapError`, `FsScope`, `SafePath`,
+/// `NetScope`, `SafeTarget`). Strictly pure (`caps: []`, zero `sleep()`, zero `Atomic`).
+namespace heme.capabilities
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn expect_fs_read_blocked(scope: FsScope, rel: str) -> bool fails { CapError } {
+    try {
+        let _ = scope.resolve_read(rel)?
+        false
+    } catch {
+        CapError.PathTraversal { .. } | CapError.InvalidPath { .. } => true
+        _ => ?
+    }
+}
+
+priv fn expect_fs_write_blocked(scope: FsScope, rel: str) -> bool fails { CapError } {
+    try {
+        let _ = scope.resolve_write(rel)?
+        false
+    } catch {
+        CapError.PathTraversal { .. } | CapError.InvalidPath { .. } | CapError.ReadOnlyViolation => true
+        _ => ?
+    }
+}
+
+priv fn expect_private_ip_blocked(scope: NetScope, raw_url: str) -> bool fails { CapError } {
+    try {
+        let _ = scope.check_url(raw_url)?
+        false
+    } catch {
+        CapError.PrivateIpBlocked { .. } => true
+        _ => ?
+    }
+}
+
+priv fn expect_resolved_ip_blocked(scope: NetScope, ip_text: str) -> bool fails { std.Malformed, CapError } {
+    let ip = std.sys.IpAddr.parse(ip_text)?
+    try {
+        scope.check_resolved_ip(ip)?
+        false
+    } catch {
+        CapError.PrivateIpBlocked { .. } => true
+        _ => ?
+    }
+}
+
+priv fn make_vec1(a: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(a.clone())
+    v
+}
+
+priv fn make_ports1(p: u16) -> Vec<u16> {
+    let v: Vec<u16> = Vec.new()
+    v.push(p)
+    v
+}
+
+priv fn make_ports2(p1: u16, p2: u16) -> Vec<u16> {
+    let v: Vec<u16> = Vec.new()
+    v.push(p1)
+    v.push(p2)
+    v
+}
+
+// Zero-allocation verification helper (`@budget(max_heap_allocs: 0)`).
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_ip_and_errors() -> bool {
+    let v4_pub = std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8])
+    let v4_loop = std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8])
+    let v4_imds = std.sys.Ipv4Addr.from_octets([169u8, 254u8, 169u8, 254u8])
+    let v4_cgnat = std.sys.Ipv4Addr.from_octets([100u8, 64u8, 0u8, 1u8])
+    let v4_10 = std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 1u8])
+    let v4_172 = std.sys.Ipv4Addr.from_octets([172u8, 16u8, 0u8, 1u8])
+    let v4_192 = std.sys.Ipv4Addr.from_octets([192u8, 168u8, 1u8, 1u8])
+    let v4_unspec = std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8])
+    let v4_mcast = std.sys.Ipv4Addr.from_octets([224u8, 0u8, 0u8, 1u8])
+
+    let v6_pub = std.sys.Ipv6Addr.from_octets([
+        0x26u8, 0x06u8, 0x28u8, 0x00u8, 0x02u8, 0x20u8, 0x00u8, 0x01u8,
+        0x02u8, 0x48u8, 0x18u8, 0x93u8, 0x25u8, 0xc8u8, 0x19u8, 0x46u8,
+    ])
+    let v6_loop = std.sys.Ipv6Addr.LOCALHOST
+    let v6_unspec = std.sys.Ipv6Addr.UNSPECIFIED
+    let v6_mapped = std.sys.Ipv6Addr.from_octets([
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFFu8, 0xFFu8, 169u8, 254u8, 169u8, 254u8,
+    ])
+    let v6_nat64 = std.sys.Ipv6Addr.from_octets([
+        0x00u8, 0x64u8, 0xFFu8, 0x9Bu8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 127u8, 0u8, 0u8, 1u8,
+    ])
+    let v6_6to4 = std.sys.Ipv6Addr.from_octets([
+        0x20u8, 0x02u8, 127u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ])
+    let v6_ula = std.sys.Ipv6Addr.from_octets([
+        0xFDu8, 0x12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ])
+    let v6_ll = std.sys.Ipv6Addr.from_octets([
+        0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ])
+
+    let ips_ok = is_global_ip(.V4(v4_pub))
+        && !is_global_ip(.V4(v4_loop))
+        && !is_global_ip(.V4(v4_imds))
+        && !is_global_ip(.V4(v4_cgnat))
+        && !is_global_ip(.V4(v4_10))
+        && !is_global_ip(.V4(v4_172))
+        && !is_global_ip(.V4(v4_192))
+        && !is_global_ip(.V4(v4_unspec))
+        && !is_global_ip(.V4(v4_mcast))
+        && is_global_ip(.V6(v6_pub))
+        && !is_global_ip(.V6(v6_loop))
+        && !is_global_ip(.V6(v6_unspec))
+        && !is_global_ip(.V6(v6_mapped))
+        && !is_global_ip(.V6(v6_nat64))
+        && !is_global_ip(.V6(v6_6to4))
+        && !is_global_ip(.V6(v6_ula))
+        && !is_global_ip(.V6(v6_ll))
+
+    let cls_ok = heme.core.ClassifyError.error_class(CapError.ReadOnlyViolation) == .Forbidden
+        && heme.core.ClassifyError.error_class(CapError.AttenuationWidening) == .Forbidden
+        && heme.core.ClassifyError.error_class(CapError.LeaseExpired) == .Forbidden
+        && !heme.core.is_error_retryable(CapError.ReadOnlyViolation)
+
+    ips_ok && cls_ok
+}
+
+// ---------------------------------------------------------------------------
+// Error taxonomy & heme.core integration
+// ---------------------------------------------------------------------------
+
+test "cap_error classifies accurately via heme.core.ClassifyError and HemeError" {
+    assert heme.core.ClassifyError.error_class(CapError.BudgetExhausted { resource: "calls" }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(CapError.InvalidPath { reason: "nul" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CapError.InvalidUrl { reason: "bad" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CapError.InvalidConfig { reason: "empty" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(CapError.PathTraversal { attempted: ".." }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.ReadOnlyViolation) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.HostDenied { host: "evil.test" }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.PrivateIpBlocked { ip: "127.0.0.1" }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.SchemeDenied { scheme: "file" }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.PortDenied { port: 8443u16 }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.LeaseExpired) == .Forbidden
+    assert heme.core.ClassifyError.error_class(CapError.AttenuationWidening) == .Forbidden
+
+    assert !heme.core.is_error_retryable(CapError.PrivateIpBlocked { ip: "169.254.169.254" })
+    assert !heme.core.is_error_retryable(CapError.BudgetExhausted { resource: "bytes" })
+
+    let he = CapError.PrivateIpBlocked { ip: "169.254.169.254" }.to_heme_error("SSRF blocked")
+    assert he.class == .Forbidden
+    assert he.code == "CAP_PRIVATE_IP_BLOCKED"
+    assert he.http_status() == 403u16
+    assert he.origin == .Security
+
+    let hb = CapError.BudgetExhausted { resource: "calls" }.to_heme_error("quota hit")
+    assert hb.class == .BudgetExceeded
+    assert hb.code == "CAP_BUDGET_EXHAUSTED"
+    assert hb.http_status() == 429u16
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-01: FsScope lexical traversal & path jail (INV-CAP-01)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-01: FsScope rejects POSIX traversal, absolute escapes, backslashes, and malformed roots" {
+    let scope = FsScope.read_write("/srv/app/", 65536u64)?
+    assert scope.root() == "/srv/app"
+    assert scope.mode() == .ReadWrite
+    assert scope.max_file_bytes() == 65536u64
+    assert !scope.allow_symlinks()
+
+    // Valid relative paths resolve cleanly inside root
+    let p1 = scope.resolve_read("reports/2026/summary.json")?
+    assert p1.as_str() == "/srv/app/reports/2026/summary.json"
+    assert p1.root() == "/srv/app"
+    assert p1.relative() == "reports/2026/summary.json"
+    assert p1.mode() == .ReadOnly
+    assert p1.max_file_bytes() == 65536u64
+
+    let p2 = scope.resolve_write("./nested/./file.txt")?
+    assert p2.as_str() == "/srv/app/nested/file.txt"
+    assert p2.relative() == "nested/file.txt"
+    assert p2.mode() == .ReadWrite
+
+    // Unix dotfile (not ending in dot) is allowed
+    let p_dot = scope.resolve_read(".config/settings.json")?
+    assert p_dot.as_str() == "/srv/app/.config/settings.json"
+
+    // Root "/" joins cleanly without double leading slash
+    let root_slash = FsScope.read_only("/", 1024u64)?
+    let p_root = root_slash.resolve_read("var/log/app.log")?
+    assert p_root.as_str() == "/var/log/app.log"
+
+    // Mandatory ADV-CAP-01 traversal and escape vectors
+    let vectors: [str; 13] = [
+        "../etc/passwd",
+        "a/../../b",
+        "a/b/..",
+        "./../secret",
+        "/etc/passwd",
+        "//etc/passwd",
+        "a\\b",
+        "a\\..\\b",
+        "../",
+        "",
+        ".",
+        "a//b",
+        "a/b/",
+    ]
+    for i in 0u64..13u64 {
+        assert expect_fs_read_blocked(scope, vectors[i])?
+        assert expect_fs_write_blocked(scope, vectors[i])?
+    }
+
+    // Invalid scope roots and zero max_file_bytes fail closed
+    let bad_roots: [str; 8] = [
+        "",
+        "relative/dir",
+        "//server/share",
+        "/srv/../etc",
+        "/srv/./app",
+        "/srv//app",
+        "/srv/app\\bad",
+        "C:/Windows",
+    ]
+    for i in 0u64..8u64 {
+        let failed = try {
+            let _ = FsScope.read_only(bad_roots[i], 1024u64)?
+            false
+        } catch {
+            CapError.PathTraversal { .. } | CapError.InvalidPath { .. } => true
+            _ => ?
+        }
+        assert failed
+    }
+
+    let zero_limit_rejected = try {
+        let _ = FsScope.read_only("/srv/app", 0u64)?
+        false
+    } catch {
+        CapError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert zero_limit_rejected
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-02: FsScope Windows escapes, DOS device names, NUL/control & size caps (INV-CAP-02, 03, 06)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-02: FsScope rejects Windows drive/UNC/ADS/DOS-device/trailing-dot/NUL/control and oversized paths" {
+    let scope = FsScope.read_write("/srv/app", 4096u64)?
+
+    // Mandatory ADV-CAP-02 vectors (enforced on ALL OS targets)
+    let win_vectors: [str; 25] = [
+        "C:\\Windows\\win.ini",
+        "C:foo.txt",
+        "c:relative.txt",
+        "\\\\server\\share\\x",
+        "\\\\?\\C:\\foo",
+        "\\\\.\\PhysicalDrive0",
+        "doc.txt:ads",
+        "sub/doc.txt:Zone.Identifier",
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "nul",
+        "NUL.txt",
+        "NUL.tar.gz",
+        "NUL .txt",
+        "com1",
+        "COM9.bin",
+        "lpt1",
+        "LPT9.log",
+        "sub/CON/payload.txt",
+        "file. ",
+        "file..",
+        "file.",
+        "file ",
+    ]
+    for i in 0u64..25u64 {
+        assert expect_fs_read_blocked(scope, win_vectors[i])?
+        assert expect_fs_write_blocked(scope, win_vectors[i])?
+    }
+
+    // NUL byte and ASCII control characters (`INV-CAP-02`)
+    let ctrl_vectors: [str; 6] = [
+        "foo\0bar",
+        "report.txt\0.png",
+        "bad\npath",
+        "bad\rpath",
+        "bad\tpath",
+        "del\x7fchar",
+    ]
+    for i in 0u64..6u64 {
+        assert expect_fs_read_blocked(scope, ctrl_vectors[i])?
+        assert expect_fs_write_blocked(scope, ctrl_vectors[i])?
+    }
+
+    // Non-reserved lookalike filenames MUST still be accepted
+    let ok_names: [str; 6] = [
+        "console.txt",
+        "null.txt",
+        "com10.txt",
+        "com0.txt",
+        "lpt0.log",
+        "printer.txt",
+    ]
+    for i in 0u64..6u64 {
+        let p = scope.resolve_read(ok_names[i])?
+        assert p.relative() == ok_names[i]
+    }
+
+    // INV-CAP-06: path exceeding MAX_PATH_BYTES rejected
+    let big_buf = std.bytes.Bytes.with_capacity(MAX_PATH_BYTES + 16u64)
+    for _ in 0u64..(MAX_PATH_BYTES + 1u64) {
+        big_buf.push_byte('a')
+    }
+    let big_path = big_buf.into_str()?
+    assert expect_fs_read_blocked(scope, big_path)?
+
+    // INV-CAP-06: path exceeding MAX_PATH_SEGMENTS rejected (scope "/srv/app" already uses 2 segments)
+    let deep_ok_buf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..62u64 {
+        if i > 0u64 { deep_ok_buf.push_byte('/') }
+        deep_ok_buf.push_byte('a')
+    }
+    let deep_ok = deep_ok_buf.into_str()?
+    let p_deep = scope.resolve_read(deep_ok)?
+    assert p_deep.relative().len() > 0u64
+
+    let deep_bad_buf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..63u64 {
+        if i > 0u64 { deep_bad_buf.push_byte('/') }
+        deep_bad_buf.push_byte('a')
+    }
+    let deep_bad = deep_bad_buf.into_str()?
+    assert expect_fs_read_blocked(scope, deep_bad)?
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-03: FsScope prefix boundary, ReadOnly enforcement & monotonic attenuation (INV-CAP-01, 04, 05)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-03: FsScope defeats /srv/app vs /srv/app2 prefix confusion and enforces monotonic attenuation" {
+    let lim = heme.core.ByteLimit.new(8192u64)?
+    let rw = FsScope.with_byte_limit("/srv/app", .ReadWrite, lim)?
+    let ro = FsScope.read_only("/srv/app", 8192u64)?
+
+    // Exact segment-boundary prefix containment (no `/srv/app` vs `/srv/app2` confusion!)
+    assert rw.contains_canonical("/srv/app")
+    assert rw.contains_canonical("/srv/app/file.txt")
+    assert rw.contains_canonical("/srv/app/sub/nested.dat")
+    assert !rw.contains_canonical("/srv/app2/secret")
+    assert !rw.contains_canonical("/srv/app2")
+    assert !rw.contains_canonical("/srv/app_other/x")
+    assert !rw.contains_canonical("/srv/ap")
+    assert !rw.contains_canonical("/srv/app/../app2/secret")
+
+    rw.verify_canonical("/srv/app/data.bin")?
+    let prefix_escape_caught = try {
+        rw.verify_canonical("/srv/app2/secret")?
+        false
+    } catch {
+        CapError.PathTraversal { .. } => true
+        _ => ?
+    }
+    assert prefix_escape_caught
+
+    // INV-CAP-05: resolve_write on ReadOnly fails ReadOnlyViolation
+    let ro_write_blocked = try {
+        let _ = ro.resolve_write("notes.txt")?
+        false
+    } catch {
+        CapError.ReadOnlyViolation => true
+        _ => ?
+    }
+    assert ro_write_blocked
+
+    // INV-CAP-04: widening ReadOnly -> ReadWrite fails AttenuationWidening
+    let mode_widen = try {
+        let _ = ro.attenuate("sub", .ReadWrite, 4096u64)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert mode_widen
+
+    // INV-CAP-04: widening max_file_bytes fails AttenuationWidening
+    let bytes_widen = try {
+        let _ = rw.attenuate("sub", .ReadWrite, 8193u64)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert bytes_widen
+
+    // INV-CAP-04: escaping parent.root in attenuate fails AttenuationWidening
+    let dir_escape_1 = try {
+        let _ = rw.attenuate("../app2", .ReadOnly, 1024u64)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert dir_escape_1
+
+    let dir_escape_2 = try {
+        let _ = rw.attenuate("../", .ReadOnly, 1024u64)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert dir_escape_2
+
+    let dir_escape_3 = try {
+        let _ = rw.attenuate("/etc", .ReadOnly, 1024u64)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert dir_escape_3
+
+    // Valid monotonic narrowing via `attenuate` and `subscope`
+    let tenant_rw = rw.subscope("tenants/t1")?
+    assert tenant_rw.root() == "/srv/app/tenants/t1"
+    assert tenant_rw.mode() == .ReadWrite
+    assert tenant_rw.max_file_bytes() == 8192u64
+
+    let tenant_ro = tenant_rw.attenuate(".", .ReadOnly, 1024u64)?
+    assert tenant_ro.root() == "/srv/app/tenants/t1"
+    assert tenant_ro.mode() == .ReadOnly
+    assert tenant_ro.max_file_bytes() == 1024u64
+
+    let resolved = tenant_ro.resolve_read("doc.txt")?
+    assert resolved.as_str() == "/srv/app/tenants/t1/doc.txt"
+    assert resolved.mode() == .ReadOnly
+    assert resolved.max_file_bytes() == 1024u64
+
+    let tenant_write_blocked = try {
+        let _ = tenant_ro.resolve_write("doc.txt")?
+        false
+    } catch {
+        CapError.ReadOnlyViolation => true
+        _ => ?
+    }
+    assert tenant_write_blocked
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-04: NetScope scheme, userinfo, host & port confusion (INV-CAP-07, 08, 13)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-04: NetScope blocks scheme smuggling, userinfo, suffix/prefix host spoofing, and disallowed ports" {
+    let scope = NetScope.https_only(make_vec1("api.example.com"))?
+    assert !scope.allow_http()
+    assert !scope.allow_private_ips()
+
+    // Positive match (including case and trailing-dot normalization)
+    let ok = scope.check_url("https://api.example.com/v1/health")?
+    assert ok.scheme() == "https"
+    assert ok.host() == "api.example.com"
+    assert ok.port() == 443u16
+    assert ok.path() == "/v1/health"
+    assert !ok.is_ip_literal()
+
+    let ok_norm = scope.check_url("HTTPS://API.EXAMPLE.COM./v2")?
+    assert ok_norm.scheme() == "https"
+    assert ok_norm.host() == "api.example.com"
+    assert ok_norm.port() == 443u16
+
+    // Scheme denials (`INV-CAP-07`)
+    let scheme_urls: [str; 5] = [
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:6379/",
+        "ftp://api.example.com/file",
+        "http://api.example.com/",
+        "HTTP://api.example.com/",
+    ]
+    for i in 0u64..5u64 {
+        let denied = try {
+            let _ = scope.check_url(scheme_urls[i])?
+            false
+        } catch {
+            CapError.SchemeDenied { .. } => true
+            _ => ?
+        }
+        assert denied
+    }
+
+    // Host confusion & embedded userinfo denials (`INV-CAP-08`)
+    let host_urls: [str; 6] = [
+        "https://api.example.com@evil.com/",
+        "https://user:pass@api.example.com/",
+        "https://@api.example.com/",
+        "https://api.example.com.evil.com/",
+        "https://evilapi.example.com/",
+        "https://sub.api.example.com/",
+    ]
+    for i in 0u64..6u64 {
+        let denied = try {
+            let _ = scope.check_url(host_urls[i])?
+            false
+        } catch {
+            CapError.HostDenied { .. } => true
+            _ => ?
+        }
+        assert denied
+    }
+
+    // Disallowed ports (`INV-CAP-08`)
+    let port_8443 = try {
+        let _ = scope.check_url("https://api.example.com:8443/")?
+        false
+    } catch {
+        CapError.PortDenied { port } => port == 8443u16
+        _ => ?
+    }
+    assert port_8443
+
+    let port_0 = try {
+        let _ = scope.check_url("https://api.example.com:0/")?
+        false
+    } catch {
+        CapError.PortDenied { port } => port == 0u16
+        _ => ?
+    }
+    assert port_0
+
+    // Authority backslash and control characters rejected BEFORE WHATWG stripping
+    let bad_syntax: [str; 4] = [
+        "https://api.example.com\\@evil.com/",
+        "https://api.example.com/\r\nX-Inject: 1",
+        "https://api.example.com/\0",
+        " https://api.example.com/",
+    ]
+    for i in 0u64..4u64 {
+        let rejected = try {
+            let _ = scope.check_url(bad_syntax[i])?
+            false
+        } catch {
+            CapError.InvalidUrl { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    // Explicit subdomain suffix rule (`*.example.com`) enforces strict dot boundary
+    let suffix_scope = NetScope.https_only(make_vec1("*.example.com"))?
+    let sub_ok = suffix_scope.check_url("https://api.example.com/ok")?
+    assert sub_ok.host() == "api.example.com"
+    let deep_ok = suffix_scope.check_url("https://a.b.example.com/ok")?
+    assert deep_ok.host() == "a.b.example.com"
+
+    let suffix_rejects: [str; 3] = [
+        "https://example.com/",
+        "https://evilexample.com/",
+        "https://example.com.evil.com/",
+    ]
+    for i in 0u64..3u64 {
+        let denied = try {
+            let _ = suffix_scope.check_url(suffix_rejects[i])?
+            false
+        } catch {
+            CapError.HostDenied { .. } => true
+            _ => ?
+        }
+        assert denied
+    }
+
+    // Monotonic NetScope.attenuate
+    let broad = NetScope.new(make_vec1("*.example.com"), make_ports2(443u16, 8443u16), true)?
+    let narrow = broad.attenuate(make_vec1("api.example.com"), make_ports1(443u16), false)?
+    let _ = narrow.check_url("https://api.example.com/")?
+
+    let widen_http = try {
+        let _ = narrow.attenuate(make_vec1("api.example.com"), make_ports1(443u16), true)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_http
+
+    let widen_port = try {
+        let _ = narrow.attenuate(make_vec1("api.example.com"), make_ports1(8443u16), false)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_port
+
+    let widen_host = try {
+        let _ = narrow.attenuate(make_vec1("*.example.com"), make_ports1(443u16), false)?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_host
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-05: NetScope IPv4 & obfuscated IP SSRF (INV-CAP-09, INV-CAP-11)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-05: NetScope blocks all non-global IPv4 ranges and obfuscated decimal/hex/octal/shorthand IPs" {
+    let open_pub = NetScope.public_https_only()
+    let strict_allow = NetScope.https_only(make_vec1("api.example.com"))?
+
+    let ssrf_ipv4_urls: [str; 26] = [
+        "https://127.0.0.1/",
+        "https://127.255.255.254/",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://169.254.0.1/",
+        "https://10.0.0.1/",
+        "https://10.255.255.255/",
+        "https://172.16.0.1/",
+        "https://172.31.255.255/",
+        "https://192.168.1.1/",
+        "https://100.64.0.1/",
+        "https://100.127.255.254/",
+        "https://0.0.0.0/",
+        "https://0.1.2.3/",
+        "https://192.0.0.1/",
+        "https://192.0.2.1/",
+        "https://198.18.0.1/",
+        "https://198.51.100.1/",
+        "https://203.0.113.1/",
+        "https://224.0.0.1/",
+        "https://240.0.0.1/",
+        "https://255.255.255.255/",
+        // Obfuscated IPv4 encodings (`INV-CAP-11`)
+        "https://2130706433/",
+        "https://0x7f000001/",
+        "https://0x7f.0.0.1/",
+        "https://0177.0.0.1/",
+        "https://127.1/",
+    ]
+    for i in 0u64..26u64 {
+        assert expect_private_ip_blocked(open_pub, ssrf_ipv4_urls[i])?
+        assert expect_private_ip_blocked(strict_allow, ssrf_ipv4_urls[i])?
+    }
+
+    // Additional obfuscated & localhost SSRF vectors
+    let extra_obfuscated: [str; 6] = [
+        "https://10.1/",
+        "https://0/",
+        "https://169.254.43518/",
+        "https://127.0.0.1./",
+        "https://localhost/",
+        "https://api.localhost/",
+    ]
+    for i in 0u64..6u64 {
+        assert expect_private_ip_blocked(open_pub, extra_obfuscated[i])?
+    }
+
+    // Obfuscated spelling of a PUBLIC IP (`93.184.216.34` = `0x5db8d822` = `1572395042`) MUST also be rejected
+    let obf_pub_hex = try {
+        let _ = open_pub.check_url("https://0x5db8d822/")?
+        false
+    } catch {
+        CapError.HostDenied { .. } => true
+        _ => ?
+    }
+    assert obf_pub_hex
+
+    let obf_pub_dec = try {
+        let _ = open_pub.check_url("https://1572395042/")?
+        false
+    } catch {
+        CapError.HostDenied { .. } => true
+        _ => ?
+    }
+    assert obf_pub_dec
+
+    // Canonical globally routable IPv4 boundaries MUST pass on `public_https_only()`
+    let public_v4: [str; 6] = [
+        "https://93.184.216.34/",
+        "https://1.1.1.1/",
+        "https://172.15.255.255/",
+        "https://172.32.0.1/",
+        "https://100.63.255.255/",
+        "https://100.128.0.1/",
+    ]
+    for i in 0u64..6u64 {
+        let t = open_pub.check_url(public_v4[i])?
+        assert t.is_ip_literal()
+        assert t.port() == 443u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-06: NetScope IPv6 SSRF & public IPv4/IPv6 positive tests (INV-CAP-10)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-06: NetScope blocks non-global/mapped/NAT64/6to4 IPv6 and allows genuine public IPs" {
+    let open_pub = NetScope.public_https_only()
+
+    let ssrf_v6_literals: [str; 17] = [
+        "::1",
+        "::",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:7f00:1",
+        "0:0:0:0:0:ffff:10.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "fd00::1",
+        "fd12:3456:789a::1",
+        "ff02::1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::127.0.0.1",
+        "2002:7f00:1::1",
+        "2001:db8::1",
+        "2001::1",
+        "3fff::1",
+    ]
+    for i in 0u64..17u64 {
+        let lit = ssrf_v6_literals[i]
+        let url = "https://[$lit]/"
+        assert expect_private_ip_blocked(open_pub, url)?
+        assert expect_resolved_ip_blocked(open_pub, lit)?
+    }
+
+    // Embedded IPv4 extraction check
+    let mapped_ip = std.sys.Ipv6Addr.parse("::ffff:169.254.169.254")?
+    assert extract_embedded_ipv4(mapped_ip) == .Some(std.sys.Ipv4Addr.from_octets([169u8, 254u8, 169u8, 254u8]))
+    let nat64_ip = std.sys.Ipv6Addr.parse("64:ff9b::127.0.0.1")?
+    assert extract_embedded_ipv4(nat64_ip) == .Some(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+    let six_to_four = std.sys.Ipv6Addr.parse("2002:7f00:0001::1")?
+    assert extract_embedded_ipv4(six_to_four) == .Some(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+
+    // Positive tests: genuine public IPv4 (`93.184.216.34`) & public IPv6 (`2606:2800:220:1:248:1893:25c8:1946`) pass
+    let pub_v4_ip = std.sys.IpAddr.parse("93.184.216.34")?
+    let pub_v6_ip = std.sys.IpAddr.parse("2606:2800:220:1:248:1893:25c8:1946")?
+    let pub_google_v6 = std.sys.IpAddr.parse("2001:4860:4860::8888")?
+    open_pub.check_resolved_ip(pub_v4_ip)?
+    open_pub.check_resolved_ip(pub_v6_ip)?
+    open_pub.check_resolved_ip(pub_google_v6)?
+
+    let t4 = open_pub.check_url("https://93.184.216.34/index.html")?
+    assert t4.host() == "93.184.216.34" && t4.port() == 443u16 && t4.is_ip_literal()
+
+    let t6 = open_pub.check_url("https://[2606:2800:220:1:248:1893:25c8:1946]/")?
+    assert t6.host() == "2606:2800:220:1:248:1893:25c8:1946" && t6.port() == 443u16 && t6.is_ip_literal()
+
+    // Explicit allowlist with public IPv6 literal also passes
+    let explicit_v6 = NetScope.https_only(make_vec1("[2606:2800:220:1:248:1893:25c8:1946]"))?
+    let t6_ex = explicit_v6.check_url("https://[2606:2800:220:1:248:1893:25c8:1946]/v1")?
+    assert t6_ex.host() == "2606:2800:220:1:248:1893:25c8:1946"
+
+    // Opt-in internal VPC scope permits private IP, and monotonic `deny_private_ips` re-enables blocking
+    let dev_scope = NetScope.new_allow_private(make_vec1("127.0.0.1"), make_ports1(8080u16), true)?
+    let dev_t = dev_scope.check_url("http://127.0.0.1:8080/health")?
+    assert dev_t.host() == "127.0.0.1" && dev_t.port() == 8080u16
+    let tightened = dev_scope.deny_private_ips()
+    assert expect_private_ip_blocked(tightened, "http://127.0.0.1:8080/health")?
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-07: DNS rebinding & HTTP redirect re-validation (INV-CAP-12, INV-CAP-13)
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-07: NetScope defeats DNS rebinding and HTTP redirect SSRF via two-phase validation" {
+    let scope = NetScope.https_only(make_vec1("api.example.com"))?
+
+    // Phase 1: allowlisted hostname passes pre-DNS check
+    let target = scope.check_url("https://api.example.com/v1/webhooks")?
+    assert target.host() == "api.example.com"
+    assert target.port() == 443u16
+    assert !target.is_ip_literal()
+
+    // Phase 2: simulated DNS resolver returns `[93.184.216.34, 169.254.169.254]` (rebinding attack)
+    let pub_ip = std.sys.IpAddr.parse("93.184.216.34")?
+    let imds_ip = std.sys.IpAddr.parse("169.254.169.254")?
+    let pub_v6 = std.sys.IpAddr.parse("2606:2800:220:1:248:1893:25c8:1946")?
+
+    scope.validate_resolved_ip(pub_ip)?
+    let rebind_blocked = try {
+        scope.validate_resolved_ip(imds_ip)?
+        false
+    } catch {
+        CapError.PrivateIpBlocked { ip } => ip == "169.254.169.254"
+        _ => ?
+    }
+    assert rebind_blocked
+
+    // Batch answer validation fails closed if ANY IP is non-global or if empty
+    let rebind_batch: [std.sys.IpAddr; 2] = [pub_ip, imds_ip]
+    let batch_blocked = try {
+        scope.check_resolved_ips(rebind_batch)?
+        false
+    } catch {
+        CapError.PrivateIpBlocked { ip } => ip == "169.254.169.254"
+        _ => ?
+    }
+    assert batch_blocked
+
+    let clean_batch: [std.sys.IpAddr; 2] = [pub_ip, pub_v6]
+    scope.check_resolved_ips(clean_batch)?
+
+    let empty_batch: [std.sys.IpAddr; 0] = []
+    let empty_denied = try {
+        scope.check_resolved_ips(empty_batch)?
+        false
+    } catch {
+        CapError.HostDenied { .. } => true
+        _ => ?
+    }
+    assert empty_denied
+
+    // INV-CAP-13: HTTP redirect re-validation blocks IMDS and cross-host redirects
+    let redir_http_imds = try {
+        let _ = scope.check_redirect("http://169.254.169.254/latest/meta-data/")?
+        false
+    } catch {
+        CapError.SchemeDenied { .. } => true
+        _ => ?
+    }
+    assert redir_http_imds
+
+    let redir_https_imds = try {
+        let _ = scope.check_redirect("https://169.254.169.254/latest/meta-data/")?
+        false
+    } catch {
+        CapError.PrivateIpBlocked { .. } => true
+        _ => ?
+    }
+    assert redir_https_imds
+
+    let redir_evil = try {
+        let _ = scope.check_redirect("https://evil.example/steal")?
+        false
+    } catch {
+        CapError.HostDenied { .. } => true
+        _ => ?
+    }
+    assert redir_evil
+
+    let redir_ok = scope.check_redirect("https://api.example.com/v2/webhooks")?
+    assert redir_ok.path() == "/v2/webhooks"
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot path check (`@budget(max_heap_allocs: 0)`) & config validation
+// ---------------------------------------------------------------------------
+
+test "net_scope rejects invalid allowlist configurations and oversized URLs" {
+    let empty_hosts: Vec<str> = Vec.new()
+    let empty_hosts_err = try {
+        let _ = NetScope.https_only(move empty_hosts)?
+        false
+    } catch {
+        CapError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert empty_hosts_err
+
+    let empty_ports: Vec<u16> = Vec.new()
+    let empty_ports_err = try {
+        let _ = NetScope.new(make_vec1("api.example.com"), move empty_ports, false)?
+        false
+    } catch {
+        CapError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert empty_ports_err
+
+    let port_zero_err = try {
+        let _ = NetScope.new(make_vec1("api.example.com"), make_ports1(0u16), false)?
+        false
+    } catch {
+        CapError.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert port_zero_err
+
+    let bad_rules: [str; 8] = [
+        "",
+        "*",
+        ".",
+        "*.",
+        "2130706433",
+        "0x7f000001",
+        "api.example.com/path",
+        "[::1",
+    ]
+    for i in 0u64..8u64 {
+        let rejected = try {
+            let _ = NetScope.https_only(make_vec1(bad_rules[i]))?
+            false
+        } catch {
+            CapError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    // URL exceeding MAX_URL_BYTES fails closed cleanly
+    let scope = NetScope.https_only(make_vec1("api.example.com"))?
+    let big_url_buf = std.bytes.Bytes.with_capacity(MAX_URL_BYTES + 32u64)
+    big_url_buf.push_str("https://api.example.com/")
+    for _ in 0u64..MAX_URL_BYTES {
+        big_url_buf.push_byte('x')
+    }
+    let big_url = big_url_buf.into_str()?
+    let too_long_url = try {
+        let _ = scope.check_url(big_url)?
+        false
+    } catch {
+        CapError.InvalidUrl { .. } => true
+        _ => ?
+    }
+    assert too_long_url
+}
+
+test "zero-allocation hot paths for IPv4/IPv6 global checks and CapError classification" {
+    assert check_zero_alloc_ip_and_errors()
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-09: `std.Tape` property / fuzz tests on FsScope, NetScope, and IP classifiers
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-09 property: FsScope.resolve_read fuzz over arbitrary ASCII never traps and never escapes root" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let scope = FsScope.read_write("/srv/app", 4096u64)?
+    let alphabet: [u8; 24] = [
+        'a', 'b', '0', '/', '.', '\\', ':', ' ', '\0', '\n', '\r', '\t',
+        'C', 'O', 'N', 'u', 'l', '1', '_', '-', 'x', 'y', 'z', '9',
+    ]
+    let n: u64 = tape.pick(48u64)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let idx = tape.pick(24u64)
+        buf.push_byte(alphabet[idx])
+    }
+    let candidate = buf.into_str()?
+    let _ = try {
+        let safe = scope.resolve_read(candidate)?
+        let full = safe.as_str()
+        // Every accepted SafePath MUST stay strictly inside `/srv/app/` with zero dangerous bytes or `..`
+        assert full.len() > "/srv/app/".len()
+        assert std.text.matches_at(full, 0u64, "/srv/app/")
+        assert !std.text.contains(full, "\\")
+        assert !std.text.contains(full, ":")
+        assert !std.text.contains(full, "/../")
+        assert !std.text.ends_with(full, "/..")
+        for i in 0u64..full.len() {
+            let b = full.byte(i)
+            assert b >= 0x20u8 && b != 0x7Fu8
+        }
+        assert scope.contains_canonical(full)
+        true
+    } catch {
+        CapError.PathTraversal { .. } | CapError.InvalidPath { .. } => false
+        _ => ?
+    }
+}
+
+test "ADV-CAP-09 property: NetScope.check_url fuzz over arbitrary ASCII never traps and enforces policy" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let scope = NetScope.https_only(make_vec1("api.example.com"))?
+    let alphabet: [u8; 24] = [
+        'h', 't', 'p', 's', ':', '/', '.', '@', '\\', '[', ']', '0',
+        '1', '2', '7', 'a', 'e', 'x', 'c', 'm', ' ', '\r', '\n', '\0',
+    ]
+    let n: u64 = tape.pick(64u64)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let idx = tape.pick(24u64)
+        buf.push_byte(alphabet[idx])
+    }
+    let raw = buf.into_str()?
+    let _ = try {
+        let t = scope.check_url(raw)?
+        assert t.scheme() == "https"
+        assert t.port() == 443u16
+        assert t.host() == "api.example.com"
+        true
+    } catch {
+        CapError.InvalidUrl { .. } | CapError.SchemeDenied { .. } | CapError.HostDenied { .. } | CapError.PortDenied { .. } | CapError.PrivateIpBlocked { .. } => false
+        _ => ?
+    }
+}
+
+test "ADV-CAP-09 property: IPv4 and IPv6 classifiers reject all synthesized private/special addresses" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let b1: u8 = tape.pick(256u64).to_u8()
+    let b2: u8 = tape.pick(256u64).to_u8()
+    let b3: u8 = tape.pick(256u64).to_u8()
+
+    // Synthesized non-global IPv4s must ALWAYS return false
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([127u8, b1, b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([10u8, b1, b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([169u8, 254u8, b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([192u8, 168u8, b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([172u8, (16u64 + tape.pick(16u64)).to_u8(), b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([100u8, (64u64 + tape.pick(64u64)).to_u8(), b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([0u8, b1, b2, b3]))
+    assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets([(224u64 + tape.pick(32u64)).to_u8(), b1, b2, b3]))
+
+    // Synthesized IPv4-mapped, NAT64, 6to4, ULA, and link-local IPv6s must ALWAYS return false
+    assert !is_global_ipv6(std.sys.Ipv6Addr.from_octets([
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFFu8, 0xFFu8, b1, b2, b3, 1u8,
+    ]))
+    assert !is_global_ipv6(std.sys.Ipv6Addr.from_octets([
+        0x00u8, 0x64u8, 0xFFu8, 0x9Bu8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, b1, b2, b3, 1u8,
+    ]))
+    assert !is_global_ipv6(std.sys.Ipv6Addr.from_octets([
+        0x20u8, 0x02u8, b1, b2, b3, 1u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]))
+    assert !is_global_ipv6(std.sys.Ipv6Addr.from_octets([
+        (0xFCu64 + tape.pick(2u64)).to_u8(), b1, b2, b3, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]))
+    assert !is_global_ipv6(std.sys.Ipv6Addr.from_octets([
+        0xFEu8, (0x80u64 + tape.pick(64u64)).to_u8(), b2, b3, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]))
+}

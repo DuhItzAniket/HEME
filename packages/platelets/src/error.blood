@@ -1,0 +1,80 @@
+/// Primary fault-containment and resilience primitives for Project HEME (`namespace heme.platelets`).
+///
+/// Plain-English summary: provides a deterministic sliding-window 3-state circuit breaker
+/// (`CircuitBreaker`, `linear BreakerTicket`, HashDoS-safe `BreakerRegistry`), a cancellable
+/// `Channel<()>`-backed concurrency bulkhead (`linear Bulkhead`, `linear BulkheadPermit`),
+/// retry-budget-gated speculative request hedging (`execute_hedged`), and a canonically ordered
+/// resilience pipeline (`execute_resilient`) composing `pkg/schedule` and `pkg/ratelimit`.
+namespace heme.platelets
+
+/// Maximum validated sliding-window size for `CircuitBreaker` (`1_000_000` samples),
+/// keeping `window_failures * 10_000 <= 10^10 << std.u64.MAX` with zero floating-point drift.
+pub const MAX_WINDOW_SIZE: u64 = 1_000_000u64
+
+/// Maximum validated concurrency limit for `Bulkhead` (`65_536` simultaneous permits).
+pub const MAX_BULKHEAD_CONCURRENCY: u64 = 65_536u64
+
+/// Maximum validated cardinality for a single `BreakerRegistry` (`16_384` endpoints).
+pub const MAX_REGISTRY_ENTRIES: u64 = 16_384u64
+
+/// Copyable, secret-free resilience error taxonomy (`INV-PLT-09`).
+/// Contains zero arbitrary strings so errors/telemetry can never leak downstream credentials.
+@derive(Copy, Eq, Show)
+pub enum PlateletError {
+    InvalidConfig
+    CircuitOpen { retry_after_ns: u64 }
+    HalfOpenSaturated
+    BulkheadFull { max_concurrent: u64 }
+    BulkheadClosed
+    RateLimited { retry_after_ns: u64 }
+    Timeout { limit_ns: u64 }
+    Cancelled
+    HedgeBudgetExhausted
+    RegistryFull { max_entries: u64 }
+}
+
+impl heme.core.ClassifyError for PlateletError {
+    fn error_class(e: PlateletError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig => .InvalidInput
+            .Timeout { .. } => .Timeout
+            .Cancelled => .Cancelled
+            .BulkheadClosed => .Internal
+            .CircuitOpen { .. } | .HalfOpenSaturated | .BulkheadFull { .. } | .RateLimited { .. } | .HedgeBudgetExhausted | .RegistryFull { .. } => .Overloaded
+        }
+    }
+}
+
+/// Stable machine-readable error code for `PlateletError`.
+pub fn PlateletError.code(e: PlateletError) -> str {
+    match e {
+        .InvalidConfig => "PLT_INVALID_CONFIG"
+        .CircuitOpen { .. } => "PLT_CIRCUIT_OPEN"
+        .HalfOpenSaturated => "PLT_HALF_OPEN_SATURATED"
+        .BulkheadFull { .. } => "PLT_BULKHEAD_FULL"
+        .BulkheadClosed => "PLT_BULKHEAD_CLOSED"
+        .RateLimited { .. } => "PLT_RATE_LIMITED"
+        .Timeout { .. } => "PLT_TIMEOUT"
+        .Cancelled => "PLT_CANCELLED"
+        .HedgeBudgetExhausted => "PLT_HEDGE_BUDGET_EXHAUSTED"
+        .RegistryFull { .. } => "PLT_REGISTRY_FULL"
+    }
+}
+
+/// Converts a `PlateletError` into a cross-module `heme.core.HemeError`.
+pub fn PlateletError.to_heme_error(e: PlateletError, move detail: str) -> heme.core.HemeError {
+    let code = PlateletError.code(e)
+    let retry_ms: Option<u64> = match e {
+        .CircuitOpen { retry_after_ns } | .RateLimited { retry_after_ns } => .Some(retry_after_ns / 1_000_000u64)
+        .InvalidConfig | .HalfOpenSaturated | .BulkheadFull { .. } | .BulkheadClosed | .Timeout { .. } | .Cancelled | .HedgeBudgetExhausted | .RegistryFull { .. } => .None
+    }
+    let class = heme.core.ClassifyError.error_class(e)
+    heme.core.HemeError.detailed(
+        class,
+        class.default_severity(),
+        class.default_origin(),
+        move code,
+        move detail,
+        retry_ms,
+    )
+}

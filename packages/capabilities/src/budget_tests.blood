@@ -1,0 +1,350 @@
+/// Adversarial (`ADV-CAP-08`), boundary, monotonic narrowing, concurrent `std.tasks` stress,
+/// and `std.Tape` property tests for `ToolBudget` and `linear CapabilityLease`
+/// (`INV-CAP-14`, `INV-CAP-15`, `INV-CAP-16`). Zero `sleep()` calls.
+namespace heme.capabilities
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-08: ToolBudget & linear CapabilityLease boundary, rollback, expiry, revocation & narrowing
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-08: ToolBudget handles expiry, u64::MAX rollback, linear commit/release/revoke, and monotonic narrowing" {
+    let b = ToolBudget.new(5u64, 1000u64, .Some(10_000i64))
+    assert b.max_calls() == 5u64
+    assert b.max_bytes() == 1000u64
+    assert b.remaining_calls() == 5u64
+    assert b.remaining_bytes() == 1000u64
+    assert b.deadline_ns() == .Some(10_000i64)
+    assert !b.is_revoked()
+    assert !b.is_expired(9_999i64)
+    assert b.is_expired(10_000i64)
+
+    // INV-CAP-16: exact deadline (`now_ns == deadline_ns`) and past deadline fail LeaseExpired without mutating budget
+    let exp_exact = try {
+        let lease = b.acquire_lease(1u64, 100u64, 10_000i64)?
+        lease.release(b)
+        false
+    } catch {
+        CapError.LeaseExpired => true
+        _ => ?
+    }
+    assert exp_exact
+    assert b.remaining_calls() == 5u64 && b.remaining_bytes() == 1000u64
+
+    // INV-CAP-14 & INV-CAP-16: `bytes = std.u64.MAX` fails bytes check AND rolls back `remaining_calls` with zero trap
+    let huge_rejected = try {
+        let lease = b.acquire_lease(2u64, std.u64.MAX, 1_000i64)?
+        lease.release(b)
+        false
+    } catch {
+        CapError.BudgetExhausted { resource } => resource == "bytes"
+        _ => ?
+    }
+    assert huge_rejected
+    assert b.remaining_calls() == 5u64 && b.remaining_bytes() == 1000u64
+
+    // Partial bytes oversubscription also rolls back `remaining_calls`
+    let over_bytes = try {
+        let lease = b.acquire_lease(3u64, 1001u64, 1_000i64)?
+        lease.release(b)
+        false
+    } catch {
+        CapError.BudgetExhausted { resource } => resource == "bytes"
+        _ => ?
+    }
+    assert over_bytes
+    assert b.remaining_calls() == 5u64 && b.remaining_bytes() == 1000u64
+
+    // Linear lease acquisition + release conserves calls and bytes identically
+    let l1 = b.acquire_lease(42u64, 400u64, 1_000i64)?
+    assert l1.scope_id() == 42u64
+    assert l1.reserved_bytes() == 400u64
+    assert l1.expires_ns() == .Some(10_000i64)
+    assert !l1.is_expired(9_999i64)
+    assert l1.is_expired(10_000i64)
+    assert b.remaining_calls() == 4u64 && b.remaining_bytes() == 600u64
+    l1.release(b)
+    assert b.remaining_calls() == 5u64 && b.remaining_bytes() == 1000u64
+
+    // Commit clamps `actual_bytes > reserved_bytes` without underflow
+    let l2 = b.acquire_lease(43u64, 200u64, 1_000i64)?
+    let committed = l2.commit(std.u64.MAX)
+    assert committed == 200u64
+    assert b.remaining_calls() == 4u64 && b.remaining_bytes() == 800u64
+
+    // Commit with refund returns unused reserved bytes to budget while consuming the call
+    let l3 = b.acquire_lease(44u64, 300u64, 1_000i64)?
+    let used = l3.commit_and_refund(b, 120u64)
+    assert used == 120u64
+    assert b.remaining_calls() == 3u64 && b.remaining_bytes() == 680u64
+
+    // Monotonic narrowing (`narrow`) rejects widening calls, bytes, or deadline
+    let widen_calls = try {
+        let _ = b.narrow(4u64, 500u64, .Some(9_000i64))?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_calls
+
+    let widen_bytes = try {
+        let _ = b.narrow(2u64, 681u64, .Some(9_000i64))?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_bytes
+
+    let widen_deadline = try {
+        let _ = b.narrow(2u64, 500u64, .Some(10_001i64))?
+        false
+    } catch {
+        CapError.AttenuationWidening => true
+        _ => ?
+    }
+    assert widen_deadline
+
+    let child = b.narrow(2u64, 400u64, .None)?
+    assert child.max_calls() == 2u64 && child.max_bytes() == 400u64 && child.deadline_ns() == .Some(10_000i64)
+
+    // Conserved `carve` atomically debits parent and rolls back on bytes exhaustion
+    let carve_over = try {
+        let _ = b.carve(2u64, 900u64, .Some(9_000i64))?
+        false
+    } catch {
+        CapError.BudgetExhausted { resource } => resource == "bytes"
+        _ => ?
+    }
+    assert carve_over
+    assert b.remaining_calls() == 3u64 && b.remaining_bytes() == 680u64
+
+    let carved = b.carve(1u64, 180u64, .Some(8_000i64))?
+    assert b.remaining_calls() == 2u64 && b.remaining_bytes() == 500u64
+    assert carved.remaining_calls() == 1u64 && carved.remaining_bytes() == 180u64
+    assert carved.deadline_ns() == .Some(8_000i64)
+
+    // Lease revocation restores unused quota and permanently blocks further acquisitions
+    let l4 = b.acquire_lease(45u64, 100u64, 1_000i64)?
+    l4.revoke(b)
+    assert b.is_revoked()
+    assert b.remaining_calls() == 2u64 && b.remaining_bytes() == 500u64
+
+    let after_revoke = try {
+        let lease = b.acquire_lease(46u64, 10u64, 1_000i64)?
+        lease.release(b)
+        false
+    } catch {
+        CapError.LeaseExpired => true
+        _ => ?
+    }
+    assert after_revoke
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-08: Concurrent `std.tasks` scope/fork stress (Deterministic + PoolTasks)
+// ---------------------------------------------------------------------------
+
+priv fn run_concurrent_budget_stress() needs { std.tasks.Tasks } {
+    let budget = ToolBudget.new(5u64, 1000u64, .Some(50_000i64))
+    let committed_calls = std.sync.Atomic.new<u64>(0u64)
+    let committed_bytes = std.sync.Atomic.new<u64>(0u64)
+    let released_count = std.sync.Atomic.new<u64>(0u64)
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for worker in 0u64..16u64 {
+            let req_bytes = 200u64 + (worker % 3u64) * 50u64
+            let should_release = worker % 4u64 == 0u64
+            let t = fork {
+                let _ = try {
+                    let lease = budget.acquire_lease(worker, req_bytes, 1_000i64)?
+                    if should_release {
+                        lease.release(budget)
+                        let _ = released_count.fetch_add(1u64, .AcqRel)
+                    } else {
+                        let actual = req_bytes - 25u64
+                        let used = lease.commit_and_refund(budget, actual)
+                        let _ = committed_calls.fetch_add(1u64, .AcqRel)
+                        let _ = committed_bytes.fetch_add(used, .AcqRel)
+                    }
+                    true
+                } catch {
+                    CapError.BudgetExhausted { .. } | CapError.LeaseExpired | CapError.PathTraversal { .. } | CapError.InvalidPath { .. } | CapError.ReadOnlyViolation | CapError.HostDenied { .. } | CapError.PrivateIpBlocked { .. } | CapError.SchemeDenied { .. } | CapError.PortDenied { .. } | CapError.InvalidUrl { .. } | CapError.AttenuationWidening | CapError.InvalidConfig { .. } => false
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        Vec.drain_with(move tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    let c_calls = committed_calls.load(.Acquire)
+    let c_bytes = committed_bytes.load(.Acquire)
+    let r_calls = budget.remaining_calls()
+    let r_bytes = budget.remaining_bytes()
+
+    // Strict zero-oversubscription and exact conservation invariants
+    assert c_calls <= 5u64
+    assert c_bytes <= 1000u64
+    assert c_calls + r_calls == 5u64
+    assert c_bytes + r_bytes == 1000u64
+}
+
+test "ADV-CAP-08: concurrent scope/fork budget stress under PoolTasks (real OS threads)" {
+    provide { std.tasks.PoolTasks } {
+        run_concurrent_budget_stress()
+    }
+}
+
+test "ADV-CAP-08 property: deterministic multi-worker interleaved linear leases conserve calls and bytes" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_calls: u64 = 5u64
+    let max_bytes: u64 = 1000u64
+    let b = ToolBudget.new(max_calls, max_bytes, .Some(10_000i64))
+    let in_flight = Vec.new_linear<CapabilityLease>()
+    let reserved_in_flight = 0u64
+    let committed_calls = 0u64
+    let committed_bytes = 0u64
+
+    let steps: u64 = tape.pick(28u64) + 4u64
+    for step in 0u64..steps {
+        let action = tape.pick(3u64)
+        if action == 0u64 || in_flight.len() == 0u64 {
+            // Worker attempts to acquire a lease while other workers hold active leases
+            let req = tape.pick(450u64)
+            let _ = try {
+                let lease = b.acquire_lease(step, req, 1_000i64)?
+                reserved_in_flight = reserved_in_flight + req
+                in_flight.push_linear(move lease)
+                true
+            } catch {
+                CapError.BudgetExhausted { .. } | CapError.LeaseExpired => false
+                CapError.PathTraversal { .. } | CapError.InvalidPath { .. } | CapError.ReadOnlyViolation | CapError.HostDenied { .. } | CapError.PrivateIpBlocked { .. } | CapError.SchemeDenied { .. } | CapError.PortDenied { .. } | CapError.InvalidUrl { .. } | CapError.AttenuationWidening | CapError.InvalidConfig { .. } => {
+                    assert false
+                    false
+                }
+            }
+        } else if action == 1u64 {
+            // Worker releases an active lease on error path
+            try {
+                let lease = in_flight.pop_linear()?
+                reserved_in_flight = reserved_in_flight - lease.reserved_bytes()
+                lease.release(b)
+            } catch {
+                std.NotFound => assert false
+            }
+        } else {
+            // Worker commits an active lease with partial usage and refunds unused bytes
+            try {
+                let lease = in_flight.pop_linear()?
+                let res = lease.reserved_bytes()
+                reserved_in_flight = reserved_in_flight - res
+                let actual = tape.pick(heme.core.saturating_add_u64(res, 25u64))
+                let used = lease.commit_and_refund(b, actual)
+                committed_calls = committed_calls + 1u64
+                committed_bytes = committed_bytes + used
+            } catch {
+                std.NotFound => assert false
+            }
+        }
+
+        // Invariants hold at EVERY intermediate interleaving point
+        assert committed_calls + in_flight.len() + b.remaining_calls() == max_calls
+        assert committed_bytes + reserved_in_flight + b.remaining_bytes() == max_bytes
+    }
+
+    // Drain any remaining linear leases cleanly (compiler verifies none are leaked!)
+    Vec.drain_with(move in_flight) { move lease =>
+        lease.release(b)
+    }
+    assert committed_calls + b.remaining_calls() == max_calls
+    assert committed_bytes + b.remaining_bytes() == max_bytes
+}
+
+// ---------------------------------------------------------------------------
+// ADV-CAP-08: `std.Tape` property test verifying exact ToolBudget/CapabilityLease conservation
+// ---------------------------------------------------------------------------
+
+test "ADV-CAP-08 property: ToolBudget and linear CapabilityLease conserve calls and bytes across random ops" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_calls: u64 = tape.pick(16u64) + 1u64
+    let max_bytes: u64 = tape.pick(2000u64) + 100u64
+    let deadline: i64 = 10_000i64
+    let b = ToolBudget.new(max_calls, max_bytes, .Some(deadline))
+
+    let spent_calls = 0u64
+    let spent_bytes = 0u64
+    let steps: u64 = tape.pick(32u64) + 1u64
+
+    for _ in 0u64..steps {
+        let op = tape.pick(4u64)
+        let req_bytes = if tape.pick(8u64) == 0u64 {
+            std.u64.MAX
+        } else {
+            tape.pick(max_bytes + 200u64)
+        }
+        let now_ns: i64 = if tape.pick(8u64) == 0u64 {
+            deadline + tape.pick(100u64).to_i64()
+        } else {
+            tape.pick(9_999u64).to_i64()
+        }
+
+        if op == 0u64 {
+            // Acquire and immediately release -> exact rollback
+            let _ = try {
+                let lease = b.acquire_lease(1u64, req_bytes, now_ns)?
+                lease.release(b)
+                true
+            } catch {
+                CapError.BudgetExhausted { .. } | CapError.LeaseExpired => false
+                _ => ?
+            }
+        } else if op == 1u64 {
+            // Acquire and commit full reservation
+            let _ = try {
+                let lease = b.acquire_lease(2u64, req_bytes, now_ns)?
+                let actual = tape.pick(heme.core.saturating_add_u64(req_bytes, 50u64))
+                let _ = lease.commit(actual)
+                spent_calls = spent_calls + 1u64
+                spent_bytes = spent_bytes + req_bytes
+                true
+            } catch {
+                CapError.BudgetExhausted { .. } | CapError.LeaseExpired => false
+                _ => ?
+            }
+        } else if op == 2u64 {
+            // Acquire and commit_and_refund unused bytes
+            let _ = try {
+                let lease = b.acquire_lease(3u64, req_bytes, now_ns)?
+                let actual = tape.pick(heme.core.saturating_add_u64(req_bytes, 50u64))
+                let used = lease.commit_and_refund(b, actual)
+                spent_calls = spent_calls + 1u64
+                spent_bytes = spent_bytes + used
+                true
+            } catch {
+                CapError.BudgetExhausted { .. } | CapError.LeaseExpired => false
+                _ => ?
+            }
+        } else {
+            // Attempt monotonic narrow
+            let child_calls = tape.pick(max_calls + 4u64)
+            let child_bytes = tape.pick(max_bytes + 200u64)
+            let _ = try {
+                let child = b.narrow(child_calls, child_bytes, .Some(deadline))?
+                assert child.max_calls() <= b.remaining_calls()
+                assert child.max_bytes() <= b.remaining_bytes()
+                true
+            } catch {
+                CapError.AttenuationWidening | CapError.LeaseExpired => false
+                _ => ?
+            }
+        }
+
+        assert b.remaining_calls() <= max_calls
+        assert b.remaining_bytes() <= max_bytes
+        assert spent_calls + b.remaining_calls() == max_calls
+        assert spent_bytes + b.remaining_bytes() == max_bytes
+    }
+}

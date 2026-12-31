@@ -1,0 +1,250 @@
+/// Foundational error taxonomy and pure error-classification contracts for Project HEME.
+///
+/// Provides canonical failure classes (`ErrorClass`), severity levels (`ErrorSeverity`),
+/// fault attribution (`FaultOrigin`), structured cross-module errors (`HemeError`),
+/// core validation/arithmetic errors (`CoreError`), and the strictly pure `ClassifyError`
+/// trait so resilience, routing, and edge packages classify domain errors without `dyn Trait`.
+namespace heme.core
+
+/// Semantic failure class shared across HEME transport, resilience, security, and workflow layers.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ErrorClass {
+    Transient
+    Timeout
+    Overloaded
+    Cancelled
+    InvalidInput
+    Unauthorized
+    Forbidden
+    NotFound
+    Conflict
+    BudgetExceeded
+    Internal
+}
+
+/// Operational severity associated with a failure or security event.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ErrorSeverity {
+    Low
+    Medium
+    High
+    Critical
+}
+
+/// Attribution identifying where a fault originated for alerting and breaker accounting.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum FaultOrigin {
+    Caller
+    Local
+    Downstream
+    Security
+    Cancelled
+}
+
+/// Returns whether failures of `class` are generally safe to retry (for idempotent operations).
+pub fn ErrorClass.is_retryable(class: ErrorClass) -> bool {
+    match class {
+        .Transient | .Timeout | .Overloaded => true
+        .Cancelled | .InvalidInput | .Unauthorized | .Forbidden | .NotFound | .Conflict | .BudgetExceeded | .Internal => false
+    }
+}
+
+/// Returns whether `class` represents a caller/client mistake rather than a server or downstream fault.
+pub fn ErrorClass.is_caller_fault(class: ErrorClass) -> bool {
+    match class {
+        .InvalidInput | .Unauthorized | .Forbidden | .NotFound | .Conflict => true
+        .Transient | .Timeout | .Overloaded | .Cancelled | .BudgetExceeded | .Internal => false
+    }
+}
+
+/// Returns whether `class` indicates an authentication, authorization, or capability violation.
+pub fn ErrorClass.is_security_fault(class: ErrorClass) -> bool {
+    match class {
+        .Unauthorized | .Forbidden => true
+        .Transient | .Timeout | .Overloaded | .Cancelled | .InvalidInput | .NotFound | .Conflict | .BudgetExceeded | .Internal => false
+    }
+}
+
+/// Default operational severity derived from `class`.
+pub fn ErrorClass.default_severity(class: ErrorClass) -> ErrorSeverity {
+    match class {
+        .NotFound | .InvalidInput | .Conflict | .Cancelled => .Low
+        .Transient | .Timeout | .Overloaded | .BudgetExceeded => .Medium
+        .Unauthorized | .Forbidden | .Internal => .High
+    }
+}
+
+/// Default fault attribution derived from `class`.
+pub fn ErrorClass.default_origin(class: ErrorClass) -> FaultOrigin {
+    match class {
+        .InvalidInput | .NotFound | .Conflict => .Caller
+        .Unauthorized | .Forbidden => .Security
+        .Cancelled => .Cancelled
+        .Transient | .Timeout | .Overloaded => .Downstream
+        .BudgetExceeded | .Internal => .Local
+    }
+}
+
+/// Canonical HTTP status code mapping for edge adapters (RFC 9110 semantics).
+pub fn ErrorClass.http_status(class: ErrorClass) -> u16 {
+    match class {
+        .InvalidInput => 400u16
+        .Unauthorized => 401u16
+        .Forbidden => 403u16
+        .NotFound => 404u16
+        .Timeout => 408u16
+        .Conflict => 409u16
+        .BudgetExceeded | .Overloaded => 429u16
+        .Cancelled => 499u16
+        .Internal => 500u16
+        .Transient => 503u16
+    }
+}
+
+/// Strictly pure trait implemented by domain error types across HEME packages.
+/// Enables generic resilience and edge-adapter classification without `dyn Trait` or `needs`.
+pub trait ClassifyError {
+    fn error_class(e: Self) -> ErrorClass
+    fn is_retryable(e: Self) -> bool {
+        ErrorClass.is_retryable(ClassifyError.error_class(e))
+    }
+    fn severity(e: Self) -> ErrorSeverity {
+        ErrorClass.default_severity(ClassifyError.error_class(e))
+    }
+    fn fault_origin(e: Self) -> FaultOrigin {
+        ErrorClass.default_origin(ClassifyError.error_class(e))
+    }
+}
+
+/// Validation, bounds, and arithmetic errors returned by `heme.core` primitives.
+@derive(Copy, Eq, Show)
+pub enum CoreError {
+    Empty
+    TooLong { max: u64, actual: u64 }
+    InvalidChar { at: u64 }
+    ZeroLimit
+    InvalidBounds
+    Overflow
+    LimitExceeded { max: u64, actual: u64 }
+    BudgetExhausted { requested: u64, available: u64 }
+    InvalidRatio { numerator: u64, denominator: u64 }
+}
+
+impl ClassifyError for CoreError {
+    fn error_class(e: CoreError) -> ErrorClass {
+        match e {
+            .Empty | .TooLong { .. } | .InvalidChar { .. } | .ZeroLimit | .InvalidBounds | .InvalidRatio { .. } => .InvalidInput
+            .LimitExceeded { .. } | .BudgetExhausted { .. } => .BudgetExceeded
+            .Overflow => .Internal
+        }
+    }
+}
+
+/// Canonical machine-readable error envelope carried across HEME module boundaries.
+/// Callers MUST ensure `detail` never embeds unredacted secrets (wrap secrets in `std.Redacted<T>`).
+@derive(Eq, Show, std.Json)
+pub struct HemeError {
+    pub class: ErrorClass
+    pub severity: ErrorSeverity
+    pub origin: FaultOrigin
+    pub code: str
+    pub detail: str
+    pub retry_after_ms: Option<u64> = .None
+}
+
+impl ClassifyError for HemeError {
+    fn error_class(e: HemeError) -> ErrorClass { e.class }
+    fn severity(e: HemeError) -> ErrorSeverity { e.severity }
+    fn fault_origin(e: HemeError) -> FaultOrigin { e.origin }
+}
+
+/// Constructs a `HemeError` with default severity and fault attribution derived from `class`.
+pub fn HemeError.new(class: ErrorClass, move code: str, move detail: str) -> HemeError {
+    HemeError {
+        class,
+        severity: class.default_severity(),
+        origin: class.default_origin(),
+        code,
+        detail,
+        retry_after_ms: .None,
+    }
+}
+
+/// Constructs a `HemeError` with explicit severity, origin, and optional retry hint.
+pub fn HemeError.detailed(
+    class: ErrorClass,
+    severity: ErrorSeverity,
+    origin: FaultOrigin,
+    move code: str,
+    move detail: str,
+    retry_after_ms: Option<u64>,
+) -> HemeError {
+    HemeError { class, severity, origin, code, detail, retry_after_ms }
+}
+
+pub fn HemeError.transient(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.Transient, move code, move detail)
+}
+
+pub fn HemeError.timeout(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.Timeout, move code, move detail)
+}
+
+pub fn HemeError.overloaded(move code: str, move detail: str, retry_after_ms: Option<u64>) -> HemeError {
+    HemeError.detailed(.Overloaded, .Medium, .Downstream, move code, move detail, retry_after_ms)
+}
+
+pub fn HemeError.cancelled(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.Cancelled, move code, move detail)
+}
+
+pub fn HemeError.invalid_input(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.InvalidInput, move code, move detail)
+}
+
+pub fn HemeError.not_found(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.NotFound, move code, move detail)
+}
+
+pub fn HemeError.conflict(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.Conflict, move code, move detail)
+}
+
+pub fn HemeError.security(class: ErrorClass, move code: str, move detail: str) -> HemeError {
+    HemeError.detailed(class, .High, .Security, move code, move detail, .None)
+}
+
+pub fn HemeError.budget_exceeded(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.BudgetExceeded, move code, move detail)
+}
+
+pub fn HemeError.internal(move code: str, move detail: str) -> HemeError {
+    HemeError.new(.Internal, move code, move detail)
+}
+
+/// Converts any domain error implementing `ClassifyError` into a `HemeError`.
+pub fn HemeError.from_classified<E: ClassifyError>(err: E, move code: str, move detail: str) -> HemeError {
+    HemeError {
+        class: ClassifyError.error_class(err),
+        severity: ClassifyError.severity(err),
+        origin: ClassifyError.fault_origin(err),
+        code,
+        detail,
+        retry_after_ms: .None,
+    }
+}
+
+/// Returns whether `e` is retryable according to its `ErrorClass`.
+pub fn HemeError.is_retryable(e: HemeError) -> bool {
+    e.class.is_retryable()
+}
+
+/// Returns the canonical RFC 9110 HTTP status code corresponding to `e.class`.
+pub fn HemeError.http_status(e: HemeError) -> u16 {
+    e.class.http_status()
+}
+
+/// Generic helper testing retryability on any `ClassifyError` implementation.
+pub fn is_error_retryable<E: ClassifyError>(err: E) -> bool {
+    ClassifyError.is_retryable(err)
+}

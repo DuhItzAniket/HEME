@@ -1,7 +1,7 @@
 # Project HEME — Ordered Next Tasks
 
 > **Last updated:** 2026-12-31
-> **Current Phase:** Phase 2 — **Verified** (PR & Live CI Gate -> Entering Phase 3 Core)
+> **Current Phase:** Phase 3 — **Wave 3D Final Gate** (`feat/phase3-core` -> PR #2 -> Clean-Clang Linux Benchmarks -> Phase 4)
 > **Prerequisite Reference:** [PROGRESS.md](PROGRESS.md), [BLOCKERS.md](BLOCKERS.md), [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)
 
 ---
@@ -50,7 +50,7 @@
 
 ---
 
-## Phase 2 — Repository Foundation & Developer Infrastructure (Verified on `feat/phase2-repo-foundation`)
+## Phase 2 — Repository Foundation & Developer Infrastructure (Complete & Merged — PR #1 `4372240`)
 
 1. **Git Milestone & Branch Setup (`toolchain-ops`):**
    - [x] Commit Phase 1 cleanly on `main` (`8039024a0eafc39ea73dd71d4a9abf374a2f4189`), configure `origin` (`https://github.com/DuhItzAniket/HEME.git`), push `origin/main`, and branch `feat/phase2-repo-foundation`.
@@ -70,20 +70,31 @@
    - [x] Author `docs/quality/{BUG_REGISTER,TEST_REPORTS}.md` and `docs/performance/{BENCHMARK_METHODOLOGY,RESULTS}.md`.
 5. **Phase 2 Verification & PR Gate:**
    - [x] Independent `@verifier` sign-off on all 3 streams (`verify_workspace.py --strict-security`, `scripts/check_all.ps1`, 5 workflows, OSS docs & templates — 0 open defects).
-   - [ ] Commit `feat/phase2-repo-foundation`, push branch, open PR into `main`, verify live GitHub Actions CI (`ci.yml` + `security.yml`) green, merge PR, and branch `feat/phase3-core`.
+   - [x] Committed `feat/phase2-repo-foundation` (`fd76822` + `0ca888d` `BUG-0001` fix), opened PR [`#1`](https://github.com/DuhItzAniket/HEME/pull/1), verified live GitHub Actions CI green (`52929650615` Security, `52929650683` CI Linux + Windows), merged to `main` (`4372240`), and branched `feat/phase3-core`.
 6. **Local Host Maintenance Item (deferred until interactive admin elevation is convenient):**
    - [ ] Upgrade host `LLVM.LLVM` from `23.1.2` to `23.1.7+` / `23.1.8+` (or set `BLOOD_CC` to a clean Clang 16–22 / `23.1.8+` driver) to eliminate `BLK-001` on local `--release` builds.
 
 ---
 
-## Phase 3 — Core Foundation & Priority Ecosystem Modules
+## Phase 3 — Core 5 Packages, Threat Models, Integration & Benchmarks (Wave 3D Final Gate on `feat/phase3-core`)
 
-1. **Core Foundation Packages (Domain A):**
-   - Implement the highest-priority foundation packages approved in Phase 1 (pure, zero-I/O core primitives, lifecycle/supervision contracts, capability/service composition abstractions, configuration/error conventions bridging Blood's `std` and `pkg/config`).
-   - Require every public API to have unit tests, deterministic simulation tests (`Tasks.Deterministic` / `MemFs`), property-based tests (`std.Tape`), and zero `blood lint` findings.
-2. **First High-Value Differentiated Domain Modules (Driven by `TECHNICAL_GAP_ANALYSIS.md`):**
-   - Build only the prioritized gaps where Blood's existing 128 `pkg/` libraries do not already suffice (e.g., resilience/homeostasis orchestration, immune/policy enforcement layers, structured multi-step workflow/agent coordination built cleanly atop Blood's `http`, `otel`, `metrics`, `ratelimit`, `schedule`, and `mcp` packages).
-   - Ship runnable, end-to-end verified examples in `examples/` proving every public export is wired and exercised in real workflows (keeping `lint[unwired_export]` clean).
-3. **Verification, Benchmarks & Phase 3 Exit Gate:**
-   - Run `blood test`, `blood lint`, `blood bench`, and cross-target `wasm32-wasip1` / native release builds with clean Clang.
-   - Update `PROGRESS.md`, `IMPLEMENTATION_STATUS.md`, and `BLOCKERS.md` at every completed milestone.
+1. **Wave 3A — `heme.core`, Security Threat Models & Toolchain Probes (Complete & Verified `22cc3d2`):**
+   - [x] Implement & verify `packages/core` (`heme.core`, `caps: []`, 21/21 tests across vm/native/guard, `0` lint findings) + `docs/packages/core.md`.
+   - [x] Author `docs/security/{README,THREAT_MODEL_CAPABILITIES,THREAT_MODEL_PLATELETS}.md` (`INV-CAP-01..16`, `ADV-CAP-01..09`, `INV-PLT-01..09`, `ADV-PLT-01..09`).
+   - [x] Complete scratch `.Blood` dep lockfile probe (`schedule`, `ratelimit`, `verify`) and `blood bench` syntax probe.
+2. **Wave 3B — `heme.plasma` & `heme.capabilities` (Complete & Verified `1a420dc`, `e426884`):**
+   - [x] Implement & verify `packages/plasma` (`heme.plasma`, `caps: []`, 60 pub symbols, 15/15 tests) + `docs/packages/plasma.md`.
+   - [x] Implement & verify `packages/capabilities` (`heme.capabilities`, `caps: []`, 76 pub symbols, 17/17 tests covering all 16 `INV-CAP` & 9 `ADV-CAP` + TOCTOU disclosure) + `docs/packages/capabilities.md`.
+3. **Wave 3C — `heme.lifecycle`, Flagship `heme.platelets` & CI Alignment (Complete & Verified `e9f7b41`, `b288ddc`, `b11bc7a`):**
+   - [x] Align `.github/workflows/{ci,benchmarks,release-validation,compatibility}.yml` for Phase 3 (`blood pkg fetch`, auto/native/guard/pure-VM routing, `pub fn bench_` regex).
+   - [x] Implement & verify `packages/lifecycle` (`heme.lifecycle`, `caps: [.Clock, .Process, .Scheduler]`, 70 pub symbols, 16/16 tests, resolved `BUG-0002` sticky-`WaitFlag` spin) + `docs/packages/lifecycle.md`.
+   - [x] Implement & verify flagship `packages/platelets` (`heme.platelets`, `caps: [.Clock, .Scheduler]`, 80 pub symbols, 13/13 tests covering all 9 `INV-PLT` & 9 `ADV-PLT` incl. `pkg/verify` FSM model check + BLAKE3 `package.lock` + `DEPENDENCY_AUDIT.md` §3.1) + `docs/packages/platelets.md`.
+4. **Wave 3D — Cross-Package Example, Integration Tests, Benchmarks, Living Docs & PR #2 (Ready for Final Verification):**
+   - [x] Expand `workspace.blood` (`packages/*`, `examples/*`, `tests/*`, `benchmarks/*`) and update `scripts/check_all.{ps1,sh}` (`--engine native` + `--guard`).
+   - [x] Implement & verify `examples/resilient_worker` (`heme.resilient_worker`, 3/3 tests + verified 5-package smoke run) and `tests/phase3_integration` (`heme.phase3_integration`, 5/5 cross-package tests) + `tests/README.md`.
+   - [x] Implement & verify `benchmarks/phase3_bench` (`heme.phase3_bench`, 4/4 tests + 13/13 `pub fn bench_*` smoke-verified) + `benchmarks/README.md`.
+   - [x] Sync living docs (`BUG_REGISTER.md` with `BUG-0001`/`BUG-0002`, `TEST_REPORTS.md` 99/99 breakdown, `CHANGELOG.md`, `README.md`, `ROADMAP.md`, `docs/packages/README.md`, `docs/project/*`).
+   - [ ] Independent `@verifier` Wave 3D sign-off -> commit Wave 3D -> open PR #2 -> verify 100% green Linux + Windows CI -> merge PR #2 to `main` -> run `.github/workflows/benchmarks.yml` on clean-Clang Linux `main` and publish real results in `docs/performance/RESULTS.md`.
+5. **Phase 3/4 Transition & Phase 4 Ecosystem:**
+   - [ ] Implement thin foundation facades (`heme.config`, `heme.observability`, `heme.test`).
+   - [ ] Kick off Phase 4 Waves 4A–4D (`rbc`/`cytokine`/`chemokine`/`vascular`/`capillary`, Immunity suite, `t_reg`/`workflow`/`coagulation`, `ai`/`mcp`/`agent`).

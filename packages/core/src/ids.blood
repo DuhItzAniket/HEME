@@ -1,0 +1,404 @@
+/// Validated domain identifiers, service metadata, health/readiness states, and execution outcomes.
+///
+/// Provides strict ASCII validation for `CorrelationId`, `RequestId`, `ComponentId`, and
+/// `ServiceMeta` (including validated `std.Json` codecs that reject malformed wire strings),
+/// plus standardized `HealthStatus`, `ReadinessState`, and `Outcome<T, E>` primitives.
+namespace heme.core
+
+/// Maximum allowed byte length of a `CorrelationId` or `RequestId`.
+pub const MAX_ID_BYTES: u64 = 128
+
+/// Maximum allowed byte length of a `ComponentId`.
+pub const MAX_COMPONENT_BYTES: u64 = 64
+
+/// Maximum allowed byte length of `ServiceMeta.version` and `ServiceMeta.environment`.
+pub const MAX_META_FIELD_BYTES: u64 = 64
+
+priv fn is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == ':'
+        || b == '-'
+}
+
+priv fn validate_id_str(input: str) fails { CoreError } {
+    let n = input.len()
+    if n == 0u64 {
+        fail CoreError.Empty
+    }
+    if n > MAX_ID_BYTES {
+        fail CoreError.TooLong { max: MAX_ID_BYTES, actual: n }
+    }
+    for i in 0u64..n {
+        if !is_id_byte(input.byte(i)) {
+            fail CoreError.InvalidChar { at: i }
+        }
+    }
+}
+
+priv fn is_component_start_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_component_body_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_meta_field_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+        || b == '+'
+}
+
+/// Bounded, header-safe ASCII correlation identifier (`1..=128` bytes of `[A-Za-z0-9._:-]`).
+/// Rejects whitespace, CR/LF, NUL, and non-ASCII bytes to prevent header/log injection.
+/// Encodes as a plain JSON string and enforces `CorrelationId.parse` on JSON decode.
+@derive(Eq, Ord, Hash, Show)
+pub struct CorrelationId {
+    priv raw: str
+}
+
+/// Validates and constructs a `CorrelationId` (zero heap allocation on rejection).
+pub fn CorrelationId.parse(input: str) -> CorrelationId fails { CoreError } {
+    validate_id_str(input)?
+    CorrelationId { raw: input.clone() }
+}
+
+/// Borrows the validated identifier string without allocating.
+pub fn CorrelationId.as_str(id: CorrelationId) -> view str from { id } {
+    id.raw
+}
+
+/// Byte length of the validated identifier.
+pub fn CorrelationId.len(id: CorrelationId) -> u64 {
+    id.raw.len()
+}
+
+impl std.SipHash for CorrelationId {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        std.SipHash.sip_hash(x.raw, key)
+    }
+}
+
+impl std.Json for CorrelationId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.raw, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<CorrelationId>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try {
+            CorrelationId.parse(raw)?
+        } catch {
+            CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } => {
+                fail std.json.Bad { at: start, expected: "CorrelationId", found: .Str }
+            }
+            CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => {
+                fail std.json.Bad { at: start, expected: "CorrelationId", found: .Str }
+            }
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "CorrelationId", found: .Missing }
+    }
+}
+
+/// Bounded, header-safe ASCII single-hop request identifier (`1..=128` bytes of `[A-Za-z0-9._:-]`).
+/// Distinct from `CorrelationId` so cross-service correlation IDs and per-hop request IDs
+/// cannot be accidentally swapped at call sites.
+@derive(Eq, Ord, Hash, Show)
+pub struct RequestId {
+    priv raw: str
+}
+
+/// Validates and constructs a `RequestId` (zero heap allocation on rejection).
+pub fn RequestId.parse(input: str) -> RequestId fails { CoreError } {
+    validate_id_str(input)?
+    RequestId { raw: input.clone() }
+}
+
+/// Borrows the validated request identifier string without allocating.
+pub fn RequestId.as_str(id: RequestId) -> view str from { id } {
+    id.raw
+}
+
+/// Byte length of the validated request identifier.
+pub fn RequestId.len(id: RequestId) -> u64 {
+    id.raw.len()
+}
+
+impl std.SipHash for RequestId {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        std.SipHash.sip_hash(x.raw, key)
+    }
+}
+
+impl std.Json for RequestId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.raw, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<RequestId>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try {
+            RequestId.parse(raw)?
+        } catch {
+            CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } => {
+                fail std.json.Bad { at: start, expected: "RequestId", found: .Str }
+            }
+            CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => {
+                fail std.json.Bad { at: start, expected: "RequestId", found: .Str }
+            }
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "RequestId", found: .Missing }
+    }
+}
+
+/// Validated lowercase dotted component identifier (`1..=64` bytes, starts with `[a-z]`,
+/// body `[a-z0-9._-]`, no consecutive dots `..`, no trailing dot).
+/// Encodes as a plain JSON string and enforces `ComponentId.parse` on JSON decode.
+@derive(Eq, Ord, Hash, Show)
+pub struct ComponentId {
+    priv raw: str
+}
+
+/// Validates and constructs a `ComponentId` (zero heap allocation on rejection).
+pub fn ComponentId.parse(input: str) -> ComponentId fails { CoreError } {
+    let n = input.len()
+    if n == 0u64 {
+        fail CoreError.Empty
+    }
+    if n > MAX_COMPONENT_BYTES {
+        fail CoreError.TooLong { max: MAX_COMPONENT_BYTES, actual: n }
+    }
+    if !is_component_start_byte(input.byte(0u64)) {
+        fail CoreError.InvalidChar { at: 0u64 }
+    }
+    let prev_dot = false
+    for i in 0u64..n {
+        let b = input.byte(i)
+        if !is_component_body_byte(b) {
+            fail CoreError.InvalidChar { at: i }
+        }
+        if b == '.' {
+            if prev_dot || i + 1u64 == n {
+                fail CoreError.InvalidChar { at: i }
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    ComponentId { raw: input.clone() }
+}
+
+/// Borrows the validated component identifier string without allocating.
+pub fn ComponentId.as_str(id: ComponentId) -> view str from { id } {
+    id.raw
+}
+
+/// Byte length of the validated component identifier.
+pub fn ComponentId.len(id: ComponentId) -> u64 {
+    id.raw.len()
+}
+
+impl std.SipHash for ComponentId {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        std.SipHash.sip_hash(x.raw, key)
+    }
+}
+
+impl std.Json for ComponentId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.raw, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<ComponentId>(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        try {
+            ComponentId.parse(raw)?
+        } catch {
+            CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } => {
+                fail std.json.Bad { at: start, expected: "ComponentId", found: .Str }
+            }
+            CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => {
+                fail std.json.Bad { at: start, expected: "ComponentId", found: .Str }
+            }
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, expected: "ComponentId", found: .Missing }
+    }
+}
+
+priv fn validate_meta_field(input: str) fails { CoreError } {
+    let n = input.len()
+    if n == 0u64 {
+        fail CoreError.Empty
+    }
+    if n > MAX_META_FIELD_BYTES {
+        fail CoreError.TooLong { max: MAX_META_FIELD_BYTES, actual: n }
+    }
+    for i in 0u64..n {
+        if !is_meta_field_byte(input.byte(i)) {
+            fail CoreError.InvalidChar { at: i }
+        }
+    }
+}
+
+/// Validated metadata identifying a running service or subsystem.
+@derive(Eq, Show, std.Json)
+pub struct ServiceMeta {
+    pub name: ComponentId
+    pub version: str
+    pub environment: str = "dev"
+}
+
+/// Constructs validated `ServiceMeta`, rejecting empty, overlong, or control-character fields.
+pub fn ServiceMeta.new(move name: ComponentId, version: str, environment: str) -> ServiceMeta fails { CoreError } {
+    validate_meta_field(version)?
+    validate_meta_field(environment)?
+    ServiceMeta {
+        name,
+        version: version.clone(),
+        environment: environment.clone(),
+    }
+}
+
+/// Re-validates `version` and `environment` on a `ServiceMeta` (e.g. after JSON decode).
+pub fn ServiceMeta.validate(meta: ServiceMeta) fails { CoreError } {
+    validate_meta_field(meta.version)?
+    validate_meta_field(meta.environment)?
+}
+
+/// Coarse readiness state derived for load-balancer and orchestrator probes.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ReadinessState {
+    NotReady
+    Ready
+    Draining
+}
+
+/// Standardized health state shared by `heme.lifecycle`, `heme.platelets`, and `heme.chemokine`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum HealthStatus {
+    Starting
+    Healthy
+    Degraded
+    Draining
+    Unhealthy
+}
+
+/// Returns whether the process/component is considered live (should not be force-restarted).
+pub fn HealthStatus.is_live(s: HealthStatus) -> bool {
+    match s {
+        .Starting | .Healthy | .Degraded | .Draining => true
+        .Unhealthy => false
+    }
+}
+
+/// Returns whether the component may accept new inbound traffic.
+pub fn HealthStatus.is_ready(s: HealthStatus) -> bool {
+    match s {
+        .Healthy | .Degraded => true
+        .Starting | .Draining | .Unhealthy => false
+    }
+}
+
+/// Projects `HealthStatus` onto its corresponding `ReadinessState`.
+pub fn HealthStatus.readiness(s: HealthStatus) -> ReadinessState {
+    match s {
+        .Starting | .Unhealthy => .NotReady
+        .Healthy | .Degraded => .Ready
+        .Draining => .Draining
+    }
+}
+
+priv fn health_rank(s: HealthStatus) -> u8 {
+    match s {
+        .Healthy => 0u8
+        .Degraded => 1u8
+        .Starting => 2u8
+        .Draining => 3u8
+        .Unhealthy => 4u8
+    }
+}
+
+/// Combines two subsystem health states, returning the worse (more restrictive) status.
+pub fn HealthStatus.combine(a: HealthStatus, b: HealthStatus) -> HealthStatus {
+    if health_rank(a) >= health_rank(b) { a } else { b }
+}
+
+/// Structured execution outcome distinguishing success, domain error, cancellation, and timeout.
+@derive(Copy, Eq, Show)
+pub enum Outcome<T, E> {
+    Ok(T)
+    Err(E)
+    Cancelled
+    TimedOut
+}
+
+/// Converts a `Result<T, E>` into an `Outcome<T, E>`.
+pub fn Outcome.from_result<T, E>(move res: Result<T, E>) -> Outcome<T, E> {
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn Outcome.is_ok<T, E>(o: Outcome<T, E>) -> bool {
+    o is .Ok(_)
+}
+
+pub fn Outcome.is_err<T, E>(o: Outcome<T, E>) -> bool {
+    o is .Err(_)
+}
+
+pub fn Outcome.is_cancelled<T, E>(o: Outcome<T, E>) -> bool {
+    o is .Cancelled
+}
+
+pub fn Outcome.is_timed_out<T, E>(o: Outcome<T, E>) -> bool {
+    o is .TimedOut
+}
+
+/// Classifies an `Outcome<T, E>` into an optional `ErrorClass` (`.None` on `.Ok`).
+pub fn Outcome.error_class<T, E: ClassifyError>(o: Outcome<T, E>) -> Option<ErrorClass> {
+    match o {
+        .Ok(_) => .None
+        .Err(e) => .Some(ClassifyError.error_class(e))
+        .Cancelled => .Some(.Cancelled)
+        .TimedOut => .Some(.Timeout)
+    }
+}

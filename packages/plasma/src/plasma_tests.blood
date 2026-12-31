@@ -1,0 +1,707 @@
+/// Comprehensive unit, adversarial, bounds, redaction, concurrency, allocation-budget,
+/// and VM `std.Tape` property-based tests for `heme.plasma`.
+/// Zero wall-clock `sleep()` calls.
+namespace heme.plasma
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ])
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let limit = hn - nn + 1u64
+    for start in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if haystack.byte(start + j) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn read_ambient_summary(now_ns: u64) -> (str, Option<u64>, Option<str>, bool) needs { Ctx } {
+    (
+        Ctx.correlation_id().as_str().to_owned(),
+        current_remaining_ns(now_ns),
+        Ctx.baggage_get("region"),
+        Ctx.is_cancel_detached(),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_plasma_hot_paths(b: Baggage, ctx: RequestContext, valid_tp: str, bad_tp: str) -> bool fails { PlasmaError } {
+    let bg_ok = match b.get_view("region") {
+        .Some(v) => v == "us-east-1"
+        .None => false
+    }
+    let secret_hidden = b.get_view("api_token") is .None && b.is_redacted("api_token") && b.contains("api_token")
+    let rem_ok = b.remaining_bytes() == (b.max_bytes() - b.total_bytes())
+    let dl_ok = ctx.remaining_ns(400u64) == .Some(600u64) && !ctx.is_expired(400u64) && ctx.is_expired(1000u64)
+    let sens_ok = is_sensitive_baggage_key("X-API-Key") && !is_sensitive_baggage_key("region")
+
+    let sc = parse_traceparent(valid_tp)?
+    let bytes = format_traceparent_bytes(sc)
+    let tp_ok = bytes[0] == '0' && bytes[1] == '0' && bytes[2] == '-' && sc.is_sampled()
+
+    let tp_bad = try {
+        let _ = parse_traceparent(bad_tp)?
+        false
+    } catch {
+        PlasmaError.InvalidTraceparent => true
+        _ => ?
+    }
+
+    bg_ok && secret_hidden && rem_ok && dl_ok && sens_ok && tp_ok && tp_bad
+}
+
+// ---------------------------------------------------------------------------
+// Error classification tests
+// ---------------------------------------------------------------------------
+
+test "plasma_error classifies via heme.core.ClassifyError" {
+    assert heme.core.ClassifyError.error_class(PlasmaError.BaggageEntryLimitExceeded { max: 32u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(PlasmaError.BaggageByteLimitExceeded { max: 4096u64, actual: 5000u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(PlasmaError.DeadlineWidened { parent_ns: 100u64, requested_ns: 200u64 }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(PlasmaError.InvalidKey) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlasmaError.SensitiveKeyRejected) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlasmaError.InvalidValue) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlasmaError.InvalidTraceparent) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlasmaError.InvalidBaggageHeader) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(PlasmaError.InvalidPrincipal) == .InvalidInput
+    assert !heme.core.is_error_retryable(PlasmaError.InvalidTraceparent)
+    assert !heme.core.is_error_retryable(PlasmaError.DeadlineWidened { parent_ns: 10u64, requested_ns: 20u64 })
+
+    let herr = heme.core.HemeError.from_classified(
+        PlasmaError.DeadlineWidened { parent_ns: 100u64, requested_ns: 500u64 },
+        "PLASMA_DEADLINE",
+        "cannot widen parent deadline",
+    )
+    assert herr.class == .Forbidden
+    assert herr.http_status() == 403u16
+}
+
+// ---------------------------------------------------------------------------
+// Baggage bounds, adversarial inputs, overwrite/remove, and Redacted tests
+// ---------------------------------------------------------------------------
+
+test "baggage enforces key/value grammar, sensitive-key blocking, and Redacted isolation" {
+    let b = Baggage.new(test_sip_key())
+    assert b.is_empty() && b.len() == 0u64 && b.total_bytes() == 0u64
+
+    b.put("region", "us-east-1")?
+    b.put("tenant.tier", "gold_1")?
+    assert b.len() == 2u64
+    assert b.total_bytes() == (6u64 + 9u64) + (11u64 + 6u64)
+    assert b.get_cloned("region") == .Some("us-east-1")
+    assert b.get_cloned("missing") == .None
+
+    // Reject empty key, empty value, whitespace, control/CRLF, delimiter chars, non-ASCII
+    let bad_keys: [str; 6] = ["", "bad key", "k\r\n", "k=v", "k,v", "café"]
+    for i in 0u64..6u64 {
+        let rejected = try {
+            b.put(bad_keys[i], "ok")?
+            false
+        } catch {
+            PlasmaError.InvalidKey => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    let bad_vals: [str; 8] = ["", "has space", "a,b", "a;b", "a=b", "a\"b", "a\\b", "v\r\n"]
+    for i in 0u64..8u64 {
+        let rejected = try {
+            b.put("good_key", bad_vals[i])?
+            false
+        } catch {
+            PlasmaError.InvalidValue => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    // Overlong key (>64) and overlong value (>512) rejected
+    let kbuf = std.bytes.Bytes.with_capacity(MAX_BAGGAGE_KEY_BYTES + 1u64)
+    for _ in 0u64..(MAX_BAGGAGE_KEY_BYTES + 1u64) { kbuf.push_byte('k') }
+    let long_key = kbuf.into_str()?
+    let key_too_long = try {
+        b.put(long_key, "ok")?
+        false
+    } catch {
+        PlasmaError.KeyTooLong { max, actual } => max == MAX_BAGGAGE_KEY_BYTES && actual == MAX_BAGGAGE_KEY_BYTES + 1u64
+        _ => ?
+    }
+    assert key_too_long
+
+    let vbuf = std.bytes.Bytes.with_capacity(MAX_BAGGAGE_VALUE_BYTES + 1u64)
+    for _ in 0u64..(MAX_BAGGAGE_VALUE_BYTES + 1u64) { vbuf.push_byte('v') }
+    let long_val = vbuf.into_str()?
+    let val_too_long = try {
+        b.put("k", long_val)?
+        false
+    } catch {
+        PlasmaError.ValueTooLong { max, actual } => max == MAX_BAGGAGE_VALUE_BYTES && actual == MAX_BAGGAGE_VALUE_BYTES + 1u64
+        _ => ?
+    }
+    assert val_too_long
+
+    // Sensitive keys rejected on plaintext `put` (case-insensitive)
+    let sens_keys: [str; 7] = [
+        "authorization",
+        "X-API-Key",
+        "auth_token",
+        "Cookie",
+        "client_secret",
+        "db_password",
+        "session-id",
+    ]
+    for i in 0u64..7u64 {
+        let blocked = try {
+            b.put(sens_keys[i], "value")?
+            false
+        } catch {
+            PlasmaError.SensitiveKeyRejected => true
+            _ => ?
+        }
+        assert blocked
+    }
+
+    // `put_redacted` stores sensitive values safely inside `std.Redacted<str>`
+    let secret_text = "top-secret-bearer-xyz987"
+    b.put_redacted("auth_token", std.Redacted.new(secret_text.clone()))?
+    assert b.contains("auth_token")
+    assert b.is_redacted("auth_token")
+    // Plain getters NEVER return redacted entries
+    assert b.get_view("auth_token") is .None
+    assert b.get_cloned("auth_token") == .None
+    // Explicit redacted getter exposes only via `.expose()`
+    let got_sec = b.get_redacted("auth_token")
+    let matches_sec = match got_sec {
+        .Some(r) => r.expose() == secret_text
+        .None => false
+    }
+    assert matches_sec
+
+    // `Show` formatting on `Baggage` and `BaggageValue` NEVER leaks the secret
+    let shown = "$b"
+    assert str_contains(shown, "<REDACTED>")
+    assert !str_contains(shown, secret_text)
+
+    // Outbound W3C `baggage` header omits redacted entries
+    let hdr = format_baggage_header(b)
+    assert str_contains(hdr, "region=us-east-1")
+    assert !str_contains(hdr, "auth_token")
+    assert !str_contains(hdr, secret_text)
+}
+
+test "baggage enforces entry count, byte limits, overwrite accounting, and removal recovery" {
+    let bad_zero_e = try {
+        let _ = Baggage.with_limits(test_sip_key(), 0u64, 100u64)?
+        false
+    } catch {
+        PlasmaError.BaggageEntryLimitExceeded { .. } => true
+        _ => ?
+    }
+    assert bad_zero_e
+
+    let bad_over_b = try {
+        let _ = Baggage.with_limits(test_sip_key(), 4u64, MAX_BAGGAGE_BYTES + 1u64)?
+        false
+    } catch {
+        PlasmaError.BaggageByteLimitExceeded { .. } => true
+        _ => ?
+    }
+    assert bad_over_b
+
+    // Tight custom limits: 2 entries, 16 total bytes
+    let b = Baggage.with_limits(test_sip_key(), 2u64, 16u64)?
+    b.put("k1", "aaaa")? // 6 bytes
+    b.put("k2", "bbbb")? // 6 bytes -> total 12 bytes
+    assert b.len() == 2u64 && b.total_bytes() == 12u64 && b.remaining_bytes() == 4u64
+
+    // 3rd distinct key fails entry limit without mutating b
+    let entry_full = try {
+        b.put("k3", "x")?
+        false
+    } catch {
+        PlasmaError.BaggageEntryLimitExceeded { max } => max == 2u64
+        _ => ?
+    }
+    assert entry_full
+    assert b.len() == 2u64 && b.total_bytes() == 12u64
+
+    // Overwriting existing key k1 does NOT consume an entry slot, and checks byte cap cleanly
+    b.put("k1", "12345678")? // k1: 2+8=10, k2: 6 -> total 16 (exact fit!)
+    assert b.len() == 2u64 && b.total_bytes() == 16u64 && b.remaining_bytes() == 0u64
+
+    // Overwriting k1 with +1 byte fails byte limit leaving old value & total_bytes intact
+    let byte_full = try {
+        b.put("k1", "123456789")?
+        false
+    } catch {
+        PlasmaError.BaggageByteLimitExceeded { max, actual } => max == 16u64 && actual == 17u64
+        _ => ?
+    }
+    assert byte_full
+    assert b.get_cloned("k1") == .Some("12345678")
+    assert b.total_bytes() == 16u64
+
+    // Removing k1 reclaims 10 bytes and allows inserting a new key
+    assert b.remove("k1")
+    assert !b.remove("k1")
+    assert b.len() == 1u64 && b.total_bytes() == 6u64
+    b.put("k3", "zzzz")?
+    assert b.len() == 2u64 && b.total_bytes() == 12u64
+
+    // Default 32-entry cap boundary
+    let full = Baggage.new(test_sip_key())
+    for i in 0u64..MAX_BAGGAGE_ENTRIES {
+        full.put("k$i", "v")?
+    }
+    assert full.len() == MAX_BAGGAGE_ENTRIES
+    let over32 = try {
+        full.put("k32", "v")?
+        false
+    } catch {
+        PlasmaError.BaggageEntryLimitExceeded { max } => max == MAX_BAGGAGE_ENTRIES
+        _ => ?
+    }
+    assert over32
+}
+
+// ---------------------------------------------------------------------------
+// W3C baggage & traceparent header tests
+// ---------------------------------------------------------------------------
+
+test "parse_baggage_header and format_baggage_header round-trip and reject hostile headers" {
+    let empty = parse_baggage_header("   \t  ", test_sip_key())?
+    assert empty.is_empty()
+
+    let parsed = parse_baggage_header(" region = us-west-2 , tier=pro;ttl=60 , shard=4 ", test_sip_key())?
+    assert parsed.len() == 3u64
+    assert parsed.get_cloned("region") == .Some("us-west-2")
+    assert parsed.get_cloned("tier") == .Some("pro")
+    assert parsed.get_cloned("shard") == .Some("4")
+
+    let wire = format_baggage_header(parsed)
+    let reparsed = parse_baggage_header(wire, test_sip_key())?
+    assert reparsed.len() == 3u64
+    assert reparsed.get_cloned("region") == .Some("us-west-2")
+    assert reparsed.get_cloned("tier") == .Some("pro")
+    assert reparsed.get_cloned("shard") == .Some("4")
+
+    // Hostile CRLF, NUL, missing `=`, empty segment, sensitive key rejected
+    let bad_hdrs: [str; 5] = [
+        "region=us\r\nX-Evil: 1",
+        "region=us\0bad",
+        "missing_equals",
+        "a=1,,b=2",
+        "a=1,",
+    ]
+    for i in 0u64..5u64 {
+        let rejected = try {
+            let _ = parse_baggage_header(bad_hdrs[i], test_sip_key())?
+            false
+        } catch {
+            PlasmaError.InvalidBaggageHeader => true
+            _ => ?
+        }
+        assert rejected
+    }
+
+    let sens_hdr = try {
+        let _ = parse_baggage_header("authorization=Bearer123", test_sip_key())?
+        false
+    } catch {
+        PlasmaError.SensitiveKeyRejected => true
+        _ => ?
+    }
+    assert sens_hdr
+}
+
+test "w3c traceparent parse and format vectors" {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let sc = parse_traceparent(valid)?
+    assert sc.is_sampled()
+    assert sc.is_remote
+    assert format_traceparent(sc) == valid
+
+    // Leading/trailing OWS trimmed
+    let ows = parse_traceparent(" \t $valid \t ")?
+    assert ows == sc
+
+    // Future version `01` with trailing extension field accepted with flags masked to sampled bit
+    let future = parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-ext")?
+    assert future.flags == 1u8 && future.is_sampled()
+
+    // Invalid vectors: version ff, all-zero trace_id, all-zero span_id, uppercase hex, trailing v00, short, empty
+    let invalid: [str; 7] = [
+        "",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "00-short",
+    ]
+    for i in 0u64..7u64 {
+        let bad = try {
+            let _ = parse_traceparent(invalid[i])?
+            false
+        } catch {
+            PlasmaError.InvalidTraceparent => true
+            _ => ?
+        }
+        assert bad
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PrincipalRef & RequestContext monotonicity / copy-on-derive tests
+// ---------------------------------------------------------------------------
+
+test "principal_ref validation and JSON round-trip" {
+    let p = PrincipalRef.new("svc:orders", .Some("tenant-42"), "mtls")?
+    assert p.subject == "svc:orders"
+    assert p.tenant == .Some("tenant-42")
+    assert p.auth_scheme == "mtls"
+    let rt = std.json.decode<PrincipalRef>(std.json.encode<PrincipalRef>(p))?
+    rt.validate()?
+    assert rt == p
+
+    let p_no_tenant = PrincipalRef.new("user-1", .None, "")?
+    assert p_no_tenant.tenant == .None
+
+    let empty_sub = try {
+        let _ = PrincipalRef.new("", .None, "jwt")?
+        false
+    } catch {
+        PlasmaError.InvalidPrincipal => true
+        _ => ?
+    }
+    assert empty_sub
+
+    let bad_tenant = try {
+        let _ = PrincipalRef.new("u1", .Some("bad\r\ntenant"), "jwt")?
+        false
+    } catch {
+        PlasmaError.InvalidPrincipal => true
+        _ => ?
+    }
+    assert bad_tenant
+}
+
+test "request_context monotonic deadlines, child_context, and copy-on-derive isolation" {
+    let cid = heme.core.CorrelationId.parse("corr-100")?
+    let root = RequestContext.new(move cid, test_sip_key())
+    assert root.remaining_ns(500u64) == .None
+    assert !root.is_expired(500u64)
+
+    // Monotonic clamping: None -> 1000 -> 600 -> attempt 900 stays 600
+    let d1 = root.with_tighter_deadline(1000u64)
+    let d2 = d1.with_tighter_deadline(600u64)
+    let d3 = d2.with_tighter_deadline(900u64)
+    assert d1.deadline_ns == .Some(1000u64)
+    assert d2.deadline_ns == .Some(600u64)
+    assert d3.deadline_ns == .Some(600u64)
+    assert d3.remaining_ns(450u64) == .Some(150u64)
+    assert !d3.is_expired(599u64)
+    assert d3.is_expired(600u64)
+    assert d3.remaining_ns(900u64) == .Some(0u64)
+
+    // Strict monotonic narrowing rejects widening with PlasmaError.DeadlineWidened
+    let strict_ok = d1.with_narrowed_deadline(800u64)?
+    assert strict_ok.deadline_ns == .Some(800u64)
+    let strict_eq = strict_ok.with_narrowed_deadline(800u64)?
+    assert strict_eq.deadline_ns == .Some(800u64)
+    let widened = try {
+        let _ = strict_ok.with_narrowed_deadline(801u64)?
+        false
+    } catch {
+        PlasmaError.DeadlineWidened { parent_ns, requested_ns } => parent_ns == 800u64 && requested_ns == 801u64
+        _ => ?
+    }
+    assert widened
+
+    // Overflow-safe `with_timeout` near u64.MAX
+    let sat = root.with_timeout(std.u64.MAX - 10u64, 1000u64)
+    assert sat.deadline_ns == .Some(std.u64.MAX)
+
+    // Copy-on-derive baggage does not mutate parent
+    let with_b = d1.with_baggage("region", "eu-west-1")?
+    assert d1.baggage.is_empty()
+    assert with_b.baggage.get_cloned("region") == .Some("eu-west-1")
+    let dropped = with_b.without_baggage("region")
+    assert dropped.baggage.is_empty()
+    assert with_b.baggage.get_cloned("region") == .Some("eu-west-1")
+
+    // child_context advances span, sets request_id, and clamps deadline
+    let sc = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+    let with_span = with_b.with_span(sc)
+    let next_sid = std.log.SpanId.from_u64(0x1122334455667788u64)
+    let child_rid = heme.core.RequestId.parse("hop-2")?
+    let child = with_span.child_context(.Some(child_rid), next_sid, .Some(5000u64))
+    assert child.correlation_id.as_str() == "corr-100"
+    assert match child.request_id { .Some(r) => r.as_str() == "hop-2", .None => false }
+    // Clamped to parent's 1000, NOT widened to 5000!
+    assert child.deadline_ns == .Some(1000u64)
+    let span_ok = match child.span {
+        .Some(cs) => cs.trace_id == sc.trace_id && !cs.is_remote && cs.is_sampled() && cs.span_id.as_u64() == 0x1122334455667788u64
+        .None => false
+    }
+    assert span_ok
+}
+
+// ---------------------------------------------------------------------------
+// Scoped `Ctx` service, nested restoration, middleware layers, and `std.tasks`
+// ---------------------------------------------------------------------------
+
+test "ctx service scoping, nested shadowing, and automatic restoration" {
+    let cid_outer = heme.core.CorrelationId.parse("outer-corr")?
+    let outer = RequestContext.new(move cid_outer, test_sip_key())
+        .with_tighter_deadline(1000u64)
+        .with_baggage("region", "us-east-1")?
+        .with_redacted_baggage("api_token", std.Redacted.new("secret-outer"))?
+
+    let cid_inner = heme.core.CorrelationId.parse("inner-corr")?
+    let inner = RequestContext.new(move cid_inner, test_sip_key())
+        .with_tighter_deadline(500u64)
+        .with_baggage("region", "ap-south-1")?
+
+    provide { Ctx.Scoped(move outer) } {
+        let (c1, r1, b1, det1) = read_ambient_summary(200u64)
+        assert c1 == "outer-corr" && r1 == .Some(800u64) && b1 == .Some("us-east-1") && !det1
+        assert Ctx.baggage_get("api_token") == .None
+        assert match Ctx.baggage_get_redacted("api_token") { .Some(r) => r.expose() == "secret-outer", .None => false }
+
+        // Nested scope shadows outer
+        provide { Ctx.Scoped(move inner) } {
+            let (c2, r2, b2, det2) = read_ambient_summary(200u64)
+            assert c2 == "inner-corr" && r2 == .Some(300u64) && b2 == .Some("ap-south-1") && !det2
+        }
+
+        // Outer scope automatically restored after inner exits!
+        let (c3, r3, b3, det3) = read_ambient_summary(200u64)
+        assert c3 == "outer-corr" && r3 == .Some(800u64) && b3 == .Some("us-east-1") && !det3
+    }
+}
+
+test "ctx stacked middleware layers tighten deadline, override span, and detach cancellation" {
+    let cid_outer = heme.core.CorrelationId.parse("outer-corr")?
+    let outer = RequestContext.new(move cid_outer, test_sip_key())
+        .with_tighter_deadline(1000u64)
+        .with_baggage("region", "us-east-1")?
+    let sc = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+
+    provide { Ctx.Scoped(move outer) } {
+        // Stacked middleware layers: tighten deadline (attempting widen clamps!), attach span, detach cancel
+        provide { Ctx.WithDeadline(700u64), Ctx.WithDeadline(9999u64), Ctx.WithSpan(sc), Ctx.Detached } {
+            assert Ctx.correlation_id().as_str() == "outer-corr"
+            assert Ctx.deadline_ns() == .Some(700u64)
+            assert current_remaining_ns(200u64) == .Some(500u64)
+            assert !current_is_expired(699u64)
+            assert current_is_expired(700u64)
+            assert Ctx.span_context() == .Some(sc)
+            assert Ctx.is_cancel_detached()
+            assert Ctx.current().cancel_detached
+            assert Ctx.baggage_get("region") == .Some("us-east-1")
+        }
+
+        // Restored again after middleware block exits
+        assert !Ctx.is_cancel_detached()
+        assert Ctx.deadline_ns() == .Some(1000u64)
+    }
+}
+
+test "ctx shareable propagation across std.tasks scope/fork and detached cancellation" {
+    let cid = heme.core.CorrelationId.parse("task-corr-77")?
+    let sc = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+    let p = PrincipalRef.new("worker-bot", .Some("acme"), "jwt")?
+    let ctx = RequestContext.new(move cid, test_sip_key())
+        .with_span(sc)
+        .with_principal(move p)
+        .with_tighter_deadline(5000u64)
+        .with_baggage("lane", "fast")?
+
+    provide { std.tasks.PoolTasks, Ctx.Scoped(move ctx) } {
+        scope {
+            let tok = std.tasks.scope_token()
+            assert !current_is_cancelled_with(tok)
+
+            let t1 = fork {
+                assert Ctx.correlation_id().as_str() == "task-corr-77"
+                assert Ctx.baggage_get("lane") == .Some("fast")
+                assert Ctx.deadline_ns() == .Some(5000u64)
+                assert Ctx.span_context() == .Some(sc)
+                match Ctx.principal() {
+                    .Some(pr) => pr.subject == "worker-bot"
+                    .None => false
+                }
+            }
+            let t2 = fork {
+                provide { Ctx.WithDeadline(2000u64) } {
+                    Ctx.deadline_ns() == .Some(2000u64) && Ctx.correlation_id().as_str() == "task-corr-77"
+                }
+            }
+            assert t1.join_ok()
+            assert t2.join_ok()
+
+            // Cancel the scope token and verify normal vs Ctx.Detached behavior
+            tok.cancel()
+            assert current_is_cancelled_with(tok)
+            provide { Ctx.Detached } {
+                assert !current_is_cancelled_with(tok)
+                assert Ctx.correlation_id().as_str() == "task-corr-77"
+                assert Ctx.span_context() == .Some(sc)
+                assert Ctx.baggage_get("lane") == .Some("fast")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+test "zero-allocation hot paths for baggage lookup, deadline checks, and traceparent (@budget)" {
+    let cid = heme.core.CorrelationId.parse("budget-corr")?
+    let b = Baggage.new(test_sip_key())
+    b.put("region", "us-east-1")?
+    b.put_redacted("api_token", std.Redacted.new("secret-xyz"))?
+    let ctx = RequestContext.new(move cid, test_sip_key()).with_tighter_deadline(1000u64)
+    let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let bad_tp = "ff-00000000000000000000000000000000-0000000000000000-00"
+    assert check_zero_alloc_plasma_hot_paths(b, ctx, valid_tp, bad_tp)?
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests (`std.Tape` under Blood VM with automatic shrinking)
+// ---------------------------------------------------------------------------
+
+test "property: baggage preserves exact byte accounting, bounds, and secret redaction across random ops" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let max_e: u64 = tape.pick(8u64) + 1u64
+    let max_b: u64 = tape.pick(200u64) + 16u64
+    let b = Baggage.with_limits(test_sip_key(), max_e, max_b)?
+    let keys: [str; 6] = ["k0", "k1", "k2", "k3", "k4", "k5"]
+    let vals: [str; 5] = ["a", "bb", "cccc", "dddddddd", "eeeeeeeeeeeeeeee"]
+    let steps: u64 = tape.pick(28u64) + 1u64
+
+    for _ in 0u64..steps {
+        let op = tape.pick(3u64)
+        let k = keys[tape.pick(6u64)]
+        let v = vals[tape.pick(5u64)]
+        if op == 0u64 {
+            let _ = try {
+                b.put(k, v)?
+                true
+            } catch {
+                PlasmaError.BaggageEntryLimitExceeded { .. } | PlasmaError.BaggageByteLimitExceeded { .. } => false
+                _ => ?
+            }
+        } else if op == 1u64 {
+            let secret_val = "sec_$v"
+            let _ = try {
+                b.put_redacted(k, std.Redacted.new(move secret_val))?
+                true
+            } catch {
+                PlasmaError.BaggageEntryLimitExceeded { .. } | PlasmaError.BaggageByteLimitExceeded { .. } => false
+                _ => ?
+            }
+        } else {
+            let _ = b.remove(k)
+        }
+        assert b.len() <= max_e
+        assert b.total_bytes() <= max_b
+        assert b.remaining_bytes() == max_b - b.total_bytes()
+    }
+
+    // Verify Show and outbound header never expose any secret marker `sec_`
+    let shown = "$b"
+    assert !str_contains(shown, "sec_")
+    let hdr = format_baggage_header(b)
+    assert !str_contains(hdr, "sec_")
+}
+
+test "property: monotonic deadline narrowing never extends an existing deadline" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cid = heme.core.CorrelationId.parse("prop-dl")?
+    let ctx = RequestContext.new(move cid, test_sip_key())
+    let d0: u64 = tape.pick(10_000u64) + 1u64
+    let cur = ctx.with_tighter_deadline(d0)
+    let steps: u64 = tape.pick(16u64) + 1u64
+    for _ in 0u64..steps {
+        let prev = cur.deadline_ns ?? std.u64.MAX
+        let cand: u64 = tape.pick(12_000u64)
+        let clamped = cur.with_tighter_deadline(cand)
+        let after = clamped.deadline_ns ?? std.u64.MAX
+        assert after <= prev
+        assert after <= cand
+
+        let strict_ok = try {
+            let narrowed = cur.with_narrowed_deadline(cand)?
+            assert narrowed.deadline_ns == .Some(cand)
+            true
+        } catch {
+            PlasmaError.DeadlineWidened { parent_ns, requested_ns } => {
+                assert parent_ns == prev && requested_ns == cand
+                false
+            }
+            _ => ?
+        }
+        assert strict_ok == (cand <= prev)
+        cur = clamped
+    }
+}
+
+test "property: w3c traceparent format then parse round-trips all valid non-zero span contexts" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let hi: u64 = tape.pick(1_000_000u64) + 1u64
+    let lo: u64 = tape.pick(1_000_000u64)
+    let sid_raw: u64 = tape.pick(1_000_000u64) + 1u64
+    let flags: u8 = tape.pick(256u64).to_u8()
+
+    let tid = match std.log.TraceId.from_u64s(hi, lo) {
+        .Some(t) => t
+        .None => { assert false; return }
+    }
+    let sid = match std.log.SpanId.from_u64(sid_raw) {
+        .Some(s) => s
+        .None => { assert false; return }
+    }
+    let sc = std.log.SpanContext { trace_id: tid, span_id: sid, flags, is_remote: false }
+    let header = format_traceparent(sc)
+    assert header.len() == 55u64
+    let parsed = parse_traceparent(header)?
+    assert parsed.trace_id == tid
+    assert parsed.span_id == sid
+    assert parsed.flags == flags
+    assert parsed.is_remote
+    assert format_traceparent(parsed) == header
+}
+
+test "property: baggage header format then parse preserves all plaintext entries" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let b = Baggage.new(test_sip_key())
+    let count: u64 = tape.pick(8u64) + 1u64
+    let val_pool: [str; 6] = ["alpha", "beta-1", "v_2.0", "us-east-1", "tier0", "ok"]
+    for i in 0u64..count {
+        let v = val_pool[tape.pick(6u64)]
+        b.put("k$i", v)?
+    }
+    let hdr = format_baggage_header(b)
+    let rt = parse_baggage_header(hdr, test_sip_key())?
+    assert rt.len() == b.len()
+    assert rt.total_bytes() == b.total_bytes()
+    for i in 0u64..count {
+        assert rt.get_cloned("k$i") == b.get_cloned("k$i")
+    }
+}

@@ -1,0 +1,495 @@
+/// Directory-jailed filesystem capability attenuation (`FsScope`) and opaque path witnesses (`SafePath`).
+///
+/// Performs cross-platform lexical canonicalization and fail-closed containment checks
+/// rejecting POSIX traversal (`..`), absolute escapes, backslashes, Windows drive/UNC/ADS forms,
+/// DOS reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`), NUL/control bytes,
+/// trailing space/dot segments, prefix-boundary confusion (`/app` vs `/app2`), and privilege widening.
+///
+/// Security boundary: because `heme.capabilities` is strictly `caps: []` (zero OS syscalls),
+/// `FsScope` validates lexical paths only and does not eliminate OS-level TOCTOU symlink races.
+/// Downstream `.Fs` adapters MUST verify resolved physical paths (`FsScope.verify_canonical`)
+/// and/or use `O_NOFOLLOW` / `DirFd` traversal when `allow_symlinks == false`.
+namespace heme.capabilities
+
+/// Maximum permitted byte length for a root, relative, or resolved path (`INV-CAP-06`).
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+/// Maximum permitted segment depth for a root, relative, or resolved path (`INV-CAP-06`).
+pub const MAX_PATH_SEGMENTS: u64 = 64u64
+
+/// Opaque witness proving `full` was lexically canonicalized and jailed inside `root`.
+/// All fields are `priv` so callers outside `namespace heme.capabilities` cannot forge or mutate a `SafePath`.
+@derive(Eq, Show)
+pub struct SafePath {
+    priv root: str
+    priv relative: str
+    priv full: str
+    priv mode: AccessMode
+    priv max_file_bytes: u64
+}
+
+/// Returns the canonical full path inside the scope root without allocating.
+pub fn SafePath.as_str(p: SafePath) -> view str from { p } {
+    p.full
+}
+
+/// Returns the canonical scope root under which this witness was minted.
+pub fn SafePath.root(p: SafePath) -> view str from { p } {
+    p.root
+}
+
+/// Returns the canonical normalized relative path beneath `root`.
+pub fn SafePath.relative(p: SafePath) -> view str from { p } {
+    p.relative
+}
+
+/// Returns the access mode (`ReadOnly` or `ReadWrite`) authorized by this witness.
+pub fn SafePath.mode(p: SafePath) -> AccessMode {
+    p.mode
+}
+
+/// Returns the maximum file byte ceiling inherited from the minting `FsScope`.
+pub fn SafePath.max_file_bytes(p: SafePath) -> u64 {
+    p.max_file_bytes
+}
+
+/// Directory-jailed filesystem attenuation policy.
+@derive(Eq, Show)
+pub struct FsScope {
+    priv root: str
+    priv root_segments: u64
+    priv mode: AccessMode
+    priv max_file_bytes: u64
+    priv allow_symlinks: bool = false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_ascii_control(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Returns `true` if `s[start..end]` equals lowercase ASCII literal `lit` ignoring ASCII case.
+priv fn range_eq_ignore_ascii_case(s: str, start: u64, end: u64, lit: str) -> bool {
+    let n = end - start
+    if n != lit.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if ascii_lower_byte(s.byte(start + i)) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if segment `s[start..end]` matches a Windows DOS reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`), case-insensitive, comparing the stem
+/// before the first `.` (also trimming any spaces immediately before that `.`).
+priv fn is_windows_reserved_device_segment(s: str, start: u64, end: u64) -> bool {
+    let stem_end = end
+    for i in start..end {
+        if s.byte(i) == '.' {
+            stem_end = i
+            break
+        }
+    }
+    // Windows strips trailing spaces before the first dot in some file APIs.
+    while stem_end > start && s.byte(stem_end - 1u64) == ' ' {
+        stem_end = stem_end - 1u64
+    }
+    let stem_len = stem_end - start
+    if stem_len == 3u64 {
+        return range_eq_ignore_ascii_case(s, start, stem_end, "con")
+            || range_eq_ignore_ascii_case(s, start, stem_end, "prn")
+            || range_eq_ignore_ascii_case(s, start, stem_end, "aux")
+            || range_eq_ignore_ascii_case(s, start, stem_end, "nul")
+    }
+    if stem_len == 4u64 {
+        let last = s.byte(stem_end - 1u64)
+        if last >= '1' && last <= '9' {
+            return range_eq_ignore_ascii_case(s, start, start + 3u64, "com")
+                || range_eq_ignore_ascii_case(s, start, start + 3u64, "lpt")
+        }
+    }
+    false
+}
+
+/// Validates a single non-empty, non-`.` path segment against `INV-CAP-01`, `INV-CAP-02`, and `INV-CAP-03`.
+priv fn validate_path_segment(full_input: str, start: u64, end: u64) fails { CapError } {
+    let seg_len = end - start
+    if seg_len == 0u64 {
+        fail CapError.InvalidPath { reason: "empty path segment" }
+    }
+    if seg_len == 2u64 && full_input.byte(start) == '.' && full_input.byte(start + 1u64) == '.' {
+        fail CapError.PathTraversal { attempted: full_input.clone() }
+    }
+    let last = full_input.byte(end - 1u64)
+    if last == ' ' || last == '.' {
+        fail CapError.InvalidPath { reason: "trailing space or dot forbidden in path segment" }
+    }
+    if is_windows_reserved_device_segment(full_input, start, end) {
+        fail CapError.InvalidPath { reason: "reserved Windows device name forbidden" }
+    }
+}
+
+/// Scans `input` for forbidden control/NUL/backslash/colon bytes (`INV-CAP-02`, `INV-CAP-03`).
+priv fn scan_forbidden_path_bytes(input: str) fails { CapError } {
+    let n = input.len()
+    if n > MAX_PATH_BYTES {
+        fail CapError.InvalidPath { reason: "path exceeds MAX_PATH_BYTES" }
+    }
+    for i in 0u64..n {
+        let b = input.byte(i)
+        if b == 0u8 {
+            fail CapError.InvalidPath { reason: "NUL byte forbidden in path" }
+        }
+        if is_ascii_control(b) {
+            fail CapError.InvalidPath { reason: "control character forbidden in path" }
+        }
+        if b == '\\' {
+            fail CapError.InvalidPath { reason: "backslash separator forbidden in path" }
+        }
+        if b == ':' {
+            fail CapError.InvalidPath { reason: "colon forbidden in path (drive prefix or ADS)" }
+        }
+    }
+}
+
+/// Converts a `Bytes` buffer built strictly from validated UTF-8 slices back into `str`.
+priv fn bytes_to_path_str(move buf: std.bytes.Bytes) -> str fails { CapError } {
+    try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail CapError.InvalidPath { reason: "invalid UTF-8 in path" }
+    }
+}
+
+/// Validates and canonicalizes an absolute POSIX-style root path (e.g. `"/srv/app"` or `"/"`).
+/// Rejects empty, relative, UNC (`//...`), `..`, `.`, empty segments (`//`), `\`, `:`,
+/// control/NUL bytes, trailing space/dot segments, reserved Windows device names, and oversized paths.
+priv fn canonicalize_root_path(root: str) -> (str, u64) fails { CapError } {
+    let n = root.len()
+    if n == 0u64 {
+        fail CapError.InvalidPath { reason: "root path must not be empty" }
+    }
+    scan_forbidden_path_bytes(root)?
+    if root.byte(0u64) != '/' {
+        fail CapError.InvalidPath { reason: "root path must be absolute (start with '/')" }
+    }
+    if n == 1u64 {
+        return ("/", 0u64)
+    }
+    // Reject UNC-like leading double slash `//server/share`.
+    if root.byte(1u64) == '/' {
+        fail CapError.InvalidPath { reason: "leading double slash forbidden in root path" }
+    }
+    // Allow at most one single trailing slash on non-root directories (e.g. "/srv/app/").
+    let effective_len = if root.byte(n - 1u64) == '/' { n - 1u64 } else { n }
+    if effective_len <= 1u64 {
+        fail CapError.InvalidPath { reason: "invalid root path" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(effective_len)
+    let segments = 0u64
+    let pos = 1u64
+    while pos < effective_len {
+        let seg_start = pos
+        while pos < effective_len && root.byte(pos) != '/' {
+            pos = pos + 1u64
+        }
+        let seg_end = pos
+        let seg_len = seg_end - seg_start
+        if seg_len == 0u64 {
+            fail CapError.InvalidPath { reason: "empty path segment in root path" }
+        }
+        if seg_len == 1u64 && root.byte(seg_start) == '.' {
+            fail CapError.InvalidPath { reason: "dot segment forbidden in root path" }
+        }
+        validate_path_segment(root, seg_start, seg_end)?
+        segments = segments + 1u64
+        if segments > MAX_PATH_SEGMENTS {
+            fail CapError.InvalidPath { reason: "root path exceeds MAX_PATH_SEGMENTS" }
+        }
+        out.push_byte('/')
+        out.push_str_range(root, seg_start, seg_len)
+        if pos < effective_len && root.byte(pos) == '/' {
+            pos = pos + 1u64
+        }
+    }
+    let canonical = bytes_to_path_str(move out)?
+    (canonical, segments)
+}
+
+/// Validates and normalizes a relative path (`rel_path`).
+/// When `allow_empty_result` is `true` (used by `attenuate`/`subscope`), `""` or `"."` yields `("", 0)`.
+/// When `allow_empty_result` is `false` (used by `resolve_read`/`resolve_write`), an empty normalized
+/// result fails closed with `CapError.InvalidPath`.
+priv fn normalize_relative_path(rel_path: str, allow_empty_result: bool) -> (str, u64) fails { CapError } {
+    let n = rel_path.len()
+    if n == 0u64 {
+        if allow_empty_result {
+            return ("", 0u64)
+        }
+        fail CapError.InvalidPath { reason: "relative path must not be empty" }
+    }
+    scan_forbidden_path_bytes(rel_path)?
+    if rel_path.byte(0u64) == '/' {
+        fail CapError.PathTraversal { attempted: rel_path.clone() }
+    }
+    let has_trailing_slash = rel_path.byte(n - 1u64) == '/'
+    let scan_end = if has_trailing_slash { n - 1u64 } else { n }
+
+    let out = std.bytes.Bytes.with_capacity(scan_end)
+    let segments = 0u64
+    let pos = 0u64
+    while pos < scan_end {
+        let seg_start = pos
+        while pos < scan_end && rel_path.byte(pos) != '/' {
+            pos = pos + 1u64
+        }
+        let seg_end = pos
+        let seg_len = seg_end - seg_start
+        if seg_len == 0u64 {
+            fail CapError.InvalidPath { reason: "empty segment (consecutive slashes) forbidden" }
+        }
+        if seg_len == 1u64 && rel_path.byte(seg_start) == '.' {
+            // Benign single-dot segment (`./foo` or `a/./b`): normalize away,
+            // while still scanning every subsequent segment for `..` (`./../secret`).
+            if pos < scan_end && rel_path.byte(pos) == '/' {
+                pos = pos + 1u64
+            }
+            continue
+        }
+        validate_path_segment(rel_path, seg_start, seg_end)?
+        segments = segments + 1u64
+        if segments > MAX_PATH_SEGMENTS {
+            fail CapError.InvalidPath { reason: "path exceeds MAX_PATH_SEGMENTS" }
+        }
+        if out.len() > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str_range(rel_path, seg_start, seg_len)
+        if pos < scan_end && rel_path.byte(pos) == '/' {
+            pos = pos + 1u64
+        }
+    }
+
+    if has_trailing_slash {
+        fail CapError.InvalidPath { reason: "trailing slash forbidden in relative path" }
+    }
+
+    if segments == 0u64 {
+        if allow_empty_result {
+            return ("", 0u64)
+        }
+        fail CapError.InvalidPath { reason: "relative path resolved to empty segment list" }
+    }
+
+    let normalized = bytes_to_path_str(move out)?
+    (normalized, segments)
+}
+
+/// Joins canonical `root` and non-empty canonical `rel` with exact `/` boundary handling.
+priv fn join_canonical_root_rel(root: str, rel: str) -> str fails { CapError } {
+    let is_slash_root = root.len() == 1u64 && root.byte(0u64) == '/'
+    let extra = if is_slash_root { 0u64 } else { 1u64 }
+    let total_len = heme.core.saturating_add_u64(heme.core.saturating_add_u64(root.len(), extra), rel.len())
+    if total_len > MAX_PATH_BYTES {
+        fail CapError.InvalidPath { reason: "resolved path exceeds MAX_PATH_BYTES" }
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_str(root)
+    if !is_slash_root {
+        out.push_byte('/')
+    }
+    out.push_str(rel)
+    bytes_to_path_str(move out)?
+}
+
+/// Checks exact segment-boundary prefix containment (`INV-CAP-01`):
+/// `"/srv/app"` contains `"/srv/app"` and `"/srv/app/file.txt"`, NEVER `"/srv/app2/file.txt"`.
+priv fn has_exact_root_prefix(root: str, candidate: str) -> bool {
+    let rlen = root.len()
+    let clen = candidate.len()
+    if rlen == 0u64 || clen < rlen {
+        return false
+    }
+    if rlen == 1u64 && root.byte(0u64) == '/' {
+        return candidate.byte(0u64) == '/' && !(clen >= 2u64 && candidate.byte(1u64) == '/')
+    }
+    for i in 0u64..rlen {
+        if candidate.byte(i) != root.byte(i) {
+            return false
+        }
+    }
+    if clen == rlen {
+        return true
+    }
+    candidate.byte(rlen) == '/'
+}
+
+/// Constructs a root-jailed `FsScope` with explicit `mode` and positive `max_file_bytes`.
+pub fn FsScope.new(root: str, mode: AccessMode, max_file_bytes: u64) -> FsScope fails { CapError } {
+    if max_file_bytes == 0u64 {
+        fail CapError.InvalidConfig { reason: "max_file_bytes must be positive" }
+    }
+    let (canonical_root, root_segments) = canonicalize_root_path(root)?
+    FsScope {
+        root: canonical_root,
+        root_segments,
+        mode,
+        max_file_bytes,
+        allow_symlinks: false,
+    }
+}
+
+/// Ergonomic constructor creating a `ReadOnly` `FsScope`.
+pub fn FsScope.read_only(root: str, max_file_bytes: u64) -> FsScope fails { CapError } {
+    FsScope.new(root, .ReadOnly, max_file_bytes)?
+}
+
+/// Ergonomic constructor creating a `ReadWrite` `FsScope`.
+pub fn FsScope.read_write(root: str, max_file_bytes: u64) -> FsScope fails { CapError } {
+    FsScope.new(root, .ReadWrite, max_file_bytes)?
+}
+
+/// Constructs an `FsScope` using a validated `heme.core.ByteLimit`.
+pub fn FsScope.with_byte_limit(root: str, mode: AccessMode, limit: heme.core.ByteLimit) -> FsScope fails { CapError } {
+    FsScope.new(root, mode, limit.max_bytes())?
+}
+
+pub fn FsScope.root(scope: FsScope) -> view str from { scope } {
+    scope.root
+}
+
+pub fn FsScope.mode(scope: FsScope) -> AccessMode {
+    scope.mode
+}
+
+pub fn FsScope.max_file_bytes(scope: FsScope) -> u64 {
+    scope.max_file_bytes
+}
+
+pub fn FsScope.allow_symlinks(scope: FsScope) -> bool {
+    scope.allow_symlinks
+}
+
+/// Monotonically narrows `parent` to an optional subdirectory `sub_dir`, `mode`, and `max_file_bytes`.
+/// Fails `CapError.AttenuationWidening` if attempting to upgrade `ReadOnly -> ReadWrite`, raise
+/// `max_file_bytes`, or escape `parent.root` via traversal or absolute paths (`INV-CAP-04`).
+pub fn FsScope.attenuate(
+    parent: FsScope,
+    sub_dir: str,
+    mode: AccessMode,
+    max_file_bytes: u64,
+) -> FsScope fails { CapError } {
+    if parent.mode == .ReadOnly && mode == .ReadWrite {
+        fail CapError.AttenuationWidening
+    }
+    if max_file_bytes == 0u64 {
+        fail CapError.InvalidConfig { reason: "max_file_bytes must be positive" }
+    }
+    if max_file_bytes > parent.max_file_bytes {
+        fail CapError.AttenuationWidening
+    }
+
+    let (norm_sub, sub_segments) = try {
+        normalize_relative_path(sub_dir, true)?
+    } catch {
+        CapError.PathTraversal { .. } => fail CapError.AttenuationWidening
+        _ => ?
+    }
+
+    if sub_segments == 0u64 {
+        return FsScope {
+            root: parent.root.clone(),
+            root_segments: parent.root_segments,
+            mode,
+            max_file_bytes,
+            allow_symlinks: parent.allow_symlinks,
+        }
+    }
+
+    let total_segments = heme.core.saturating_add_u64(parent.root_segments, sub_segments)
+    if total_segments > MAX_PATH_SEGMENTS {
+        fail CapError.InvalidPath { reason: "attenuated root exceeds MAX_PATH_SEGMENTS" }
+    }
+    let next_root = join_canonical_root_rel(parent.root, norm_sub)?
+    if !has_exact_root_prefix(parent.root, next_root) {
+        fail CapError.AttenuationWidening
+    }
+    FsScope {
+        root: next_root,
+        root_segments: total_segments,
+        mode,
+        max_file_bytes,
+        allow_symlinks: parent.allow_symlinks,
+    }
+}
+
+/// Convenience monotonic narrowing into `sub_dir`, inheriting `parent.mode` and `parent.max_file_bytes`.
+pub fn FsScope.subscope(parent: FsScope, sub_dir: str) -> FsScope fails { CapError } {
+    FsScope.attenuate(parent, sub_dir, parent.mode, parent.max_file_bytes)?
+}
+
+priv fn resolve_with_mode(scope: FsScope, rel_path: str, mode: AccessMode) -> SafePath fails { CapError } {
+    let (norm_rel, rel_segments) = normalize_relative_path(rel_path, false)?
+    let total_segments = heme.core.saturating_add_u64(scope.root_segments, rel_segments)
+    if total_segments > MAX_PATH_SEGMENTS {
+        fail CapError.InvalidPath { reason: "resolved path exceeds MAX_PATH_SEGMENTS" }
+    }
+    let full = join_canonical_root_rel(scope.root, norm_rel)?
+    if !has_exact_root_prefix(scope.root, full) {
+        fail CapError.PathTraversal { attempted: rel_path.clone() }
+    }
+    SafePath {
+        root: scope.root.clone(),
+        relative: norm_rel,
+        full,
+        mode,
+        max_file_bytes: scope.max_file_bytes,
+    }
+}
+
+/// Validates and canonicalizes `rel_path` for read access inside `scope`, minting an opaque `SafePath`.
+pub fn FsScope.resolve_read(scope: FsScope, rel_path: str) -> SafePath fails { CapError } {
+    resolve_with_mode(scope, rel_path, .ReadOnly)?
+}
+
+/// Validates and canonicalizes `rel_path` for write access inside `scope`, minting an opaque `SafePath`.
+/// Fails `CapError.ReadOnlyViolation` when `scope.mode == .ReadOnly` (`INV-CAP-05`).
+pub fn FsScope.resolve_write(scope: FsScope, rel_path: str) -> SafePath fails { CapError } {
+    if scope.mode == .ReadOnly {
+        fail CapError.ReadOnlyViolation
+    }
+    resolve_with_mode(scope, rel_path, .ReadWrite)?
+}
+
+/// Returns `true` iff `canonical_path` is a valid canonical absolute path strictly contained
+/// inside `scope.root` on an exact segment boundary (defeating `/srv/app` vs `/srv/app2` confusion).
+/// Intended for downstream `.Fs` adapters verifying OS `std.sys.Fs.physical_path` results.
+pub fn FsScope.contains_canonical(scope: FsScope, canonical_path: str) -> bool {
+    let parsed_ok = try {
+        let (clean, _) = canonicalize_root_path(canonical_path)?
+        has_exact_root_prefix(scope.root, clean)
+    } catch {
+        CapError.PathTraversal { .. } | CapError.InvalidPath { .. } | CapError.ReadOnlyViolation | CapError.HostDenied { .. } | CapError.PrivateIpBlocked { .. } | CapError.SchemeDenied { .. } | CapError.PortDenied { .. } | CapError.InvalidUrl { .. } | CapError.BudgetExhausted { .. } | CapError.LeaseExpired | CapError.AttenuationWidening | CapError.InvalidConfig { .. } => false
+    }
+    parsed_ok
+}
+
+/// Fails `CapError.PathTraversal` if an OS-resolved `canonical_path` escapes `scope.root`.
+/// Downstream `.Fs` adapters MUST invoke this on `std.sys.Fs.physical_path` when `allow_symlinks == false`.
+pub fn FsScope.verify_canonical(scope: FsScope, canonical_path: str) fails { CapError } {
+    let (clean, _) = canonicalize_root_path(canonical_path)?
+    if !has_exact_root_prefix(scope.root, clean) {
+        fail CapError.PathTraversal { attempted: canonical_path.clone() }
+    }
+}

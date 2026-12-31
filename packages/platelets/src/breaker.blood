@@ -1,0 +1,568 @@
+/// Deterministic 3-state sliding-window circuit breaker (`CircuitBreaker`), compiler-enforced
+/// linear probe tickets (`BreakerTicket`), and HashDoS-safe cardinality-bounded `BreakerRegistry`.
+///
+/// Plain-English summary: pre-allocates a fixed ring buffer (`1..=1_000_000` samples) at
+/// construction time so hot-path `allow` / `record_success` / `record_failure` / `record_ignored`
+/// operations perform zero heap allocations, use overflow-free `u64` integer basis-point math
+/// (`heme.core.BasisPoints`) and saturating timestamps, protect against stale epochs after
+/// `reset`/`force_open`, and store per-endpoint breakers in `std.SecureMap` (`INV-PLT-04`..`09`).
+namespace heme.platelets
+
+/// Finite state of a `CircuitBreaker`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum BreakerState {
+    Closed
+    Open
+    HalfOpen
+}
+
+/// Validated configuration for `CircuitBreaker` (integer basis points: `5000` = `50.00%`).
+@derive(Copy, Eq, Show)
+pub struct BreakerConfig {
+    pub window_size: u64 = 32u64
+    pub min_calls: u64 = 10u64
+    pub failure_rate_bps: u64 = 5000u64
+    pub open_duration_ns: u64 = 30_000_000_000u64
+    pub half_open_max_probes: u64 = 3u64
+    pub half_open_successes_to_close: u64 = 2u64
+}
+
+/// Validates `cfg` against `INV-PLT-06`, failing closed with `PlateletError.InvalidConfig`.
+pub fn BreakerConfig.validate(cfg: BreakerConfig) fails { PlateletError } {
+    if cfg.window_size == 0u64 || cfg.window_size > MAX_WINDOW_SIZE {
+        fail PlateletError.InvalidConfig
+    }
+    if cfg.min_calls == 0u64 || cfg.min_calls > cfg.window_size {
+        fail PlateletError.InvalidConfig
+    }
+    if cfg.failure_rate_bps == 0u64 || cfg.failure_rate_bps > heme.core.BPS_SCALE {
+        fail PlateletError.InvalidConfig
+    }
+    if cfg.open_duration_ns == 0u64 {
+        fail PlateletError.InvalidConfig
+    }
+    if cfg.half_open_max_probes == 0u64 || cfg.half_open_successes_to_close == 0u64 {
+        fail PlateletError.InvalidConfig
+    }
+}
+
+/// Zero-allocation, secret-free telemetry record emitted on every breaker state change (`INV-PLT-09`).
+@derive(Copy, Eq, Show)
+pub struct BreakerTransition {
+    pub from: BreakerState
+    pub to: BreakerState
+    pub at_ns: u64
+    pub failures: u64
+    pub total: u64
+}
+
+/// Point-in-time snapshot of `CircuitBreaker` counters (`INV-PLT-09`).
+@derive(Copy, Eq, Show)
+pub struct BreakerStats {
+    pub state: BreakerState
+    pub window_total: u64
+    pub window_failures: u64
+    pub half_open_in_flight: u64
+    pub half_open_successes: u64
+    pub open_until_ns: u64
+    pub total_rejected: u64
+}
+
+/// Linear probe token returned by `CircuitBreaker.allow` (`INV-PLT-04`).
+/// Compiler statically requires consuming every ticket via `record_success`, `record_failure`,
+/// `record_ignored`, or `cancel`, preventing leaked `HalfOpen` probe slots on early `?` exits.
+pub linear struct BreakerTicket {
+    priv epoch: u64
+    priv was_half_open: bool
+}
+
+/// Returns the breaker epoch at the time this ticket was minted.
+pub fn BreakerTicket.epoch(t: BreakerTicket) -> u64 {
+    t.epoch
+}
+
+/// Returns `true` iff this ticket occupies a `HalfOpen` probe slot.
+pub fn BreakerTicket.was_half_open(t: BreakerTicket) -> bool {
+    t.was_half_open
+}
+
+/// Sans-I/O, fixed-ring-buffer 3-state circuit breaker (zero heap allocations after `new`).
+pub struct CircuitBreaker {
+    priv cfg: BreakerConfig
+    priv threshold: heme.core.BasisPoints
+    priv state: BreakerState
+    priv ring: Vec<u8>
+    priv ring_pos: u64
+    priv window_total: u64
+    priv window_failures: u64
+    priv open_until_ns: u64
+    priv epoch: u64
+    priv half_open_in_flight: u64
+    priv half_open_successes: u64
+    priv total_rejected: u64
+}
+
+priv fn make_threshold(bps: u64) -> heme.core.BasisPoints fails { PlateletError } {
+    try {
+        heme.core.BasisPoints.new(bps)?
+    } catch {
+        heme.core.CoreError.InvalidRatio { .. } => fail PlateletError.InvalidConfig
+        heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } => fail PlateletError.InvalidConfig
+    }
+}
+
+/// Constructs a `CircuitBreaker` in the `Closed` state with a pre-allocated ring of `cfg.window_size` bytes.
+pub fn CircuitBreaker.new(cfg: BreakerConfig) -> CircuitBreaker fails { PlateletError } {
+    BreakerConfig.validate(cfg)?
+    let threshold = make_threshold(cfg.failure_rate_bps)?
+    let ring: Vec<u8> = Vec.with_capacity(cfg.window_size)
+    for _ in 0u64..cfg.window_size {
+        ring.push(0u8)
+    }
+    CircuitBreaker {
+        cfg,
+        threshold,
+        state: .Closed,
+        ring,
+        ring_pos: 0u64,
+        window_total: 0u64,
+        window_failures: 0u64,
+        open_until_ns: 0u64,
+        epoch: 1u64,
+        half_open_in_flight: 0u64,
+        half_open_successes: 0u64,
+        total_rejected: 0u64,
+    }
+}
+
+pub fn CircuitBreaker.config(cb: CircuitBreaker) -> BreakerConfig {
+    cb.cfg
+}
+
+pub fn CircuitBreaker.epoch(cb: CircuitBreaker) -> u64 {
+    cb.epoch
+}
+
+/// Returns the effective state of `cb` at monotonic timestamp `now_ns` without mutating `cb`.
+/// Reports `.HalfOpen` once an `.Open` breaker's cool-down deadline has elapsed.
+pub fn CircuitBreaker.state(cb: CircuitBreaker, now_ns: u64) -> BreakerState {
+    match cb.state {
+        .Open => {
+            if heme.core.is_expired(now_ns, cb.open_until_ns) {
+                .HalfOpen
+            } else {
+                .Open
+            }
+        }
+        .Closed => .Closed
+        .HalfOpen => .HalfOpen
+    }
+}
+
+/// Returns a copyable snapshot of current breaker counters.
+pub fn CircuitBreaker.stats(cb: CircuitBreaker) -> BreakerStats {
+    BreakerStats {
+        state: cb.state,
+        window_total: cb.window_total,
+        window_failures: cb.window_failures,
+        half_open_in_flight: cb.half_open_in_flight,
+        half_open_successes: cb.half_open_successes,
+        open_until_ns: cb.open_until_ns,
+        total_rejected: cb.total_rejected,
+    }
+}
+
+priv fn ring_push_sample(mut cb: CircuitBreaker, failed: u8) {
+    let idx = cb.ring_pos
+    if cb.window_total < cb.cfg.window_size {
+        cb.ring[idx] = failed
+        cb.window_total = cb.window_total + 1u64
+        if failed != 0u8 {
+            cb.window_failures = cb.window_failures + 1u64
+        }
+    } else {
+        let old = cb.ring[idx]
+        cb.ring[idx] = failed
+        if old != 0u8 && failed == 0u8 {
+            cb.window_failures = heme.core.saturating_sub_u64(cb.window_failures, 1u64)
+        } else if old == 0u8 && failed != 0u8 {
+            cb.window_failures = cb.window_failures + 1u64
+        }
+    }
+    let next_pos = idx + 1u64
+    cb.ring_pos = if next_pos >= cb.cfg.window_size { 0u64 } else { next_pos }
+}
+
+priv fn should_trip_closed(cb: CircuitBreaker) -> bool {
+    if cb.window_total < cb.cfg.min_calls {
+        return false
+    }
+    // Exact overflow-free integer basis-point math (`window_total <= 1_000_000`, so
+    // `window_failures * 10_000 <= 10^10 << std.u64.MAX` — zero float drift, zero traps).
+    cb.window_failures * heme.core.BPS_SCALE >= cb.window_total * cb.threshold.raw()
+}
+
+/// Admits a call at monotonic timestamp `now_ns`, minting a `linear BreakerTicket` and an
+/// optional `BreakerTransition` (emitted on `Open -> HalfOpen`).
+/// Fails `PlateletError.CircuitOpen` while open before cool-down, or `PlateletError.HalfOpenSaturated`
+/// when `half_open_in_flight >= half_open_max_probes`. Performs zero heap allocations.
+pub fn CircuitBreaker.allow(
+    mut cb: CircuitBreaker,
+    now_ns: u64,
+) -> (BreakerTicket, Option<BreakerTransition>) fails { PlateletError } {
+    match cb.state {
+        .Closed => (BreakerTicket { epoch: cb.epoch, was_half_open: false }, .None)
+        .Open => {
+            if !heme.core.is_expired(now_ns, cb.open_until_ns) {
+                cb.total_rejected = heme.core.saturating_add_u64(cb.total_rejected, 1u64)
+                fail PlateletError.CircuitOpen {
+                    retry_after_ns: heme.core.remaining_ns(now_ns, cb.open_until_ns),
+                }
+            }
+            cb.state = .HalfOpen
+            cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+            cb.half_open_in_flight = 1u64
+            cb.half_open_successes = 0u64
+            let tr = BreakerTransition {
+                from: .Open,
+                to: .HalfOpen,
+                at_ns: now_ns,
+                failures: cb.window_failures,
+                total: cb.window_total,
+            }
+            (BreakerTicket { epoch: cb.epoch, was_half_open: true }, .Some(tr))
+        }
+        .HalfOpen => {
+            if cb.half_open_in_flight >= cb.cfg.half_open_max_probes {
+                cb.total_rejected = heme.core.saturating_add_u64(cb.total_rejected, 1u64)
+                fail PlateletError.HalfOpenSaturated
+            }
+            cb.half_open_in_flight = cb.half_open_in_flight + 1u64
+            (BreakerTicket { epoch: cb.epoch, was_half_open: true }, .None)
+        }
+    }
+}
+
+/// Consumes `ticket` after a successful downstream call.
+/// Ignores stale-epoch tickets harmlessly; closes the breaker once `half_open_successes_to_close`
+/// consecutive `HalfOpen` probes succeed. Performs zero heap allocations.
+pub fn CircuitBreaker.record_success(
+    mut cb: CircuitBreaker,
+    move ticket: BreakerTicket,
+    now_ns: u64,
+) -> Option<BreakerTransition> {
+    let BreakerTicket { epoch, was_half_open } = move ticket
+    if epoch != cb.epoch {
+        return .None
+    }
+    if was_half_open {
+        if cb.state != .HalfOpen {
+            return .None
+        }
+        cb.half_open_in_flight = heme.core.saturating_sub_u64(cb.half_open_in_flight, 1u64)
+        cb.half_open_successes = heme.core.saturating_add_u64(cb.half_open_successes, 1u64)
+        if cb.half_open_successes >= cb.cfg.half_open_successes_to_close {
+            cb.state = .Closed
+            cb.ring_pos = 0u64
+            cb.window_total = 0u64
+            cb.window_failures = 0u64
+            cb.open_until_ns = 0u64
+            cb.half_open_in_flight = 0u64
+            cb.half_open_successes = 0u64
+            cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+            return .Some(BreakerTransition {
+                from: .HalfOpen,
+                to: .Closed,
+                at_ns: now_ns,
+                failures: 0u64,
+                total: 0u64,
+            })
+        }
+        return .None
+    }
+    if cb.state != .Closed {
+        return .None
+    }
+    ring_push_sample(mut cb, 0u8)
+    .None
+}
+
+/// Consumes `ticket` after a downstream failure.
+/// Ignores stale-epoch tickets harmlessly; immediately re-opens on any `HalfOpen` failure,
+/// or trips `Closed -> Open` when `window_total >= min_calls` and failure rate meets/exceeds
+/// `failure_rate_bps`. Performs zero heap allocations.
+pub fn CircuitBreaker.record_failure(
+    mut cb: CircuitBreaker,
+    move ticket: BreakerTicket,
+    now_ns: u64,
+) -> Option<BreakerTransition> {
+    let BreakerTicket { epoch, was_half_open } = move ticket
+    if epoch != cb.epoch {
+        return .None
+    }
+    if was_half_open {
+        if cb.state != .HalfOpen {
+            return .None
+        }
+        cb.state = .Open
+        cb.open_until_ns = heme.core.deadline_at(now_ns, cb.cfg.open_duration_ns)
+        cb.half_open_in_flight = 0u64
+        cb.half_open_successes = 0u64
+        cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+        return .Some(BreakerTransition {
+            from: .HalfOpen,
+            to: .Open,
+            at_ns: now_ns,
+            failures: cb.window_failures,
+            total: cb.window_total,
+        })
+    }
+    if cb.state != .Closed {
+        return .None
+    }
+    ring_push_sample(mut cb, 1u8)
+    if should_trip_closed(cb) {
+        cb.state = .Open
+        cb.open_until_ns = heme.core.deadline_at(now_ns, cb.cfg.open_duration_ns)
+        cb.half_open_in_flight = 0u64
+        cb.half_open_successes = 0u64
+        cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+        return .Some(BreakerTransition {
+            from: .Closed,
+            to: .Open,
+            at_ns: now_ns,
+            failures: cb.window_failures,
+            total: cb.window_total,
+        })
+    }
+    .None
+}
+
+/// Consumes `ticket` without counting toward success/failure statistics (e.g. caller cancellation
+/// or non-breaker `InvalidInput` error), releasing any occupied `HalfOpen` probe slot cleanly.
+pub fn CircuitBreaker.record_ignored(mut cb: CircuitBreaker, move ticket: BreakerTicket) {
+    let BreakerTicket { epoch, was_half_open } = move ticket
+    if epoch == cb.epoch && was_half_open && cb.state == .HalfOpen {
+        cb.half_open_in_flight = heme.core.saturating_sub_u64(cb.half_open_in_flight, 1u64)
+    }
+}
+
+/// Alias for `CircuitBreaker.record_ignored` for cancelled operations.
+pub fn CircuitBreaker.cancel(mut cb: CircuitBreaker, move ticket: BreakerTicket) {
+    CircuitBreaker.record_ignored(mut cb, move ticket)
+}
+
+/// Forces `cb` into the `Open` state until `saturating_add(now_ns, open_duration_ns)`,
+/// bumping `epoch` so any in-flight tickets from prior epochs are ignored.
+pub fn CircuitBreaker.force_open(mut cb: CircuitBreaker, now_ns: u64) -> Option<BreakerTransition> {
+    let prev = cb.state
+    cb.state = .Open
+    cb.open_until_ns = heme.core.deadline_at(now_ns, cb.cfg.open_duration_ns)
+    cb.half_open_in_flight = 0u64
+    cb.half_open_successes = 0u64
+    cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+    if prev != .Open {
+        .Some(BreakerTransition {
+            from: prev,
+            to: .Open,
+            at_ns: now_ns,
+            failures: cb.window_failures,
+            total: cb.window_total,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Resets `cb` cleanly to `Closed`, clearing window counters and bumping `epoch` so stale
+/// in-flight `BreakerTicket`s cannot corrupt the freshly reset breaker (`ADV-PLT-03`).
+pub fn CircuitBreaker.reset(mut cb: CircuitBreaker, now_ns: u64) -> Option<BreakerTransition> {
+    let prev = cb.state
+    cb.state = .Closed
+    cb.ring_pos = 0u64
+    cb.window_total = 0u64
+    cb.window_failures = 0u64
+    cb.open_until_ns = 0u64
+    cb.half_open_in_flight = 0u64
+    cb.half_open_successes = 0u64
+    cb.epoch = heme.core.saturating_add_u64(cb.epoch, 1u64)
+    if prev != .Closed {
+        .Some(BreakerTransition {
+            from: prev,
+            to: .Closed,
+            at_ns: now_ns,
+            failures: 0u64,
+            total: 0u64,
+        })
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HashDoS-safe, cardinality-bounded `BreakerRegistry` (`INV-PLT-08`)
+// ---------------------------------------------------------------------------
+
+/// Multi-endpoint circuit breaker registry backed by keyed `std.SecureMap` (SipHash-1-3)
+/// with a strict `max_entries` cardinality ceiling preventing HashDoS and unbounded memory growth.
+pub struct BreakerRegistry {
+    priv entries: std.SecureMap<str, CircuitBreaker>
+    priv default_cfg: BreakerConfig
+    priv max_entries: u64
+}
+
+/// Creates a `BreakerRegistry` keyed by `key` with `default_cfg` and strict `max_entries`
+/// (`1 <= max_entries <= MAX_REGISTRY_ENTRIES`).
+pub fn BreakerRegistry.new(
+    key: std.crypto.SipKey,
+    default_cfg: BreakerConfig,
+    max_entries: u64,
+) -> BreakerRegistry fails { PlateletError } {
+    BreakerConfig.validate(default_cfg)?
+    if max_entries == 0u64 || max_entries > MAX_REGISTRY_ENTRIES {
+        fail PlateletError.InvalidConfig
+    }
+    BreakerRegistry {
+        entries: heme.core.secure_map_with_key<str, CircuitBreaker>(key),
+        default_cfg,
+        max_entries,
+    }
+}
+
+pub fn BreakerRegistry.len(reg: BreakerRegistry) -> u64 {
+    reg.entries.len()
+}
+
+pub fn BreakerRegistry.max_entries(reg: BreakerRegistry) -> u64 {
+    reg.max_entries
+}
+
+pub fn BreakerRegistry.contains(reg: BreakerRegistry, name: str) -> bool {
+    reg.entries.contains_str(name)
+}
+
+/// Registers (or replaces) a named circuit breaker with custom `cfg`.
+/// Fails `PlateletError.RegistryFull` if inserting a new key would exceed `max_entries`.
+pub fn BreakerRegistry.register(
+    mut reg: BreakerRegistry,
+    name: str,
+    cfg: BreakerConfig,
+) fails { PlateletError } {
+    if !reg.entries.contains_str(name) && reg.entries.len() >= reg.max_entries {
+        fail PlateletError.RegistryFull { max_entries: reg.max_entries }
+    }
+    let cb = CircuitBreaker.new(cfg)?
+    reg.entries.insert(name.clone(), move cb)
+}
+
+/// Removes `name` from `reg`, returning `true` if it was present.
+pub fn BreakerRegistry.remove(mut reg: BreakerRegistry, name: str) -> bool {
+    reg.entries.remove(name) is .Some(_)
+}
+
+/// Returns the effective `BreakerState` for `name` at `now_ns`, or `.None` if absent.
+pub fn BreakerRegistry.state(reg: BreakerRegistry, name: str, now_ns: u64) -> Option<BreakerState> {
+    match reg.entries.get_view_str(name) {
+        .Some(cb) => .Some(cb.state(now_ns))
+        .None => .None
+    }
+}
+
+/// Returns the current `BreakerStats` for `name`, or `.None` if absent.
+pub fn BreakerRegistry.stats(reg: BreakerRegistry, name: str) -> Option<BreakerStats> {
+    match reg.entries.get_view_str(name) {
+        .Some(cb) => .Some(cb.stats())
+        .None => .None
+    }
+}
+
+/// Checks admission for endpoint `name` at `now_ns`, auto-creating an entry with `default_cfg`
+/// when absent and capacity remains, or failing closed with `PlateletError.RegistryFull` when full.
+pub fn BreakerRegistry.allow(
+    mut reg: BreakerRegistry,
+    name: str,
+    now_ns: u64,
+) -> (BreakerTicket, Option<BreakerTransition>) fails { PlateletError } {
+    let idx: u64 = match reg.entries.index_of_str_opt(name) {
+        .Some(i) => i
+        .None => {
+            if reg.entries.len() >= reg.max_entries {
+                fail PlateletError.RegistryFull { max_entries: reg.max_entries }
+            }
+            let fresh = CircuitBreaker.new(reg.default_cfg)?
+            reg.entries.put(name.clone(), move fresh)
+        }
+    }
+    let vals = reg.entries.values_view_mut()
+    CircuitBreaker.allow(mut vals[idx], now_ns)?
+}
+
+/// Records a successful call against endpoint `name` (consuming `ticket` even if `name` was removed).
+pub fn BreakerRegistry.record_success(
+    mut reg: BreakerRegistry,
+    name: str,
+    move ticket: BreakerTicket,
+    now_ns: u64,
+) -> Option<BreakerTransition> {
+    match reg.entries.index_of_str_opt(name) {
+        .Some(idx) => {
+            let vals = reg.entries.values_view_mut()
+            CircuitBreaker.record_success(mut vals[idx], move ticket, now_ns)
+        }
+        .None => {
+            let BreakerTicket { .. } = move ticket
+            .None
+        }
+    }
+}
+
+/// Records a failed call against endpoint `name` (consuming `ticket` even if `name` was removed).
+pub fn BreakerRegistry.record_failure(
+    mut reg: BreakerRegistry,
+    name: str,
+    move ticket: BreakerTicket,
+    now_ns: u64,
+) -> Option<BreakerTransition> {
+    match reg.entries.index_of_str_opt(name) {
+        .Some(idx) => {
+            let vals = reg.entries.values_view_mut()
+            CircuitBreaker.record_failure(mut vals[idx], move ticket, now_ns)
+        }
+        .None => {
+            let BreakerTicket { .. } = move ticket
+            .None
+        }
+    }
+}
+
+/// Records an ignored/cancelled call against endpoint `name` (consuming `ticket`).
+pub fn BreakerRegistry.record_ignored(
+    mut reg: BreakerRegistry,
+    name: str,
+    move ticket: BreakerTicket,
+) {
+    match reg.entries.index_of_str_opt(name) {
+        .Some(idx) => {
+            let vals = reg.entries.values_view_mut()
+            CircuitBreaker.record_ignored(mut vals[idx], move ticket)
+        }
+        .None => {
+            let BreakerTicket { .. } = move ticket
+        }
+    }
+}
+
+/// Resets the named breaker to `Closed` if present.
+pub fn BreakerRegistry.reset(
+    mut reg: BreakerRegistry,
+    name: str,
+    now_ns: u64,
+) -> Option<BreakerTransition> {
+    match reg.entries.index_of_str_opt(name) {
+        .Some(idx) => {
+            let vals = reg.entries.values_view_mut()
+            CircuitBreaker.reset(mut vals[idx], now_ns)
+        }
+        .None => .None
+    }
+}

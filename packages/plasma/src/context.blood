@@ -1,0 +1,314 @@
+/// Immutable/copy-on-derive request context, principal references, monotonic deadlines,
+/// cancellation detachment, and W3C `traceparent` helpers for Project HEME (`namespace heme.plasma`).
+///
+/// Plain-English summary: aggregates `heme.core.CorrelationId`, optional `heme.core.RequestId`,
+/// native `std.log.SpanContext`, monotonically narrowed `deadline_ns`, cancellation-detachment
+/// policy (`cancel_detached`), validated `PrincipalRef`, and HashDoS-safe `Baggage`.
+///
+/// Note on Blood `v0.0.28` cancellation tokens: `std.tasks.CancelToken` is scope-bound
+/// (`Shareable` but not `Portable`) because it references a stack-allocated `ScopeFrame` cell,
+/// so storing it directly in a `shareable service` layer parameter is forbidden by the compiler.
+/// Instead, `RequestContext` stays 100% `Shareable + Portable` and carries `cancel_detached: bool`
+/// (`without_cancel` semantics), composing cleanly with lexical `std.tasks.scope_token()` and
+/// `std.tasks.CancelSource.token` via `is_cancelled_with`.
+namespace heme.plasma
+
+priv fn is_principal_byte(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+priv fn validate_principal_field(s: str, allow_empty: bool) fails { PlasmaError } {
+    let n = s.len()
+    if n == 0u64 {
+        if allow_empty { return }
+        fail PlasmaError.InvalidPrincipal
+    }
+    if n > MAX_PRINCIPAL_FIELD_BYTES {
+        fail PlasmaError.InvalidPrincipal
+    }
+    for i in 0u64..n {
+        if !is_principal_byte(s.byte(i)) {
+            fail PlasmaError.InvalidPrincipal
+        }
+    }
+}
+
+/// Lightweight authenticated principal reference propagated in request context.
+/// Never carries raw credentials, bearer tokens, or passwords.
+@derive(Eq, Hash, Show, std.Json)
+pub struct PrincipalRef {
+    pub subject: str
+    pub tenant: Option<str> = .None
+    pub auth_scheme: str = ""
+}
+
+/// Constructs a validated `PrincipalRef`, rejecting empty `subject`, overlong fields
+/// (`> MAX_PRINCIPAL_FIELD_BYTES`), whitespace, and control/non-ASCII bytes.
+pub fn PrincipalRef.new(
+    subject: str,
+    tenant: Option<str>,
+    auth_scheme: str,
+) -> PrincipalRef fails { PlasmaError } {
+    validate_principal_field(subject, false)?
+    let clean_tenant: Option<str> = match tenant {
+        .Some(t) => {
+            validate_principal_field(t, false)?
+            .Some(t.clone())
+        }
+        .None => .None
+    }
+    validate_principal_field(auth_scheme, true)?
+    PrincipalRef {
+        subject: subject.clone(),
+        tenant: clean_tenant,
+        auth_scheme: auth_scheme.clone(),
+    }
+}
+
+/// Re-validates all fields of a `PrincipalRef` (for example after untrusted JSON decoding).
+pub fn PrincipalRef.validate(p: PrincipalRef) fails { PlasmaError } {
+    validate_principal_field(p.subject, false)?
+    match p.tenant {
+        .Some(t) => validate_principal_field(t, false)?
+        .None => ()
+    }
+    validate_principal_field(p.auth_scheme, true)?
+}
+
+/// Immutable/copy-on-derive snapshot of ambient request and execution metadata.
+/// Strictly `Shareable + Portable + Clone` so `Ctx.Scoped(move ctx)` propagates cleanly
+/// across `std.tasks` `scope` / `fork` / `par_map` worker boundaries.
+pub struct RequestContext {
+    pub correlation_id: heme.core.CorrelationId
+    pub request_id: Option<heme.core.RequestId> = .None
+    pub span: Option<std.log.SpanContext> = .None
+    pub deadline_ns: Option<u64> = .None
+    pub cancel_detached: bool = false
+    pub principal: Option<PrincipalRef> = .None
+    pub baggage: Baggage
+}
+
+/// Constructs a root `RequestContext` with a validated `CorrelationId` and an empty `Baggage`.
+pub fn RequestContext.new(
+    move correlation_id: heme.core.CorrelationId,
+    baggage_key: std.crypto.SipKey,
+) -> RequestContext {
+    RequestContext {
+        correlation_id,
+        request_id: .None,
+        span: .None,
+        deadline_ns: .None,
+        cancel_detached: false,
+        principal: .None,
+        baggage: Baggage.new(baggage_key),
+    }
+}
+
+/// Returns a derived copy of `ctx` with a new per-hop `RequestId`.
+pub fn RequestContext.with_request_id(
+    ctx: RequestContext,
+    move request_id: heme.core.RequestId,
+) -> RequestContext {
+    let next = ctx.clone()
+    next.request_id = .Some(request_id)
+    next
+}
+
+/// Returns a derived copy of `ctx` with the given W3C `std.log.SpanContext`.
+pub fn RequestContext.with_span(
+    ctx: RequestContext,
+    span: std.log.SpanContext,
+) -> RequestContext {
+    let next = ctx.clone()
+    next.span = .Some(span)
+    next
+}
+
+/// Derives a child context whose `SpanContext` preserves `trace_id` and sampled flag
+/// with a new local `child_span_id` (if `ctx.span` is `.Some`).
+pub fn RequestContext.with_child_span(
+    ctx: RequestContext,
+    child_span_id: std.log.SpanId,
+) -> RequestContext {
+    let next = ctx.clone()
+    next.span = match ctx.span {
+        .Some(parent) => .Some(parent.child(child_span_id))
+        .None => .None
+    }
+    next
+}
+
+/// Returns a derived copy of `ctx` carrying `principal`.
+pub fn RequestContext.with_principal(
+    ctx: RequestContext,
+    move principal: PrincipalRef,
+) -> RequestContext {
+    let next = ctx.clone()
+    next.principal = .Some(principal)
+    next
+}
+
+/// Returns a derived copy of `ctx` with `cancel_detached = true` (`without_cancel` semantics),
+/// preserving `correlation_id`, `request_id`, `span`, `deadline_ns`, `principal`, and `baggage`.
+pub fn RequestContext.detach_cancellation(ctx: RequestContext) -> RequestContext {
+    let next = ctx.clone()
+    next.cancel_detached = true
+    next
+}
+
+/// Returns `true` iff `ctx` has detached from ambient request cancellation.
+pub fn RequestContext.is_cancel_detached(ctx: RequestContext) -> bool {
+    ctx.cancel_detached
+}
+
+/// Returns `true` iff `ctx` is NOT detached and `token` has been cancelled.
+pub fn RequestContext.is_cancelled_with(
+    ctx: RequestContext,
+    token: std.tasks.CancelToken,
+) -> bool needs { std.tasks.Tasks } {
+    if ctx.cancel_detached { false } else { token.is_cancelled() }
+}
+
+/// Monotonic clamping deadline derivation: sets `deadline_ns` to `min(current, candidate_ns)`.
+/// Never extends an existing upstream deadline.
+pub fn RequestContext.with_tighter_deadline(
+    ctx: RequestContext,
+    candidate_ns: u64,
+) -> RequestContext {
+    let next = ctx.clone()
+    next.deadline_ns = match ctx.deadline_ns {
+        .Some(cur) => .Some(if candidate_ns < cur { candidate_ns } else { cur })
+        .None => .Some(candidate_ns)
+    }
+    next
+}
+
+/// Strict monotonic deadline derivation: fails `PlasmaError.DeadlineWidened` if `ctx` already
+/// carries a tighter deadline (`candidate_ns > cur`).
+pub fn RequestContext.with_narrowed_deadline(
+    ctx: RequestContext,
+    candidate_ns: u64,
+) -> RequestContext fails { PlasmaError } {
+    match ctx.deadline_ns {
+        .Some(cur) => {
+            if candidate_ns > cur {
+                fail PlasmaError.DeadlineWidened { parent_ns: cur, requested_ns: candidate_ns }
+            }
+        }
+        .None => ()
+    }
+    let next = ctx.clone()
+    next.deadline_ns = .Some(candidate_ns)
+    next
+}
+
+/// Computes an overflow-safe deadline `now_ns + timeout_ns` and narrows `ctx` monotonically.
+pub fn RequestContext.with_timeout(
+    ctx: RequestContext,
+    now_ns: u64,
+    timeout_ns: u64,
+) -> RequestContext {
+    let candidate = heme.core.deadline_at(now_ns, timeout_ns)
+    ctx.with_tighter_deadline(candidate)
+}
+
+/// Returns remaining nanoseconds until `ctx.deadline_ns` (`0` once expired, `.None` if unbounded).
+pub fn RequestContext.remaining_ns(ctx: RequestContext, now_ns: u64) -> Option<u64> {
+    match ctx.deadline_ns {
+        .Some(dl) => .Some(heme.core.remaining_ns(now_ns, dl))
+        .None => .None
+    }
+}
+
+/// Returns `true` iff `ctx` has a deadline and `now_ns >= deadline_ns`.
+pub fn RequestContext.is_expired(ctx: RequestContext, now_ns: u64) -> bool {
+    match ctx.deadline_ns {
+        .Some(dl) => heme.core.is_expired(now_ns, dl)
+        .None => false
+    }
+}
+
+/// Returns a derived copy of `ctx` with plaintext baggage entry `(key, value)` inserted.
+pub fn RequestContext.with_baggage(
+    ctx: RequestContext,
+    key: str,
+    value: str,
+) -> RequestContext fails { PlasmaError } {
+    let next = ctx.clone()
+    next.baggage.put(key, value)?
+    next
+}
+
+/// Returns a derived copy of `ctx` with secret-safe `std.Redacted<str>` baggage entry inserted.
+pub fn RequestContext.with_redacted_baggage(
+    ctx: RequestContext,
+    key: str,
+    move secret: std.Redacted<str>,
+) -> RequestContext fails { PlasmaError } {
+    let next = ctx.clone()
+    next.baggage.put_redacted(key, move secret)?
+    next
+}
+
+/// Returns a derived copy of `ctx` with baggage key `key` removed (reclaiming byte budget).
+pub fn RequestContext.without_baggage(ctx: RequestContext, key: str) -> RequestContext {
+    let next = ctx.clone()
+    let _ = next.baggage.remove(key)
+    next
+}
+
+/// Derives a child `RequestContext` for a downstream hop or subtask, preserving correlation ID,
+/// principal, cancellation-detachment flag, and baggage while optionally replacing `request_id`,
+/// advancing the W3C span to `child_span_id`, and monotonically clamping `deadline_ns`.
+pub fn RequestContext.child_context(
+    parent: RequestContext,
+    move request_id: Option<heme.core.RequestId>,
+    child_span_id: Option<std.log.SpanId>,
+    candidate_deadline_ns: Option<u64>,
+) -> RequestContext {
+    let child = parent.clone()
+    match request_id {
+        .Some(rid) => { child.request_id = .Some(rid) }
+        .None => ()
+    }
+    match child_span_id {
+        .Some(sid) => {
+            child.span = match parent.span {
+                .Some(s) => .Some(s.child(sid))
+                .None => .None
+            }
+        }
+        .None => ()
+    }
+    match candidate_deadline_ns {
+        .Some(cand) => {
+            child.deadline_ns = match parent.deadline_ns {
+                .Some(cur) => .Some(if cand < cur { cand } else { cur })
+                .None => .Some(cand)
+            }
+        }
+        .None => ()
+    }
+    child
+}
+
+/// Parses a W3C Trace Context Level 1 `traceparent` header into Blood's native
+/// `std.log.SpanContext` (delegating to `std.log.SpanContext.parse_traceparent`),
+/// failing closed with `PlasmaError.InvalidTraceparent` on malformed or all-zero IDs.
+pub fn parse_traceparent(header: str) -> std.log.SpanContext fails { PlasmaError } {
+    match std.log.SpanContext.parse_traceparent(header) {
+        .Some(ctx) => ctx
+        .None => fail PlasmaError.InvalidTraceparent
+    }
+}
+
+/// Formats a `std.log.SpanContext` as a canonical 55-byte lowercase W3C `traceparent` string.
+pub fn format_traceparent(ctx: std.log.SpanContext) -> str {
+    ctx.to_traceparent()
+}
+
+/// Formats a `std.log.SpanContext` into a stack-allocated 55-byte W3C `traceparent` array
+/// with zero heap allocations.
+pub fn format_traceparent_bytes(ctx: std.log.SpanContext) -> [u8; 55] {
+    ctx.to_traceparent_bytes()
+}

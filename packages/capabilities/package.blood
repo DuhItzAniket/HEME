@@ -1,0 +1,16 @@
+/// Runtime capability attenuation primitives for Project HEME (`namespace heme.capabilities`):
+/// directory-jailed filesystem scopes (`FsScope`, opaque `SafePath`), SSRF-safe outbound
+/// network allowlists with two-phase resolved-IP validation (`NetScope`, opaque `SafeTarget`),
+/// and atomic quota budgets with compiler-enforced linear leases (`ToolBudget`, `CapabilityLease`).
+/// Strictly pure (`caps: []`), zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.capabilities"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+    ]
+    test_deps: []
+}

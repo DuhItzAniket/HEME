@@ -1,0 +1,18 @@
+/// Reproducible Phase 3 `blood bench` microbenchmark suite for Project HEME
+/// (`namespace heme.phase3_bench`): paired benchmarks comparing `heme.core`, `heme.plasma`,
+/// `heme.capabilities`, and `heme.platelets` against plain-Blood baselines.
+/// Zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.phase3_bench"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+    ]
+    test_deps: []
+}

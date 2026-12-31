@@ -1,0 +1,451 @@
+/// HashDoS-safe, bounded request baggage with explicit `std.Redacted<str>` secret protection
+/// and W3C `baggage` header parsing/formatting for Project HEME (`namespace heme.plasma`).
+///
+/// Plain-English summary: stores bounded key-value request metadata in `std.SecureMap` (keyed
+/// SipHash-1-3) enforcing strict entry-count, key-length, value-length, and total-byte caps,
+/// blocking control/delimiter injection, rejecting accidental plaintext credential keys, and
+/// keeping `std.Redacted<str>` secrets invisible to `Show`, plain getters, and outbound headers.
+///
+/// Biological basis (`NAMING_RATIONALE.md` #04): like blood plasma carrying dissolved signals
+/// continuously throughout circulation, `heme.plasma` carries strictly typed ambient context
+/// across service layers (never conflated with rejected *plasma cells*).
+namespace heme.plasma
+
+/// Default maximum number of distinct entries allowed in a single `Baggage` map.
+pub const MAX_BAGGAGE_ENTRIES: u64 = 32
+
+/// Default maximum total key + value byte footprint allowed in a single `Baggage` map.
+pub const MAX_BAGGAGE_BYTES: u64 = 4096
+
+/// Maximum byte length of a single baggage key.
+pub const MAX_BAGGAGE_KEY_BYTES: u64 = 64
+
+/// Maximum byte length of a single baggage value.
+pub const MAX_BAGGAGE_VALUE_BYTES: u64 = 512
+
+/// Maximum byte length of `PrincipalRef` string fields (`subject`, `tenant`, `auth_scheme`).
+pub const MAX_PRINCIPAL_FIELD_BYTES: u64 = 128
+
+/// Typed validation, bounds, and monotonicity errors returned by `heme.plasma`.
+@derive(Copy, Eq, Show)
+pub enum PlasmaError {
+    BaggageEntryLimitExceeded { max: u64 }
+    BaggageByteLimitExceeded { max: u64, actual: u64 }
+    KeyTooLong { max: u64, actual: u64 }
+    ValueTooLong { max: u64, actual: u64 }
+    InvalidKey
+    SensitiveKeyRejected
+    InvalidValue
+    InvalidTraceparent
+    InvalidBaggageHeader
+    InvalidPrincipal
+    DeadlineWidened { parent_ns: u64, requested_ns: u64 }
+}
+
+impl heme.core.ClassifyError for PlasmaError {
+    fn error_class(e: PlasmaError) -> heme.core.ErrorClass {
+        match e {
+            .BaggageEntryLimitExceeded { .. } | .BaggageByteLimitExceeded { .. } => .BudgetExceeded
+            .DeadlineWidened { .. } => .Forbidden
+            .KeyTooLong { .. } | .ValueTooLong { .. } | .InvalidKey | .SensitiveKeyRejected | .InvalidValue | .InvalidTraceparent | .InvalidBaggageHeader | .InvalidPrincipal => .InvalidInput
+        }
+    }
+}
+
+/// Value stored in `Baggage`: either plaintext or a `std.Redacted<str>` secret whose `Show`
+/// and `std.Json` output is always `"<REDACTED>"` and which is excluded from outbound headers.
+@derive(Show)
+pub enum BaggageValue {
+    Plain(str)
+    Secret(std.Redacted<str>)
+}
+
+priv fn baggage_value_len(v: BaggageValue) -> u64 {
+    match v {
+        .Plain(s) => s.len()
+        .Secret(r) => r.expose().len()
+    }
+}
+
+priv fn is_baggage_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == '-'
+}
+
+/// Strict W3C `baggage-octet` subset: printable ASCII `0x21..=0x7E` excluding `,`, `;`, `"`, `\`, `=`.
+priv fn is_baggage_value_byte(b: u8) -> bool {
+    b >= 0x21u8
+        && b <= 0x7Eu8
+        && b != ','
+        && b != ';'
+        && b != '"'
+        && b != '\\'
+        && b != '='
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn {
+        return false
+    }
+    let limit = hn - nn + 1u64
+    for start in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if ascii_lower(haystack.byte(start + j)) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` matches common credential/secret header names (case-insensitive).
+pub fn is_sensitive_baggage_key(key: str) -> bool {
+    contains_ascii_ci(key, "authorization")
+        || contains_ascii_ci(key, "cookie")
+        || contains_ascii_ci(key, "token")
+        || contains_ascii_ci(key, "secret")
+        || contains_ascii_ci(key, "password")
+        || contains_ascii_ci(key, "passwd")
+        || contains_ascii_ci(key, "api-key")
+        || contains_ascii_ci(key, "api_key")
+        || contains_ascii_ci(key, "apikey")
+        || contains_ascii_ci(key, "credential")
+        || contains_ascii_ci(key, "private-key")
+        || contains_ascii_ci(key, "private_key")
+        || contains_ascii_ci(key, "session")
+}
+
+priv fn validate_baggage_key(key: str) fails { PlasmaError } {
+    let n = key.len()
+    if n == 0u64 {
+        fail PlasmaError.InvalidKey
+    }
+    if n > MAX_BAGGAGE_KEY_BYTES {
+        fail PlasmaError.KeyTooLong { max: MAX_BAGGAGE_KEY_BYTES, actual: n }
+    }
+    for i in 0u64..n {
+        if !is_baggage_key_byte(key.byte(i)) {
+            fail PlasmaError.InvalidKey
+        }
+    }
+}
+
+priv fn validate_baggage_value(val: str) fails { PlasmaError } {
+    let n = val.len()
+    if n == 0u64 {
+        fail PlasmaError.InvalidValue
+    }
+    if n > MAX_BAGGAGE_VALUE_BYTES {
+        fail PlasmaError.ValueTooLong { max: MAX_BAGGAGE_VALUE_BYTES, actual: n }
+    }
+    for i in 0u64..n {
+        if !is_baggage_value_byte(val.byte(i)) {
+            fail PlasmaError.InvalidValue
+        }
+    }
+}
+
+/// Bounded, HashDoS-safe key-value baggage map backed by `std.SecureMap` (SipHash-1-3).
+/// Enforces strict entry-count and total-byte ceilings and isolates `std.Redacted<str>` values.
+pub struct Baggage {
+    priv entries: std.SecureMap<str, BaggageValue>
+    priv total_bytes: u64 = 0
+    priv max_entries: u64 = MAX_BAGGAGE_ENTRIES
+    priv max_bytes: u64 = MAX_BAGGAGE_BYTES
+}
+
+impl std.Show for Baggage {
+    fn show(x: Self, mut s: str) {
+        s.push("Baggage{")
+        let keys = x.entries.keys_view()
+        let vals = x.entries.values_view()
+        let n = keys.len()
+        for i in 0u64..n {
+            if i > 0u64 {
+                s.push(", ")
+            }
+            s.push(keys[i])
+            s.push("=")
+            match vals[i] {
+                .Plain(v) => s.push(v)
+                .Secret(r) => std.Show.show(r, mut s)
+            }
+        }
+        s.push("}")
+    }
+}
+
+/// Constructs an empty `Baggage` with default ceilings (`MAX_BAGGAGE_ENTRIES`, `MAX_BAGGAGE_BYTES`).
+pub fn Baggage.new(key: std.crypto.SipKey) -> Baggage {
+    Baggage {
+        entries: heme.core.secure_map_with_key<str, BaggageValue>(key),
+        total_bytes: 0u64,
+        max_entries: MAX_BAGGAGE_ENTRIES,
+        max_bytes: MAX_BAGGAGE_BYTES,
+    }
+}
+
+/// Constructs an empty `Baggage` with explicit non-zero entry and byte ceilings capped at the
+/// package maximums (`<= MAX_BAGGAGE_ENTRIES`, `<= MAX_BAGGAGE_BYTES`).
+pub fn Baggage.with_limits(
+    key: std.crypto.SipKey,
+    max_entries: u64,
+    max_bytes: u64,
+) -> Baggage fails { PlasmaError } {
+    if max_entries == 0u64 || max_entries > MAX_BAGGAGE_ENTRIES {
+        fail PlasmaError.BaggageEntryLimitExceeded { max: MAX_BAGGAGE_ENTRIES }
+    }
+    if max_bytes == 0u64 || max_bytes > MAX_BAGGAGE_BYTES {
+        fail PlasmaError.BaggageByteLimitExceeded { max: MAX_BAGGAGE_BYTES, actual: max_bytes }
+    }
+    Baggage {
+        entries: heme.core.secure_map_with_key<str, BaggageValue>(key),
+        total_bytes: 0u64,
+        max_entries,
+        max_bytes,
+    }
+}
+
+priv fn baggage_insert_checked(
+    mut b: Baggage,
+    key: str,
+    val_len: u64,
+    move value: BaggageValue,
+) fails { PlasmaError } {
+    let key_len = key.len()
+    let existing_val_len: Option<u64> = match b.entries.get_view_str(key) {
+        .Some(old) => .Some(baggage_value_len(old))
+        .None => .None
+    }
+    let next_total = match existing_val_len {
+        .Some(old_len) => {
+            let old_entry_bytes = heme.core.saturating_add_u64(key_len, old_len)
+            let base = heme.core.saturating_sub_u64(b.total_bytes, old_entry_bytes)
+            heme.core.saturating_add_u64(base, heme.core.saturating_add_u64(key_len, val_len))
+        }
+        .None => {
+            if b.entries.len() >= b.max_entries {
+                fail PlasmaError.BaggageEntryLimitExceeded { max: b.max_entries }
+            }
+            heme.core.saturating_add_u64(b.total_bytes, heme.core.saturating_add_u64(key_len, val_len))
+        }
+    }
+    if next_total > b.max_bytes {
+        fail PlasmaError.BaggageByteLimitExceeded { max: b.max_bytes, actual: next_total }
+    }
+    b.entries.insert(key.clone(), move value)
+    b.total_bytes = next_total
+}
+
+/// Inserts or updates a plaintext baggage entry, rejecting sensitive credential keys,
+/// invalid characters, and entry/byte limit overflows (leaving `b` untouched on error).
+pub fn Baggage.put(mut b: Baggage, key: str, value: str) fails { PlasmaError } {
+    validate_baggage_key(key)?
+    if is_sensitive_baggage_key(key) {
+        fail PlasmaError.SensitiveKeyRejected
+    }
+    validate_baggage_value(value)?
+    let vlen = value.len()
+    baggage_insert_checked(mut b, key, vlen, .Plain(value.clone()))?
+}
+
+/// Inserts or updates a secret-safe `std.Redacted<str>` baggage entry.
+/// Redacted entries always render as `"<REDACTED>"` in `Show`, are invisible to `get_view`/`get_cloned`,
+/// and are omitted from outbound W3C `baggage` headers.
+pub fn Baggage.put_redacted(mut b: Baggage, key: str, move secret: std.Redacted<str>) fails { PlasmaError } {
+    validate_baggage_key(key)?
+    validate_baggage_value(secret.expose())?
+    let vlen = secret.expose().len()
+    baggage_insert_checked(mut b, key, vlen, .Secret(move secret))?
+}
+
+/// Removes `key` (plaintext or redacted) from `b`, reclaiming its exact byte budget.
+/// Returns `true` if the key was present.
+pub fn Baggage.remove(mut b: Baggage, key: str) -> bool {
+    match b.entries.remove(key.clone()) {
+        .Some(old) => {
+            let entry_bytes = heme.core.saturating_add_u64(key.len(), baggage_value_len(old))
+            b.total_bytes = heme.core.saturating_sub_u64(b.total_bytes, entry_bytes)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Borrows a plaintext baggage value without allocating (returns `.None` if missing or redacted).
+pub fn Baggage.get_view(b: Baggage, key: str) -> Option<view str> from { b } {
+    match b.entries.get_view_str(key) {
+        .Some(v) => match v {
+            .Plain(s) => .Some(s)
+            .Secret(_) => .None
+        }
+        .None => .None
+    }
+}
+
+/// Clones a plaintext baggage value (returns `.None` if missing or redacted).
+pub fn Baggage.get_cloned(b: Baggage, key: str) -> Option<str> {
+    match b.get_view(key) {
+        .Some(s) => .Some(s.to_owned())
+        .None => .None
+    }
+}
+
+/// Borrows a redacted baggage entry without copying (returns `.None` if missing or plaintext).
+pub fn Baggage.get_redacted_view(b: Baggage, key: str) -> Option<view std.Redacted<str>> from { b } {
+    match b.entries.get_view_str(key) {
+        .Some(v) => match v {
+            .Secret(r) => .Some(r)
+            .Plain(_) => .None
+        }
+        .None => .None
+    }
+}
+
+/// Returns a cloned `std.Redacted<str>` entry (returns `.None` if missing or plaintext).
+pub fn Baggage.get_redacted(b: Baggage, key: str) -> Option<std.Redacted<str>> {
+    match b.get_redacted_view(key) {
+        .Some(r) => .Some(std.Redacted.new(r.expose().to_owned()))
+        .None => .None
+    }
+}
+
+/// Returns `true` if `key` is stored as a `std.Redacted<str>` entry.
+pub fn Baggage.is_redacted(b: Baggage, key: str) -> bool {
+    match b.entries.get_view_str(key) {
+        .Some(v) => v is .Secret(_)
+        .None => false
+    }
+}
+
+/// Returns `true` if `key` exists in `b` (either plaintext or redacted).
+pub fn Baggage.contains(b: Baggage, key: str) -> bool {
+    b.entries.contains_str(key)
+}
+
+pub fn Baggage.len(b: Baggage) -> u64 { b.entries.len() }
+pub fn Baggage.is_empty(b: Baggage) -> bool { b.entries.is_empty() }
+pub fn Baggage.total_bytes(b: Baggage) -> u64 { b.total_bytes }
+pub fn Baggage.max_entries(b: Baggage) -> u64 { b.max_entries }
+pub fn Baggage.max_bytes(b: Baggage) -> u64 { b.max_bytes }
+pub fn Baggage.remaining_bytes(b: Baggage) -> u64 {
+    heme.core.saturating_sub_u64(b.max_bytes, b.total_bytes)
+}
+
+priv fn trim_ows_range(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t') {
+        lo += 1u64
+    }
+    while hi > lo && (s.byte(hi - 1u64) == ' ' || s.byte(hi - 1u64) == '\t') {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn slice_ascii(s: str, start: u64, end: u64) -> str fails { PlasmaError } {
+    let len = end - start
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in start..end {
+        buf.push_byte(s.byte(i))
+    }
+    try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail PlasmaError.InvalidBaggageHeader
+    }
+}
+
+/// Parses a W3C `baggage` header (`k1=v1,k2=v2`) into a bounded HashDoS-safe `Baggage`.
+/// Rejects control characters (CR/LF/NUL), malformed pairs, sensitive keys, and limit overflows.
+pub fn parse_baggage_header(header: str, key: std.crypto.SipKey) -> Baggage fails { PlasmaError } {
+    let n = header.len()
+    for i in 0u64..n {
+        let b = header.byte(i)
+        if b < 0x20u8 && b != '\t' {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        if b >= 0x7Fu8 {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+    }
+    let b = Baggage.new(key)
+    let (h_lo, h_hi) = trim_ows_range(header, 0u64, n)
+    if h_lo == h_hi {
+        return b
+    }
+    let pos = h_lo
+    while pos <= h_hi {
+        // Find next comma delimiter
+        let seg_end = pos
+        while seg_end < h_hi && header.byte(seg_end) != ',' {
+            seg_end += 1u64
+        }
+        let (s_lo, s_hi) = trim_ows_range(header, pos, seg_end)
+        if s_lo == s_hi {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        // Strip optional W3C member properties after `;`
+        let pair_end = s_lo
+        while pair_end < s_hi && header.byte(pair_end) != ';' {
+            pair_end += 1u64
+        }
+        // Find `=` separating key and value
+        let eq_pos = s_lo
+        while eq_pos < pair_end && header.byte(eq_pos) != '=' {
+            eq_pos += 1u64
+        }
+        if eq_pos == pair_end {
+            fail PlasmaError.InvalidBaggageHeader
+        }
+        let (k_lo, k_hi) = trim_ows_range(header, s_lo, eq_pos)
+        let (v_lo, v_hi) = trim_ows_range(header, eq_pos + 1u64, pair_end)
+        let k_str = slice_ascii(header, k_lo, k_hi)?
+        let v_str = slice_ascii(header, v_lo, v_hi)?
+        b.put(k_str, v_str)?
+        if seg_end == h_hi {
+            break
+        }
+        pos = seg_end + 1u64
+    }
+    b
+}
+
+/// Formats all **plaintext** baggage entries into a canonical W3C `baggage` header string
+/// (`k1=v1,k2=v2`). Redacted (`std.Redacted<str>`) entries are never emitted on the wire.
+pub fn format_baggage_header(b: Baggage) -> str {
+    let out = ""
+    let keys = b.entries.keys_view()
+    let vals = b.entries.values_view()
+    let n = keys.len()
+    let written = false
+    for i in 0u64..n {
+        match vals[i] {
+            .Plain(v) => {
+                if written {
+                    out.push(",")
+                }
+                out.push(keys[i])
+                out.push("=")
+                out.push(v)
+                written = true
+            }
+            .Secret(_) => ()
+        }
+    }
+    out
+}

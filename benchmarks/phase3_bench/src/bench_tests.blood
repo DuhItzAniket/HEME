@@ -1,0 +1,104 @@
+/// Functional correctness and zero-allocation verification tests for `heme.phase3_bench`.
+/// Confirms every benchmarked HEME operation and plain-Blood baseline returns exact expected values
+/// (zero `sleep()` calls).
+namespace heme.phase3_bench
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_bench_hot_paths(
+    threshold: heme.core.BasisPoints,
+    bag: heme.plasma.Baggage,
+    net: heme.capabilities.NetScope,
+    mut cb: heme.platelets.CircuitBreaker,
+    bh: heme.platelets.Bulkhead,
+) -> bool {
+    let pub_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8]))
+    let r_bp = step_core_basis_points_ratio(threshold, 64u64, 128u64) == 1u64
+    let r_bag = match bag.get_view("tenant") {
+        .Some(v) => v.len() == 9u64
+        .None => false
+    }
+    let r_ip = step_net_check_ip(net, pub_ip) == 1u64
+    let r_cb = step_breaker_closed(mut cb, 1_000u64) == 1u64
+    let r_bh = step_bulkhead_acquire_release(bh) == 1u64
+    r_bp && r_bag && r_ip && r_cb && r_bh
+}
+
+test "phase3_bench core ID parse and BasisPoints match plain-Blood baselines" {
+    let valid = "req-2026_12.31:trace-01-abcdef"
+    let invalid = "bad\r\nid"
+    assert step_core_id_parse(valid) == 30u64
+    assert baseline_scan_id_bytes(valid) == 30u64
+    assert step_core_id_parse(invalid) == 0u64
+    assert baseline_scan_id_bytes(invalid) == 0u64
+
+    let threshold = heme.core.BasisPoints.from_percent(50u64)?
+    assert step_core_basis_points_ratio(threshold, 64u64, 128u64) == 1u64
+    assert baseline_u64_div_ratio(64u64, 128u64, 5000u64) == 1u64
+    assert step_core_basis_points_ratio(threshold, 63u64, 128u64) == 0u64
+    assert baseline_u64_div_ratio(63u64, 128u64, 5000u64) == 0u64
+}
+
+test "phase3_bench plasma Baggage lookup matches plain std.Map baseline" {
+    let .Some(bag) = build_bench_baggage() else {
+        assert false
+        return
+    }
+    let plain = build_baseline_plain_map()
+    let keys: [str; 4] = ["tenant", "route", "shard", "missing"]
+    for i in 0u64..4u64 {
+        let k = keys[i]
+        let bag_len = match bag.get_view(k) {
+            .Some(v) => v.len()
+            .None => 0u64
+        }
+        let plain_len = match plain.get_view(k) {
+            .Some(v) => v.len()
+            .None => 0u64
+        }
+        assert bag_len == plain_len
+    }
+    assert bag.len() == 8u64
+}
+
+test "phase3_bench capabilities FsScope and NetScope allow/reject exact expected inputs" {
+    let .Some(fs) = build_bench_fs_scope() else {
+        assert false
+        return
+    }
+    assert step_fs_resolve(fs, "tenants/alpha/reports/summary.json") == 43u64
+    assert step_fs_resolve(fs, "tenants/../../etc/passwd") == 0u64
+
+    let .Some(net) = build_bench_net_scope() else {
+        assert false
+        return
+    }
+    let pub_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([93u8, 184u8, 216u8, 34u8]))
+    let imds_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([169u8, 254u8, 169u8, 254u8]))
+    assert step_net_two_phase(net, "https://api.example.com/v1/items", pub_ip) == 443u64
+    assert step_net_two_phase(net, "https://169.254.169.254/latest/meta-data/", imds_ip) == 0u64
+    assert step_net_check_ip(net, pub_ip) == 1u64
+    assert step_net_check_ip(net, imds_ip) == 0u64
+}
+
+test "phase3_bench platelets breaker, bulkhead, and zero-allocation hot paths hold" {
+    let threshold = heme.core.BasisPoints.from_percent(50u64)?
+    let .Some(bag) = build_bench_baggage() else {
+        assert false
+        return
+    }
+    let .Some(net) = build_bench_net_scope() else {
+        assert false
+        return
+    }
+    let .Some(cb) = build_bench_breaker() else {
+        assert false
+        return
+    }
+    let bh = heme.platelets.Bulkhead.new(8u64)?
+    defer heme.platelets.Bulkhead.close(move bh)
+
+    assert step_breaker_closed(mut cb, 500u64) == 1u64
+    assert step_bulkhead_acquire_release(bh) == 1u64
+    assert bh.available() == 8u64
+    assert check_zero_alloc_bench_hot_paths(threshold, bag, net, mut cb, bh)
+}

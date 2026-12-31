@@ -118,17 +118,22 @@ jobs:
         shell: bash
         run: python3 tools/verify_workspace.py
 
-      - name: Blood check, lint, test (VM and native), and workspace map
+      - name: Blood fetch, check, lint, test (auto, native, guard, pure VM), and workspace map
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f package.lock ]; then
+            blood pkg fetch
+          fi
           blood check
           blood lint
-          blood test --engine vm
+          blood test
           blood test --engine native
+          blood test --guard
+          blood test --engine vm packages/core examples/hello_heme
           blood map
 
-      - name: Build and run starter example (dev, clean-Clang release, and wasm32-wasip1)
+      - name: Build and run examples (dev, clean-Clang release, and wasm32-wasip1)
         shell: bash
         run: |
           set -euo pipefail
@@ -137,13 +142,18 @@ jobs:
           blood build --dev heme.hello_heme.main -o target/ci/hello_heme-dev
           ./target/ci/hello_heme-dev
 
+          blood build --dev heme.resilient_worker.main -o target/ci/resilient_worker-dev
+          ./target/ci/resilient_worker-dev
+
           REL_LOG="${RUNNER_TEMP}/release-build.log"
           blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel 2>&1 | tee "$REL_LOG"
+          blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel 2>&1 | tee -a "$REL_LOG"
           if grep -qi "loop-vectorization miscompile" "$REL_LOG"; then
             echo "::error::Clang BLK-001 miscompile warning emitted during release build!"
             exit 1
           fi
           ./target/ci/hello_heme-rel
+          ./target/ci/resilient_worker-rel
 
           blood build --target wasm32-wasip1 heme.hello_heme.main -o target/ci/hello_heme.wasm
           ls -la target/ci/hello_heme.wasm
@@ -241,22 +251,30 @@ jobs:
         shell: pwsh
         run: python tools/verify_workspace.py
 
-      - name: Blood check, lint, test (VM and native), and workspace map
+      - name: Blood fetch, check, lint, test (auto, native, guard, pure VM), and workspace map
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          if (Test-Path "package.lock") {
+            blood pkg fetch
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test --engine vm
+          blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test --engine native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --guard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine vm packages/core examples/hello_heme
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood map
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build and run starter example (--dev, plus --release if clean Clang available)
+      - name: Build and run examples (--dev, plus --release if clean Clang available)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -267,10 +285,20 @@ jobs:
           & .\target\ci\hello_heme-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          blood build --dev heme.resilient_worker.main -o target/ci/resilient_worker-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\resilient_worker-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           if ($env:CLEAN_CLANG -eq "true") {
             blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & .\target\ci\hello_heme-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\target\ci\resilient_worker-rel.exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 

@@ -47,7 +47,19 @@ Verified directly from `anomalyco/blood/THIRD-PARTY-NOTICES.md` and `UNICODE-LIC
 
 ---
 
-## 3. First-Party Blood Packages (`pkg/*`) Candidate Register
+## 3. First-Party Blood Packages (`pkg/*`) Register
+
+### 3.1 Active Locked Workspace Dependencies (`package.lock`)
+
+External `.Blood` dependencies actively locked in root [`package.lock`](../../package.lock) (tag `refs/tags/v0.0.28`, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`, zero workspace `grants` required, zero FFI):
+
+| Name | Version | Purpose | Licence | Source | Security considerations | Reason for inclusion |
+|---|---|---|---|---|---|---|
+| **`schedule`** | `0.1.0` (`v0.0.28`, `blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54`) | Pure-Blood retry/backoff/jitter AST, `@inline` runners (`retry_with`, `retry_with_budget`), and lock-free `RetryBudget` used by `heme.platelets`. | MIT | `https://github.com/anomalyco/blood.git` (`pkg/schedule`, `source: .Blood`) | Pure Blood, zero FFI, `caps: [.Clock]` only (runners take ambient `std.sys.Clock` for virtual-clock testability); saturating `u64` nanosecond math prevents wraparound traps. | Composes Blood's verified zero-allocation backoff/jitter and retry-budget primitives into `heme.platelets` without duplicating commodity retry math (`ADR-0004`). |
+| **`ratelimit`** | `0.1.0` (`v0.0.28`, `blake3:ce285514c31351f8cdf51a6c8b71adce27287eafd7dbd6cb4e58e4190c6bd7e8`) | Pure-Blood token-bucket / GCRA rate limiter (`Limiter`, `AtomicLimiter`, exact 128-bit rational rates) integrated into `heme.platelets` pipeline admission. | MIT | `https://github.com/anomalyco/blood.git` (`pkg/ratelimit`, `source: .Blood`) | Pure Blood, zero FFI, `caps: []` (explicit caller timestamps, zero ambient syscalls); marked *Early* upstream; `heme.platelets` avoids keyed `std.Map` variants on untrusted input to prevent HashDoS. | Supplies exact overflow-safe rate limiting for `heme.platelets` outside-in resilience pipelines (`ADR-0004`, `ADR-0007`). |
+| **`verify`** | `0.1.0` (`v0.0.28`, `blake3:11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f`, `test_only: true`) | Pure-Blood finite-state model checker (`verify.spec.explore`), property tester, and invariant verifier used in `heme.platelets` `test_deps`. | MIT | `https://github.com/anomalyco/blood.git` (`pkg/verify`, `source: .Blood`) | Test-only (`test_deps`, `caps: []`, zero FFI); never compiled or linked into production binaries. | Exhaustively verifies `heme.platelets.CircuitBreaker` state-machine safety and transition invariants (`ADV-PLT-08`, `ADR-0008`). |
+
+### 3.2 Candidate First-Party Blood Packages (`pkg/*`)
 
 First-party packages from `anomalyco/blood` (`source: .Blood`, pinned to compiler tag `v0.0.28` + `package.lock`) evaluated for integration by HEME rather than re-implementation:
 
