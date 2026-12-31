@@ -1,0 +1,287 @@
+/// HTTP header sanitization, zero-alloc JSON-bomb screening, W3C `traceparent` / `heme.plasma`
+/// request-context extraction, trace header echo, and `/healthz` + `/readyz` probe builders
+/// (`namespace heme.capillary`).
+namespace heme.capillary
+
+/// JSON body emitted by `healthz_response` and `readyz_response`.
+@derive(Eq, Show, std.Json)
+pub struct ProbeResponse {
+    pub status: str
+    pub phase: str
+    pub stage: str
+}
+
+/// Validated context, client key, roles, priority tier, and optional formatted W3C `traceparent`
+/// extracted from an inbound `http.Request`.
+pub struct ExtractedContext {
+    pub ctx: heme.plasma.RequestContext
+    pub client_key: str
+    pub roles: Vec<str>
+    pub priority: heme.coagulation.PriorityTier
+    pub traceparent_echo: Option<str>
+}
+
+/// Builds a standard `/healthz` liveness JSON response (`200` while `drain.is_live()`, else `503`).
+pub fn healthz_response(
+    drain: heme.lifecycle.DrainCoordinator,
+    stage: heme.coagulation.ContainmentStage,
+) -> http.Response {
+    let live = drain.is_live()
+    let status: u16 = if live { 200u16 } else { 503u16 }
+    http.Response.json(status, ProbeResponse {
+        status: if live { "alive" } else { "unhealthy" },
+        phase: phase_label(drain.phase()),
+        stage: stage_label(stage),
+    })
+}
+
+/// Builds a standard `/readyz` readiness JSON response (`200` iff both `drain.is_ready()` and
+/// `cascade.readiness() == .Ready`, flipping `503` on drain, `Shedding`, or `Isolated`).
+pub fn readyz_response(
+    drain: heme.lifecycle.DrainCoordinator,
+    cascade: heme.coagulation.CascadeCoordinator,
+) -> http.Response {
+    let ok = drain.is_ready() && cascade.readiness() == .Ready
+    let status: u16 = if ok { 200u16 } else { 503u16 }
+    http.Response.json(status, ProbeResponse {
+        status: if ok { "ready" } else { "not_ready" },
+        phase: phase_label(drain.phase()),
+        stage: stage_label(cascade.stage()),
+    })
+}
+
+/// Validates an optional inbound HTTP header via `heme.neutrophil.validate_header_value`,
+/// blocking CRLF injection, NUL/control characters, UTF-8 bidi overrides, and oversized values.
+pub fn validate_optional_header(
+    req: http.Request,
+    name: str,
+    max_bytes: u64,
+) -> Option<str> fails { CapillaryError } {
+    match req.header(name) {
+        .None => .None
+        .Some(v) => {
+            try {
+                heme.neutrophil.validate_header_value(v, max_bytes)?
+                .Some(v)
+            } catch {
+                heme.neutrophil.NeutrophilError.InvalidConfig
+                | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+                | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+                | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+                | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+                | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+                | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+                | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+                | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+                | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+                | heme.neutrophil.NeutrophilError.RateLimited { .. }
+                | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
+                    fail CapillaryError.HeaderRejected {
+                        code: "NEU_HEADER_REJECTED",
+                        detail: "invalid or unsafe HTTP header",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pre-screens a raw JSON request body in O(N) with zero heap allocations BEFORE DOM parsing
+/// (`413 PayloadTooLarge` on size overflow, `400 JsonRejected` on depth/token/syntax bombs).
+pub fn validate_json_body(
+    body: [u8],
+    cfg: heme.neutrophil.JsonGuardConfig,
+) fails { CapillaryError } {
+    try {
+        let _ = heme.neutrophil.validate_json_bytes(body, cfg)?
+    } catch {
+        heme.neutrophil.NeutrophilError.PayloadTooLarge { .. } => {
+            fail CapillaryError.PayloadTooLarge {
+                code: "NEU_PAYLOAD_TOO_LARGE",
+                detail: "JSON body exceeds byte limit",
+            }
+        }
+        heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } => {
+            fail CapillaryError.JsonRejected {
+                code: "NEU_JSON_DEPTH_EXCEEDED",
+                detail: "JSON nesting depth exceeded",
+            }
+        }
+        heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
+            fail CapillaryError.JsonRejected {
+                code: "NEU_JSON_REJECTED",
+                detail: "JSON payload rejected by complexity guard",
+            }
+        }
+    }
+}
+
+/// Maps an optional `X-Priority` header onto `heme.coagulation.PriorityTier`.
+pub fn parse_priority_header(raw: Option<str>) -> heme.coagulation.PriorityTier {
+    match raw {
+        .Some(v) => {
+            if v == "critical" {
+                .Critical
+            } else if v == "high" {
+                .High
+            } else if v == "best-effort" {
+                .BestEffort
+            } else {
+                .Normal
+            }
+        }
+        .None => .Normal
+    }
+}
+
+/// Extracts and validates HEME HTTP headers (`X-Client-Key`, `X-Correlation-Id`, `traceparent`,
+/// `X-Subject`, `X-Tenant`, `X-Role`, `X-Priority`) into a bounded `heme.plasma.RequestContext`.
+pub fn extract_request_context(
+    req: http.Request,
+    sip_key: std.crypto.SipKey,
+    now_ns: u64,
+    default_timeout_ns: u64,
+    max_header_bytes: u64,
+) -> ExtractedContext fails { CapillaryError } {
+    let client_hdr = validate_optional_header(req, "X-Client-Key", max_header_bytes)?
+    let corr_hdr = validate_optional_header(req, "X-Correlation-Id", max_header_bytes)?
+    let tp_hdr = validate_optional_header(req, "traceparent", max_header_bytes)?
+    let subj_hdr = validate_optional_header(req, "X-Subject", max_header_bytes)?
+    let tenant_hdr = validate_optional_header(req, "X-Tenant", max_header_bytes)?
+    let role_hdr = validate_optional_header(req, "X-Role", max_header_bytes)?
+    let prio_hdr = validate_optional_header(req, "X-Priority", max_header_bytes)?
+
+    let cid_str = match corr_hdr {
+        .Some(v) => v
+        .None => DEFAULT_CORRELATION_ID
+    }
+    let cid = try {
+        heme.core.CorrelationId.parse(cid_str)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => {
+            fail CapillaryError.InvalidContext {
+                code: "CORE_INVALID_CORRELATION",
+                detail: "invalid X-Correlation-Id",
+            }
+        }
+    }
+
+    let ctx = heme.plasma.RequestContext.new(move cid, sip_key)
+        .with_tighter_deadline(heme.core.deadline_at(now_ns, default_timeout_ns))
+
+    let tp_echo: Option<str> = match tp_hdr {
+        .None => .None
+        .Some(tp_raw) => {
+            let span = try {
+                heme.plasma.parse_traceparent(tp_raw)?
+            } catch {
+                heme.plasma.PlasmaError.InvalidTraceparent
+                | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+                | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+                | heme.plasma.PlasmaError.KeyTooLong { .. }
+                | heme.plasma.PlasmaError.ValueTooLong { .. }
+                | heme.plasma.PlasmaError.InvalidKey
+                | heme.plasma.PlasmaError.SensitiveKeyRejected
+                | heme.plasma.PlasmaError.InvalidValue
+                | heme.plasma.PlasmaError.DeadlineWidened { .. }
+                | heme.plasma.PlasmaError.InvalidBaggageHeader
+                | heme.plasma.PlasmaError.InvalidPrincipal => {
+                    fail CapillaryError.InvalidContext {
+                        code: "PLASMA_INVALID_TRACEPARENT",
+                        detail: "malformed W3C traceparent",
+                    }
+                }
+            }
+            ctx = ctx.with_span(span)
+            .Some(heme.plasma.format_traceparent(span))
+        }
+    }
+
+    match subj_hdr {
+        .Some(subj) => {
+            let princ = try {
+                heme.plasma.PrincipalRef.new(subj, tenant_hdr, "verified-header")?
+            } catch {
+                heme.plasma.PlasmaError.InvalidPrincipal
+                | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+                | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+                | heme.plasma.PlasmaError.KeyTooLong { .. }
+                | heme.plasma.PlasmaError.ValueTooLong { .. }
+                | heme.plasma.PlasmaError.InvalidKey
+                | heme.plasma.PlasmaError.SensitiveKeyRejected
+                | heme.plasma.PlasmaError.InvalidValue
+                | heme.plasma.PlasmaError.DeadlineWidened { .. }
+                | heme.plasma.PlasmaError.InvalidTraceparent
+                | heme.plasma.PlasmaError.InvalidBaggageHeader => {
+                    fail CapillaryError.InvalidContext {
+                        code: "PLASMA_INVALID_PRINCIPAL",
+                        detail: "invalid principal header",
+                    }
+                }
+            }
+            ctx = ctx.with_principal(move princ)
+        }
+        .None => ()
+    }
+
+    let client_key = match client_hdr {
+        .Some(k) => k
+        .None => "default-client"
+    }
+    let roles: Vec<str> = Vec.new()
+    match role_hdr {
+        .Some(r) => roles.push(r)
+        .None => ()
+    }
+
+    ExtractedContext {
+        ctx,
+        client_key,
+        roles,
+        priority: parse_priority_header(prio_hdr),
+        traceparent_echo: tp_echo,
+    }
+}
+
+/// Attaches `X-Correlation-Id` and (when present on `ctx`) formatted W3C `traceparent` headers
+/// to an outbound `http.Response`.
+pub fn attach_context_headers(
+    move resp: http.Response,
+    ctx: heme.plasma.RequestContext,
+) -> http.Response {
+    let r = resp.with_header("X-Correlation-Id", ctx.correlation_id.as_str().to_owned())
+    match ctx.span {
+        .Some(span) => r.with_header("traceparent", heme.plasma.format_traceparent(span))
+        .None => r
+    }
+}
+
+/// Attaches pre-formatted `X-Correlation-Id` and optional `traceparent` headers to `resp`.
+pub fn attach_trace_headers(
+    move resp: http.Response,
+    correlation_id: str,
+    traceparent_echo: Option<str>,
+) -> http.Response {
+    let r = resp.with_header("X-Correlation-Id", correlation_id)
+    match traceparent_echo {
+        .Some(tp) => r.with_header("traceparent", tp)
+        .None => r
+    }
+}

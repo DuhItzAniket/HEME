@@ -1,0 +1,364 @@
+/// Deterministic zero-socket unit & integration tests for `heme.capillary` (`pkg/http` via
+/// `http.call_req` and `http.call_raw`, zero listening ports, zero wall-clock `sleep()`).
+namespace heme.capillary
+
+priv fn cap_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+        0x69u8, 0x6au8, 0x6bu8, 0x6cu8, 0x6du8, 0x6eu8, 0x6fu8, 0x70u8,
+    ])
+}
+
+priv fn make_test_gate(
+    burst: u64,
+    now_ns: u64,
+) -> CapillaryGate fails {
+    CapillaryError,
+    heme.core.CoreError,
+    heme.neutrophil.NeutrophilError,
+    heme.immune.ImmuneError,
+    heme.capabilities.CapError,
+    heme.chemokine.ChemokineError,
+    heme.t_reg.TregError,
+    heme.platelets.PlateletError,
+} {
+    let key = cap_sip_key()
+    let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 2u64, burst, 64u64)?
+    let policy = heme.immune.PolicyEngine.with_defaults(key)
+    let allow_api = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-api",
+        role: "writer",
+        action: "items:write",
+        resource: "items/*",
+    })?
+    let allow_hook = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-hook",
+        role: "writer",
+        action: "hooks:call",
+        resource: "hooks/*",
+    })?
+    policy.add_rule(move allow_api)?
+    policy.add_rule(move allow_hook)?
+
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("api.example.com")
+    let net_scope = heme.capabilities.NetScope.https_only(move hosts)?
+
+    let eps = heme.chemokine.EndpointRegistry.with_defaults(key)
+    let ep1 = heme.chemokine.EndpointConfig.new("backend-fast", "10.0.0.1:443", "zone-a", 100u64)?
+        .with_initial_rtt(1_000_000u64)
+    let ep2 = heme.chemokine.EndpointConfig.new("backend-slow", "10.0.0.2:443", "zone-a", 100u64)?
+        .with_initial_rtt(40_000_000u64)
+    eps.register(move ep1)?
+    eps.register(move ep2)?
+
+    let backoff = heme.core.BasisPoints.new(8_000u64)?
+    let lcfg = heme.t_reg.AimdConfig.new(1u64, 8u64, 32u64, backoff, 50_000_000u64)?
+    let limiter = heme.t_reg.AimdLimiter.new(lcfg)?
+
+    let breaker = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+        window_size: 8u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 10_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    })?
+
+    let cfg = CapillaryConfig {
+        sip_key: key,
+        max_header_value_bytes: 512u64,
+        default_timeout_ns: 2_000_000_000u64,
+        preferred_zone: "zone-a",
+        json_cfg: heme.neutrophil.JsonGuardConfig {
+            max_bytes: 1_024u64,
+            max_depth: 16u64,
+            max_tokens: 128u64,
+            max_string_bytes: 256u64,
+            max_object_keys: 16u64,
+        },
+    }
+    CapillaryGate.new(
+        cfg,
+        move rl,
+        move policy,
+        move net_scope,
+        move eps,
+        move limiter,
+        move breaker,
+        heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
+    )?
+}
+
+priv layer TestCapillaryApp(
+    store: std.sync.Shared<std.sync.Mutex<CapillaryGate>>,
+    drain: std.sync.Shared<heme.lifecycle.DrainCoordinator>,
+    bh: heme.platelets.BulkheadHandle,
+): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", 0u32)?
+        b.add(http.Method.Get, "/readyz", 1u32)?
+        b.add(http.Method.Post, "/items", 2u32)?
+        b.add(http.Method.Post, "/egress", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let rid = req.route_id()
+        if rid == 0u32 {
+            let stg = std.sync.Shared.with_mutex<CapillaryGate, heme.coagulation.ContainmentStage>(store, |mut g: CapillaryGate| -> heme.coagulation.ContainmentStage { g.cascade.stage() })
+            return drain.with { d => healthz_response(d, stg) }
+        }
+        if rid == 1u32 {
+            return drain.with { d =>
+                std.sync.Shared.with_mutex<CapillaryGate, http.Response>(store, |mut g: CapillaryGate| -> http.Response {
+                    readyz_response(d, g.cascade)
+                })
+            }
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let pre_res: Result<ExtractedContext, CapillaryError> = std.sync.Shared.with_mutex<CapillaryGate, Result<ExtractedContext, CapillaryError>>(store, |mut g: CapillaryGate| -> Result<ExtractedContext, CapillaryError> {
+            try {
+                .Ok(g.preflight_http(req, now_ns, true)?)
+            } catch {
+                e => .Err(e)
+            }
+        })
+        let ext = match pre_res {
+            .Ok(v) => v
+            .Err(err) => return error_to_http_response(err)
+        }
+
+        let tp_echo = ext.traceparent_echo
+        let roles = ext.roles
+        let prio = ext.priority
+        let ctx = ext.ctx
+
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            let cid = heme.plasma.Ctx.correlation_id().as_str().to_owned()
+            if rid == 2u32 {
+                let bh_res: Result<heme.platelets.BulkheadPermit, CapillaryError> = try {
+                    .Ok(try_acquire_bulkhead(bh)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let permit = match bh_res {
+                    .Ok(p) => p
+                    .Err(err) => return attach_trace_headers(error_to_http_response(err), cid, tp_echo)
+                }
+                defer heme.platelets.BulkheadHandle.release(bh, move permit)
+
+                let disp: Result<str, CapillaryError> = std.sync.Shared.with_mutex<CapillaryGate, Result<str, CapillaryError>>(store, |mut g: CapillaryGate| -> Result<str, CapillaryError> {
+                    try {
+                        let _ = g.authorize_in_ctx(move roles, RoutePolicyTarget {
+                            action: "items:write",
+                            resource: "items/1",
+                            target_tenant: .Some("acme"),
+                        })?
+                        .Ok(g.dispatch_protected(prio, 1_200_000u64, now_ns)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })
+                match disp {
+                    .Ok(up) => attach_trace_headers(http.Response.ok(up), cid, tp_echo)
+                    .Err(err) => attach_trace_headers(error_to_http_response(err), cid, tp_echo)
+                }
+            } else {
+                let target_url = match req.header("X-Target-Url") {
+                    .Some(u) => u
+                    .None => ""
+                }
+                let eg: Result<EgressOutcome, CapillaryError> = std.sync.Shared.with_mutex<CapillaryGate, Result<EgressOutcome, CapillaryError>>(store, |mut g: CapillaryGate| -> Result<EgressOutcome, CapillaryError> {
+                    try {
+                        .Ok(g.authorize_egress_in_ctx(
+                            move roles,
+                            RoutePolicyTarget {
+                                action: "hooks:call",
+                                resource: "hooks/out",
+                                target_tenant: .Some("acme"),
+                            },
+                            target_url,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })
+                match eg {
+                    .Ok(out) => attach_trace_headers(http.Response.ok(out.host), cid, tp_echo)
+                    .Err(err) => attach_trace_headers(error_to_http_response(err), cid, tp_echo)
+                }
+            }
+        }
+    }
+}
+
+test "capillary_error ClassifyError mapping, HTTP status codes, and Retry-After rounding" {
+    assert heme.core.ClassifyError.error_class(CapillaryError.InvalidConfig { detail: "x" }) == .InvalidInput
+    assert CapillaryError.PayloadTooLarge { code: "P", detail: "d" }.http_status() == 413u16
+    assert CapillaryError.RateLimited { code: "R", detail: "d", retry_after_ns: 1u64 }.http_status() == 429u16
+    assert CapillaryError.AuthzDenied { code: "A", detail: "d" }.http_status() == 403u16
+    assert CapillaryError.EgressDenied { code: "E", detail: "d" }.http_status() == 403u16
+    assert CapillaryError.ServiceUnavailable { code: "S", detail: "d" }.http_status() == 503u16
+
+    assert retry_after_seconds(0u64) == 1u64
+    assert retry_after_seconds(1u64) == 1u64
+    assert retry_after_seconds(1_000_000_001u64) == 2u64
+
+    let rl_resp = error_to_http_response(CapillaryError.RateLimited {
+        code: "NEU_RATE_LIMITED",
+        detail: "slow down",
+        retry_after_ns: 1_500_000_000u64,
+    })
+    assert rl_resp.header("Retry-After") == .Some("2")
+
+    let herr = CapillaryError.EgressDenied { code: "CAP_HOST_DENIED", detail: "blocked" }.to_heme_error("ssrf")
+    assert herr.code == "CAP_HOST_DENIED" && herr.http_status() == 403u16
+}
+
+test "capillary gate enforces probes, context echo, JSON bombs, rate limit, AuthZ, SSRF, and shedding" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000i64 })
+        let gate = make_test_gate(2u64, std.sys.Clock.now())?
+        let store = std.sync.Shared.new_mutex<CapillaryGate>(move gate)
+        defer std.sync.Shared.release_mutex(move store)
+
+        let drain_raw = heme.lifecycle.DrainCoordinator.new()
+        drain_raw.mark_starting()?
+        drain_raw.mark_ready()?
+        let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
+        defer std.sync.Shared.release(move drain)
+
+        let bh = heme.platelets.Bulkhead.new(4u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        let cfg = http.Config {}
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+        provide { TestCapillaryApp(store, drain, bh.handle()) } {
+            // 1. Healthy probes
+            assert http.call_req(http.TestReq.get("/healthz"), cfg).status == 200u16
+            assert http.call_req(http.TestReq.get("/readyz"), cfg).status == 200u16
+
+            // 2. Authorized POST /items echoes correlation + traceparent and routes to backend-fast
+            let ok_res = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "c1")
+                    .header("X-Correlation-Id", "corr-cap-01")
+                    .header("traceparent", tp)
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .body_json("{\"k\":1}"),
+                cfg,
+            )
+            assert ok_res.status == 200u16
+            assert ok_res.body_text()? == "backend-fast"
+            assert ok_res.header("X-Correlation-Id") == .Some("corr-cap-01")
+            assert ok_res.header("traceparent") == .Some(tp)
+
+            // 3. Raw CRLF header injection -> 400
+            let raw_crlf = std.bytes.of_str("POST /items HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\nContent-Length: 2\r\n\r\n{}")
+            assert http.call_raw(raw_crlf.view_of(), cfg).status == 400u16
+
+            // 4. JSON nesting bomb (>16 depth) -> 400; >1_024 byte payload -> 413
+            let bomb = std.text.concat(std.text.repeat("[", 40u64), std.text.repeat("]", 40u64))
+            assert http.call_req(http.TestReq.post("/items").header("X-Client-Key", "c-bomb").body_json(bomb), cfg).status == 400u16
+            let huge = std.text.concat("{\"x\":\"", std.text.concat(std.text.repeat("a", 1_200u64), "\"}"))
+            assert http.call_req(http.TestReq.post("/items").header("X-Client-Key", "c-huge").body_json(huge), cfg).status == 413u16
+
+            // 5. Rate-limit burst exhaustion (burst = 2) -> 429 + Retry-After
+            let _ = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "c1")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .body_json("{}"),
+                cfg,
+            )
+            let rl = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "c1")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .body_json("{}"),
+                cfg,
+            )
+            assert rl.status == 429u16
+            assert rl.header("Retry-After") == .Some("1")
+
+            // 6. SSRF IMDS blocked -> 403; allowlisted HTTPS -> 200
+            let ssrf = http.call_req(
+                http.TestReq.post("/egress")
+                    .header("X-Client-Key", "c-hook")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .header("X-Target-Url", "http://169.254.169.254/latest/")
+                    .body_json("{}"),
+                cfg,
+            )
+            assert ssrf.status == 403u16
+
+            let good_hook = http.call_req(
+                http.TestReq.post("/egress")
+                    .header("X-Client-Key", "c-hook")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .header("X-Target-Url", "https://api.example.com/hook")
+                    .body_json("{}"),
+                cfg,
+            )
+            assert good_hook.status == 200u16 && good_hook.body_text()? == "api.example.com"
+
+            // 7. Coagulation Shedding flips /readyz -> 503, sheds BestEffort, admits Critical
+            let sig = heme.coagulation.CascadeSignal.from_metrics(5_000u64, 0u64, 0u64, 0u64)?
+            std.sync.Shared.with_mutex<CapillaryGate, ()>(store, |mut g: CapillaryGate| {
+                let _ = g.cascade.evaluate(sig, std.sys.Clock.now())
+            })
+            assert http.call_req(http.TestReq.get("/readyz"), cfg).status == 503u16
+            let shed_be = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "c-prio")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .header("X-Priority", "best-effort")
+                    .body_json("{}"),
+                cfg,
+            )
+            assert shed_be.status == 503u16
+            let ok_crit = http.call_req(
+                http.TestReq.post("/items")
+                    .header("X-Client-Key", "c-prio")
+                    .header("X-Subject", "svc-a")
+                    .header("X-Tenant", "acme")
+                    .header("X-Role", "writer")
+                    .header("X-Priority", "critical")
+                    .body_json("{}"),
+                cfg,
+            )
+            assert ok_crit.status == 200u16
+
+            // 8. Drain flips /readyz -> 503 while /healthz remains 200
+            let _ = drain.with { d => d.request_drain() }
+            assert http.call_req(http.TestReq.get("/readyz"), cfg).status == 503u16
+            assert http.call_req(http.TestReq.get("/healthz"), cfg).status == 200u16
+        }
+    }
+}
+
+test "attach_context_headers echoes CorrelationId and formatted W3C traceparent" {
+    let cid = heme.core.CorrelationId.parse("corr-ctx-echo-99")?
+    let span = heme.plasma.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+    let ctx = heme.plasma.RequestContext.new(move cid, cap_sip_key()).with_span(span)
+    let resp = attach_context_headers(http.Response.ok("ok"), ctx)
+    assert resp.header("X-Correlation-Id") == .Some("corr-ctx-echo-99")
+    assert resp.header("traceparent") == .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+}

@@ -1,14 +1,11 @@
-/// Real HTTP API showcase integrating Blood's official `pkg/http` (`http.App`, `http.RouterBuilder`,
-/// `http.Request`, `http.Response`, zero-socket `http.call_req` / `http.call_raw`) with Project HEME's
-/// full defense, routing, resilience, and lifecycle stack (`namespace heme.http_service`).
+/// Real HTTP API showcase powered by `heme.capillary` and Blood's official `pkg/http`
+/// (`http.App`, `http.RouterBuilder`, `http.Request`, `http.Response`, zero-socket `http.call_req`
+/// / `http.call_raw`) (`namespace heme.http_service`).
 ///
-/// Pipeline order per request:
-/// 1. `heme.lifecycle` — `DrainCoordinator` readiness & `linear DrainGuard` admission
-/// 2. `heme.neutrophil` — RFC 9110 header/bidi validation, HashDoS-safe `BoundaryRateGuard`, zero-alloc JSON-bomb guard
-/// 3. `heme.plasma` — `CorrelationId`, W3C `traceparent`, `PrincipalRef`, monotonic deadline via `Ctx.Scoped`
-/// 4. `heme.immune` + `heme.capabilities` — default-deny tenant-isolated `PolicyEngine` + `NetScope` SSRF guard
-/// 5. `heme.coagulation` + `heme.t_reg` + `heme.chemokine` + `heme.platelets` — priority shedding, `AimdLimiter`
-///    `linear ConcurrencyLease`, P2C+EWMA upstream routing, `CircuitBreaker` + `linear Bulkhead`
+/// Delegates all reusable HTTP perimeter defense, W3C request-context extraction, default-deny
+/// tenant AuthZ, SSRF egress validation, coagulation priority shedding, AIMD concurrency, P2C
+/// routing, circuit-breaker/bulkhead gating, error-to-HTTP mapping, and `/healthz` + `/readyz`
+/// probes directly to `heme.capillary.CapillaryGate`.
 namespace heme.http_service
 
 priv const ROUTE_HEALTHZ: u32 = 0u32
@@ -52,15 +49,7 @@ pub struct WebhookResponse {
     pub correlation_id: str
 }
 
-/// Probe JSON body returned by `GET /healthz` and `GET /readyz`.
-@derive(Eq, Show, std.Json)
-pub struct ProbeResponse {
-    pub status: str
-    pub phase: str
-    pub stage: str
-}
-
-/// Setup error surfaced when building `HttpServiceState`.
+/// Setup error surfaced when building `heme.capillary.CapillaryGate`.
 @derive(Eq, Show)
 pub struct ServiceSetupError {
     pub stage: str
@@ -88,20 +77,6 @@ pub struct HttpDemoReport {
     pub post_drain_healthz_status: u16
 }
 
-/// Mutable HEME middleware state shared safely across `http.App` requests via `Shared<Mutex<...>>`.
-pub struct HttpCoreState {
-    pub rate_guard: heme.neutrophil.BoundaryRateGuard
-    pub json_cfg: heme.neutrophil.JsonGuardConfig
-    pub policy: heme.immune.PolicyEngine
-    pub net_scope: heme.capabilities.NetScope
-    pub endpoints: heme.chemokine.EndpointRegistry
-    pub limiter: heme.t_reg.AimdLimiter
-    pub breaker: heme.platelets.CircuitBreaker
-    pub cascade: heme.coagulation.CascadeCoordinator
-    pub p2c_seed: u64
-    pub accepted_orders: u64
-}
-
 priv fn service_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([
         0x31u8, 0x42u8, 0x53u8, 0x64u8, 0x75u8, 0x86u8, 0x97u8, 0xA8u8,
@@ -109,84 +84,22 @@ priv fn service_sip_key() -> std.crypto.SipKey {
     ])
 }
 
-priv fn phase_str(p: heme.lifecycle.LifecyclePhase) -> str {
-    match p {
-        .Created => "Created"
-        .Starting => "Starting"
-        .Ready => "Ready"
-        .Draining => "Draining"
-        .Stopped => "Stopped"
-        .Failed => "Failed"
-    }
-}
-
-priv fn stage_str(s: heme.coagulation.ContainmentStage) -> str {
-    match s {
-        .Normal => "Normal"
-        .Recovering => "Recovering"
-        .Degraded => "Degraded"
-        .Shedding => "Shedding"
-        .Isolated => "Isolated"
-    }
-}
-
-priv fn parse_priority(raw: Option<str>) -> heme.coagulation.PriorityTier {
-    match raw {
-        .Some(v) => {
-            if v == "critical" {
-                .Critical
-            } else if v == "high" {
-                .High
-            } else if v == "best-effort" {
-                .BestEffort
-            } else {
-                .Normal
-            }
-        }
-        .None => .Normal
-    }
-}
-
-priv fn u64_to_str(n: u64) -> str {
-    let out = ""
-    n.show(mut out)
-    out
-}
-
-/// Builds a pre-configured `HttpCoreState` wiring all HEME security, routing, load-control,
-/// and resilience components with explicit least-privilege bounds.
-pub fn build_core_state(burst: u64, now_ns: u64) -> HttpCoreState fails { ServiceSetupError } {
+/// Builds a pre-configured `heme.capillary.CapillaryGate` wiring all HEME security, routing,
+/// load-control, and resilience components with explicit least-privilege bounds.
+pub fn build_core_state(
+    burst: u64,
+    now_ns: u64,
+) -> heme.capillary.CapillaryGate fails { ServiceSetupError } {
     let key = service_sip_key()
 
     let rate_guard = try {
         heme.neutrophil.BoundaryRateGuard.per_second(key, 2u64, burst, 1_024u64)?
     } catch {
-        heme.neutrophil.NeutrophilError.InvalidConfig
-        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
-        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
-        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
-        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
-        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
-        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
-        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
-        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
-        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
-        | heme.neutrophil.NeutrophilError.RateLimited { .. }
-        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
-            fail ServiceSetupError { stage: "neutrophil", detail: "invalid rate guard config" }
-        }
-    }
-
-    let json_cfg = heme.neutrophil.JsonGuardConfig {
-        max_bytes: 8_192u64,
-        max_depth: 32u64,
-        max_tokens: 1_024u64,
-        max_string_bytes: 1_024u64,
-        max_object_keys: 64u64,
+        e => fail ServiceSetupError { stage: "neutrophil", detail: "$e" }
     }
 
     let policy = heme.immune.PolicyEngine.with_defaults(key)
-    let policy_ok = try {
+    try {
         let r_orders = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
             rule_id: "allow-orders-writer",
             role: "order-writer",
@@ -208,19 +121,8 @@ pub fn build_core_state(burst: u64, now_ns: u64) -> HttpCoreState fails { Servic
         policy.add_rule(move r_orders)?
         policy.add_rule(move r_hooks)?
         policy.add_rule(move r_deny_suspended)?
-        true
     } catch {
-        heme.immune.ImmuneError.InvalidConfig { .. }
-        | heme.immune.ImmuneError.InvalidPolicy { .. }
-        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
-        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
-        | heme.immune.ImmuneError.AccessDenied { .. }
-        | heme.immune.ImmuneError.TenantMismatch { .. }
-        | heme.immune.ImmuneError.PrincipalMissing
-        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
-    }
-    if !policy_ok {
-        fail ServiceSetupError { stage: "immune", detail: "policy setup failed" }
+        e => fail ServiceSetupError { stage: "immune", detail: "$e" }
     }
 
     let net_scope = try {
@@ -228,71 +130,31 @@ pub fn build_core_state(burst: u64, now_ns: u64) -> HttpCoreState fails { Servic
         hosts.push("hooks.example.com")
         heme.capabilities.NetScope.https_only(move hosts)?
     } catch {
-        heme.capabilities.CapError.PathTraversal { .. }
-        | heme.capabilities.CapError.InvalidPath { .. }
-        | heme.capabilities.CapError.ReadOnlyViolation
-        | heme.capabilities.CapError.HostDenied { .. }
-        | heme.capabilities.CapError.PrivateIpBlocked { .. }
-        | heme.capabilities.CapError.SchemeDenied { .. }
-        | heme.capabilities.CapError.PortDenied { .. }
-        | heme.capabilities.CapError.InvalidUrl { .. }
-        | heme.capabilities.CapError.BudgetExhausted { .. }
-        | heme.capabilities.CapError.LeaseExpired
-        | heme.capabilities.CapError.AttenuationWidening
-        | heme.capabilities.CapError.InvalidConfig { .. } => {
-            fail ServiceSetupError { stage: "capabilities", detail: "net scope setup failed" }
-        }
+        e => fail ServiceSetupError { stage: "capabilities", detail: "$e" }
     }
 
     let endpoints = heme.chemokine.EndpointRegistry.with_defaults(key)
-    let ep_ok = try {
+    try {
         let ep_a = heme.chemokine.EndpointConfig.new("orders-east-1", "10.20.0.1:8443", "us-east-1a", 100u64)?
             .with_initial_rtt(1_500_000u64)
         let ep_b = heme.chemokine.EndpointConfig.new("orders-east-2", "10.20.0.2:8443", "us-east-1a", 100u64)?
             .with_initial_rtt(12_000_000u64)
         endpoints.register(move ep_a)?
         endpoints.register(move ep_b)?
-        true
     } catch {
-        heme.chemokine.ChemokineError.InvalidConfig
-        | heme.chemokine.ChemokineError.InvalidEndpoint
-        | heme.chemokine.ChemokineError.NoHealthyEndpoints
-        | heme.chemokine.ChemokineError.RegistryFull { .. }
-        | heme.chemokine.ChemokineError.EndpointNotFound
-        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-    }
-    if !ep_ok {
-        fail ServiceSetupError { stage: "chemokine", detail: "endpoint registry setup failed" }
+        e => fail ServiceSetupError { stage: "chemokine", detail: "$e" }
     }
 
+    let backoff = try {
+        heme.core.BasisPoints.new(5_000u64)?
+    } catch {
+        e => fail ServiceSetupError { stage: "core", detail: "$e" }
+    }
     let limiter = try {
-        let backoff = try {
-            heme.core.BasisPoints.new(5_000u64)?
-        } catch {
-            heme.core.CoreError.Empty
-            | heme.core.CoreError.TooLong { .. }
-            | heme.core.CoreError.InvalidChar { .. }
-            | heme.core.CoreError.ZeroLimit
-            | heme.core.CoreError.InvalidBounds
-            | heme.core.CoreError.Overflow
-            | heme.core.CoreError.LimitExceeded { .. }
-            | heme.core.CoreError.BudgetExhausted { .. }
-            | heme.core.CoreError.InvalidRatio { .. } => fail heme.t_reg.TregError.InvalidConfig
-        }
         let lcfg = heme.t_reg.AimdConfig.new(2u64, 16u64, 64u64, backoff, 50_000_000u64)?
         heme.t_reg.AimdLimiter.new(lcfg)?
     } catch {
-        heme.t_reg.TregError.InvalidConfig
-        | heme.t_reg.TregError.InvalidTenantId
-        | heme.t_reg.TregError.LimitReached { .. }
-        | heme.t_reg.TregError.QuotaExceeded { .. }
-        | heme.t_reg.TregError.TenantRegistryFull { .. }
-        | heme.t_reg.TregError.UnknownTenant
-        | heme.t_reg.TregError.DuplicateTenant
-        | heme.t_reg.TregError.InvalidSample
-        | heme.t_reg.TregError.AttenuationWidening => {
-            fail ServiceSetupError { stage: "t_reg", detail: "limiter setup failed" }
-        }
+        e => fail ServiceSetupError { stage: "t_reg", detail: "$e" }
     }
 
     let breaker = try {
@@ -305,539 +167,66 @@ pub fn build_core_state(burst: u64, now_ns: u64) -> HttpCoreState fails { Servic
             half_open_successes_to_close: 2u64,
         })?
     } catch {
-        heme.platelets.PlateletError.InvalidConfig
-        | heme.platelets.PlateletError.CircuitOpen { .. }
-        | heme.platelets.PlateletError.HalfOpenSaturated
-        | heme.platelets.PlateletError.BulkheadFull { .. }
-        | heme.platelets.PlateletError.BulkheadClosed
-        | heme.platelets.PlateletError.RateLimited { .. }
-        | heme.platelets.PlateletError.Timeout { .. }
-        | heme.platelets.PlateletError.Cancelled
-        | heme.platelets.PlateletError.HedgeBudgetExhausted
-        | heme.platelets.PlateletError.RegistryFull { .. } => {
-            fail ServiceSetupError { stage: "platelets", detail: "breaker setup failed" }
-        }
+        e => fail ServiceSetupError { stage: "platelets", detail: "$e" }
     }
 
-    HttpCoreState {
-        rate_guard,
-        json_cfg,
-        policy,
-        net_scope,
-        endpoints,
-        limiter,
-        breaker,
-        cascade: heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
-        p2c_seed: 1u64,
-        accepted_orders: 0u64,
+    let cap_cfg = heme.capillary.CapillaryConfig {
+        sip_key: key,
+        max_header_value_bytes: 1_024u64,
+        default_timeout_ns: 2_000_000_000u64,
+        preferred_zone: "us-east-1a",
+        json_cfg: heme.neutrophil.JsonGuardConfig {
+            max_bytes: 8_192u64,
+            max_depth: 32u64,
+            max_tokens: 1_024u64,
+            max_string_bytes: 1_024u64,
+            max_object_keys: 64u64,
+        },
     }
-}
-
-priv fn validate_optional_header(req: http.Request, name: str) -> Result<Option<str>, http.Response> {
-    match req.header(name) {
-        .None => .Ok(.None)
-        .Some(v) => {
-            let valid = try {
-                heme.neutrophil.validate_header_value(v, 1_024u64)?
-                true
-            } catch {
-                heme.neutrophil.NeutrophilError.InvalidConfig
-                | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
-                | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
-                | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
-                | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
-                | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
-                | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
-                | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
-                | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
-                | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
-                | heme.neutrophil.NeutrophilError.RateLimited { .. }
-                | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
-            }
-            if !valid {
-                .Err(http.Response.error_json(400u16, "NEU_HEADER_REJECTED", "invalid or unsafe HTTP header"))
-            } else {
-                .Ok(.Some(v))
-            }
-        }
-    }
-}
-
-priv fn validate_json_ingress(
-    body: [u8],
-    cfg: heme.neutrophil.JsonGuardConfig,
-) -> Option<http.Response> {
     try {
-        let _ = heme.neutrophil.validate_json_bytes(body, cfg)?
-        .None
+        heme.capillary.CapillaryGate.new(
+            cap_cfg,
+            move rate_guard,
+            move policy,
+            move net_scope,
+            move endpoints,
+            move limiter,
+            move breaker,
+            heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
+        )?
     } catch {
-        heme.neutrophil.NeutrophilError.PayloadTooLarge { .. } => {
-            .Some(http.Response.error_json(413u16, "NEU_PAYLOAD_TOO_LARGE", "JSON body exceeds byte limit"))
-        }
-        heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. } => {
-            .Some(http.Response.error_json(400u16, "NEU_JSON_DEPTH_EXCEEDED", "JSON nesting depth exceeded"))
-        }
-        heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
-        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
-        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
-        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
-        | heme.neutrophil.NeutrophilError.InvalidConfig
-        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
-        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
-        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
-        | heme.neutrophil.NeutrophilError.RateLimited { .. }
-        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
-            .Some(http.Response.error_json(400u16, "NEU_JSON_REJECTED", "JSON payload rejected by complexity guard"))
-        }
-    }
-}
-
-priv fn build_request_context(
-    corr_hdr: Option<str>,
-    tp_hdr: Option<str>,
-    subj_hdr: Option<str>,
-    tenant_hdr: Option<str>,
-    now_ns: u64,
-) -> Result<(heme.plasma.RequestContext, Option<str>), http.Response> {
-    let cid_str = match corr_hdr {
-        .Some(v) => v
-        .None => "req-default-0001"
-    }
-    let cid = try {
-        heme.core.CorrelationId.parse(cid_str)?
-    } catch {
-        heme.core.CoreError.Empty
-        | heme.core.CoreError.TooLong { .. }
-        | heme.core.CoreError.InvalidChar { .. }
-        | heme.core.CoreError.ZeroLimit
-        | heme.core.CoreError.InvalidBounds
-        | heme.core.CoreError.Overflow
-        | heme.core.CoreError.LimitExceeded { .. }
-        | heme.core.CoreError.BudgetExhausted { .. }
-        | heme.core.CoreError.InvalidRatio { .. } => {
-            return .Err(http.Response.error_json(400u16, "CORE_INVALID_CORRELATION", "invalid X-Correlation-Id"))
-        }
-    }
-
-    let ctx = heme.plasma.RequestContext.new(cid, service_sip_key())
-        .with_tighter_deadline(heme.core.deadline_at(now_ns, 2_000_000_000u64))
-
-    let formatted_tp: Option<str> = match tp_hdr {
-        .None => .None
-        .Some(tp_raw) => {
-            let parsed_opt: Option<std.log.SpanContext> = try {
-                .Some(heme.plasma.parse_traceparent(tp_raw)?)
-            } catch {
-                heme.plasma.PlasmaError.InvalidTraceparent
-                | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
-                | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
-                | heme.plasma.PlasmaError.KeyTooLong { .. }
-                | heme.plasma.PlasmaError.ValueTooLong { .. }
-                | heme.plasma.PlasmaError.InvalidKey
-                | heme.plasma.PlasmaError.SensitiveKeyRejected
-                | heme.plasma.PlasmaError.InvalidValue
-                | heme.plasma.PlasmaError.DeadlineWidened { .. }
-                | heme.plasma.PlasmaError.InvalidBaggageHeader
-                | heme.plasma.PlasmaError.InvalidPrincipal => .None
-            }
-            match parsed_opt {
-                .Some(span) => {
-                    ctx = ctx.with_span(span)
-                    .Some(heme.plasma.format_traceparent(span))
-                }
-                .None => {
-                    return .Err(http.Response.error_json(400u16, "PLASMA_INVALID_TRACEPARENT", "malformed W3C traceparent"))
-                }
-            }
-        }
-    }
-
-    match subj_hdr {
-        .Some(subj) => {
-            let princ_opt: Option<heme.plasma.PrincipalRef> = try {
-                .Some(heme.plasma.PrincipalRef.new(subj, tenant_hdr, "verified-header")?)
-            } catch {
-                heme.plasma.PlasmaError.InvalidPrincipal
-                | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
-                | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
-                | heme.plasma.PlasmaError.KeyTooLong { .. }
-                | heme.plasma.PlasmaError.ValueTooLong { .. }
-                | heme.plasma.PlasmaError.InvalidKey
-                | heme.plasma.PlasmaError.SensitiveKeyRejected
-                | heme.plasma.PlasmaError.InvalidValue
-                | heme.plasma.PlasmaError.DeadlineWidened { .. }
-                | heme.plasma.PlasmaError.InvalidTraceparent
-                | heme.plasma.PlasmaError.InvalidBaggageHeader => .None
-            }
-            match princ_opt {
-                .Some(p) => { ctx = ctx.with_principal(move p) }
-                .None => {
-                    return .Err(http.Response.error_json(400u16, "PLASMA_INVALID_PRINCIPAL", "invalid principal header"))
-                }
-            }
-        }
-        .None => ()
-    }
-
-    .Ok((ctx, formatted_tp))
-}
-
-priv fn attach_trace_headers(
-    move resp: http.Response,
-    cid_str: str,
-    tp_out: Option<str>,
-) -> http.Response {
-    let r = resp.with_header("X-Correlation-Id", cid_str)
-    match tp_out {
-        .Some(tp) => r.with_header("traceparent", tp)
-        .None => r
-    }
-}
-
-priv fn handle_order_in_ctx(
-    store: std.sync.Shared<std.sync.Mutex<HttpCoreState>>,
-    bh: heme.platelets.BulkheadHandle,
-    payload: OrderRequest,
-    move roles: Vec<str>,
-    priority: heme.coagulation.PriorityTier,
-    now_ns: u64,
-    tp_out: Option<str>,
-) -> http.Response needs { heme.plasma.Ctx } {
-    let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
-
-    // 1. Default-deny tenant-isolated authorization (`heme.immune`)
-    let authz_res: Result<str, str> = std.sync.Shared.with_mutex<HttpCoreState, Result<str, str>>(store, |mut st: HttpCoreState| -> Result<str, str> {
-        try {
-            let audit = heme.immune.authorize_in_ctx(
-                st.policy,
-                move roles,
-                "orders:write",
-                "orders/create",
-                .Some(payload.tenant.clone()),
-            )?
-            let rid = match audit.matched_rule_id() {
-                .Some(s) => s.to_owned()
-                .None => ""
-            }
-            .Ok(rid)
-        } catch {
-            heme.immune.ImmuneError.TenantMismatch { .. } => .Err("IMM_TENANT_MISMATCH")
-            heme.immune.ImmuneError.PrincipalMissing => .Err("IMM_PRINCIPAL_MISSING")
-            heme.immune.ImmuneError.AccessDenied { .. }
-            | heme.immune.ImmuneError.ResourceInvalid { .. }
-            | heme.immune.ImmuneError.RoleLimitExceeded { .. }
-            | heme.immune.ImmuneError.RuleLimitExceeded { .. }
-            | heme.immune.ImmuneError.InvalidPolicy { .. }
-            | heme.immune.ImmuneError.InvalidConfig { .. } => .Err("IMM_ACCESS_DENIED")
-        }
-    })
-    let matched_rule = match authz_res {
-        .Ok(rid) => rid
-        .Err(code) => {
-            return attach_trace_headers(
-                http.Response.error_json(403u16, code, "authorization denied"),
-                cid_str,
-                tp_out,
-            )
-        }
-    }
-
-    // 2. Bulkhead admission (`heme.platelets.BulkheadHandle` + `linear BulkheadPermit`)
-    let permit_opt: Option<heme.platelets.BulkheadPermit> = try {
-        .Some(bh.try_acquire()?)
-    } catch {
-        heme.platelets.PlateletError.BulkheadFull { .. }
-        | heme.platelets.PlateletError.BulkheadClosed
-        | heme.platelets.PlateletError.InvalidConfig
-        | heme.platelets.PlateletError.CircuitOpen { .. }
-        | heme.platelets.PlateletError.HalfOpenSaturated
-        | heme.platelets.PlateletError.RateLimited { .. }
-        | heme.platelets.PlateletError.Timeout { .. }
-        | heme.platelets.PlateletError.Cancelled
-        | heme.platelets.PlateletError.HedgeBudgetExhausted
-        | heme.platelets.PlateletError.RegistryFull { .. } => .None
-    }
-    let permit = match permit_opt {
-        .Some(p) => p
-        .None => {
-            return attach_trace_headers(
-                http.Response.error_json(503u16, "PLT_BULKHEAD_FULL", "service bulkhead saturated"),
-                cid_str,
-                tp_out,
-            )
-        }
-    }
-    defer heme.platelets.BulkheadHandle.release(bh, move permit)
-
-    // 3. Coagulation priority shedding + `heme.t_reg` AIMD lease + `heme.chemokine` P2C routing + `heme.platelets` CircuitBreaker
-    let exec_res: Result<str, (u16, str, str)> = std.sync.Shared.with_mutex<HttpCoreState, Result<str, (u16, str, str)>>(store, |mut st: HttpCoreState| -> Result<str, (u16, str, str)> {
-        let slot = st.p2c_seed % 10_000u64
-        match st.cascade.admit(priority, slot) {
-            .Err(heme.coagulation.CoagulationError.Isolated) => {
-                return .Err((503u16, "COAG_ISOLATED", "service isolated during containment"))
-            }
-            .Err(_) => {
-                return .Err((503u16, "COAG_SHED_BY_PRIORITY", "request shed by priority tier"))
-            }
-            .Ok(_) => ()
-        }
-
-        let lease = match st.limiter.try_acquire() {
-            .Ok(l) => l
-            .Err(_) => return .Err((503u16, "TREG_LIMIT_REACHED", "adaptive concurrency ceiling reached"))
-        }
-
-        let breaker_ticket_opt: Option<heme.platelets.BreakerTicket> = try {
-            let (tk, _) = st.breaker.allow(now_ns)?
-            .Some(move tk)
-        } catch {
-            heme.platelets.PlateletError.CircuitOpen { .. }
-            | heme.platelets.PlateletError.HalfOpenSaturated
-            | heme.platelets.PlateletError.InvalidConfig
-            | heme.platelets.PlateletError.BulkheadFull { .. }
-            | heme.platelets.PlateletError.BulkheadClosed
-            | heme.platelets.PlateletError.RateLimited { .. }
-            | heme.platelets.PlateletError.Timeout { .. }
-            | heme.platelets.PlateletError.Cancelled
-            | heme.platelets.PlateletError.HedgeBudgetExhausted
-            | heme.platelets.PlateletError.RegistryFull { .. } => .None
-        }
-        let ticket = match breaker_ticket_opt {
-            .Some(tk) => tk
-            .None => {
-                st.limiter.cancel(move lease)
-                return .Err((503u16, "PLT_CIRCUIT_OPEN", "downstream circuit breaker open"))
-            }
-        }
-
-        st.p2c_seed = heme.core.saturating_add_u64(st.p2c_seed, 1u64)
-        let seed = st.p2c_seed
-        let chosen_opt: Option<(heme.core.ComponentId, str)> = try {
-            let ep = heme.chemokine.select_p2c_ewma(st.endpoints, "us-east-1a", seed)?
-            .Some((ep.id.clone(), ep.id.as_str().to_owned()))
-        } catch {
-            heme.chemokine.ChemokineError.NoHealthyEndpoints
-            | heme.chemokine.ChemokineError.InvalidConfig
-            | heme.chemokine.ChemokineError.InvalidEndpoint
-            | heme.chemokine.ChemokineError.RegistryFull { .. }
-            | heme.chemokine.ChemokineError.EndpointNotFound
-            | heme.chemokine.ChemokineError.DuplicateEndpoint => .None
-        }
-
-        match chosen_opt {
-            .None => {
-                let _ = st.breaker.record_failure(move ticket, now_ns)
-                st.limiter.cancel(move lease)
-                .Err((503u16, "CHEMO_NO_HEALTHY_ENDPOINTS", "no healthy backend endpoints"))
-            }
-            .Some((ep_id, ep_name)) => {
-                let observed_rtt = 1_400_000u64
-                let _ = try {
-                    st.endpoints.record_rtt(ep_id, observed_rtt)?
-                    true
-                } catch {
-                    heme.chemokine.ChemokineError.EndpointNotFound
-                    | heme.chemokine.ChemokineError.InvalidConfig
-                    | heme.chemokine.ChemokineError.InvalidEndpoint
-                    | heme.chemokine.ChemokineError.NoHealthyEndpoints
-                    | heme.chemokine.ChemokineError.RegistryFull { .. }
-                    | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-                }
-                let _ = st.breaker.record_success(move ticket, now_ns)
-                let _ = try {
-                    st.limiter.complete_ok(move lease, observed_rtt)?
-                    true
-                } catch {
-                    heme.t_reg.TregError.InvalidConfig
-                    | heme.t_reg.TregError.InvalidTenantId
-                    | heme.t_reg.TregError.LimitReached { .. }
-                    | heme.t_reg.TregError.QuotaExceeded { .. }
-                    | heme.t_reg.TregError.TenantRegistryFull { .. }
-                    | heme.t_reg.TregError.UnknownTenant
-                    | heme.t_reg.TregError.DuplicateTenant
-                    | heme.t_reg.TregError.InvalidSample
-                    | heme.t_reg.TregError.AttenuationWidening => false
-                }
-                st.accepted_orders = heme.core.saturating_add_u64(st.accepted_orders, 1u64)
-                .Ok(ep_name)
-            }
-        }
-    })
-
-    match exec_res {
-        .Err((status, code, msg)) => attach_trace_headers(
-            http.Response.error_json(status, code, msg),
-            cid_str,
-            tp_out,
-        )
-        .Ok(upstream) => {
-            let resp_body = OrderResponse {
-                status: "accepted",
-                tenant: payload.tenant.clone(),
-                item: payload.item.clone(),
-                quantity: payload.quantity,
-                upstream,
-                correlation_id: cid_str.clone(),
-                audit_rule: matched_rule,
-            }
-            attach_trace_headers(http.Response.json(200u16, resp_body), cid_str, tp_out)
-        }
-    }
-}
-
-priv fn handle_webhook_in_ctx(
-    store: std.sync.Shared<std.sync.Mutex<HttpCoreState>>,
-    payload: WebhookRequest,
-    move roles: Vec<str>,
-    tp_out: Option<str>,
-) -> http.Response needs { heme.plasma.Ctx } {
-    let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
-    let principal = match heme.plasma.Ctx.principal() {
-        .Some(p) => p
-        .None => {
-            return attach_trace_headers(
-                http.Response.error_json(403u16, "IMM_PRINCIPAL_MISSING", "authenticated principal required"),
-                cid_str,
-                tp_out,
-            )
-        }
-    }
-
-    let check_res: Result<(str, u16), str> = std.sync.Shared.with_mutex<HttpCoreState, Result<(str, u16), str>>(store, |mut st: HttpCoreState| -> Result<(str, u16), str> {
-        try {
-            let authz_req = heme.immune.AuthzRequest.new(
-                move principal,
-                move roles,
-                "webhooks:dispatch",
-                "webhooks/egress",
-                .Some(payload.tenant.clone()),
-            )?
-            let (_, target) = heme.immune.authorize_net_url(
-                st.policy,
-                authz_req,
-                st.net_scope,
-                payload.target_url,
-            )?
-            .Ok((target.host().to_owned(), target.port()))
-        } catch {
-            heme.immune.ImmuneError.TenantMismatch { .. } => .Err("IMM_TENANT_MISMATCH")
-            heme.immune.ImmuneError.PrincipalMissing => .Err("IMM_PRINCIPAL_MISSING")
-            heme.immune.ImmuneError.AccessDenied { .. }
-            | heme.immune.ImmuneError.ResourceInvalid { .. }
-            | heme.immune.ImmuneError.RoleLimitExceeded { .. }
-            | heme.immune.ImmuneError.RuleLimitExceeded { .. }
-            | heme.immune.ImmuneError.InvalidPolicy { .. }
-            | heme.immune.ImmuneError.InvalidConfig { .. } => .Err("IMM_ACCESS_DENIED")
-            heme.capabilities.CapError.PrivateIpBlocked { .. } => .Err("CAP_PRIVATE_IP_BLOCKED")
-            heme.capabilities.CapError.SchemeDenied { .. } => .Err("CAP_SCHEME_DENIED")
-            heme.capabilities.CapError.HostDenied { .. } => .Err("CAP_HOST_DENIED")
-            heme.capabilities.CapError.PortDenied { .. }
-            | heme.capabilities.CapError.InvalidUrl { .. }
-            | heme.capabilities.CapError.PathTraversal { .. }
-            | heme.capabilities.CapError.InvalidPath { .. }
-            | heme.capabilities.CapError.ReadOnlyViolation
-            | heme.capabilities.CapError.BudgetExhausted { .. }
-            | heme.capabilities.CapError.LeaseExpired
-            | heme.capabilities.CapError.AttenuationWidening
-            | heme.capabilities.CapError.InvalidConfig { .. } => .Err("CAP_EGRESS_DENIED")
-        }
-    })
-
-    match check_res {
-        .Err(code) => attach_trace_headers(
-            http.Response.error_json(403u16, code, "webhook authorization or SSRF check failed"),
-            cid_str,
-            tp_out,
-        )
-        .Ok((host, port)) => {
-            let body = WebhookResponse {
-                status: "dispatched",
-                target_host: host,
-                target_port: port,
-                correlation_id: cid_str.clone(),
-            }
-            attach_trace_headers(http.Response.json(200u16, body), cid_str, tp_out)
-        }
+        e => fail ServiceSetupError { stage: "capillary", detail: "$e" }
     }
 }
 
 priv fn handle_admitted_request(
-    store: std.sync.Shared<std.sync.Mutex<HttpCoreState>>,
+    store: std.sync.Shared<std.sync.Mutex<heme.capillary.CapillaryGate>>,
     bh: heme.platelets.BulkheadHandle,
     mut req: http.Request,
     rid: u32,
 ) -> http.Response needs { std.sys.Clock } {
-    // 2. Frontline header sanitization (`heme.neutrophil` — rejects CRLF, NUL, CTL, UTF-8 bidi overrides)
-    let client_hdr = match validate_optional_header(req, "X-Client-Key") { .Ok(v) => v, .Err(r) => return r }
-    let corr_hdr = match validate_optional_header(req, "X-Correlation-Id") { .Ok(v) => v, .Err(r) => return r }
-    let tp_hdr = match validate_optional_header(req, "traceparent") { .Ok(v) => v, .Err(r) => return r }
-    let subj_hdr = match validate_optional_header(req, "X-Subject") { .Ok(v) => v, .Err(r) => return r }
-    let tenant_hdr = match validate_optional_header(req, "X-Tenant") { .Ok(v) => v, .Err(r) => return r }
-    let role_hdr = match validate_optional_header(req, "X-Role") { .Ok(v) => v, .Err(r) => return r }
-    let prio_hdr = match validate_optional_header(req, "X-Priority") { .Ok(v) => v, .Err(r) => return r }
-
-    let client_key = match client_hdr {
-        .Some(k) => k
-        .None => "default-client"
-    }
     let now_ns = std.sys.Clock.now()
 
-    // 3. HashDoS-safe boundary rate limit (`heme.neutrophil.BoundaryRateGuard`) + JSON-bomb config read
-    let (rate_err, json_cfg) = std.sync.Shared.with_mutex<HttpCoreState, (Option<(u16, str, str, u64)>, heme.neutrophil.JsonGuardConfig)>(store, |mut st: HttpCoreState| -> (Option<(u16, str, str, u64)>, heme.neutrophil.JsonGuardConfig) {
-        let err_opt: Option<(u16, str, str, u64)> = try {
-            st.rate_guard.enforce_client(client_key, now_ns)?
-            .None
-        } catch {
-            heme.neutrophil.NeutrophilError.RateLimited { retry_after_ns } => {
-                .Some((429u16, "NEU_RATE_LIMITED", "client rate limit exceeded", retry_after_ns))
+    // 1. Frontline headers, rate-limit, zero-alloc JSON-bomb guard & plasma context (`heme.capillary`)
+    let pre_res: Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError>>(
+        store,
+        |mut g: heme.capillary.CapillaryGate| -> Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError> {
+            try {
+                .Ok(g.preflight_http(req, now_ns, true)?)
+            } catch {
+                e => .Err(e)
             }
-            heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
-                .Some((429u16, "NEU_CLIENT_REGISTRY_FULL", "rate guard table saturated", 1_000_000_000u64))
-            }
-            heme.neutrophil.NeutrophilError.InvalidConfig
-            | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
-            | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
-            | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
-            | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
-            | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
-            | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
-            | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
-            | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
-            | heme.neutrophil.NeutrophilError.JsonMalformed { .. } => {
-                .Some((400u16, "NEU_INVALID_CLIENT", "invalid X-Client-Key header", 0u64))
-            }
-        }
-        (err_opt, st.json_cfg)
-    })
-    match rate_err {
-        .Some((status, code, msg, wait_ns)) => {
-            let resp = http.Response.error_json(status, code, msg)
-            if status == 429u16 {
-                let secs = (wait_ns + 999_999_999u64) / 1_000_000_000u64
-                let retry_s = if secs == 0u64 { 1u64 } else { secs }
-                return resp.with_header("Retry-After", u64_to_str(retry_s))
-            }
-            return resp
-        }
-        .None => ()
+        },
+    )
+    let ext = match pre_res {
+        .Ok(v) => v
+        .Err(err) => return heme.capillary.error_to_http_response(err)
     }
 
-    // 4. Zero-allocation streaming JSON complexity & bomb pre-screen BEFORE `std.json` decode!
-    match validate_json_ingress(req.body_bytes(), json_cfg) {
-        .Some(resp) => return resp
-        .None => ()
-    }
-
-    // 5. Request context propagation (`heme.plasma.Ctx.Scoped`)
-    let (req_ctx, tp_out) = match build_request_context(corr_hdr, tp_hdr, subj_hdr, tenant_hdr, now_ns) {
-        .Ok(pair) => pair
-        .Err(resp) => return resp
-    }
-    let roles: Vec<str> = Vec.new()
-    match role_hdr {
-        .Some(r) => roles.push(r)
-        .None => ()
-    }
+    let tp_out = ext.traceparent_echo
+    let roles = ext.roles
+    let priority = ext.priority
+    let req_ctx = ext.ctx
 
     if rid == ROUTE_ORDERS {
         let payload_res: Result<OrderRequest, http.Response> = try {
@@ -849,9 +238,77 @@ priv fn handle_admitted_request(
             .Ok(p) => p
             .Err(resp) => return resp
         }
-        let priority = parse_priority(prio_hdr)
+
         provide { heme.plasma.Ctx.Scoped(move req_ctx) } {
-            handle_order_in_ctx(store, bh, payload, move roles, priority, now_ns, tp_out)
+            let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
+
+            let auth_res: Result<str, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<str, heme.capillary.CapillaryError>>(
+                store,
+                |mut g: heme.capillary.CapillaryGate| -> Result<str, heme.capillary.CapillaryError> {
+                    try {
+                        .Ok(g.authorize_in_ctx(move roles, heme.capillary.RoutePolicyTarget {
+                            action: "orders:write",
+                            resource: "orders/create",
+                            target_tenant: .Some(payload.tenant.clone()),
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )
+            let matched_rule = match auth_res {
+                .Ok(rule) => rule
+                .Err(err) => return heme.capillary.attach_trace_headers(
+                    heme.capillary.error_to_http_response(err),
+                    cid_str,
+                    tp_out,
+                )
+            }
+
+            let bh_res: Result<heme.platelets.BulkheadPermit, heme.capillary.CapillaryError> = try {
+                .Ok(heme.capillary.try_acquire_bulkhead(bh)?)
+            } catch {
+                e => .Err(e)
+            }
+            let permit = match bh_res {
+                .Ok(p) => p
+                .Err(err) => return heme.capillary.attach_trace_headers(
+                    heme.capillary.error_to_http_response(err),
+                    cid_str,
+                    tp_out,
+                )
+            }
+            defer heme.platelets.BulkheadHandle.release(bh, move permit)
+
+            let disp_res: Result<str, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<str, heme.capillary.CapillaryError>>(
+                store,
+                |mut g: heme.capillary.CapillaryGate| -> Result<str, heme.capillary.CapillaryError> {
+                    try {
+                        .Ok(g.dispatch_protected(priority, 1_400_000u64, now_ns)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )
+            match disp_res {
+                .Err(err) => heme.capillary.attach_trace_headers(
+                    heme.capillary.error_to_http_response(err),
+                    cid_str,
+                    tp_out,
+                )
+                .Ok(upstream) => {
+                    let body = OrderResponse {
+                        status: "accepted",
+                        tenant: payload.tenant.clone(),
+                        item: payload.item.clone(),
+                        quantity: payload.quantity,
+                        upstream,
+                        correlation_id: cid_str.clone(),
+                        audit_rule: matched_rule,
+                    }
+                    heme.capillary.attach_trace_headers(http.Response.json(200u16, body), cid_str, tp_out)
+                }
+            }
         }
     } else {
         let payload_res: Result<WebhookRequest, http.Response> = try {
@@ -863,16 +320,50 @@ priv fn handle_admitted_request(
             .Ok(p) => p
             .Err(resp) => return resp
         }
+
         provide { heme.plasma.Ctx.Scoped(move req_ctx) } {
-            handle_webhook_in_ctx(store, payload, move roles, tp_out)
+            let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
+            let eg_res: Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError>>(
+                store,
+                |mut g: heme.capillary.CapillaryGate| -> Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError> {
+                    try {
+                        .Ok(g.authorize_egress_in_ctx(
+                            move roles,
+                            heme.capillary.RoutePolicyTarget {
+                                action: "webhooks:dispatch",
+                                resource: "webhooks/egress",
+                                target_tenant: .Some(payload.tenant.clone()),
+                            },
+                            payload.target_url,
+                        )?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                },
+            )
+            match eg_res {
+                .Err(err) => heme.capillary.attach_trace_headers(
+                    heme.capillary.error_to_http_response(err),
+                    cid_str,
+                    tp_out,
+                )
+                .Ok(out) => {
+                    let body = WebhookResponse {
+                        status: "dispatched",
+                        target_host: out.host,
+                        target_port: out.port,
+                        correlation_id: cid_str.clone(),
+                    }
+                    heme.capillary.attach_trace_headers(http.Response.json(200u16, body), cid_str, tp_out)
+                }
+            }
         }
     }
 }
 
-/// Official Blood `http.App` layer wiring all HEME perimeter, authorization, SSRF, load-control,
-/// routing, resilience, and lifecycle probes onto a single zero-socket-testable HTTP server.
+/// Official Blood `http.App` layer backed by `heme.capillary.CapillaryGate` and `DrainCoordinator`.
 pub layer HemeHttpApp(
-    store: std.sync.Shared<std.sync.Mutex<HttpCoreState>>,
+    store: std.sync.Shared<std.sync.Mutex<heme.capillary.CapillaryGate>>,
     drain: std.sync.Shared<heme.lifecycle.DrainCoordinator>,
     bh: heme.platelets.BulkheadHandle,
 ): http.App needs { std.sys.Clock } {
@@ -890,31 +381,24 @@ pub layer HemeHttpApp(
 
         let rid = req.route_id()
         if rid == ROUTE_HEALTHZ {
-            let (live, ph) = drain.with { d => (d.is_live(), d.phase()) }
-            let stage = std.sync.Shared.with_mutex<HttpCoreState, heme.coagulation.ContainmentStage>(store, |mut st: HttpCoreState| -> heme.coagulation.ContainmentStage { st.cascade.stage() })
-            let status: u16 = if live { 200u16 } else { 503u16 }
-            return http.Response.json(status, ProbeResponse {
-                status: if live { "alive" } else { "unhealthy" },
-                phase: phase_str(ph),
-                stage: stage_str(stage),
-            })
+            let stage = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, heme.coagulation.ContainmentStage>(
+                store,
+                |mut g: heme.capillary.CapillaryGate| -> heme.coagulation.ContainmentStage { g.cascade.stage() },
+            )
+            return drain.with { d => heme.capillary.healthz_response(d, stage) }
         }
 
         if rid == ROUTE_READYZ {
-            let (drain_ready, ph) = drain.with { d => (d.is_ready(), d.phase()) }
-            let (coag_ready, stage) = std.sync.Shared.with_mutex<HttpCoreState, (bool, heme.coagulation.ContainmentStage)>(store, |mut st: HttpCoreState| -> (bool, heme.coagulation.ContainmentStage) {
-                (st.cascade.readiness() == .Ready, st.cascade.stage())
-            })
-            let ok = drain_ready && coag_ready
-            let status: u16 = if ok { 200u16 } else { 503u16 }
-            return http.Response.json(status, ProbeResponse {
-                status: if ok { "ready" } else { "not_ready" },
-                phase: phase_str(ph),
-                stage: stage_str(stage),
-            })
+            return drain.with { d =>
+                std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, http.Response>(
+                    store,
+                    |mut g: heme.capillary.CapillaryGate| -> http.Response {
+                        heme.capillary.readyz_response(d, g.cascade)
+                    },
+                )
+            }
         }
 
-        // 1. Lifecycle drain admission guard (`linear DrainGuard` created & consumed inside `drain.with`)
         drain.with { d =>
             match d.enter_work() {
                 .None => http.Response.error_json(503u16, "SVC_DRAINING", "service is draining")
@@ -927,36 +411,23 @@ pub layer HemeHttpApp(
     }
 }
 
-/// Runs the complete deterministic, zero-socket HTTP/1.1 self-verification dispatch across all
-/// HEME middleware layers and returns an `HttpDemoReport`.
+/// Runs the complete deterministic, zero-socket HTTP/1.1 self-verification dispatch across
+/// `heme.capillary` and returns an `HttpDemoReport`.
 pub fn run_http_service_demo() -> HttpDemoReport needs { std.sys.Clock, std.sys.Clock.TestControl } fails { ServiceSetupError } {
     std.sys.Clock.Test.reset()
     std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000i64 })
     let start_ns = std.sys.Clock.now()
 
     let core_state = build_core_state(2u64, start_ns)?
-    let store = std.sync.Shared.new_mutex<HttpCoreState>(move core_state)
+    let store = std.sync.Shared.new_mutex<heme.capillary.CapillaryGate>(move core_state)
     defer std.sync.Shared.release_mutex(move store)
 
     let drain_raw = heme.lifecycle.DrainCoordinator.new()
-    let drain_ok = try {
+    try {
         drain_raw.mark_starting()?
         drain_raw.mark_ready()?
-        true
     } catch {
-        heme.lifecycle.LifecycleError.InvalidTransition { .. }
-        | heme.lifecycle.LifecycleError.DuplicateComponent { .. }
-        | heme.lifecycle.LifecycleError.MissingDependency { .. }
-        | heme.lifecycle.LifecycleError.DependencyCycle { .. }
-        | heme.lifecycle.LifecycleError.TooManyComponents { .. }
-        | heme.lifecycle.LifecycleError.DrainTimeout { .. }
-        | heme.lifecycle.LifecycleError.RestartIntensityExceeded { .. }
-        | heme.lifecycle.LifecycleError.Cancelled { .. }
-        | heme.lifecycle.LifecycleError.DeadlineExceeded { .. }
-        | heme.lifecycle.LifecycleError.InvalidConfig { .. } => false
-    }
-    if !drain_ok {
-        fail ServiceSetupError { stage: "lifecycle", detail: "drain coordinator failed to enter Ready" }
+        e => fail ServiceSetupError { stage: "lifecycle", detail: "$e" }
     }
     let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
     defer std.sync.Shared.release(move drain)
@@ -964,18 +435,7 @@ pub fn run_http_service_demo() -> HttpDemoReport needs { std.sys.Clock, std.sys.
     let bh = try {
         heme.platelets.Bulkhead.new(8u64)?
     } catch {
-        heme.platelets.PlateletError.InvalidConfig
-        | heme.platelets.PlateletError.CircuitOpen { .. }
-        | heme.platelets.PlateletError.HalfOpenSaturated
-        | heme.platelets.PlateletError.BulkheadFull { .. }
-        | heme.platelets.PlateletError.BulkheadClosed
-        | heme.platelets.PlateletError.RateLimited { .. }
-        | heme.platelets.PlateletError.Timeout { .. }
-        | heme.platelets.PlateletError.Cancelled
-        | heme.platelets.PlateletError.HedgeBudgetExhausted
-        | heme.platelets.PlateletError.RegistryFull { .. } => {
-            fail ServiceSetupError { stage: "platelets", detail: "bulkhead setup failed" }
-        }
+        e => fail ServiceSetupError { stage: "platelets", detail: "$e" }
     }
     defer heme.platelets.Bulkhead.close(move bh)
     let bh_handle = bh.handle()
@@ -1015,7 +475,7 @@ pub fn run_http_service_demo() -> HttpDemoReport needs { std.sys.Clock, std.sys.
         let crlf_wire = std.bytes.of_str("POST /api/v1/orders HTTP/1.1\r\nHost: localhost\r\nX-Bad: 1\rX-Split: 2\r\nContent-Length: 2\r\n\r\n{}")
         let res_crlf = http.call_raw(crlf_wire.view_of(), cfg)
 
-        // 4. UTF-8 bidi-override header injection (`U+202E` RLO) caught by `heme.neutrophil` -> 400
+        // 4. UTF-8 bidi-override header injection (`U+202E` RLO) caught by `heme.capillary` -> 400
         let bidi_buf = std.bytes.Bytes.new()
         bidi_buf.push_str("client-")
         bidi_buf.push_bytes([0xE2u8, 0x80u8, 0xAEu8])
@@ -1028,7 +488,7 @@ pub fn run_http_service_demo() -> HttpDemoReport needs { std.sys.Clock, std.sys.
             cfg,
         )
 
-        // 5. 2,048-deep JSON nesting bomb caught in O(n) / 0 allocs by `heme.neutrophil` -> 400
+        // 5. 2,048-deep JSON nesting bomb caught in O(n) / 0 allocs -> 400
         let deep_bomb = std.text.concat(std.text.repeat("[", 2_048u64), std.text.repeat("]", 2_048u64))
         let res_bomb = http.call_req(
             http.TestReq.post("/api/v1/orders")
