@@ -1,0 +1,355 @@
+/// Comprehensive, 100% pure-VM (`caps: []`, `test_caps: []`, zero `sleep()`) unit, boundary,
+/// adversarial self-verification, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests
+/// for `heme.test`.
+namespace heme.test
+
+// ---------------------------------------------------------------------------
+// 1. Error taxonomy & ClassifyError mapping
+// ---------------------------------------------------------------------------
+
+test "test_error classifies cleanly via heme.core.ClassifyError and preserves InjectedFault class" {
+    assert heme.core.ClassifyError.error_class(TestError.InvalidConfig) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(TestError.InvalidRange { min: 5u64, max: 2u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(TestError.ClockBackwards { current_ns: 10u64, requested_ns: 5u64 }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(TestError.FixtureFailed) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(TestError.EmptyHostList) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(TestError.TooManyHosts { max: 64u64, actual: 65u64 }) == .BudgetExceeded
+
+    let fault = TestError.InjectedFault { class: .Overloaded, call_index: 3u64 }
+    assert heme.core.ClassifyError.error_class(fault) == .Overloaded
+    assert heme.core.ClassifyError.is_retryable(fault)
+    assert TestError.code(fault) == "TEST_INJECTED_FAULT"
+    let he = fault.to_heme_error("simulated overload")
+    assert he.class == .Overloaded && he.code == "TEST_INJECTED_FAULT"
+
+    let non_retry = TestError.InjectedFault { class: .Forbidden, call_index: 1u64 }
+    assert !heme.core.ClassifyError.is_retryable(non_retry)
+}
+
+// ---------------------------------------------------------------------------
+// 2. DeterministicRng reproducibility, edge seeds, unbiased ranges & fork
+// ---------------------------------------------------------------------------
+
+test "deterministic_rng is bit-identical across seeds including 0 and u64.MAX" {
+    let a0 = DeterministicRng.new(0u64)
+    let b0 = DeterministicRng.new(0u64)
+    assert a0.seed() == 0u64 && a0.steps() == 0u64
+    for _ in 0u64..16u64 {
+        let va = a0.next_u64()
+        let vb = b0.next_u64()
+        assert va == vb
+    }
+    assert a0.steps() == 16u64
+
+    let amax = DeterministicRng.new(std.u64.MAX)
+    let bmax = DeterministicRng.new(std.u64.MAX)
+    assert amax.next_u64() == bmax.next_u64()
+
+    // Label seeding reproducibility and validation
+    let l1 = DeterministicRng.from_label("wave7-scenario-alpha")?
+    let l2 = DeterministicRng.from_label("wave7-scenario-alpha")?
+    assert l1.seed() == l2.seed()
+    assert l1.next_u64() == l2.next_u64()
+
+    let empty_label = match try DeterministicRng.from_label("") {
+        .Ok(_) => false
+        .Err(TestError.InvalidConfig) => true
+        .Err(_) => false
+    }
+    assert empty_label
+
+    // Bounds validation & overflow-free top-end range
+    let zero_bound = match try a0.next_bounded(0u64) {
+        .Ok(_) => false
+        .Err(TestError.InvalidRange { min: 0u64, max: 0u64 }) => true
+        .Err(_) => false
+    }
+    let inv_range = match try a0.next_range(10u64, 10u64) {
+        .Ok(_) => false
+        .Err(TestError.InvalidRange { min: 10u64, max: 10u64 }) => true
+        .Err(_) => false
+    }
+    assert zero_bound && inv_range
+    assert a0.next_bounded(1u64)? == 0u64
+
+    let hi_min = std.u64.MAX - 4u64
+    for _ in 0u64..16u64 {
+        let v = a0.next_range(hi_min, std.u64.MAX)?
+        assert v >= hi_min && v < std.u64.MAX
+    }
+
+    // BasisPoints boolean draws: 0 bps always false, 10_000 bps always true
+    let bp0 = heme.core.BasisPoints.new(0u64)?
+    let bp100 = heme.core.BasisPoints.new(10_000u64)?
+    let bp50 = heme.core.BasisPoints.new(5_000u64)?
+    let trues = 0u64
+    for _ in 0u64..64u64 {
+        assert !a0.next_bool_bps(bp0)
+        assert a0.next_bool_bps(bp100)
+        if a0.next_bool_bps(bp50) { trues = trues + 1u64 }
+    }
+    assert trues > 10u64 && trues < 54u64
+
+    // Fork creates distinct deterministic stream
+    let f1 = DeterministicRng.new(42u64)
+    let f2 = DeterministicRng.new(42u64)
+    let c1 = f1.fork()
+    let c2 = f2.fork()
+    assert c1.next_u64() == c2.next_u64()
+    let m1 = heme.core.secure_map_with_key<str, u64>(deterministic_sip_key(99u64))
+    let m2 = heme.core.secure_map_with_key<str, u64>(deterministic_sip_key(99u64))
+    m1.insert("k", 1u64)
+    m2.insert("k", 1u64)
+    assert m1.get_view_str("k") == m2.get_view_str("k")
+}
+
+// ---------------------------------------------------------------------------
+// 3. TestClock monotonicity, saturation & deadlines
+// ---------------------------------------------------------------------------
+
+test "test_clock enforces monotonicity, saturating overflow, and deadline checks" {
+    let clk = TestClock.with_default_start()
+    assert clk.now_ns() == DEFAULT_TEST_START_NS
+    assert clk.start_ns() == DEFAULT_TEST_START_NS
+    assert clk.elapsed_since_start_ns() == 0u64
+    assert clk.advances() == 0u64
+
+    let dl = clk.deadline_after(500_000_000u64)
+    assert !clk.is_expired(dl)
+    let _ = clk.advance_ms(250u64)
+    assert !clk.is_expired(dl)
+    let _ = clk.advance_ms(250u64)
+    assert clk.is_expired(dl)
+    assert clk.elapsed_since_start_ns() == 500_000_000u64
+    assert clk.advances() == 2u64
+
+    // Backward set MUST fail closed
+    let backwards = match try clk.set(DEFAULT_TEST_START_NS) {
+        .Ok(_) => false
+        .Err(TestError.ClockBackwards { current_ns, requested_ns }) => {
+            current_ns == DEFAULT_TEST_START_NS + 500_000_000u64
+                && requested_ns == DEFAULT_TEST_START_NS
+        }
+        .Err(_) => false
+    }
+    assert backwards
+    let _ = clk.set(DEFAULT_TEST_START_NS + 1_000_000_000u64)?
+    assert clk.now_ns() == DEFAULT_TEST_START_NS + 1_000_000_000u64
+
+    // Saturating advance never traps on u64.MAX
+    let _ = clk.advance(std.u64.MAX)
+    assert clk.now_ns() == std.u64.MAX
+}
+
+// ---------------------------------------------------------------------------
+// 4. FaultScript schedules & counter conservation
+// ---------------------------------------------------------------------------
+
+test "fault_script executes all FaultMode schedules deterministically and validates periods" {
+    let bad_zero = match try FaultScript.new(.FailEveryN { period: 0u64, class: .Transient }) {
+        .Ok(_) => false
+        .Err(TestError.InvalidConfig) => true
+        .Err(_) => false
+    }
+    let bad_big = match try FaultScript.new(.FailEveryN { period: MAX_FAULT_PERIOD + 1u64, class: .Transient }) {
+        .Ok(_) => false
+        .Err(TestError.InvalidConfig) => true
+        .Err(_) => false
+    }
+    assert bad_zero && bad_big
+
+    // AlwaysOk
+    let ok_s = FaultScript.always_ok()
+    assert ok_s.next_outcome() is .Ok(())
+    assert ok_s.total_calls() == 1u64 && ok_s.total_failures() == 0u64 && ok_s.total_successes() == 1u64
+
+    // FailFirstN(2)
+    let first2 = FaultScript.new(.FailFirstN { n: 2u64, class: .Timeout })?
+    assert first2.next_error() == .Err(.InjectedFault { class: .Timeout, call_index: 1u64 })
+    assert first2.next_error() == .Err(.InjectedFault { class: .Timeout, call_index: 2u64 })
+    assert first2.next_error() == .Ok(())
+    assert first2.total_calls() == 3u64 && first2.total_failures() == 2u64 && first2.total_successes() == 1u64
+    first2.reset()
+    assert first2.total_calls() == 0u64 && first2.total_failures() == 0u64
+    assert first2.next_error() == .Err(.InjectedFault { class: .Timeout, call_index: 1u64 })
+
+    // FailEveryN(3)
+    let every3 = FaultScript.new(.FailEveryN { period: 3u64, class: .Overloaded })?
+    assert every3.next_error() is .Ok(())
+    assert every3.next_error() is .Ok(())
+    assert every3.next_error() == .Err(.InjectedFault { class: .Overloaded, call_index: 3u64 })
+    assert every3.next_error() is .Ok(())
+
+    // FailSequence(0b1010 -> 0-based calls 1 and 3 fail, i.e., 1-based calls 2 and 4)
+    let seq = FaultScript.new(.FailSequence { mask: 0b1010u64, class: .Transient })?
+    assert seq.next_error() is .Ok(())
+    assert seq.next_error() is .Err(_)
+    assert seq.next_error() is .Ok(())
+    assert seq.next_error() is .Err(_)
+    assert seq.next_error() is .Ok(())
+
+    // FailAfterN(1)
+    let after1 = FaultScript.new(.FailAfterN { ok_calls: 1u64, class: .Internal })?
+    assert after1.next_outcome() is .Ok(())
+    let err_out = after1.next_outcome()
+    assert err_out is .Err(_)
+
+    // AlwaysFail
+    let always_f = FaultScript.new(.AlwaysFail { class: .Forbidden })?
+    assert always_f.next_error() == .Err(.InjectedFault { class: .Forbidden, call_index: 1u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 5. LatencyScript schedules & overflow safety
+// ---------------------------------------------------------------------------
+
+test "latency_script emits deterministic constant, spike, and saturating ramp RTTs" {
+    let bad_c = match try LatencyScript.new(.Constant { rtt_ns: 0u64 }) { .Ok(_) => false, .Err(_) => true }
+    let bad_s = match try LatencyScript.new(.SpikeEveryN { base_ns: 100u64, spike_ns: 50u64, period: 2u64 }) { .Ok(_) => false, .Err(_) => true }
+    let bad_r = match try LatencyScript.new(.Ramp { start_ns: 100u64, step_ns: 10u64, max_ns: 50u64 }) { .Ok(_) => false, .Err(_) => true }
+    assert bad_c && bad_s && bad_r
+
+    let c = LatencyScript.new(.Constant { rtt_ns: 500_000u64 })?
+    assert c.next_rtt_ns() == 500_000u64 && c.next_rtt_ns() == 500_000u64
+    assert c.sample_count() == 2u64
+    c.reset()
+    assert c.sample_count() == 0u64
+
+    let sp = LatencyScript.new(.SpikeEveryN { base_ns: 1_000u64, spike_ns: 50_000u64, period: 3u64 })?
+    assert sp.next_rtt_ns() == 1_000u64
+    assert sp.next_rtt_ns() == 1_000u64
+    assert sp.next_rtt_ns() == 50_000u64
+    assert sp.next_rtt_ns() == 1_000u64
+
+    let ramp = LatencyScript.new(.Ramp { start_ns: 10u64, step_ns: 15u64, max_ns: 35u64 })?
+    assert ramp.next_rtt_ns() == 10u64
+    assert ramp.next_rtt_ns() == 25u64
+    assert ramp.next_rtt_ns() == 35u64
+    assert ramp.next_rtt_ns() == 35u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. FixtureBuilder & SecurityVectors self-verification against heme.capabilities
+// ---------------------------------------------------------------------------
+
+test "fixture_builder constructs valid contexts/scopes and SecurityVectors all fail closed" {
+    let fb = FixtureBuilder.new(77u64)
+    let ctx = fb.request_context("corr-test-01", .Some("tenant-a"), .Some("svc-a"), .Some(5_000u64))?
+    assert ctx.correlation_id.as_str() == "corr-test-01"
+    assert ctx.deadline_ns == .Some(5_000u64)
+    assert ctx.principal is .Some(_)
+
+    let empty_hosts: [str; 0] = []
+    let empty_err = match try fb.scoped_https(empty_hosts) {
+        .Ok(_) => false
+        .Err(TestError.EmptyHostList) => true
+        .Err(_) => false
+    }
+    assert empty_err
+
+    // Self-verify EVERY SecurityVectors.ssrf_urls() entry fails closed against NetScope
+    let allowed_hosts: [str; 1] = ["api.example.com"]
+    let net = fb.scoped_https(allowed_hosts)?
+    let ssrf = SecurityVectors.ssrf_urls()
+    assert ssrf.len() == 15u64
+    for i in 0u64..ssrf.len() {
+        let blocked = match try net.check_url(ssrf[i]) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked
+    }
+    let clean_target = net.check_url("https://api.example.com/v1/ok")?
+    assert clean_target.host() == "api.example.com"
+
+    // Self-verify EVERY SecurityVectors.path_escapes() entry fails closed against FsScope
+    let fs = fb.scoped_fs("/srv/sandbox")?
+    let fs_ro = fb.scoped_fs_read_only("/srv/sandbox")?
+    let escapes = SecurityVectors.path_escapes()
+    assert escapes.len() == 16u64
+    assert escapes[7].len() == 23u64 && escapes[10].len() == 6u64
+    for i in 0u64..escapes.len() {
+        let blocked_rw = match try fs.resolve_write(escapes[i]) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        let blocked_ro = match try fs_ro.resolve_read(escapes[i]) {
+            .Ok(_) => false
+            .Err(_) => true
+        }
+        assert blocked_rw && blocked_ro
+    }
+
+    // Verify remaining SecurityVectors corpora are well-formed and populated
+    assert SecurityVectors.hostile_headers().len() == 9u64
+    assert SecurityVectors.sql_injections().len() == 6u64
+    let bombs = SecurityVectors.json_bombs(64u64)
+    assert bombs.len() == 5u64 && bombs[0].len() == 128u64
+    assert SecurityVectors.sensitive_keys().len() == 8u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_test_hot_paths() -> bool {
+    let rng = DeterministicRng.new(12345u64)
+    let _ = rng.next_u64()
+    let clk = TestClock.new(1_000u64)
+    let dl = clk.deadline_after(500u64)
+    let _ = clk.advance(500u64)
+    let exp = clk.is_expired(dl)
+
+    let fs = FaultScript.always_ok()
+    let ok = fs.next_error() is .Ok(())
+    let lat = LatencyScript {
+        schedule: .Ramp { start_ns: 10u64, step_ns: 5u64, max_ns: 50u64 },
+        samples: 0u64,
+    }
+    let r = lat.next_rtt_ns()
+    exp && ok && r == 10u64
+}
+
+test "hot paths execute with zero heap allocations" {
+    assert check_zero_alloc_test_hot_paths()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Pure-VM std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+test "property: deterministic_rng range bounds and cross-instance reproducibility" (seed: u64, mut tape: std.Tape) {
+    let a = DeterministicRng.new(seed)
+    let b = DeterministicRng.new(seed)
+    let steps = 1u64 + tape.pick(12u64)
+    for _ in 0u64..steps {
+        let lo = tape.pick(1_000u64)
+        let span = 1u64 + tape.pick(1_000u64)
+        let hi = lo + span
+        let va = a.next_range(lo, hi)?
+        let vb = b.next_range(lo, hi)?
+        assert va == vb && va >= lo && va < hi
+    }
+}
+
+test "property: fault_script, latency_script, and test_clock preserve conservation and monotonicity" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let period = 1u64 + tape.pick(8u64)
+    let fs = FaultScript.new(.FailEveryN { period, class: .Transient })?
+    let ls = LatencyScript.new(.SpikeEveryN { base_ns: 100u64, spike_ns: 5_000u64, period })?
+    let clk = TestClock.with_default_start()
+
+    let ops = 1u64 + tape.pick(24u64)
+    let prev_ts = clk.now_ns()
+    for _ in 0u64..ops {
+        let _ = fs.next_error()
+        let rtt = ls.next_rtt_ns()
+        assert rtt == 100u64 || rtt == 5_000u64
+        let next_ts = clk.advance(rtt)
+        assert next_ts >= prev_ts
+        prev_ts = next_ts
+        assert fs.total_calls() == fs.total_failures() + fs.total_successes()
+    }
+    assert fs.total_calls() == ops && ls.sample_count() == ops
+}

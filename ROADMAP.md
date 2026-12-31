@@ -14,11 +14,13 @@
 | **Phase 1** | System Architecture, Module Contracts & ADRs | **Complete (Verified)** | `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `MODULE_SPECS.md`, `DEPENDENCY_GRAPH.md`, `ADR-0001`–`ADR-0008`, live multi-package workspace probe |
 | **Phase 2** | Repository Foundation, Workspace & CI/CD | **Complete & Merged (PR #1)** | Merged `4372240` w/ green Linux + Windows GitHub Actions CI (`ci.yml`, `security.yml`); verified `workspace.blood`, `examples/hello_heme`, `tools/verify_workspace.py`, `scripts/check_all.*`, OSS governance |
 | **Phase 3** | Core 5 Packages, Threat Models, Integration & Benchmarks | **Complete & Merged (PR #2)** | Merged `774413e` w/ green Linux + Windows CI (`99/99` tests, `0` lint findings) + 13/13 clean-Clang Linux benchmarks (`52939462044`); thin facades (`config`/`observability`/`test`) carried into Phase 4 |
-| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4C Merged; Wave 4D Core Shipped in Wave 5) | **Waves 4A–4C Merged (PR #3); Core 4D in Wave 5** | Merged `d3d3ec1` w/ 100% green Linux + Windows CI (`193/193` tests, `0` lint findings) & 27/27 clean-Clang Linux benchmarks (`52947963056`): `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`, `THREAT_MODEL_IMMUNE.md`, `phase4_bench`; `capillary`/`antibody`/`mcp`/`observability` delivered in Wave 5; remaining (`vascular`, `ai`, `config`, `test`) planned |
+| **Phase 4** | First Differentiated Ecosystem Modules (Waves 4A–4D Complete) | **100% Complete (PRs #3, #6 & Wave 7)** | Waves 4A–4C merged `d3d3ec1` (PR #3); `capillary`/`antibody`/`mcp`/`observability` merged `3940618` (PR #6); final 4 (`config`, `vascular`, `ai`, `test`) delivered in Wave 7 (completing **25/25** architecture libraries) |
 | **Phase 5** | End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity | **Complete & Merged (PR #4)** | Merged `cfc1f8c` w/ 100% green Linux + Windows CI (`204/204` tests, 4/4 runnable examples incl. 13-pkg `event_pipeline` & official `pkg/http` `http_service`, `tests/phase5_e2e`) & **31/31** clean-Clang Linux benchmarks (`52951840503`) |
 | **Phase 6** | Security Orchestration, Sandboxed AI Agent & Memory Infrastructure | **Core Merged (PR #5)** | Merged `3313d40` w/ 100% green Linux + Windows CI (`236/236` tests, 108/108 10-pkg pure VM): 4 pure `caps: []` libraries (`macrophage`, `complement`, `memory`, `agent`), 5th runnable example `examples/sandboxed_agent`, `THREAT_MODEL_AGENT.md` & published 31/31 benchmarks; adaptive multi-node extensions (`homeostasis`, `spleen`, `dendritic`, `nk`, `rag`) deferred |
-| **Wave 5** | Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul | **Complete & Merged (PR #6)** | Merged `3940618` w/ 100% green Linux + Windows CI (`268/268` tests, `118/118` 11-pkg pure VM) & **43/43** clean-Clang Linux benchmarks + release ELF/Wasm32 sizes (`52994651378`, **2.50×** CRC-32 LUT speedup): `capillary`, `antibody`, `mcp`, `observability`, `examples/http_service` refactor (1,165 -> 625 LOC), `phase6_bench`, `THREAT_MODEL_AUTH_MCP.md`, `heme-banner.svg`, `README.md` overhaul & GitHub metadata |
-| **Phase 7** | Ecosystem Maturity, Release Readiness & `1.0` Alignment | **5/5 Workflows Live Verified on `main` (`3313d40`)** | All **5/5** GitHub Actions workflows verified live green on `main` (`ci.yml` `52954961953`, `security.yml` `52955469591`, `release-validation.yml` `52955482021`, `compatibility.yml` `52955486159`, `benchmarks.yml` `52951840503`); independent security audit & Blood `1.0` SemVer stability track upstream Blood `1.0` |
+| **Wave 5** | Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul | **Complete & Merged (PRs #6 & #7)** | Merged `3940618` (PR #6) & `a47c957` (PR #7) w/ **43/43** clean-Clang Linux benchmarks + 6 release ELF/Wasm32 sizes (`52994651378`, **2.50×** CRC-32 LUT speedup): `capillary`, `antibody`, `mcp`, `observability`, `http_service` refactor (`1,165 -> 625 LOC`), `phase6_bench`, `THREAT_MODEL_AUTH_MCP.md`, `heme-banner.svg`, `README.md` overhaul & GitHub metadata |
+| **Wave 6** | Independent Red-Team Security, Systems & Black-Box Audit Remediation | **Complete & Merged (PR #8)** | Merged `b81a40c` w/ 100% green CI (`Security` `53018341526`, `CI` `53018341489`): `BUG-0004`–`BUG-0023` resolved across all 21 libraries + stateful Blood lexer `verify_workspace.py`, permanent `tests/blackbox_audit`, `311/311` tests, external `blackbox-qa` `32/49 -> 49/49` passing |
+| **Wave 7** | 25/25 Architecture Completion (`config`, `vascular`, `ai`, `test`) & Static Docs Site | **Pre-Gate (`feat/wave7-complete-ecosystem`)** | Delivered final 4 libraries (`config`, `vascular`, `ai`, `test` — **25/25** architecture libraries, **18/25** strictly `caps: []`), extended `tests/blackbox_audit` (14/14), `BUG-0024`–`BUG-0026` black-box hardening, Blood-palette static docs site (`site/` + `tools/build_docs_site.py --check`), **36 packages / `349/349` tests / `144/144` 12-pkg pure VM**; PR #9 next |
+| **Phase 7** | Ecosystem Maturity, Release Readiness & `1.0` Alignment | **5/5 Workflows Live Verified on `main`** | All **5/5** GitHub Actions workflows verified live green on `main` (`ci.yml`, `security.yml`, `release-validation.yml`, `compatibility.yml`, `benchmarks.yml`); independent security audit & Blood `1.0` SemVer stability track upstream Blood `1.0` |
 
 ---
 
@@ -84,7 +86,7 @@
 - [x] `heme.capabilities` passes all 16 invariants (`INV-CAP-01`–`16`) and all 9 adversarial path-traversal, Windows-escape, SSRF, DNS-rebinding, and `linear CapabilityLease` test suites (`ADV-CAP-01`–`09`) with explicit TOCTOU disclosure.
 - [x] Wave 3D `examples/resilient_worker`, `tests/phase3_integration`, `benchmarks/phase3_bench`, and PR [`#2`](https://github.com/DuhItzAniket/HEME/pull/2) passed 100% green on live GitHub Actions CI (`Security` run `52939068250`, `CI` Linux w/ clean Clang `--release` + `wasm32-wasip1` & Windows run `52939068221`) and merged to `main` (`774413e`).
 - [x] Authoritative clean-Clang Linux `blood bench --json` baselines executed via `.github/workflows/benchmarks.yml` on `main` @ `774413e` (Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `Ubuntu clang 22.1.2`, 13/13 benchmarks, `samples = 20`, `-O3`) and published in `docs/performance/RESULTS.md` & `docs/packages/{core,plasma,capabilities,platelets}.md`.
-- [ ] Remaining thin foundation facades (`heme.config`, `heme.test`) scheduled alongside remaining Wave 4D (`heme.observability` shipped in Wave 5).
+- [x] All three thin foundation facades completed: `heme.observability` (Wave 5, PR #6), `heme.config` (Wave 7), and `heme.test` (Wave 7, pure `caps: []`).
 
 ---
 
@@ -116,7 +118,7 @@
 - [x] **Compile-Time Determinism & Replay Gate (`heme.workflow`):** `packages/workflow` enforces pure `caps: []` (forbidding ambient `Clock`/`Random`/`Net`/`Fs` at compile time via Blood's `needs` effect row and manifest ceiling) and passes crash-replay, `NonDeterminismDetected`, and idempotent LIFO saga tests (`13/13` VM/native/guard).
 - [x] **Domain C Policy & Perimeter Security Gate (`heme.immune`, `heme.neutrophil`):** `THREAT_MODEL_IMMUNE.md` (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`), `require_audited_crypto` rejection of `.UnauditedTestOnly`, and `BUG-0003` hardening verified (`#120`).
 - [x] **Phase 4 PR #3 CI & Clean-Clang Linux Benchmark Gate:** Independent `@verifier` Wave 4C sign-off (`#132`), PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) 100% green Linux + Windows GitHub Actions CI (`Security` `52947442383`, `CI` `52947442339`) merged to `main` (`d3d3ec1`), and authoritative clean-Clang Linux `benchmarks.yml` Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) capturing **27/27** Phase 3 + Phase 4 benchmarks published in `docs/performance/RESULTS.md` & 6 package guides §9.
-- [ ] **Remaining Wave 4D Gate:** Complete `heme.vascular`, `heme.ai`, `heme.config`, and `heme.test` (building on Wave 5's `heme.capillary`, `heme.antibody`, `heme.mcp`, and `heme.observability`), registering every new `.Blood` or FFI dependency in `DEPENDENCY_AUDIT.md` and pinning it in `package.lock`.
+- [x] **Wave 4D Complete (100% of 25 Architecture Libraries Shipped):** `heme.capillary`, `heme.antibody`, `heme.mcp`, and `heme.observability` merged in Wave 5 (PR #6 `3940618`); `heme.config`, `heme.vascular`, `heme.ai`, and `heme.test` delivered in Wave 7 (`feat/wave7-complete-ecosystem`, 15 locked pure-Blood deps in `package.lock`, registered in `DEPENDENCY_AUDIT.md`).
 
 ---
 
@@ -178,19 +180,49 @@
 - [x] `heme.capillary` (3/3), `heme.antibody` (9/9 VM), `heme.mcp` (9/9), `heme.observability` (7/7), updated `heme.rbc` (9/9 VM), refactored `examples/http_service` (3/3), and `benchmarks/phase6_bench` (3/3, 12 `bench_*`) pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), 11-pkg pure VM (**118/118**), and `verify_workspace.py --strict-security` (**31 packages, `268/268` tests**, 12 locked pure-Blood deps, `0` new `workspace.blood` `grants`).
 - [x] `docs/security/THREAT_MODEL_AUTH_MCP.md`, `docs/assets/heme-banner.svg` (valid XML, Blood palette), zero-slop `README.md`, and 31-package living docs pass programmatic and link validation with `0` defects.
 - [x] Unified 31-package commit (`187063d`), CI 11-pkg pure-VM & binary-size tracking updates, independent `@verifier` Wave 5 gate (`#210`), and PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) 100% green Linux + Windows GitHub Actions CI (`Security` `52993860148`, `CI` `52993860191`) merged to `main` (`3940618`).
-- [x] Post-PR #6 clean-Clang Linux `benchmarks.yml` Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) captured all **43/43** benchmarks (incl. **2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` benchmarks) + 6 release ELF / `wasm32-wasip1` binary sizes, published in `docs/performance/RESULTS.md`, `README.md`, and all 8 package guides §9 (`rbc`, `macrophage`, `complement`, `memory`, `agent`, `observability`, `mcp`, `antibody`).
+- [x] Post-PR #6 clean-Clang Linux `benchmarks.yml` Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) captured all **43/43** benchmarks (incl. **2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` benchmarks) + 6 release ELF / `wasm32-wasip1` binary sizes, published and merged via PR [`#7`](https://github.com/DuhItzAniket/HEME/pull/7) (`a47c957`).
 
 ---
 
-## Phase 7 — Ecosystem Maturity, Hardening & `1.0` Readiness (`5/5 WORKFLOWS LIVE VERIFIED ON main @ 3313d40`)
+## Wave 6 — Independent Red-Team Audit & Remediation (`COMPLETE & MERGED — PR #8 b81a40c`)
+
+**Scope:** Conduct three independent cold-start read-only audits (`core-reviewer`, `sec-reviewer`, `blackbox-tester`), remediate every confirmed crash, security bypass, RFC/contract defect, and policy-gate loophole (`BUG-0004`–`BUG-0023`), and add a permanent workspace black-box regression suite (`tests/blackbox_audit`).
+
+**Measurable Exit Criteria (All Met & Verified):**
+- [x] Remediated `BUG-0004`–`BUG-0023` across all 21 libraries + overhauled `tools/verify_workspace.py` with a stateful Blood lexer, `grants:` audit, structural `package.lock` parser, and all-UTF-8 secret scan (`24/24` self-tests).
+- [x] Independent external `scratch/blackbox-qa` adversarial suite went from `32/49` -> **`49/49` passing (`0/17` failures remaining)**; permanent `tests/blackbox_audit` (10/10) added (**32 packages, `311/311` tests, `135/135` 11-pkg pure VM**).
+- [x] PR [`#8`](https://github.com/DuhItzAniket/HEME/pull/8) passed 100% green Linux + Windows + Security CI (`Security` `53018341526`, `CI` `53018341489`) and merged cleanly into `main` at **`b81a40c`**.
+
+---
+
+## Wave 7 — 25/25 Architecture Completion & Static Documentation Site (`PRE-GATE ON feat/wave7-complete-ecosystem`)
+
+**Scope:** Complete the final 4 architecture libraries (`heme.config`, `heme.vascular`, `heme.ai`, `heme.test` — reaching **25/25** architecture libraries), extend `tests/blackbox_audit` across all 25 libraries, and ship a zero-dependency Blood-themed static documentation website (`tools/build_docs_site.py` + `site/`).
+
+**Delivered Wave 7 Milestones (`feat/wave7-complete-ecosystem` — 25/25 Architecture Libraries, 18 Strictly `caps: []`, 36 Workspace Packages, `349/349` Tests, `144/144` 12-Pkg Pure VM):**
+- **`heme.config` (`packages/config`, `caps: [.Env, .Fs]`, 8/8 tests):** Layered typed configuration (`defaults -> TOML -> .env -> env -> overrides`) over official `pkg/config` & `pkg/toml`, multi-issue `ConfigValidationReport`, and `get_secret -> std.Redacted<str>` (hardened for `BUG-0025`).
+- **`heme.vascular` (`packages/vascular`, `caps: [.Clock..Scheduler]`, 9/9 tests):** Outbound SSRF-guarded, pooled (`pkg/pool`), load-balanced, and resilient HTTP/service transport client (`VascularClient`) integrating `pkg/http`, `NetScope`, `DrainCoordinator`, `CascadeCoordinator`, `AimdLimiter`, `chemokine`, `platelets`, and `plasma` (hardened for `BUG-0024`).
+- **`heme.ai` (`packages/ai`, `caps: [.Clock, .Scheduler]`, 8/8 tests):** Provider-agnostic LLM inference router (`ProviderRouter` P2C+EWMA + per-provider breaker failover), bounded `StreamAccumulator`, `heme.memory` redacted-safe prompt assembly, strict dup-key JSON-guarded `complete_structured<T>`, and `heme.agent.ModelDirective` bridge (hardened for `BUG-0026`).
+- **`heme.test` (`packages/test`, `caps: []`, 9/9 pure VM/native/guard):** Pure zero-capability deterministic testing harness (`DeterministicRng`, monotonic `TestClock`, `FaultScript`, `LatencyScript`, `FixtureBuilder`, and adversarial `SecurityVectors` corpus — **12th pure-VM CI package**!).
+- **Extended `tests/blackbox_audit` (14/14 tests):** Permanent black-box adversarial coverage spanning all **25/25** libraries.
+- **Blood-Themed Static Documentation Website (`tools/build_docs_site.py` + `site/`):** Zero-dependency Python 3 generator (`--check` CI gate) generating 8 static GitHub-Pages-ready files in `site/` strictly matching `blood-lang.org` monochrome + crimson styling with client-side package & benchmark filtering.
+
+**Measurable Exit Criteria:**
+- [x] `heme.config` (8/8), `heme.vascular` (9/9), `heme.ai` (8/8), `heme.test` (9/9 pure VM), and extended `tests/blackbox_audit` (14/14) pass `blood check --all-errors`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), 12-pkg pure VM (**144/144**), and `verify_workspace.py --strict-security` (**36 packages, `349/349` tests**, 15 locked pure-Blood deps, `0` new `workspace.blood` `grants`).
+- [x] `tools/build_docs_site.py --check` passes byte-for-byte with 0 broken internal links, 0 external CDNs, and 0 style-policy violations across all 8 generated `site/` files.
+- [ ] Unified 36-package commit, cold-cache `blood pkg fetch` audit, independent `blackbox-tester` attack on the 4 new libraries + full re-run, `@verifier` 36-package gate, **PR #9** 100% green Linux + Windows + Security CI merged to `main`, and live `release-validation.yml` dry-run on merged `main`.
+
+---
+
+## Phase 7 — Ecosystem Maturity, Hardening & `1.0` Readiness (`5/5 WORKFLOWS LIVE VERIFIED ON main`)
 
 **Scope:** Sustain HEME's full 5-workflow release, benchmark, security, and compatibility automation on `main`, align HEME with Blood's path toward `1.0`, harden security boundaries, establish long-term API compatibility commitments, and ship polished cross-platform documentation and releases.
 
 **Measurable Exit Criteria:**
-- [x] All **5/5** GitHub Actions workflows (`ci.yml` `52954961953`, `security.yml` `52955469591`, `benchmarks.yml` `52951840503`, `release-validation.yml` `52955482021`, `compatibility.yml` `52955486159`) verified live green on `main` (`3313d40`) with zero automatic publishing (`release-validation.yml` strictly dry-run).
+- [x] All **5/5** GitHub Actions workflows (`ci.yml`, `security.yml`, `benchmarks.yml`, `release-validation.yml`, `compatibility.yml`) verified live green on `main` with zero automatic publishing (`release-validation.yml` strictly dry-run).
 - [ ] Blood upstream reaches stability milestone (`1.0` or stability-locked RC) and ownership-checker soundness gaps (`.github/SECURITY.md:28`) are closed upstream.
-- [ ] Independent security review completed covering `heme.capabilities`, `heme.immune`, `heme.neutrophil`, `heme.macrophage`, `heme.complement`, `heme.antibody`, `heme.mcp`, `heme.memory`, `heme.agent`, and any native FFI shims (`crypto.awslc`/`tls.awslc` or successor audited layers).
-- [ ] Full cross-platform CI & tagged release verification across Tier-1 targets (Linux x86_64/ARM64, macOS ARM64), Windows x86_64, and `wasm32-unknown-unknown` (for all 17 pure `caps: []` packages).
+- [ ] Independent third-party external security review completed covering HEME's full 25-library ecosystem and any native FFI shims (`crypto.awslc`/`tls.awslc` or successor audited layers).
+- [ ] Full cross-platform CI & tagged release verification across Tier-1 targets (Linux x86_64/ARM64, macOS ARM64), Windows x86_64, and `wasm32-unknown-unknown` (for all 18 pure `caps: []` packages).
 - [ ] Versioned migration guides, complete runnable examples per package, API stability policy (SemVer `1.0.0`), and reproducible `package.lock` verification published.
 
 ---

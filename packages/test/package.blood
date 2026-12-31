@@ -1,0 +1,21 @@
+/// Pure, zero-capability (`caps: []`), deterministic testing, fault-injection, virtual-clock,
+/// fixture-builder, and adversarial security-vector harness for Project HEME (`namespace heme.test`).
+///
+/// Plain-English engineering summary: equips Blood services and tests with reproducible PRNG
+/// (`DeterministicRng`), sans-I/O monotonic virtual clocks (`TestClock`), deterministic fault
+/// and latency injectors (`FaultScript`, `LatencyScript`), HEME context/scope fixtures
+/// (`FixtureBuilder`), and curated adversarial security corpora (`SecurityVectors`) with zero
+/// host I/O, zero wall-clock `sleep()`, zero FFI, and 100% `--engine vm` compatibility.
+Package {
+    name: "heme.test"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+    ]
+    test_deps: []
+}

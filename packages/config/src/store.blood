@@ -1,0 +1,1066 @@
+/// Typed layered configuration store (`ConfigStore`) over Blood's official `pkg/config` and
+/// `pkg/toml` with keyed SipHash storage, secret-key redaction enforcement, bounded key ceilings,
+/// deterministic in-memory layers, and host file/environment loading.
+///
+/// Engineering summary: layers defaults, TOML, `.env`, environment maps, and overrides in strict
+/// precedence order inside a HashDoS-safe `std.SecureMap` capped at `MAX_CONFIG_KEYS`, blocks
+/// accidental plaintext reads of secret keys (requiring `std.Redacted<str>`), and masks secrets
+/// automatically in diagnostic summaries.
+namespace heme.config
+
+/// Default maximum number of distinct configuration keys stored in one `ConfigStore`.
+pub const MAX_CONFIG_KEYS: u64 = 2_048u64
+
+/// Maximum permitted byte length of a single configuration key.
+pub const MAX_CONFIG_KEY_BYTES: u64 = 256u64
+
+/// Maximum permitted byte length of a single configuration value.
+pub const MAX_CONFIG_VALUE_BYTES: u64 = 16_384u64
+
+/// Maximum TOML container nesting depth accepted during flattening.
+pub const MAX_TOML_DEPTH: u64 = 64u64
+
+/// Maximum parsed duration in nanoseconds (365 days), preventing u64 overflow.
+pub const MAX_DURATION_NS: u64 = 31_536_000_000_000_000u64
+
+/// Origin category for a configuration layer.
+@derive(Copy, Eq, Show)
+pub enum ConfigSourceKind {
+    Default
+    Toml
+    DotEnv
+    Env
+    Override
+}
+
+/// One configuration layer applied in deterministic precedence order (later layers override
+/// earlier ones). Intentionally omits `std.Show` so raw secret values are never printed implicitly.
+@derive(Eq)
+pub enum ConfigLayer {
+    Defaults { pairs: Vec<(str, str)> }
+    TomlText { label: str, content: str }
+    DotEnvText { label: str, content: str }
+    EnvMap { pairs: Vec<(str, str)> }
+    OverridePairs { pairs: Vec<(str, str)> }
+}
+
+/// Creates a built-in defaults layer.
+pub fn ConfigLayer.defaults(move pairs: Vec<(str, str)>) -> ConfigLayer {
+    .Defaults { pairs }
+}
+
+/// Creates a TOML text layer tagged with `label`.
+pub fn ConfigLayer.toml_text(label: str, content: str) -> ConfigLayer {
+    .TomlText { label: label.clone(), content: content.clone() }
+}
+
+/// Creates a `.env` text layer tagged with `label`.
+pub fn ConfigLayer.dotenv_text(label: str, content: str) -> ConfigLayer {
+    .DotEnvText { label: label.clone(), content: content.clone() }
+}
+
+/// Creates a deterministic in-memory environment override layer.
+pub fn ConfigLayer.env_map(move pairs: Vec<(str, str)>) -> ConfigLayer {
+    .EnvMap { pairs }
+}
+
+/// Creates an explicit highest-precedence override pairs layer.
+pub fn ConfigLayer.overrides(move pairs: Vec<(str, str)>) -> ConfigLayer {
+    .OverridePairs { pairs }
+}
+
+/// Declarative file and environment loading specification for `ConfigStore.load_from_files_and_env`.
+/// Intentionally omits `std.Show` so inline defaults/overrides containing secrets are never printed.
+@derive(Eq)
+pub struct FileLoadSpec {
+    pub defaults: Vec<(str, str)> = []
+    pub toml_path: Option<str> = .None
+    pub toml_optional: bool = false
+    pub dotenv_path: Option<str> = .None
+    pub dotenv_optional: bool = false
+    pub env_prefix: str = ""
+    pub env_keys: Vec<str> = []
+    pub overrides: Vec<(str, str)> = []
+    pub max_keys: u64 = MAX_CONFIG_KEYS
+}
+
+priv struct ConfigEntry {
+    priv value: str
+    priv source: str
+    priv kind: ConfigSourceKind
+    priv is_secret: bool
+}
+
+/// Layered, HashDoS-safe configuration store backed by `std.SecureMap`.
+///
+/// Intentionally omits `std.Show` so raw values (including secrets) are never formatted implicitly.
+/// Use `render_redacted_summary` for secret-masked startup diagnostics.
+pub struct ConfigStore {
+    priv entries: std.SecureMap<str, ConfigEntry>
+    priv key_order: Vec<str>
+    priv max_keys: u64
+}
+
+// ---------------------------------------------------------------------------
+// Key classification, lexical validation & duration parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn contains_ci_ascii(haystack: str, needle_lower: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle_lower.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let lim = hn - nn + 1u64
+    for start in 0u64..lim {
+        let matched = for j in 0u64..nn {
+            if ascii_lower_byte(haystack.byte(start + j)) != needle_lower.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+/// Returns `true` when `key` matches any known credential/secret naming pattern
+/// (ASCII case-insensitive). Keys returning `true` cannot be read via plaintext `get_str` /
+/// `require_str` and are automatically masked as `<REDACTED>` in `render_redacted_summary`.
+pub fn is_sensitive_config_key(key: str) -> bool {
+    contains_ci_ascii(key, "secret")
+        || contains_ci_ascii(key, "password")
+        || contains_ci_ascii(key, "passwd")
+        || contains_ci_ascii(key, "passphrase")
+        || contains_ci_ascii(key, "token")
+        || contains_ci_ascii(key, "api_key")
+        || contains_ci_ascii(key, "apikey")
+        || contains_ci_ascii(key, "api-key")
+        || contains_ci_ascii(key, "access_key")
+        || contains_ci_ascii(key, "access-key")
+        || contains_ci_ascii(key, "encryption_key")
+        || contains_ci_ascii(key, "encryption-key")
+        || contains_ci_ascii(key, "private_key")
+        || contains_ci_ascii(key, "private-key")
+        || contains_ci_ascii(key, "private_pem")
+        || contains_ci_ascii(key, "private")
+        || contains_ci_ascii(key, "hmac")
+        || contains_ci_ascii(key, "auth_key")
+        || contains_ci_ascii(key, "auth-key")
+        || contains_ci_ascii(key, "credential")
+        || contains_ci_ascii(key, "authorization")
+        || contains_ci_ascii(key, "bearer")
+        || contains_ci_ascii(key, "jwt")
+        || contains_ci_ascii(key, "cookie")
+        || contains_ci_ascii(key, "session")
+        || contains_ci_ascii(key, "signing_key")
+        || contains_ci_ascii(key, "master_key")
+        || contains_ci_ascii(key, "dsn")
+}
+
+priv fn is_blank_str(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_config_key(key: str) -> bool {
+    let n = key.len()
+    if n == 0u64 || n > MAX_CONFIG_KEY_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        let b = key.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_config_value(val: str) -> bool {
+    let n = val.len()
+    if n > MAX_CONFIG_VALUE_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        if val.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_u64(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    let acc = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Some(acc)
+}
+
+/// Parses a strictly positive or zero duration with an explicit ASCII unit suffix
+/// (`"ns"`, `"us"`, `"ms"`, `"s"`, `"m"`, `"h"`), returning nanoseconds capped at
+/// `MAX_DURATION_NS` (365 days). Rejects empty strings, whitespace, negative numbers,
+/// missing units, unknown units, and overflowing quantities.
+pub fn parse_duration_ns(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n < 2u64 || n > 32u64 {
+        return .None
+    }
+    // Find split between leading ASCII digits and trailing unit suffix
+    let split = 0u64
+    while split < n {
+        let b = raw.byte(split)
+        if b >= '0' && b <= '9' {
+            split = split + 1u64
+        } else {
+            break
+        }
+    }
+    if split == 0u64 || split >= n {
+        return .None
+    }
+    let num_buf = std.bytes.Bytes.with_capacity(split)
+    num_buf.push_str_range(raw, 0u64, split)
+    let num_str = try {
+        num_buf.into_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let qty = match parse_strict_u64(num_str) {
+        .Some(v) => v
+        .None => return .None
+    }
+
+    let unit_len = n - split
+    let mult: u64 = if unit_len == 1u64 {
+        let u0 = raw.byte(split)
+        if u0 == 's' {
+            1_000_000_000u64
+        } else if u0 == 'm' {
+            60_000_000_000u64
+        } else if u0 == 'h' {
+            3_600_000_000_000u64
+        } else {
+            return .None
+        }
+    } else if unit_len == 2u64 {
+        let u0 = raw.byte(split)
+        let u1 = raw.byte(split + 1u64)
+        if u0 == 'n' && u1 == 's' {
+            1u64
+        } else if u0 == 'u' && u1 == 's' {
+            1_000u64
+        } else if u0 == 'm' && u1 == 's' {
+            1_000_000u64
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    if qty > MAX_DURATION_NS / mult {
+        return .None
+    }
+    .Some(qty * mult)
+}
+
+// ---------------------------------------------------------------------------
+// Internal store insertion & TOML flattening helpers
+// ---------------------------------------------------------------------------
+
+priv fn has_canonical_array_index_after(key: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    let klen = key.len()
+    if klen < plen + 2u64 {
+        return false
+    }
+    for i in 0u64..plen {
+        if key.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    if key.byte(plen) != '.' {
+        return false
+    }
+    let start = plen + 1u64
+    let first = key.byte(start)
+    if first == '0' {
+        return start + 1u64 == klen || key.byte(start + 1u64) == '.'
+    }
+    if first < '1' || first > '9' {
+        return false
+    }
+    let i = start + 1u64
+    while i < klen && key.byte(i) >= '0' && key.byte(i) <= '9' {
+        i = i + 1u64
+    }
+    i == klen || key.byte(i) == '.'
+}
+
+priv fn prune_array_prefix(mut store: ConfigStore, prefix: str) {
+    let kept = Vec.with_capacity<str>(store.key_order.len())
+    for i in 0u64..store.key_order.len() {
+        let k = store.key_order[i]
+        if has_canonical_array_index_after(k, prefix) {
+            let _ = store.entries.remove(k)
+        } else {
+            kept.push(k.clone())
+        }
+    }
+    store.key_order = move kept
+}
+
+priv fn put_entry(
+    mut store: ConfigStore,
+    key: str,
+    value: str,
+    source: str,
+    kind: ConfigSourceKind,
+    mut issues: ConfigValidationReport,
+) fails { ConfigError } {
+    if !is_valid_config_key(key) {
+        issues.push("", "invalid configuration key syntax or length", source)
+        return
+    }
+    if !is_valid_config_value(value) {
+        issues.push(key, "configuration value exceeds max bytes or contains NUL", source)
+        return
+    }
+    let exists = store.entries.contains_str(key)
+    if !exists && store.entries.len() >= store.max_keys {
+        fail ConfigError.KeyLimitExceeded { max: store.max_keys }
+    }
+    let is_sec = is_sensitive_config_key(key)
+    store.entries.insert(
+        key.clone(),
+        ConfigEntry {
+            value: value.clone(),
+            source: source.clone(),
+            kind,
+            is_secret: is_sec,
+        },
+    )
+    if !exists {
+        store.key_order.push(key.clone())
+    }
+}
+
+priv fn flatten_toml_value(
+    val: toml.Value,
+    prefix: str,
+    depth: u64,
+    source: str,
+    mut store: ConfigStore,
+    mut issues: ConfigValidationReport,
+) fails { ConfigError } {
+    if depth > MAX_TOML_DEPTH {
+        issues.push(prefix, "TOML container nesting depth exceeded", source)
+        return
+    }
+    match val {
+        toml.Value.Str { v } => {
+            put_entry(mut store, prefix, v, source, .Toml, mut issues)?
+        }
+        toml.Value.Int { v } => {
+            let out = ""
+            std.text.push_i64(mut out, v)
+            put_entry(mut store, prefix, out, source, .Toml, mut issues)?
+        }
+        toml.Value.Float { v } => {
+            let out = ""
+            std.text.push_f64_shortest(mut out, v)
+            put_entry(mut store, prefix, out, source, .Toml, mut issues)?
+        }
+        toml.Value.Bool { v } => {
+            let out = if v { "true" } else { "false" }
+            put_entry(mut store, prefix, out, source, .Toml, mut issues)?
+        }
+        toml.Value.DateTime { raw, .. } => {
+            put_entry(mut store, prefix, raw, source, .Toml, mut issues)?
+        }
+        toml.Value.Array { items } => {
+            prune_array_prefix(mut store, prefix)
+            for i in 0u64..items.len() {
+                let child = "$prefix.$i"
+                flatten_toml_value(items[i], child, depth + 1u64, source, mut store, mut issues)?
+            }
+        }
+        toml.Value.Table { entries } => {
+            for i in 0u64..entries.len() {
+                let k = entries[i].key
+                let child = if prefix.len() == 0u64 { k.clone() } else { "$prefix.$k" }
+                flatten_toml_value(entries[i].value, child, depth + 1u64, source, mut store, mut issues)?
+            }
+        }
+    }
+}
+
+priv fn apply_toml_layer(
+    mut store: ConfigStore,
+    label: str,
+    content: str,
+    mut issues: ConfigValidationReport,
+) fails { ConfigError } {
+    let src = if label.len() > 0u64 { "toml:$label" } else { "toml" }
+    // Validate syntax AND duplicate flattened keys through Blood's official `config.parse_toml_config`.
+    let snap_ok = try {
+        let _ = config.parse_toml_config(content, label)?
+        true
+    } catch {
+        err => {
+            for i in 0u64..err.issues.len() {
+                let iss = err.issues[i]
+                issues.push(iss.key, iss.message, src)
+            }
+            false
+        }
+    }
+    if !snap_ok {
+        return
+    }
+    let parsed: Option<toml.Value> = try {
+        .Some(toml.parse(content)?)
+    } catch {
+        toml.Error { line, col, .. } => {
+            issues.push("", "invalid TOML syntax at $line:$col", src)
+            .None
+        }
+    }
+    match parsed {
+        .Some(doc) => flatten_toml_value(doc, "", 0u64, src, mut store, mut issues)?
+        .None => ()
+    }
+}
+
+priv fn apply_dotenv_layer(
+    mut store: ConfigStore,
+    label: str,
+    content: str,
+    mut issues: ConfigValidationReport,
+) fails { ConfigError } {
+    let src = if label.len() > 0u64 { "dotenv:$label" } else { "dotenv" }
+    let parsed: Option<Vec<config.dotenv.Entry>> = try {
+        .Some(config.dotenv.parse(content, label)?)
+    } catch {
+        err => {
+            for i in 0u64..err.issues.len() {
+                let iss = err.issues[i]
+                issues.push(iss.key, iss.message, src)
+            }
+            .None
+        }
+    }
+    match move parsed {
+        .Some(entries) => {
+            for entry in move entries {
+                let config.dotenv.Entry { key, value, .. } = move entry
+                put_entry(mut store, key, value, src, .DotEnv, mut issues)?
+            }
+        }
+        .None => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public `ConfigStore` constructors
+// ---------------------------------------------------------------------------
+
+/// Constructs a `ConfigStore` from pure in-memory `layers` in precedence order (later layers win),
+/// enforcing `max_keys` (`1..=MAX_CONFIG_KEYS`) and accumulating all layer syntax/key issues.
+pub fn ConfigStore.from_layers_with_limit(
+    key: std.crypto.SipKey,
+    layers: Vec<ConfigLayer>,
+    max_keys: u64,
+) -> ConfigStore fails { ConfigError } {
+    if max_keys == 0u64 || max_keys > MAX_CONFIG_KEYS {
+        fail ConfigError.InvalidConfig { reason: "max_keys must be in 1..=MAX_CONFIG_KEYS" }
+    }
+    let store = ConfigStore {
+        entries: heme.core.secure_map_with_key<str, ConfigEntry>(key),
+        key_order: Vec.new<str>(),
+        max_keys,
+    }
+    let issues = ConfigValidationReport.new()
+
+    for i in 0u64..layers.len() {
+        match layers[i] {
+            .Defaults { pairs } => {
+                for j in 0u64..pairs.len() {
+                    put_entry(mut store, pairs[j].0, pairs[j].1, "default", .Default, mut issues)?
+                }
+            }
+            .TomlText { label, content } => {
+                apply_toml_layer(mut store, label, content, mut issues)?
+            }
+            .DotEnvText { label, content } => {
+                apply_dotenv_layer(mut store, label, content, mut issues)?
+            }
+            .EnvMap { pairs } => {
+                for j in 0u64..pairs.len() {
+                    put_entry(mut store, pairs[j].0, pairs[j].1, "env", .Env, mut issues)?
+                }
+            }
+            .OverridePairs { pairs } => {
+                for j in 0u64..pairs.len() {
+                    put_entry(mut store, pairs[j].0, pairs[j].1, "override", .Override, mut issues)?
+                }
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        fail ConfigError.ParseFailed {
+            issue_count: issues.len(),
+            summary: issues.format_summary(),
+        }
+    }
+    store
+}
+
+/// Constructs a `ConfigStore` from pure in-memory `layers` using the default `MAX_CONFIG_KEYS` ceiling.
+pub fn ConfigStore.from_layers(
+    key: std.crypto.SipKey,
+    layers: Vec<ConfigLayer>,
+) -> ConfigStore fails { ConfigError } {
+    ConfigStore.from_layers_with_limit(key, layers, MAX_CONFIG_KEYS)?
+}
+
+/// Loads layered configuration from host files and environment variables via Blood's `std.sys.Fs`,
+/// `std.sys.Env`, and official `pkg/config` (`config.Loader`), in strict precedence order:
+/// `defaults` -> `toml_path` -> `dotenv_path` -> `env_prefix + env_keys` -> `overrides`.
+///
+/// Accumulates file-read and syntax issues across all configured sources before failing.
+pub fn ConfigStore.load_from_files_and_env(
+    key: std.crypto.SipKey,
+    spec: FileLoadSpec,
+) -> ConfigStore needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    if spec.max_keys == 0u64 || spec.max_keys > MAX_CONFIG_KEYS {
+        fail ConfigError.InvalidConfig { reason: "max_keys must be in 1..=MAX_CONFIG_KEYS" }
+    }
+
+    // Validate host sources through official `config.Loader` to accumulate all I/O & syntax issues.
+    let loader = config.Loader.new().with_defaults(spec.defaults.clone())
+    match spec.toml_path {
+        .Some(p) => { loader = loader.with_toml_file(p, spec.toml_optional) }
+        .None => ()
+    }
+    match spec.dotenv_path {
+        .Some(p) => { loader = loader.with_dotenv_file(p, spec.dotenv_optional) }
+        .None => ()
+    }
+    if spec.env_keys.len() > 0u64 {
+        loader = loader.with_env_prefixed(spec.env_prefix, spec.env_keys.view_of())
+    }
+    loader = loader.with_override_pairs(spec.overrides.clone())
+    let _snap = try {
+        loader.finish()?
+    } catch {
+        err => {
+            let report = ConfigValidationReport.new()
+            for i in 0u64..err.issues.len() {
+                let iss = err.issues[i]
+                let src = match iss.origin {
+                    .Some(o) => {
+                        let s = ""
+                        o.show(mut s)
+                        s
+                    }
+                    .None => "config.Loader"
+                }
+                report.push(iss.key, iss.message, src)
+            }
+            fail ConfigError.ParseFailed {
+                issue_count: report.len(),
+                summary: report.format_summary(),
+            }
+        }
+    }
+
+    // Build deterministic `ConfigLayer` stack from the already-validated sources so `ConfigStore`
+    // retains full key enumeration, `SecureMap` protection, and secret masking.
+    let layers = Vec.new<ConfigLayer>()
+    if spec.defaults.len() > 0u64 {
+        layers.push(ConfigLayer.defaults(spec.defaults.clone()))
+    }
+    match spec.toml_path {
+        .Some(p) => {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(p)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if spec.toml_optional && kind is std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail ConfigError.ParseFailed {
+                            issue_count: 1u64,
+                            summary: "failed reading TOML configuration file: $p",
+                        }
+                    }
+                }
+                std.Malformed { .. } => fail ConfigError.ParseFailed {
+                    issue_count: 1u64,
+                    summary: "TOML configuration file is not valid UTF-8: $p",
+                }
+            }
+            match text_opt {
+                .Some(txt) => layers.push(ConfigLayer.toml_text(p, txt))
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match spec.dotenv_path {
+        .Some(p) => {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(p)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if spec.dotenv_optional && kind is std.sys.IoKind.NotFound {
+                        .None
+                    } else {
+                        fail ConfigError.ParseFailed {
+                            issue_count: 1u64,
+                            summary: "failed reading .env configuration file: $p",
+                        }
+                    }
+                }
+                std.Malformed { .. } => fail ConfigError.ParseFailed {
+                    issue_count: 1u64,
+                    summary: ".env configuration file is not valid UTF-8: $p",
+                }
+            }
+            match text_opt {
+                .Some(txt) => layers.push(ConfigLayer.dotenv_text(p, txt))
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    if spec.env_keys.len() > 0u64 {
+        let env_pairs = Vec.new<(str, str)>()
+        for i in 0u64..spec.env_keys.len() {
+            let k = spec.env_keys[i]
+            let full = "${spec.env_prefix}$k"
+            match std.sys.Env.var(full) {
+                .Some(v) => env_pairs.push((k.clone(), move v))
+                .None => ()
+            }
+        }
+        if env_pairs.len() > 0u64 {
+            layers.push(ConfigLayer.env_map(move env_pairs))
+        }
+    }
+    if spec.overrides.len() > 0u64 {
+        layers.push(ConfigLayer.overrides(spec.overrides.clone()))
+    }
+    ConfigStore.from_layers_with_limit(key, layers, spec.max_keys)?
+}
+
+// ---------------------------------------------------------------------------
+// Inspection & Typed Getters
+// ---------------------------------------------------------------------------
+
+/// Returns the number of stored configuration keys.
+pub fn ConfigStore.len(store: ConfigStore) -> u64 { store.entries.len() }
+
+/// Returns `true` iff zero configuration keys are stored.
+pub fn ConfigStore.is_empty(store: ConfigStore) -> bool { store.entries.len() == 0u64 }
+
+/// Returns `true` iff `key` is present in `store`.
+pub fn ConfigStore.contains(store: ConfigStore, key: str) -> bool {
+    store.entries.contains_str(key)
+}
+
+/// Returns the provenance label of the winning layer for `key`, or `.None` when absent.
+pub fn ConfigStore.source_of(store: ConfigStore, key: str) -> Option<view str> from { store } {
+    match store.entries.get_view_str(key) {
+        .Some(entry) => .Some(entry.source)
+        .None => .None
+    }
+}
+
+/// Returns `true` iff `key` is classified as a secret key (either in `store` or by name).
+pub fn ConfigStore.is_secret_key(store: ConfigStore, key: str) -> bool {
+    match store.entries.get_view_str(key) {
+        .Some(entry) => entry.is_secret
+        .None => is_sensitive_config_key(key)
+    }
+}
+
+/// Returns all stored key names in deterministic insertion order.
+pub fn ConfigStore.keys(store: ConfigStore) -> Vec<str> {
+    store.key_order.clone()
+}
+
+/// Reads an optional non-secret string configuration value.
+/// Fails closed with `ConfigError.SecretKeyPlaintextDenied` if `key` matches a secret pattern
+/// so credentials must always flow through `get_secret` / `require_secret` (`std.Redacted<str>`).
+pub fn ConfigStore.get_str(store: ConfigStore, key: str) -> Option<str> fails { ConfigError } {
+    if is_sensitive_config_key(key) {
+        fail ConfigError.SecretKeyPlaintextDenied { key: key.clone() }
+    }
+    match store.entries.get_view_str(key) {
+        .Some(entry) => {
+            if entry.is_secret {
+                fail ConfigError.SecretKeyPlaintextDenied { key: key.clone() }
+            }
+            .Some(entry.value.clone())
+        }
+        .None => .None
+    }
+}
+
+/// Reads a required non-secret string configuration value.
+pub fn ConfigStore.require_str(store: ConfigStore, key: str) -> str fails { ConfigError } {
+    match store.get_str(key)? {
+        .Some(v) => v
+        .None => fail ConfigError.KeyNotFound { key: key.clone() }
+    }
+}
+
+/// Reads an optional secret configuration value wrapped in `std.Redacted<str>`.
+pub fn ConfigStore.get_secret(store: ConfigStore, key: str) -> Option<std.Redacted<str>> {
+    match store.entries.get_view_str(key) {
+        .Some(entry) => .Some(std.Redacted.new(entry.value.clone()))
+        .None => .None
+    }
+}
+
+/// Reads a required non-empty, non-whitespace secret configuration value wrapped in `std.Redacted<str>`.
+pub fn ConfigStore.require_secret(
+    store: ConfigStore,
+    key: str,
+) -> std.Redacted<str> fails { ConfigError } {
+    match store.entries.get_view_str(key) {
+        .Some(entry) => {
+            if is_blank_str(entry.value) {
+                fail ConfigError.InvalidValue { key: key.clone(), expected: "non-empty secret" }
+            }
+            std.Redacted.new(entry.value.clone())
+        }
+        .None => fail ConfigError.KeyNotFound { key: key.clone() }
+    }
+}
+
+/// Reads an optional `u64` configuration value and enforces inclusive bounds `min..=max`.
+pub fn ConfigStore.get_u64_in_range(
+    store: ConfigStore,
+    key: str,
+    min: u64,
+    max: u64,
+) -> Option<u64> fails { ConfigError } {
+    if min > max {
+        fail ConfigError.InvalidConfig { reason: "u64 range min must be <= max" }
+    }
+    match store.get_str(key)? {
+        .None => .None
+        .Some(raw) => {
+            let parsed = match parse_strict_u64(raw) {
+                .Some(v) => v
+                .None => fail ConfigError.InvalidValue { key: key.clone(), expected: "u64" }
+            }
+            if parsed < min || parsed > max {
+                fail ConfigError.RangeViolation { key: key.clone(), min, max, actual: parsed }
+            }
+            .Some(parsed)
+        }
+    }
+}
+
+/// Reads a required `u64` configuration value and enforces inclusive bounds `min..=max`.
+pub fn ConfigStore.require_u64_in_range(
+    store: ConfigStore,
+    key: str,
+    min: u64,
+    max: u64,
+) -> u64 fails { ConfigError } {
+    match store.get_u64_in_range(key, min, max)? {
+        .Some(v) => v
+        .None => fail ConfigError.KeyNotFound { key: key.clone() }
+    }
+}
+
+/// Reads an optional boolean value using official `config.parse_bool`
+/// (`true`/`false`/`1`/`0`/`yes`/`no`, ASCII case-insensitive).
+pub fn ConfigStore.get_bool(store: ConfigStore, key: str) -> Option<bool> fails { ConfigError } {
+    match store.get_str(key)? {
+        .None => .None
+        .Some(raw) => match config.parse_bool(raw) {
+            .Some(b) => .Some(b)
+            .None => fail ConfigError.InvalidValue { key: key.clone(), expected: "bool (true/false/1/0/yes/no)" }
+        }
+    }
+}
+
+/// Reads a required boolean configuration value.
+pub fn ConfigStore.require_bool(store: ConfigStore, key: str) -> bool fails { ConfigError } {
+    match store.get_bool(key)? {
+        .Some(b) => b
+        .None => fail ConfigError.KeyNotFound { key: key.clone() }
+    }
+}
+
+/// Reads an optional duration string (e.g. `"500ms"`, `"30s"`, `"5m"`) as nanoseconds.
+pub fn ConfigStore.get_duration_ns(store: ConfigStore, key: str) -> Option<u64> fails { ConfigError } {
+    match store.get_str(key)? {
+        .None => .None
+        .Some(raw) => match parse_duration_ns(raw) {
+            .Some(ns) => .Some(ns)
+            .None => fail ConfigError.InvalidValue {
+                key: key.clone(),
+                expected: "duration with unit suffix (ns/us/ms/s/m/h)",
+            }
+        }
+    }
+}
+
+/// Reads a required duration string as nanoseconds.
+pub fn ConfigStore.require_duration_ns(store: ConfigStore, key: str) -> u64 fails { ConfigError } {
+    match store.get_duration_ns(key)? {
+        .Some(ns) => ns
+        .None => fail ConfigError.KeyNotFound { key: key.clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accumulating Startup Validation Helpers (multi-issue report)
+// ---------------------------------------------------------------------------
+
+priv fn entry_source_owned(store: ConfigStore, key: str) -> str {
+    match store.entries.get_view_str(key) {
+        .Some(e) => e.source.clone()
+        .None => "missing"
+    }
+}
+
+/// Validates required non-empty non-secret string `key`, appending an issue to `report` on failure.
+pub fn ConfigStore.validate_required_str(
+    store: ConfigStore,
+    key: str,
+    mut report: ConfigValidationReport,
+) -> Option<str> {
+    let src = entry_source_owned(store, key)
+    try {
+        let v = store.require_str(key)?
+        if v.len() == 0u64 {
+            report.push(key, "required string must not be empty", src)
+            .None
+        } else {
+            .Some(v)
+        }
+    } catch {
+        ConfigError.KeyNotFound { .. } => {
+            report.push(key, "missing required configuration key", src)
+            .None
+        }
+        ConfigError.SecretKeyPlaintextDenied { .. } => {
+            report.push(key, "secret key must be validated via validate_required_secret", src)
+            .None
+        }
+        ConfigError.InvalidConfig { .. }
+        | ConfigError.KeyLimitExceeded { .. }
+        | ConfigError.ParseFailed { .. }
+        | ConfigError.ValidationFailed { .. }
+        | ConfigError.RangeViolation { .. }
+        | ConfigError.InvalidValue { .. } => {
+            report.push(key, "invalid string configuration value", src)
+            .None
+        }
+    }
+}
+
+/// Validates required `u64` key within `[min, max]`, appending an issue to `report` on failure.
+pub fn ConfigStore.validate_required_u64_in_range(
+    store: ConfigStore,
+    key: str,
+    min: u64,
+    max: u64,
+    mut report: ConfigValidationReport,
+) -> Option<u64> {
+    let src = entry_source_owned(store, key)
+    let res = try store.require_u64_in_range(key, min, max)
+    match res {
+        .Ok(v) => .Some(v)
+        .Err(ConfigError.KeyNotFound { .. }) => {
+            report.push(key, "missing required u64 configuration key", src)
+            .None
+        }
+        .Err(ConfigError.RangeViolation { actual, .. }) => {
+            report.push(key, "value $actual out of allowed range [$min, $max]", src)
+            .None
+        }
+        .Err(ConfigError.SecretKeyPlaintextDenied { .. }) => {
+            report.push(key, "secret key cannot be read as plaintext u64", src)
+            .None
+        }
+        .Err(ConfigError.InvalidConfig { reason }) => {
+            report.push(key, reason, src)
+            .None
+        }
+        .Err(_) => {
+            report.push(key, "expected unsigned integer in [$min, $max]", src)
+            .None
+        }
+    }
+}
+
+/// Validates required boolean `key`, appending an issue to `report` on failure.
+pub fn ConfigStore.validate_required_bool(
+    store: ConfigStore,
+    key: str,
+    mut report: ConfigValidationReport,
+) -> Option<bool> {
+    let src = entry_source_owned(store, key)
+    let res = try store.require_bool(key)
+    match res {
+        .Ok(b) => .Some(b)
+        .Err(ConfigError.KeyNotFound { .. }) => {
+            report.push(key, "missing required boolean configuration key", src)
+            .None
+        }
+        .Err(ConfigError.SecretKeyPlaintextDenied { .. }) => {
+            report.push(key, "secret key cannot be read as plaintext bool", src)
+            .None
+        }
+        .Err(_) => {
+            report.push(key, "expected bool (true/false/1/0/yes/no)", src)
+            .None
+        }
+    }
+}
+
+/// Validates required duration `key` within `[min_ns, max_ns]`, appending an issue to `report` on failure.
+pub fn ConfigStore.validate_required_duration_ns(
+    store: ConfigStore,
+    key: str,
+    min_ns: u64,
+    max_ns: u64,
+    mut report: ConfigValidationReport,
+) -> Option<u64> {
+    let src = entry_source_owned(store, key)
+    if min_ns > max_ns {
+        report.push(key, "duration range min_ns must be <= max_ns", src)
+        return .None
+    }
+    let res = try store.require_duration_ns(key)
+    match res {
+        .Ok(ns) => {
+            if ns < min_ns || ns > max_ns {
+                report.push(key, "duration ${ns}ns out of allowed range [${min_ns}ns, ${max_ns}ns]", src)
+                .None
+            } else {
+                .Some(ns)
+            }
+        }
+        .Err(ConfigError.KeyNotFound { .. }) => {
+            report.push(key, "missing required duration configuration key", src)
+            .None
+        }
+        .Err(ConfigError.SecretKeyPlaintextDenied { .. }) => {
+            report.push(key, "secret key cannot be read as plaintext duration", src)
+            .None
+        }
+        .Err(_) => {
+            report.push(key, "expected duration with unit suffix (ns/us/ms/s/m/h)", src)
+            .None
+        }
+    }
+}
+
+/// Validates required non-empty secret `key` wrapped in `std.Redacted<str>`, appending a redacted
+/// issue to `report` on failure (never echoing raw secret bytes).
+pub fn ConfigStore.validate_required_secret(
+    store: ConfigStore,
+    key: str,
+    mut report: ConfigValidationReport,
+) -> Option<std.Redacted<str>> {
+    let src = entry_source_owned(store, key)
+    try {
+        .Some(store.require_secret(key)?)
+    } catch {
+        ConfigError.KeyNotFound { .. } => {
+            report.push(key, "missing required secret configuration key", src)
+            .None
+        }
+        ConfigError.InvalidConfig { .. }
+        | ConfigError.KeyLimitExceeded { .. }
+        | ConfigError.SecretKeyPlaintextDenied { .. }
+        | ConfigError.ParseFailed { .. }
+        | ConfigError.ValidationFailed { .. }
+        | ConfigError.RangeViolation { .. }
+        | ConfigError.InvalidValue { .. } => {
+            report.push(key, "required secret configuration value must not be empty", src)
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret-masked & Control-escaped Diagnostic Summary
+// ---------------------------------------------------------------------------
+
+priv fn push_escaped_summary_value(mut out: std.bytes.Bytes, raw: str) {
+    let n = raw.len()
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_str("\\x")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Renders a deterministic, secret-masked configuration summary listing every key, its masked or
+/// control-escaped value, and its winning source layer. Any key matching `is_sensitive_config_key`
+/// is ALWAYS rendered as `<REDACTED>` (never echoing length or content).
+pub fn ConfigStore.render_redacted_summary(store: ConfigStore) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..store.key_order.len() {
+        let k = store.key_order[i]
+        match store.entries.get_view_str(k) {
+            .Some(entry) => {
+                out.push_str(k)
+                out.push_str(" = ")
+                if entry.is_secret || is_sensitive_config_key(k) {
+                    out.push_str("<REDACTED>")
+                } else {
+                    push_escaped_summary_value(mut out, entry.value)
+                }
+                out.push_str(" (source: ")
+                out.push_str(entry.source)
+                out.push_str(")\n")
+            }
+            .None => ()
+        }
+    }
+    out.into_str_lossy()
+}

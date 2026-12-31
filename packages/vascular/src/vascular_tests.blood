@@ -1,0 +1,530 @@
+/// Comprehensive unit, SSRF, failover, circuit-breaker, pool-reuse, drain, cascade,
+/// trace/baggage propagation, and offline `http.Client.Stub` integration tests for `heme.vascular`.
+/// Zero flaky network sockets and zero wall-clock `sleep()` calls.
+namespace heme.vascular
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+        0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+    ])
+}
+
+priv fn make_test_client(hosts: Vec<str>, max_attempts: u64) -> VascularClient fails { VascularError } {
+    let key = test_sip_key()
+    let net_scope = try {
+        heme.capabilities.NetScope.https_only(hosts.clone())?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building test NetScope" }
+    }
+    let decay = try {
+        heme.core.BasisPoints.new(2_500u64)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building decay bps" }
+    }
+    let endpoints = try {
+        heme.chemokine.EndpointRegistry.new(key, 16u64, decay)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building EndpointRegistry" }
+    }
+    let bcfg = heme.platelets.BreakerConfig {
+        window_size: 8u64,
+        min_calls: 2u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 10_000_000_000u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+    let breakers = try {
+        heme.platelets.BreakerRegistry.new(key, bcfg, 16u64)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building BreakerRegistry" }
+    }
+    let backoff_bps = try {
+        heme.core.BasisPoints.new(5_000u64)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building backoff bps" }
+    }
+    let lcfg = try {
+        heme.t_reg.AimdConfig.new(1u64, 4u64, 16u64, backoff_bps, 50_000_000u64)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building AimdConfig" }
+    }
+    let limiter = try {
+        heme.t_reg.AimdLimiter.new(lcfg)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building AimdLimiter" }
+    }
+    let cascade = try {
+        heme.coagulation.CascadeCoordinator.new(heme.coagulation.CascadeConfig {}, 0u64)?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building CascadeCoordinator" }
+    }
+    let cfg = VascularConfig {
+        max_attempts,
+        preferred_zone: "us-east",
+        pool_max_size: 16u64,
+        pool_max_per_endpoint: 4u64,
+        pool_idle_ttl_ns: 60_000_000_000u64,
+        pool_max_lifetime_ns: 300_000_000_000u64,
+        default_timeout_ns: 5_000_000_000u64,
+        propagate_baggage: true,
+        max_response_bytes: 65_536u64,
+    }
+    VascularClient.new(
+        key,
+        cfg,
+        move net_scope,
+        move endpoints,
+        move breakers,
+        move limiter,
+        move cascade,
+    )?
+}
+
+priv fn find_header(headers: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if headers[i].0 == key {
+            return .Some(headers[i].1.clone())
+        }
+    }
+    .None
+}
+
+test "vascular_error classifies security, resilience, and transport failures accurately" {
+    assert heme.core.ClassifyError.error_class(VascularError.SsrfBlocked { reason: "imds" }) == .Forbidden
+    assert heme.core.ClassifyError.fault_origin(VascularError.SsrfBlocked { reason: "imds" }) == .Security
+    assert heme.core.ClassifyError.error_class(VascularError.Draining) == .Transient
+    assert heme.core.ClassifyError.error_class(VascularError.DeadlineExceeded) == .Timeout
+    assert heme.core.ClassifyError.error_class(VascularError.CircuitOpen { endpoint: "ep1" }) == .Transient
+    assert VascularError.SsrfBlocked { reason: "blocked" }.to_heme_error().code == "VASC_SSRF_BLOCKED"
+}
+
+test "SSRF NetScope blocks IMDS, loopback, cleartext HTTP, disallowed hosts, and backslash authority tricks" {
+    let hosts = Vec.new<str>()
+    hosts.push("api.orders.example")
+    let client = make_test_client(hosts, 3u64)?
+
+    // Allowed HTTPS host registers cleanly
+    client.register_endpoint("orders-1", "https://api.orders.example", "us-east", 100u64)?
+
+    // Blocked targets: IMDS, loopback, cleartext HTTP, unlisted host, backslash authority trick
+    let bad_urls: [str; 5] = [
+        "https://169.254.169.254/latest/meta-data",
+        "https://127.0.0.1:8443/admin",
+        "http://api.orders.example/v1/orders",
+        "https://evil.attacker.example/steal",
+        "https://api.orders.example\\@169.254.169.254/",
+    ]
+    for i in 0u64..5u64 {
+        let blocked = try {
+            client.register_endpoint("bad-ep", bad_urls[i], "us-east", 100u64)?
+            false
+        } catch {
+            VascularError.SsrfBlocked { .. } => true
+            _ => ?
+        }
+        assert blocked
+    }
+    assert client.stats().total_ssrf_blocked == 5u64
+
+    // Request path injection (`@`, `\`, CRLF) rejected before dispatch
+    let bad_req = OutboundRequest.get("/v1/orders\r\nX-Inject: 1")
+    let req_rejected = try {
+        let _ = client.execute_with_transport(
+            bad_req,
+            .None,
+            .None,
+            .None,
+            1_000u64,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 200u16 }),
+        )?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert req_rejected
+}
+
+test "upstream 503 failure trips circuit breaker and chemokine automatically fails over to healthy secondary" {
+    let hosts = Vec.new<str>()
+    hosts.push("primary.orders.example")
+    hosts.push("backup.orders.example")
+    let client = make_test_client(hosts, 3u64)?
+    client.register_endpoint("primary-east", "https://primary.orders.example", "us-east", 100u64)?
+    client.register_endpoint("backup-west", "https://backup.orders.example", "us-west", 100u64)?
+
+    // Call 1: primary-east (preferred zone) returns 503 -> automatic failover succeeds on backup-west!
+    let resp1 = client.execute_with_transport(
+        OutboundRequest.get("/v1/orders").with_query("limit=10"),
+        .None,
+        .None,
+        .None,
+        10_000u64,
+        |ep, url, _hs, _body, _t| {
+            if ep == "primary-east" {
+                assert url == "https://primary.orders.example/v1/orders?limit=10"
+                .Ok(TransportOutput { status: 503u16, latency_ns: 2_000_000u64 })
+            } else {
+                assert url == "https://backup.orders.example/v1/orders?limit=10"
+                .Ok(TransportOutput { status: 200u16, body: std.bytes.of_str("ok-from-backup"), latency_ns: 1_500_000u64 })
+            }
+        },
+    )?
+    assert resp1.status == 200u16
+    assert resp1.endpoint_id == "backup-west"
+    assert resp1.attempts == 2u64
+    assert resp1.text()? == "ok-from-backup"
+    assert !resp1.pool_reused
+
+    // Call 2: primary-east fails a 2nd time -> trips primary-east breaker Open (min_calls = 2),
+    // fails over to backup-west AND reuses backup-west's warm pooled connection slot!
+    let resp2 = client.execute_with_transport(
+        OutboundRequest.get("/v1/orders"),
+        .None,
+        .None,
+        .None,
+        20_000u64,
+        |ep, _url, _hs, _body, _t| {
+            if ep == "primary-east" {
+                .Err(TransportError.unavailable("conn refused", 500_000u64))
+            } else {
+                .Ok(TransportOutput { status: 200u16, body: std.bytes.of_str("warm-backup"), latency_ns: 1_000_000u64 })
+            }
+        },
+    )?
+    assert resp2.endpoint_id == "backup-west"
+    assert resp2.attempts == 2u64
+    assert resp2.pool_reused
+    assert client.breakers.state("primary-east", 25_000u64) == .Some(.Open)
+
+    // Call 3: primary-east breaker is Open -> skips straight to backup-west in 1 attempt!
+    let resp3 = client.execute_with_transport(
+        OutboundRequest.get("/v1/orders"),
+        .None,
+        .None,
+        .None,
+        30_000u64,
+        |ep, _url, _hs, _body, _t| {
+            assert ep == "backup-west"
+            .Ok(TransportOutput { status: 200u16, body: std.bytes.of_str("direct-backup"), latency_ns: 800_000u64 })
+        },
+    )?
+    assert resp3.endpoint_id == "backup-west"
+    assert resp3.attempts == 1u64
+    assert resp3.pool_reused
+
+    let st = client.stats()
+    assert st.total_requests == 3u64 && st.total_succeeded == 3u64 && st.total_failovers == 2u64
+    assert st.pool_hits >= 2u64 && st.pool_in_use == 0u64
+    assert client.limiter.in_flight() == 0u64
+}
+
+test "non-idempotent POST does not duplicate-retry unless opted in, and 4xx caller errors do not trip breaker" {
+    let hosts = Vec.new<str>()
+    hosts.push("a.orders.example")
+    hosts.push("b.orders.example")
+    let client = make_test_client(hosts, 3u64)?
+    client.register_endpoint("ep-a", "https://a.orders.example", "us-east", 100u64)?
+    client.register_endpoint("ep-b", "https://b.orders.example", "us-west", 100u64)?
+
+    // POST defaults to 1 attempt (never duplicates non-idempotent write on 503!)
+    let post_calls = 0u64
+    let post_failed = try {
+        let _ = client.execute_with_transport(
+            OutboundRequest.post("/v1/charge", std.bytes.of_str("{\"amt\":50}")),
+            .None,
+            .None,
+            .None,
+            1_000u64,
+            |_ep, _url, _hs, _b, _t| {
+                post_calls = post_calls + 1u64
+                .Ok(TransportOutput { status: 503u16 })
+            },
+        )?
+        false
+    } catch {
+        VascularError.UpstreamFailed { status, .. } => status == 503u16
+        _ => ?
+    }
+    assert post_failed && post_calls == 1u64
+
+    // 404 client responses return cleanly and NEVER trip the circuit breaker
+    for i in 0u64..4u64 {
+        let r404 = client.execute_with_transport(
+            OutboundRequest.get("/v1/missing"),
+            .None,
+            .None,
+            .None,
+            10_000u64 + i,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 404u16 }),
+        )?
+        assert r404.status == 404u16
+    }
+    assert client.breakers.state("ep-a", 20_000u64) != .Some(.Open)
+    assert client.breakers.state("ep-b", 20_000u64) != .Some(.Open)
+}
+
+test "drain coordinator rejects new outbound requests, expired deadline fails fast, and bulkhead enforces isolation" {
+    let hosts = Vec.new<str>()
+    hosts.push("api.orders.example")
+    let client = make_test_client(hosts, 2u64)?
+    client.register_endpoint("ep-1", "https://api.orders.example", "us-east", 100u64)?
+
+    // Drain rejection
+    let drain = heme.lifecycle.DrainCoordinator.new()
+    drain.mark_starting()?
+    drain.mark_ready()?
+    drain.request_drain()
+    let drain_rej = try {
+        let _ = client.execute_with_transport(
+            OutboundRequest.get("/v1/ping"),
+            .None,
+            .Some(drain),
+            .None,
+            1_000u64,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 200u16 }),
+        )?
+        false
+    } catch {
+        VascularError.Draining => true
+        _ => ?
+    }
+    assert drain_rej && client.stats().total_drain_rejected == 1u64
+
+    // Expired deadline rejection
+    let cid = heme.core.CorrelationId.parse("corr-dl-1")?
+    let expired_ctx = heme.plasma.RequestContext.new(move cid, test_sip_key()).with_tighter_deadline(500u64)
+    let dl_rej = try {
+        let _ = client.execute_with_transport(
+            OutboundRequest.get("/v1/ping"),
+            .Some(expired_ctx),
+            .None,
+            .None,
+            1_000u64,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 200u16 }),
+        )?
+        false
+    } catch {
+        VascularError.DeadlineExceeded => true
+        _ => ?
+    }
+    assert dl_rej
+
+    // Closed bulkhead rejection
+    let bh = heme.platelets.Bulkhead.new(2u64)?
+    defer heme.platelets.Bulkhead.close(move bh)
+    bh.shutdown()
+    let bh_rej = try {
+        let _ = client.execute_with_transport(
+            OutboundRequest.get("/v1/ping"),
+            .None,
+            .None,
+            .Some(bh.handle()),
+            1_000u64,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 200u16 }),
+        )?
+        false
+    } catch {
+        VascularError.BulkheadRejected { code } => code == "PLT_BULKHEAD_CLOSED"
+        _ => ?
+    }
+    assert bh_rej
+}
+
+test "execute_http_in_ctx propagates X-Correlation-Id, W3C traceparent, plaintext-only baggage, and X-Timeout-Ms over http.Client.Stub" {
+    let hosts = Vec.new<str>()
+    hosts.push("api.orders.example")
+    let client = make_test_client(hosts, 2u64)?
+    client.register_endpoint("orders-1", "https://api.orders.example", "us-east", 100u64)?
+
+    let cid = heme.core.CorrelationId.parse("corr-vasc-42")?
+    let rid = heme.core.RequestId.parse("req-hop-9")?
+    let sc = heme.plasma.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+        .with_request_id(move rid)
+        .with_span(sc)
+        .with_tighter_deadline(5_000_000_000u64)
+        .with_baggage("tenant", "acme")?
+        .with_redacted_baggage("api_token", std.Redacted.new("NEVER_LEAK_TOKEN_999"))?
+
+    let stub_cfg = http.ClientStubConfig.empty()
+    provide { heme.plasma.Ctx.Scoped(move ctx), http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.on_get("/v1/orders", 200u16, "{\"ok\":true}")
+        let resp = client.execute_http_in_ctx(
+            OutboundRequest.get("/v1/orders").with_header("Accept", "application/json"),
+            .None,
+            .None,
+            1_000_000_000u64,
+        )?
+        assert resp.status == 200u16
+        assert resp.text()? == "{\"ok\":true}"
+        assert resp.canonical_url == "https://api.orders.example/v1/orders"
+
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1u64
+        let sent = recorded[0u64]
+        assert sent.url == "https://api.orders.example/v1/orders"
+        assert sent.headers.get("X-Correlation-Id") == .Some("corr-vasc-42")
+        assert sent.headers.get("X-Request-Id") == .Some("req-hop-9")
+        assert sent.headers.get("traceparent") == .Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        assert sent.headers.get("X-Timeout-Ms") == .Some("4000")
+        match sent.headers.get("baggage") {
+            .Some(bg) => {
+                assert bg == "tenant=acme"
+                assert !std.text.contains(bg, "NEVER_LEAK_TOKEN_999")
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "build_outbound_headers preserves caller headers and omits redacted secrets" {
+    let cid = heme.core.CorrelationId.parse("corr-h-1")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+        .with_baggage("env", "prod")?
+        .with_redacted_baggage("db_password", std.Redacted.new("SUPER_SECRET_DB"))?
+    let req = OutboundRequest.get("/v1/items").with_header("X-Custom", "v1")
+    let hs = build_outbound_headers(req, .Some(ctx), 100u64, true)
+    assert find_header(hs, "X-Custom") == .Some("v1")
+    assert find_header(hs, "X-Correlation-Id") == .Some("corr-h-1")
+    assert find_header(hs, "baggage") == .Some("env=prod")
+}
+
+test "prop: vascular stats and pool/limiter invariants conserve across arbitrary failure/failover sequences" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hosts = Vec.new<str>()
+    hosts.push("n1.orders.example")
+    hosts.push("n2.orders.example")
+    let client = make_test_client(hosts, 2u64)?
+    client.register_endpoint("node-1", "https://n1.orders.example", "us-east", 100u64)?
+    client.register_endpoint("node-2", "https://n2.orders.example", "us-west", 100u64)?
+
+    let calls = 1u64 + t.pick(6u64)
+    let now = 1_000_000u64
+    for _ in 0u64..calls {
+        let fail_n1 = t.pick(2u64) == 0u64
+        let fail_n2 = t.pick(2u64) == 0u64
+        let res = try client.execute_with_transport(
+            OutboundRequest.get("/v1/ping"),
+            .None,
+            .None,
+            .None,
+            now,
+            |ep, _url, _hs, _b, _to| {
+                if ep == "node-1" && fail_n1 {
+                    .Ok(TransportOutput { status: 503u16, latency_ns: 1_000_000u64 })
+                } else if ep == "node-2" && fail_n2 {
+                    .Ok(TransportOutput { status: 502u16, latency_ns: 1_000_000u64 })
+                } else {
+                    .Ok(TransportOutput { status: 200u16, latency_ns: 500_000u64 })
+                }
+            },
+        )
+        let _ = res
+        now = now + 100_000u64
+    }
+
+    let st = client.stats()
+    assert st.total_requests == calls
+    assert st.total_succeeded + st.total_failed == calls
+    assert st.pool_in_use == 0u64
+    assert client.limiter.in_flight() == 0u64
+    let _ = client.close_pool()
+}
+
+test "regression BB-W7-01/02/03: strict outbound header hygiene, build_http_client_request guards, and anti-spoofing" {
+    // BB-W7-01: Reject leading/trailing OWS, non-ASCII UTF-8, U+2028/U+2029, bidi overrides, CR/LF, NUL
+    let hostile: [str; 8] = [
+        " leading-space",
+        "trailing-space ",
+        "café",
+        "line\u{2028}sep",
+        "para\u{2029}sep",
+        "bidi\u{202E}rlo",
+        "bad\r\nX-Inject: 1",
+        "bad\0nul",
+    ]
+    for i in 0u64..8u64 {
+        let rej = try {
+            OutboundRequest.get("/v1/ok").with_header("X-Custom", hostile[i]).validate()?
+            false
+        } catch {
+            VascularError.InvalidRequest { .. } => true
+            _ => ?
+        }
+        assert rej
+    }
+
+    // BB-W7-02: Direct `build_http_client_request` rejects Host framing header, bidi, timeout_ns=0, max_response_bytes=0
+    let host_hdr = Vec.new<(str, str)>()
+    host_hdr.push(("Host", "evil.com"))
+    let rej_host = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", host_hdr, [], 1_000_000u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_host
+
+    let bidi_hdr = Vec.new<(str, str)>()
+    bidi_hdr.push(("X-Test", "bidi\u{202E}rlo"))
+    let rej_bidi = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", bidi_hdr, [], 1_000_000u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_bidi
+
+    let rej_to = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", [], [], 0u64, 4_096u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_to
+
+    let rej_max = try {
+        let _ = build_http_client_request(.Get, "https://api.orders.example/v1/ok", [], [], 1_000_000u64, 0u64)?
+        false
+    } catch {
+        VascularError.InvalidRequest { .. } => true
+        _ => ?
+    }
+    assert rej_max
+
+    // BB-W7-03: `build_outbound_headers` strips spoofed context-owned headers case-insensitively
+    let cid = heme.core.CorrelationId.parse("corr-real-77")?
+    let ctx = heme.plasma.RequestContext.new(move cid, test_sip_key())
+        .with_baggage("tenant", "real-acme")?
+    let spoofed_req = OutboundRequest.get("/v1/ok")
+        .with_header("X-Correlation-Id", "SPOOFED")
+        .with_header("x-correlation-id", "SPOOFED2")
+        .with_header("baggage", "tenant=spoofed")
+        .with_header("TRACEPARENT", "00-11111111111111111111111111111111-2222222222222222-01")
+        .with_header("X-Keep", "safe")
+    let hs = build_outbound_headers(spoofed_req, .Some(ctx), 100u64, true)
+    let corr_count = 0u64
+    let bag_count = 0u64
+    let tp_count = 0u64
+    for i in 0u64..hs.len() {
+        if hs[i].0 == "X-Correlation-Id" || hs[i].0 == "x-correlation-id" {
+            corr_count = corr_count + 1u64
+            assert hs[i].1 == "corr-real-77"
+        }
+        if hs[i].0 == "baggage" {
+            bag_count = bag_count + 1u64
+            assert hs[i].1 == "tenant=real-acme"
+        }
+        if hs[i].0 == "traceparent" || hs[i].0 == "TRACEPARENT" {
+            tp_count = tp_count + 1u64
+        }
+    }
+    assert corr_count == 1u64 && bag_count == 1u64 && tp_count == 0u64
+    assert find_header(hs, "X-Keep") == .Some("safe")
+}

@@ -1,0 +1,212 @@
+/// Deterministic fault-injection (`FaultMode`, `FaultScript`) and RTT latency-schedule
+/// (`LatencySchedule`, `LatencyScript`) primitives for pure sans-I/O resilience and chaos tests
+/// (`namespace heme.test`).
+namespace heme.test
+
+/// Closed-ADT fault injection schedule controlling `FaultScript` (zero stored closures, `Copy`).
+@derive(Copy, Eq, Show)
+pub enum FaultMode {
+    /// Every call succeeds.
+    AlwaysOk
+    /// Calls `1..=n` fail with `class`; calls `n+1..` succeed.
+    FailFirstN { n: u64, class: heme.core.ErrorClass }
+    /// Every `period`-th call (`period`, `2*period`, ...) fails with `class` (`1 <= period <= MAX_FAULT_PERIOD`).
+    FailEveryN { period: u64, class: heme.core.ErrorClass }
+    /// Bitmask schedule for 0-based calls `0..64`: call `i` fails iff `((mask >> i) & 1) == 1`.
+    FailSequence { mask: u64, class: heme.core.ErrorClass }
+    /// First `ok_calls` calls succeed; all subsequent calls fail with `class`.
+    FailAfterN { ok_calls: u64, class: heme.core.ErrorClass }
+    /// Every call fails with `class`.
+    AlwaysFail { class: heme.core.ErrorClass }
+}
+
+/// Validates `mode`, rejecting `FailEveryN` with `period == 0` or `period > MAX_FAULT_PERIOD`.
+pub fn FaultMode.validate(mode: FaultMode) fails { TestError } {
+    match mode {
+        .FailEveryN { period, .. } => {
+            if period == 0u64 || period > MAX_FAULT_PERIOD {
+                fail TestError.InvalidConfig
+            }
+        }
+        .AlwaysOk
+        | .FailFirstN { .. }
+        | .FailSequence { .. }
+        | .FailAfterN { .. }
+        | .AlwaysFail { .. } => ()
+    }
+}
+
+priv fn eval_fault_mode(mode: FaultMode, call_index_1based: u64) -> Option<heme.core.ErrorClass> {
+    match mode {
+        .AlwaysOk => .None
+        .FailFirstN { n, class } => {
+            if call_index_1based <= n { .Some(class) } else { .None }
+        }
+        .FailEveryN { period, class } => {
+            if period > 0u64 && (call_index_1based % period) == 0u64 {
+                .Some(class)
+            } else {
+                .None
+            }
+        }
+        .FailSequence { mask, class } => {
+            let bit_idx = call_index_1based - 1u64
+            if bit_idx < 64u64 && ((mask >> bit_idx) & 1u64) == 1u64 {
+                .Some(class)
+            } else {
+                .None
+            }
+        }
+        .FailAfterN { ok_calls, class } => {
+            if call_index_1based > ok_calls { .Some(class) } else { .None }
+        }
+        .AlwaysFail { class } => .Some(class)
+    }
+}
+
+/// Stateful, zero-allocation (`Copy`) deterministic fault injector with exact call/failure
+/// conservation (`total_calls == total_failures + total_successes`).
+@derive(Copy, Eq, Show)
+pub struct FaultScript {
+    priv mode: FaultMode
+    priv calls: u64
+    priv failures: u64
+}
+
+/// Constructs a validated `FaultScript` for `mode`.
+pub fn FaultScript.new(mode: FaultMode) -> FaultScript fails { TestError } {
+    FaultMode.validate(mode)?
+    FaultScript {
+        mode,
+        calls: 0u64,
+        failures: 0u64,
+    }
+}
+
+/// Constructs an always-succeeding `FaultScript`.
+pub fn FaultScript.always_ok() -> FaultScript {
+    FaultScript {
+        mode: .AlwaysOk,
+        calls: 0u64,
+        failures: 0u64,
+    }
+}
+
+pub fn FaultScript.mode(s: FaultScript) -> FaultMode { s.mode }
+pub fn FaultScript.total_calls(s: FaultScript) -> u64 { s.calls }
+pub fn FaultScript.total_failures(s: FaultScript) -> u64 { s.failures }
+pub fn FaultScript.total_successes(s: FaultScript) -> u64 {
+    heme.core.saturating_sub_u64(s.calls, s.failures)
+}
+
+/// Resets `total_calls` and `total_failures` back to `0` while keeping `mode`.
+pub fn FaultScript.reset(mut s: FaultScript) {
+    s.calls = 0u64
+    s.failures = 0u64
+}
+
+/// Advances `s` by one call and returns `.Ok(())` or zero-allocation
+/// `.Err(TestError.InjectedFault { class, call_index })` (implements `ClassifyError`).
+pub fn FaultScript.next_error(mut s: FaultScript) -> Result<(), TestError> {
+    let idx = heme.core.saturating_add_u64(s.calls, 1u64)
+    s.calls = idx
+    match eval_fault_mode(s.mode, idx) {
+        .Some(class) => {
+            s.failures = heme.core.saturating_add_u64(s.failures, 1u64)
+            .Err(.InjectedFault { class, call_index: idx })
+        }
+        .None => .Ok(())
+    }
+}
+
+/// Advances `s` by one call and returns `.Ok(())` or a canonical `heme.core.HemeError` carrying
+/// the scheduled `ErrorClass` and code `"TEST_INJECTED_FAULT"`.
+pub fn FaultScript.next_outcome(mut s: FaultScript) -> Result<(), heme.core.HemeError> {
+    match s.next_error() {
+        .Ok(()) => .Ok(())
+        .Err(err) => .Err(err.to_heme_error("deterministic injected fault"))
+    }
+}
+
+/// Closed-ADT deterministic RTT latency schedule (all values strictly `>= 1` ns, zero `sleep()`).
+@derive(Copy, Eq, Show)
+pub enum LatencySchedule {
+    /// Emits `rtt_ns` (`>= 1`) on every sample.
+    Constant { rtt_ns: u64 }
+    /// Emits `spike_ns` on every `period`-th sample and `base_ns` otherwise (`1 <= base_ns <= spike_ns`, `1 <= period <= MAX_FAULT_PERIOD`).
+    SpikeEveryN { base_ns: u64, spike_ns: u64, period: u64 }
+    /// Linearly ramps `min(max_ns, start_ns + k * step_ns)` on 0-based sample `k` (`1 <= start_ns <= max_ns`).
+    Ramp { start_ns: u64, step_ns: u64, max_ns: u64 }
+}
+
+/// Validates `schedule`, rejecting zero base/start RTTs, inverted bounds, or out-of-range periods.
+pub fn LatencySchedule.validate(schedule: LatencySchedule) fails { TestError } {
+    match schedule {
+        .Constant { rtt_ns } => {
+            if rtt_ns == 0u64 {
+                fail TestError.InvalidConfig
+            }
+        }
+        .SpikeEveryN { base_ns, spike_ns, period } => {
+            if base_ns == 0u64
+                || spike_ns < base_ns
+                || period == 0u64
+                || period > MAX_FAULT_PERIOD
+            {
+                fail TestError.InvalidConfig
+            }
+        }
+        .Ramp { start_ns, max_ns, .. } => {
+            if start_ns == 0u64 || max_ns < start_ns {
+                fail TestError.InvalidConfig
+            }
+        }
+    }
+}
+
+/// Stateful, zero-allocation (`Copy`) deterministic RTT latency generator for AIMD/Vegas/EWMA
+/// tests without wall-clock `sleep()`.
+@derive(Copy, Eq, Show)
+pub struct LatencyScript {
+    priv schedule: LatencySchedule
+    priv samples: u64
+}
+
+/// Constructs a validated `LatencyScript` for `schedule`.
+pub fn LatencyScript.new(schedule: LatencySchedule) -> LatencyScript fails { TestError } {
+    LatencySchedule.validate(schedule)?
+    LatencyScript {
+        schedule,
+        samples: 0u64,
+    }
+}
+
+pub fn LatencyScript.schedule(s: LatencyScript) -> LatencySchedule { s.schedule }
+pub fn LatencyScript.sample_count(s: LatencyScript) -> u64 { s.samples }
+
+/// Resets `sample_count` back to `0`.
+pub fn LatencyScript.reset(mut s: LatencyScript) {
+    s.samples = 0u64
+}
+
+/// Returns the next deterministic RTT sample in nanoseconds (`>= 1`, zero allocations, overflow-free).
+pub fn LatencyScript.next_rtt_ns(mut s: LatencyScript) -> u64 {
+    let k = s.samples
+    s.samples = heme.core.saturating_add_u64(k, 1u64)
+    let call_1based = s.samples
+    match s.schedule {
+        .Constant { rtt_ns } => rtt_ns
+        .SpikeEveryN { base_ns, spike_ns, period } => {
+            if period > 0u64 && (call_1based % period) == 0u64 {
+                spike_ns
+            } else {
+                base_ns
+            }
+        }
+        .Ramp { start_ns, step_ns, max_ns } => {
+            let delta = heme.core.saturating_mul_u64(k, step_ns)
+            let raw = heme.core.saturating_add_u64(start_ns, delta)
+            if raw > max_ns { max_ns } else { raw }
+        }
+    }
+}

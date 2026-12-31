@@ -1,0 +1,181 @@
+/// Typed layered configuration errors and accumulated startup validation reports for `heme.config`.
+///
+/// Engineering summary: maps configuration parse, range, key-limit, and secret-exposure errors
+/// onto `heme.core.ClassifyError` and accumulates all startup validation issues in one pass
+/// without ever echoing raw secret values into error text.
+namespace heme.config
+
+/// Typed error returned by `heme.config` parsing, lookup, and startup validation operations.
+@derive(Eq, Show)
+pub enum ConfigError {
+    InvalidConfig { reason: str }
+    KeyLimitExceeded { max: u64 }
+    KeyNotFound { key: str }
+    SecretKeyPlaintextDenied { key: str }
+    ParseFailed { issue_count: u64, summary: str }
+    ValidationFailed { issue_count: u64, summary: str }
+    RangeViolation { key: str, min: u64, max: u64, actual: u64 }
+    InvalidValue { key: str, expected: str }
+}
+
+/// Stable machine-readable error code for structured logs and diagnostics.
+pub fn ConfigError.code(err: ConfigError) -> str {
+    match err {
+        .InvalidConfig { .. } => "CFG_INVALID_CONFIG"
+        .KeyLimitExceeded { .. } => "CFG_KEY_LIMIT"
+        .KeyNotFound { .. } => "CFG_KEY_NOT_FOUND"
+        .SecretKeyPlaintextDenied { .. } => "CFG_SECRET_PLAINTEXT_DENIED"
+        .ParseFailed { .. } => "CFG_PARSE_FAILED"
+        .ValidationFailed { .. } => "CFG_VALIDATION_FAILED"
+        .RangeViolation { .. } => "CFG_RANGE_VIOLATION"
+        .InvalidValue { .. } => "CFG_INVALID_VALUE"
+    }
+}
+
+impl heme.core.ClassifyError for ConfigError {
+    fn error_class(err: Self) -> heme.core.ErrorClass {
+        match err {
+            .InvalidConfig { .. }
+            | .KeyNotFound { .. }
+            | .ParseFailed { .. }
+            | .ValidationFailed { .. }
+            | .RangeViolation { .. }
+            | .InvalidValue { .. } => .InvalidInput
+            .KeyLimitExceeded { .. } => .BudgetExceeded
+            .SecretKeyPlaintextDenied { .. } => .Forbidden
+        }
+    }
+
+    fn fault_origin(err: Self) -> heme.core.FaultOrigin {
+        match err {
+            .SecretKeyPlaintextDenied { .. } => .Security
+            .KeyLimitExceeded { .. } => .Local
+            _ => .Caller
+        }
+    }
+}
+
+/// Converts `err` into a canonical `heme.core.HemeError` with zero secret payloads.
+pub fn ConfigError.to_heme_error(err: ConfigError) -> heme.core.HemeError {
+    let code = ConfigError.code(err)
+    let msg = match err {
+        .InvalidConfig { reason } => reason.clone()
+        .KeyLimitExceeded { max } => "configuration key ceiling exceeded (max=$max)"
+        .KeyNotFound { key } => "required configuration key missing: $key"
+        .SecretKeyPlaintextDenied { key } => "secret configuration key must be read via get_secret/require_secret: $key"
+        .ParseFailed { summary, .. } => summary.clone()
+        .ValidationFailed { summary, .. } => summary.clone()
+        .RangeViolation { key, min, max, actual } => "configuration key '$key' value $actual out of range [$min, $max]"
+        .InvalidValue { key, expected } => "configuration key '$key' invalid value (expected $expected)"
+    }
+    heme.core.HemeError.from_classified(err, code, msg)
+}
+
+/// Single secret-safe configuration parse or startup validation finding.
+@derive(Eq, Show)
+pub struct ConfigIssue {
+    pub key: str
+    pub message: str
+    pub source: str
+}
+
+/// Accumulator collecting EVERY startup configuration issue across all validated keys so
+/// operators fix all misconfigurations in one restart cycle without exposing secret values.
+@derive(Eq)
+pub struct ConfigValidationReport {
+    pub issues: Vec<ConfigIssue>
+}
+
+/// Creates an empty `ConfigValidationReport`.
+pub fn ConfigValidationReport.new() -> ConfigValidationReport {
+    ConfigValidationReport { issues: Vec.new<ConfigIssue>() }
+}
+
+/// Records one issue with `(key, message, source)`. Callers MUST never pass raw secret values
+/// inside `message`.
+pub fn ConfigValidationReport.push(
+    mut report: ConfigValidationReport,
+    key: str,
+    message: str,
+    source: str,
+) {
+    report.issues.push(ConfigIssue {
+        key: key.clone(),
+        message: message.clone(),
+        source: source.clone(),
+    })
+}
+
+/// Appends a pre-constructed `ConfigIssue` to `report`.
+pub fn ConfigValidationReport.push_issue(
+    mut report: ConfigValidationReport,
+    move issue: ConfigIssue,
+) {
+    report.issues.push(move issue)
+}
+
+/// Returns the number of accumulated issues.
+pub fn ConfigValidationReport.len(report: ConfigValidationReport) -> u64 {
+    report.issues.len()
+}
+
+/// Returns `true` iff zero issues have been recorded.
+pub fn ConfigValidationReport.is_empty(report: ConfigValidationReport) -> bool {
+    report.issues.len() == 0u64
+}
+
+/// Formats all recorded issues into a deterministic, human-readable multi-line report.
+pub fn ConfigValidationReport.format_summary(report: ConfigValidationReport) -> str {
+    let n = report.issues.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("configuration validation failed (")
+    let ntxt = ""
+    n.show(mut ntxt)
+    out.push_str(ntxt)
+    if n == 1u64 {
+        out.push_str(" issue)")
+    } else {
+        out.push_str(" issues)")
+    }
+    if n == 0u64 {
+        return out.into_str_lossy()
+    }
+    out.push_str(":")
+    for i in 0u64..n {
+        out.push_str("\n  ")
+        let idx_txt = ""
+        (i + 1u64).show(mut idx_txt)
+        out.push_str(idx_txt)
+        out.push_str(". ")
+        let iss = report.issues[i]
+        if iss.key.len() > 0u64 {
+            out.push_str(iss.key)
+            out.push_str(": ")
+        }
+        out.push_str(iss.message)
+        if iss.source.len() > 0u64 {
+            out.push_str(" [source: ")
+            out.push_str(iss.source)
+            out.push_str("]")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Succeeds with `()` iff `report` has zero issues; otherwise fails `ConfigError.ValidationFailed`
+/// containing the full issue count and formatted summary.
+pub fn ConfigValidationReport.finish(report: ConfigValidationReport) fails { ConfigError } {
+    let n = report.issues.len()
+    if n > 0u64 {
+        fail ConfigError.ValidationFailed {
+            issue_count: n,
+            summary: report.format_summary(),
+        }
+    }
+}
+
+impl std.Show for ConfigValidationReport {
+    fn show(x: Self, mut s: str) {
+        s.push(x.format_summary())
+    }
+}

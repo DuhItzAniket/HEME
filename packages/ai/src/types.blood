@@ -1,0 +1,743 @@
+/// Closed-ADT LLM chat messages, tool schemas, requests, memory-window prompt assembly,
+/// responses, bounded stream accumulation, and `heme.agent.ModelDirective` bridge (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: validates every prompt message, tool schema, stream chunk,
+/// and tool call against strict byte ceilings, NUL/bidi/line-separator control-char rejection
+/// (`heme.neutrophil.reject_control_chars`), and duplicate-key-free JSON object rules
+/// (`heme.neutrophil.validate_json_object_no_dup_keys`), while guaranteeing `heme.memory`'s
+/// `Redacted` secrets can never enter prompt messages via `ChatRequest.from_memory_window`.
+namespace heme.ai
+
+priv fn is_model_byte(b: u8) -> bool {
+    b >= 0x21u8 && b <= 0x7Eu8
+}
+
+priv fn validate_model_name(model: str) fails { AiError } {
+    let n = model.len()
+    if n == 0u64 || n > MAX_MODEL_NAME_BYTES {
+        fail AiError.InvalidRequest
+    }
+    for i in 0u64..n {
+        if !is_model_byte(model.byte(i)) {
+            fail AiError.UnsafeInput
+        }
+    }
+}
+
+priv fn check_text_safe(text: str, allow_multiline: bool) fails { AiError } {
+    // BB-W7-06: Reject bare CR (`\r`, 0x0D) unconditionally so only `\n` and `\t` are permitted in
+    // multiline prompt/stream text (matching `docs/packages/ai.md` §13 and blocking CR smuggling).
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x0Du8 {
+            fail AiError.UnsafeInput
+        }
+    }
+    let ok = try {
+        heme.neutrophil.reject_control_chars(text, allow_multiline)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !ok {
+        fail AiError.UnsafeInput
+    }
+}
+
+priv fn check_json_object_strict(raw: str, cfg: heme.neutrophil.JsonGuardConfig) fails { AiError } {
+    let ok = try {
+        let _ = heme.neutrophil.validate_json_object_no_dup_keys(raw, cfg)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !ok {
+        fail AiError.StructuredOutputInvalid
+    }
+}
+
+priv fn check_tool_name_ai(name: str) fails { AiError } {
+    let ok = try {
+        heme.agent.validate_tool_name(name)?
+        true
+    } catch {
+        heme.agent.AgentError.InvalidConfig
+        | heme.agent.AgentError.MaxTurnsExceeded { .. }
+        | heme.agent.AgentError.TokenBudgetExceeded { .. }
+        | heme.agent.AgentError.DeadlineExceeded
+        | heme.agent.AgentError.ToolNotRegistered
+        | heme.agent.AgentError.ToolAuthDenied
+        | heme.agent.AgentError.ToolInputUnsafe
+        | heme.agent.AgentError.ToolCapabilityDenied
+        | heme.agent.AgentError.ToolExecutionFailed
+        | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.CompensatedAfterFailure { .. }
+        | heme.agent.AgentError.CompensationFailed { .. }
+        | heme.agent.AgentError.LoopDetected { .. } => false
+    }
+    if !ok {
+        fail AiError.InvalidRequest
+    }
+}
+
+/// Deterministic byte-derived minimum token floor (`max(1, ceil(bytes / 4))`) preventing
+/// zero-usage or under-reported usage claims from bypassing `heme.core.TokenBudget`.
+pub fn estimate_min_tokens(byte_len: u64) -> u64 {
+    if byte_len == 0u64 {
+        1u64
+    } else {
+        heme.core.saturating_add_u64(byte_len, 3u64) / 4u64
+    }
+}
+
+/// Closed-ADT speaker role in an LLM conversation.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ChatRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+/// Canonical lowercase wire role name for `r`.
+pub fn ChatRole.as_str(r: ChatRole) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+/// Single validated conversation message within a `ChatRequest`.
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: ChatRole
+    pub content: str
+    pub name: Option<str> = .None
+    pub tool_call_id: Option<str> = .None
+}
+
+/// Validates `msg` against byte ceilings, role constraints, and NUL/control/bidi hygiene.
+pub fn ChatMessage.validate(msg: ChatMessage) fails { AiError } {
+    let clen = msg.content.len()
+    if clen > MAX_MESSAGE_BYTES {
+        fail AiError.PromptTooLarge { max_bytes: MAX_MESSAGE_BYTES, actual_bytes: clen }
+    }
+    let needs_non_empty = match msg.role {
+        .System | .User | .Tool => true
+        .Assistant => false
+    }
+    if needs_non_empty && clen == 0u64 {
+        fail AiError.InvalidRequest
+    }
+    check_text_safe(msg.content, true)?
+    match msg.name {
+        .Some(nm) => {
+            if nm.len() == 0u64 || nm.len() > MAX_MODEL_NAME_BYTES {
+                fail AiError.InvalidRequest
+            }
+            check_text_safe(nm, false)?
+        }
+        .None => ()
+    }
+    match msg.tool_call_id {
+        .Some(cid) => {
+            if cid.len() == 0u64 || cid.len() > MAX_MODEL_NAME_BYTES {
+                fail AiError.InvalidRequest
+            }
+            check_text_safe(cid, false)?
+        }
+        .None => {
+            if msg.role == .Tool {
+                fail AiError.InvalidRequest
+            }
+        }
+    }
+}
+
+/// Constructs a validated `ChatMessage` for any non-`.Tool` role.
+pub fn ChatMessage.new(role: ChatRole, content: str) -> ChatMessage fails { AiError } {
+    let msg = ChatMessage {
+        role,
+        content: content.clone(),
+        name: .None,
+        tool_call_id: .None,
+    }
+    ChatMessage.validate(msg)?
+    msg
+}
+
+/// Constructs a validated `.System` prompt message.
+pub fn ChatMessage.system(content: str) -> ChatMessage fails { AiError } {
+    ChatMessage.new(.System, content)?
+}
+
+/// Constructs a validated `.User` prompt message.
+pub fn ChatMessage.user(content: str) -> ChatMessage fails { AiError } {
+    ChatMessage.new(.User, content)?
+}
+
+/// Constructs a validated `.Assistant` message.
+pub fn ChatMessage.assistant(content: str) -> ChatMessage fails { AiError } {
+    ChatMessage.new(.Assistant, content)?
+}
+
+/// Constructs a validated `.Tool` observation message bound to `tool_call_id`.
+pub fn ChatMessage.tool_result(tool_call_id: str, content: str) -> ChatMessage fails { AiError } {
+    let msg = ChatMessage {
+        role: .Tool,
+        content: content.clone(),
+        name: .None,
+        tool_call_id: .Some(tool_call_id.clone()),
+    }
+    ChatMessage.validate(msg)?
+    msg
+}
+
+/// Validated tool declaration advertised to an LLM provider inside `ChatRequest.tools`.
+@derive(Eq, Show)
+pub struct ToolSchemaSpec {
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+/// Validates `spec` (tool identifier syntax, control-char-free description, and strict
+/// duplicate-key-free JSON object schema).
+pub fn ToolSchemaSpec.validate(spec: ToolSchemaSpec) fails { AiError } {
+    check_tool_name_ai(spec.name)?
+    if spec.description.len() == 0u64 || spec.description.len() > MAX_TOOL_DESC_BYTES {
+        fail AiError.InvalidRequest
+    }
+    check_text_safe(spec.description, true)?
+    let plen = spec.parameters_json.len()
+    if plen == 0u64 || plen > MAX_MESSAGE_BYTES {
+        fail AiError.PromptTooLarge { max_bytes: MAX_MESSAGE_BYTES, actual_bytes: plen }
+    }
+    let jcfg = heme.neutrophil.JsonGuardConfig {
+        max_bytes: MAX_MESSAGE_BYTES,
+        max_depth: 32u64,
+        max_tokens: 4_096u64,
+        max_string_bytes: 16_384u64,
+        max_object_keys: 256u64,
+    }
+    let ok_schema = try {
+        let _ = heme.neutrophil.validate_json_object_no_dup_keys(spec.parameters_json, jcfg)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !ok_schema {
+        fail AiError.UnsafeInput
+    }
+}
+
+/// Constructs a validated `ToolSchemaSpec`.
+pub fn ToolSchemaSpec.new(
+    name: str,
+    description: str,
+    parameters_json: str,
+) -> ToolSchemaSpec fails { AiError } {
+    let spec = ToolSchemaSpec {
+        name: name.clone(),
+        description: description.clone(),
+        parameters_json: parameters_json.clone(),
+    }
+    ToolSchemaSpec.validate(spec)?
+    spec
+}
+
+/// Provider-agnostic LLM chat completion request with validated messages, tool schemas,
+/// output token ceiling, and fixed-point `temperature_bps` (`0..=10_000` => `0.00..=1.00`).
+@derive(Eq, Show)
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+    pub tools: Vec<ToolSchemaSpec>
+    pub max_output_tokens: u64
+    pub temperature_bps: heme.core.BasisPoints
+}
+
+/// Validates every field of `req` and returns the total prompt byte size (`<= MAX_TOTAL_PROMPT_BYTES`).
+pub fn ChatRequest.validate(req: ChatRequest) -> u64 fails { AiError } {
+    validate_model_name(req.model)?
+    if req.messages.len() == 0u64 || req.messages.len() > MAX_MESSAGES {
+        fail AiError.InvalidRequest
+    }
+    if req.tools.len() > MAX_TOOLS_PER_REQUEST {
+        fail AiError.InvalidRequest
+    }
+    if req.max_output_tokens == 0u64 {
+        fail AiError.InvalidRequest
+    }
+
+    let total_bytes = 0u64
+    for i in 0u64..req.messages.len() {
+        ChatMessage.validate(req.messages[i])?
+        total_bytes = heme.core.saturating_add_u64(total_bytes, req.messages[i].content.len())
+        if total_bytes > MAX_TOTAL_PROMPT_BYTES {
+            fail AiError.PromptTooLarge {
+                max_bytes: MAX_TOTAL_PROMPT_BYTES,
+                actual_bytes: total_bytes,
+            }
+        }
+    }
+    for i in 0u64..req.tools.len() {
+        ToolSchemaSpec.validate(req.tools[i])?
+        // BB-W7-07: Reject duplicate tool names fail-closed (prevents ambiguous tool dispatch).
+        for j in 0u64..i {
+            if req.tools[j].name == req.tools[i].name {
+                fail AiError.InvalidRequest
+            }
+        }
+        let tbytes = heme.core.saturating_add_u64(
+            req.tools[i].description.len(),
+            req.tools[i].parameters_json.len(),
+        )
+        total_bytes = heme.core.saturating_add_u64(total_bytes, tbytes)
+        if total_bytes > MAX_TOTAL_PROMPT_BYTES {
+            fail AiError.PromptTooLarge {
+                max_bytes: MAX_TOTAL_PROMPT_BYTES,
+                actual_bytes: total_bytes,
+            }
+        }
+    }
+    total_bytes
+}
+
+/// Constructs a validated `ChatRequest` with an empty tool list.
+pub fn ChatRequest.new(
+    model: str,
+    move messages: Vec<ChatMessage>,
+    max_output_tokens: u64,
+    temperature_bps: heme.core.BasisPoints,
+) -> ChatRequest fails { AiError } {
+    let req = ChatRequest {
+        model: model.clone(),
+        messages,
+        tools: Vec.new(),
+        max_output_tokens,
+        temperature_bps,
+    }
+    let _ = ChatRequest.validate(req)?
+    req
+}
+
+/// Returns a validated copy of `req` with `tools` attached.
+pub fn ChatRequest.with_tools(
+    req: ChatRequest,
+    move tools: Vec<ToolSchemaSpec>,
+) -> ChatRequest fails { AiError } {
+    let next = ChatRequest {
+        model: req.model.clone(),
+        messages: req.messages.clone(),
+        tools,
+        max_output_tokens: req.max_output_tokens,
+        temperature_bps: req.temperature_bps,
+    }
+    let _ = ChatRequest.validate(next)?
+    next
+}
+
+/// Deterministically estimates minimum prompt tokens from the cumulative byte length of `req`.
+pub fn ChatRequest.estimated_prompt_tokens(req: ChatRequest) -> u64 {
+    let total = 0u64
+    for i in 0u64..req.messages.len() {
+        total = heme.core.saturating_add_u64(total, req.messages[i].content.len())
+    }
+    for i in 0u64..req.tools.len() {
+        total = heme.core.saturating_add_u64(total, req.tools[i].description.len())
+        total = heme.core.saturating_add_u64(total, req.tools[i].parameters_json.len())
+    }
+    estimate_min_tokens(total)
+}
+
+/// Assembles a validated `ChatRequest` directly from a `heme.memory.ContextWindow`, placing
+/// `system_prompt` first, each plaintext `ContextItem` from `window.items` next (guaranteeing
+/// `MemoryValue.Redacted` secrets excluded by `heme.memory` can never enter prompts), and
+/// `user_prompt` last.
+pub fn ChatRequest.from_memory_window(
+    model: str,
+    system_prompt: str,
+    window: heme.memory.ContextWindow,
+    user_prompt: str,
+    max_output_tokens: u64,
+    temperature_bps: heme.core.BasisPoints,
+) -> ChatRequest fails { AiError } {
+    let msgs: Vec<ChatMessage> = Vec.with_capacity(window.items.len() + 2u64)
+    msgs.push(ChatMessage.system(system_prompt)?)
+
+    for i in 0u64..window.items.len() {
+        let item = window.items[i]
+        let line = std.bytes.Bytes.with_capacity(item.key.len() + item.content.len() + 16u64)
+        line.push_str("[memory:")
+        line.push_str(item.key)
+        line.push_str("] ")
+        line.push_str(item.content)
+        msgs.push(ChatMessage.system(line.into_str_lossy())?)
+    }
+
+    msgs.push(ChatMessage.user(user_prompt)?)
+    ChatRequest.new(model, move msgs, max_output_tokens, temperature_bps)?
+}
+
+/// Token consumption metrics reported by an LLM provider for one completion.
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+}
+
+/// Constructs a `TokenUsage` with saturating `total_tokens = prompt_tokens + completion_tokens`.
+pub fn TokenUsage.new(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: heme.core.saturating_add_u64(prompt_tokens, completion_tokens),
+    }
+}
+
+/// Returns the conservative billable token total: `max(reported_total, prompt + completion, min_floor)`.
+pub fn TokenUsage.effective_total(u: TokenUsage, min_floor: u64) -> u64 {
+    let sum = heme.core.saturating_add_u64(u.prompt_tokens, u.completion_tokens)
+    let reported = if u.total_tokens >= sum { u.total_tokens } else { sum }
+    if reported >= min_floor { reported } else { min_floor }
+}
+
+/// Closed-ADT completion termination reason emitted by an LLM provider.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum FinishReason {
+    Stop
+    ToolCalls
+    Length
+    ContentFilter
+}
+
+/// Single tool invocation emitted by an LLM provider inside `ChatResponse.tool_calls`.
+@derive(Eq, Show)
+pub struct ToolCallRequest {
+    pub call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub target_path: Option<str> = .None
+    pub target_url: Option<str> = .None
+}
+
+/// Validates a model-emitted `ToolCallRequest` (call_id, tool_name, strict duplicate-key-free
+/// JSON object arguments, and control-char-free optional target path/URL).
+pub fn ToolCallRequest.validate(tc: ToolCallRequest) fails { AiError } {
+    if tc.call_id.len() == 0u64 || tc.call_id.len() > MAX_MODEL_NAME_BYTES {
+        fail AiError.InvalidRequest
+    }
+    check_text_safe(tc.call_id, false)?
+    check_tool_name_ai(tc.tool_name)?
+    if tc.arguments_json.len() > MAX_MESSAGE_BYTES {
+        fail AiError.PromptTooLarge {
+            max_bytes: MAX_MESSAGE_BYTES,
+            actual_bytes: tc.arguments_json.len(),
+        }
+    }
+    let jcfg = heme.neutrophil.JsonGuardConfig {
+        max_bytes: MAX_MESSAGE_BYTES,
+        max_depth: 32u64,
+        max_tokens: 4_096u64,
+        max_string_bytes: 16_384u64,
+        max_object_keys: 256u64,
+    }
+    check_json_object_strict(tc.arguments_json, jcfg)?
+    match tc.target_path {
+        .Some(p) => check_text_safe(p, false)?
+        .None => ()
+    }
+    match tc.target_url {
+        .Some(u) => check_text_safe(u, false)?
+        .None => ()
+    }
+}
+
+/// Normalized completion response returned by an LLM provider and verified by `ProviderRouter`.
+@derive(Eq, Show)
+pub struct ChatResponse {
+    pub provider_id: str
+    pub model: str
+    pub content: str
+    pub tool_calls: Vec<ToolCallRequest>
+    pub finish_reason: FinishReason
+    pub usage: TokenUsage
+    pub latency_ns: u64
+    pub attempts: u64
+}
+
+/// Validates response byte ceilings, control-char hygiene, and embedded tool calls.
+pub fn ChatResponse.validate(resp: ChatResponse) fails { AiError } {
+    if resp.content.len() > MAX_RESPONSE_BYTES {
+        fail AiError.PromptTooLarge {
+            max_bytes: MAX_RESPONSE_BYTES,
+            actual_bytes: resp.content.len(),
+        }
+    }
+    if resp.tool_calls.len() > MAX_TOOL_CALLS_PER_RESPONSE {
+        fail AiError.InvalidRequest
+    }
+    check_text_safe(resp.content, true)?
+    for i in 0u64..resp.tool_calls.len() {
+        ToolCallRequest.validate(resp.tool_calls[i])?
+    }
+}
+
+/// Converts a validated single-action `ChatResponse` into one `heme.agent.ModelDirective` ready
+/// for `heme.agent.run_agent_loop` / `run_agent_loop_witnessed`:
+/// - If `resp.tool_calls.len() == 1`, validates `tool_calls[0]` and emits `.InvokeTool`.
+/// - If `resp.tool_calls.len() > 1`, fails closed with `AiError.InvalidRequest` so additional
+///   tool calls are never silently dropped (use `ChatResponse.to_agent_directives` for batches).
+/// - If `resp.tool_calls.len() == 0`, emits `.FinalAnswer` (or fails `InvalidRequest` if
+///   `finish_reason == .ToolCalls`).
+pub fn ChatResponse.to_agent_directive(
+    resp: ChatResponse,
+) -> heme.agent.ModelDirective fails { AiError } {
+    ChatResponse.validate(resp)?
+    if resp.tool_calls.len() > 1u64 {
+        fail AiError.InvalidRequest
+    }
+    if resp.tool_calls.len() == 1u64 {
+        let tc = resp.tool_calls[0u64]
+        let min_toks = estimate_min_tokens(tc.arguments_json.len())
+        let billed = TokenUsage.effective_total(resp.usage, min_toks)
+        .InvokeTool {
+            call_id: tc.call_id.clone(),
+            tool_name: tc.tool_name.clone(),
+            args_json: tc.arguments_json.clone(),
+            target_path: tc.target_path.clone(),
+            target_url: tc.target_url.clone(),
+            tokens_used: billed,
+        }
+    } else {
+        if resp.finish_reason == .ToolCalls {
+            fail AiError.InvalidRequest
+        }
+        let min_toks = estimate_min_tokens(resp.content.len())
+        let billed = TokenUsage.effective_total(resp.usage, min_toks)
+        .FinalAnswer {
+            text: resp.content.clone(),
+            tokens_used: billed,
+        }
+    }
+}
+
+/// Converts a validated `ChatResponse` into all corresponding `heme.agent.ModelDirective` items
+/// (1 `.InvokeTool` per entry in `resp.tool_calls`, or 1 `.FinalAnswer` when `tool_calls` is empty),
+/// charging the full response token cost on the first directive and a byte-derived floor on any
+/// subsequent directives so no tool calls are silently dropped (`BB-W7-07`).
+pub fn ChatResponse.to_agent_directives(
+    resp: ChatResponse,
+) -> Vec<heme.agent.ModelDirective> fails { AiError } {
+    ChatResponse.validate(resp)?
+    let out: Vec<heme.agent.ModelDirective> = Vec.new()
+    if resp.tool_calls.len() > 0u64 {
+        for i in 0u64..resp.tool_calls.len() {
+            let tc = resp.tool_calls[i]
+            let min_toks = estimate_min_tokens(tc.arguments_json.len())
+            let billed = if i == 0u64 {
+                TokenUsage.effective_total(resp.usage, min_toks)
+            } else {
+                min_toks
+            }
+            out.push(.InvokeTool {
+                call_id: tc.call_id.clone(),
+                tool_name: tc.tool_name.clone(),
+                args_json: tc.arguments_json.clone(),
+                target_path: tc.target_path.clone(),
+                target_url: tc.target_url.clone(),
+                tokens_used: billed,
+            })
+        }
+    } else {
+        if resp.finish_reason == .ToolCalls {
+            fail AiError.InvalidRequest
+        }
+        let min_toks = estimate_min_tokens(resp.content.len())
+        let billed = TokenUsage.effective_total(resp.usage, min_toks)
+        out.push(.FinalAnswer {
+            text: resp.content.clone(),
+            tokens_used: billed,
+        })
+    }
+    out
+}
+
+/// Single incremental delta frame received from a streaming LLM completion.
+@derive(Eq, Show)
+pub struct StreamChunk {
+    pub delta_text: str
+    pub finish_reason: Option<FinishReason> = .None
+    pub usage: Option<TokenUsage> = .None
+}
+
+/// Bounded streaming response accumulator enforcing `max_bytes <= MAX_RESPONSE_BYTES`,
+/// `max_chunks <= MAX_STREAM_CHUNKS`, and per-chunk control/bidi safety (defeating streaming OOM DoS).
+pub struct StreamAccumulator {
+    priv buf: std.bytes.Bytes
+    priv max_bytes: u64
+    priv max_chunks: u64
+    priv chunks_received: u64
+    priv finished: bool
+    priv finish_reason: FinishReason
+    priv usage: TokenUsage
+}
+
+/// Constructs a `StreamAccumulator` with strict ceilings `1 <= max_bytes <= MAX_RESPONSE_BYTES`
+/// and `1 <= max_chunks <= MAX_STREAM_CHUNKS`.
+pub fn StreamAccumulator.new(
+    max_bytes: u64,
+    max_chunks: u64,
+) -> StreamAccumulator fails { AiError } {
+    if max_bytes == 0u64
+        || max_bytes > MAX_RESPONSE_BYTES
+        || max_chunks == 0u64
+        || max_chunks > MAX_STREAM_CHUNKS
+    {
+        fail AiError.InvalidConfig
+    }
+    StreamAccumulator {
+        buf: std.bytes.Bytes.new(),
+        max_bytes,
+        max_chunks,
+        chunks_received: 0u64,
+        finished: false,
+        finish_reason: .Stop,
+        usage: TokenUsage.new(0u64, 0u64),
+    }
+}
+
+/// Constructs a `StreamAccumulator` using default ceilings (`MAX_RESPONSE_BYTES`, `MAX_STREAM_CHUNKS`).
+pub fn StreamAccumulator.with_defaults() -> StreamAccumulator {
+    StreamAccumulator {
+        buf: std.bytes.Bytes.new(),
+        max_bytes: MAX_RESPONSE_BYTES,
+        max_chunks: MAX_STREAM_CHUNKS,
+        chunks_received: 0u64,
+        finished: false,
+        finish_reason: .Stop,
+        usage: TokenUsage.new(0u64, 0u64),
+    }
+}
+
+pub fn StreamAccumulator.bytes_len(acc: StreamAccumulator) -> u64 { acc.buf.len() }
+pub fn StreamAccumulator.chunks_received(acc: StreamAccumulator) -> u64 { acc.chunks_received }
+pub fn StreamAccumulator.is_finished(acc: StreamAccumulator) -> bool { acc.finished }
+
+/// Appends one `StreamChunk`, rejecting post-finish chunks (`InvalidRequest`), chunk/byte overflow
+/// (`PromptTooLarge`), and forbidden control/bidi characters (`UnsafeInput`) before copying bytes.
+pub fn StreamAccumulator.push(mut acc: StreamAccumulator, chunk: StreamChunk) fails { AiError } {
+    if acc.finished {
+        fail AiError.InvalidRequest
+    }
+    if acc.chunks_received >= acc.max_chunks {
+        fail AiError.PromptTooLarge {
+            max_bytes: acc.max_bytes,
+            actual_bytes: heme.core.saturating_add_u64(acc.buf.len(), chunk.delta_text.len()),
+        }
+    }
+    let next_len = heme.core.saturating_add_u64(acc.buf.len(), chunk.delta_text.len())
+    if next_len > acc.max_bytes {
+        fail AiError.PromptTooLarge {
+            max_bytes: acc.max_bytes,
+            actual_bytes: next_len,
+        }
+    }
+    check_text_safe(chunk.delta_text, true)?
+    acc.buf.push_str(chunk.delta_text)
+    acc.chunks_received = acc.chunks_received + 1u64
+    match chunk.usage {
+        .Some(u) => acc.usage = u
+        .None => ()
+    }
+    match chunk.finish_reason {
+        .Some(fr) => {
+            acc.finished = true
+            acc.finish_reason = fr
+        }
+        .None => ()
+    }
+}
+
+/// Finalizes the accumulated stream into a validated `ChatResponse`.
+pub fn StreamAccumulator.finish(
+    acc: StreamAccumulator,
+    provider_id: str,
+    model: str,
+    latency_ns: u64,
+    attempts: u64,
+) -> ChatResponse fails { AiError } {
+    validate_model_name(model)?
+    let content = acc.buf.clone().into_str_lossy()
+    let usage = if acc.usage.total_tokens == 0u64 && acc.usage.completion_tokens == 0u64 {
+        TokenUsage.new(acc.usage.prompt_tokens, estimate_min_tokens(content.len()))
+    } else {
+        acc.usage
+    }
+    let resp = ChatResponse {
+        provider_id: provider_id.clone(),
+        model: model.clone(),
+        content,
+        tool_calls: Vec.new(),
+        finish_reason: acc.finish_reason,
+        usage,
+        latency_ns,
+        attempts,
+    }
+    ChatResponse.validate(resp)?
+    resp
+}
+
+/// Strictly validates `raw_json` against `cfg` (`heme.neutrophil.validate_json_object_no_dup_keys`:
+/// RFC 8259 object, valid UTF-8, valid UTF-16 surrogates, depth/token/key/string caps, and ZERO
+/// duplicate object keys) BEFORE decoding `std.json.decode<T>(raw_json)`.
+pub fn parse_structured_output<T: std.Json>(
+    raw_json: str,
+    cfg: heme.neutrophil.JsonGuardConfig,
+) -> T fails { AiError } {
+    if raw_json.len() > MAX_RESPONSE_BYTES {
+        fail AiError.StructuredOutputInvalid
+    }
+    check_json_object_strict(raw_json, cfg)?
+    try {
+        std.json.decode<T>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail AiError.StructuredOutputInvalid
+    }
+}

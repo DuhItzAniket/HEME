@@ -1,0 +1,372 @@
+/// Comprehensive unit, adversarial, secret-redaction, multi-issue validation, file/env,
+/// and VM `std.Tape` property-based tests for `heme.config`.
+/// Zero wall-clock `sleep()` calls.
+namespace heme.config
+
+priv fn test_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+        0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    ])
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0u64 { return true }
+    if nn > hn { return false }
+    let lim = hn - nn + 1u64
+    for start in 0u64..lim {
+        let matched = for j in 0u64..nn {
+            if haystack.byte(start + j) != needle.byte(j) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+test "config_error classifies via heme.core.ClassifyError and never leaks secrets" {
+    assert heme.core.ClassifyError.error_class(ConfigError.InvalidConfig { reason: "bad" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ConfigError.KeyLimitExceeded { max: 2048u64 }) == .BudgetExceeded
+    assert heme.core.ClassifyError.error_class(ConfigError.KeyNotFound { key: "k" }) == .InvalidInput
+    assert heme.core.ClassifyError.error_class(ConfigError.SecretKeyPlaintextDenied { key: "api_key" }) == .Forbidden
+    assert heme.core.ClassifyError.fault_origin(ConfigError.SecretKeyPlaintextDenied { key: "api_key" }) == .Security
+    assert heme.core.ClassifyError.error_class(ConfigError.RangeViolation { key: "p", min: 1u64, max: 10u64, actual: 99u64 }) == .InvalidInput
+
+    let herr = ConfigError.SecretKeyPlaintextDenied { key: "auth.api_key" }.to_heme_error()
+    assert herr.class == .Forbidden && herr.origin == .Security && herr.code == "CFG_SECRET_PLAINTEXT_DENIED"
+}
+
+test "layer precedence defaults -> toml -> dotenv -> env -> overrides and TOML array replacement" {
+    let defaults = Vec.new<(str, str)>()
+    defaults.push(("server.host", "127.0.0.1"))
+    defaults.push(("server.port", "8080"))
+    defaults.push(("server.tls", "false"))
+    defaults.push(("server.timeout", "10s"))
+    defaults.push(("upstream.nodes.0", "old-a"))
+    defaults.push(("upstream.nodes.1", "old-b"))
+
+    let toml_src = "[server]\nhost = \"0.0.0.0\"\nport = 9090\ntls = true\n[upstream]\nnodes = [\"new-a\"]\n"
+    let dotenv_src = "SERVER_TIMEOUT=250ms\nAPP_REGION=us-east-1\n"
+
+    let env_pairs = Vec.new<(str, str)>()
+    env_pairs.push(("server.port", "9443"))
+
+    let overrides = Vec.new<(str, str)>()
+    overrides.push(("APP_REGION", "eu-central-1"))
+
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move defaults))
+    layers.push(ConfigLayer.toml_text("app.toml", toml_src))
+    layers.push(ConfigLayer.dotenv_text(".env", dotenv_src))
+    layers.push(ConfigLayer.env_map(move env_pairs))
+    layers.push(ConfigLayer.overrides(move overrides))
+
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+    assert store.require_str("server.host")? == "0.0.0.0"
+    assert store.source_of("server.host") == .Some("toml:app.toml")
+    assert store.require_u64_in_range("server.port", 1u64, 65535u64)? == 9443u64
+    assert store.source_of("server.port") == .Some("env")
+    assert store.require_bool("server.tls")?
+    assert store.require_duration_ns("server.timeout")? == 10_000_000_000u64
+    assert store.require_duration_ns("SERVER_TIMEOUT")? == 250_000_000u64
+    assert store.source_of("SERVER_TIMEOUT") == .Some("dotenv:.env")
+    assert store.require_str("APP_REGION")? == "eu-central-1"
+    assert store.source_of("APP_REGION") == .Some("override")
+
+    // TOML array replaces prior indexed entries (`nodes.1` pruned cleanly!)
+    assert store.require_str("upstream.nodes.0")? == "new-a"
+    assert !store.contains("upstream.nodes.1")
+}
+
+test "secret keys block plaintext get_str, require std.Redacted, and never appear in summary or errors" {
+    let secret_val = "sk_live_SUPER_SENSITIVE_99887766"
+    let db_pass = "hunter2_do_not_leak!"
+    let toml_src = "[auth]\napi_key = \"$secret_val\"\n[db]\npassword = \"$db_pass\"\n[app]\nname = \"heme-gateway\"\n"
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.toml_text("prod.toml", toml_src))
+
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+
+    // Plaintext reads of secret keys MUST fail closed with SecretKeyPlaintextDenied
+    let denied1 = try {
+        let _ = store.get_str("auth.api_key")?
+        false
+    } catch {
+        ConfigError.SecretKeyPlaintextDenied { key } => key == "auth.api_key"
+        _ => ?
+    }
+    assert denied1
+
+    let denied2 = try {
+        let _ = store.require_str("db.password")?
+        false
+    } catch {
+        ConfigError.SecretKeyPlaintextDenied { key } => key == "db.password"
+        _ => ?
+    }
+    assert denied2
+
+    // Explicit `require_secret` returns `std.Redacted<str>`
+    let red_key = store.require_secret("auth.api_key")?
+    assert red_key.expose() == secret_val
+    let red_shown = ""
+    red_key.show(mut red_shown)
+    assert !str_contains(red_shown, secret_val)
+
+    // Summary masks all secret values and shows plaintext entries cleanly
+    let summary = store.render_redacted_summary()
+    assert str_contains(summary, "app.name = heme-gateway (source: toml:prod.toml)")
+    assert str_contains(summary, "auth.api_key = <REDACTED>")
+    assert str_contains(summary, "db.password = <REDACTED>")
+    assert !str_contains(summary, secret_val)
+    assert !str_contains(summary, db_pass)
+
+    // All sensitive patterns detected case-insensitively
+    assert is_sensitive_config_key("JWT_SIGNING_KEY")
+    assert is_sensitive_config_key("Authorization_Bearer")
+    assert is_sensitive_config_key("POSTGRES_DSN")
+    assert !is_sensitive_config_key("server.port")
+}
+
+test "multi-issue startup validation report accumulates EVERY missing, range, type, and secret issue at once" {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("server.host", ""))
+    pairs.push(("server.port", "70000"))
+    pairs.push(("server.tls", "maybe"))
+    pairs.push(("server.timeout", "30x"))
+    pairs.push(("auth.api_token", ""))
+
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move pairs))
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+
+    let report = ConfigValidationReport.new()
+    let h = store.validate_required_str("server.host", mut report)
+    let p = store.validate_required_u64_in_range("server.port", 1u64, 65535u64, mut report)
+    let tls = store.validate_required_bool("server.tls", mut report)
+    let t = store.validate_required_duration_ns("server.timeout", 1_000_000u64, 60_000_000_000u64, mut report)
+    let tok = store.validate_required_secret("auth.api_token", mut report)
+    let miss = store.validate_required_str("service.name", mut report)
+
+    assert h is .None && p is .None && tls is .None && t is .None && tok is .None && miss is .None
+    assert report.len() == 6u64
+
+    let err_ok = try {
+        report.finish()?
+        false
+    } catch {
+        ConfigError.ValidationFailed { issue_count, summary } => {
+            issue_count == 6u64
+                && str_contains(summary, "server.host")
+                && str_contains(summary, "server.port")
+                && str_contains(summary, "server.tls")
+                && str_contains(summary, "server.timeout")
+                && str_contains(summary, "auth.api_token")
+                && str_contains(summary, "service.name")
+        }
+        _ => ?
+    }
+    assert err_ok
+}
+
+test "typed getters enforce ranges, durations, key ceiling, and reject invalid TOML/dotenv/UTF-8" {
+    // Duration parsing vectors & overflow bounds
+    assert parse_duration_ns("0ns") == .Some(0u64)
+    assert parse_duration_ns("500ns") == .Some(500u64)
+    assert parse_duration_ns("25us") == .Some(25_000u64)
+    assert parse_duration_ns("100ms") == .Some(100_000_000u64)
+    assert parse_duration_ns("30s") == .Some(30_000_000_000u64)
+    assert parse_duration_ns("2m") == .Some(120_000_000_000u64)
+    assert parse_duration_ns("1h") == .Some(3_600_000_000_000u64)
+    assert parse_duration_ns("") == .None
+    assert parse_duration_ns("100") == .None
+    assert parse_duration_ns("-5s") == .None
+    assert parse_duration_ns("10d") == .None
+    assert parse_duration_ns("999999999999h") == .None
+
+    // Key ceiling enforced fail-closed
+    let many = Vec.new<(str, str)>()
+    many.push(("k1", "v1"))
+    many.push(("k2", "v2"))
+    many.push(("k3", "v3"))
+    let lim_layers = Vec.new<ConfigLayer>()
+    lim_layers.push(ConfigLayer.defaults(move many))
+    let cap_hit = try {
+        let _ = ConfigStore.from_layers_with_limit(test_sip_key(), lim_layers, 2u64)?
+        false
+    } catch {
+        ConfigError.KeyLimitExceeded { max } => max == 2u64
+        _ => ?
+    }
+    assert cap_hit
+
+    // Invalid TOML syntax and duplicate flattened TOML keys rejected
+    let bad_toml = Vec.new<ConfigLayer>()
+    bad_toml.push(ConfigLayer.toml_text("bad.toml", "[broken\nkey = "))
+    let toml_failed = try {
+        let _ = ConfigStore.from_layers(test_sip_key(), bad_toml)?
+        false
+    } catch {
+        ConfigError.ParseFailed { issue_count, .. } => issue_count >= 1u64
+        _ => ?
+    }
+    assert toml_failed
+
+    // Invalid dotenv syntax rejected without leaking secret values
+    let bad_env = Vec.new<ConfigLayer>()
+    bad_env.push(ConfigLayer.dotenv_text("bad.env", "NOT VALID LINE WITHOUT EQUALS"))
+    let env_failed = try {
+        let _ = ConfigStore.from_layers(test_sip_key(), bad_env)?
+        false
+    } catch {
+        ConfigError.ParseFailed { issue_count, .. } => issue_count >= 1u64
+        _ => ?
+    }
+    assert env_failed
+
+    // Non-ASCII UTF-8 values + control characters in summary never trap (`BB-01` safety)
+    let utf8_pairs = Vec.new<(str, str)>()
+    utf8_pairs.push(("app.greeting", "café\nline2"))
+    let utf8_layers = Vec.new<ConfigLayer>()
+    utf8_layers.push(ConfigLayer.defaults(move utf8_pairs))
+    let utf8_store = ConfigStore.from_layers(test_sip_key(), utf8_layers)?
+    let sum = utf8_store.render_redacted_summary()
+    assert str_contains(sum, "app.greeting = café\\nline2")
+}
+
+test "load_from_files_and_env works deterministically with optional absent files and defaults" {
+    provide { std.sys.Host } {
+        let defaults = Vec.new<(str, str)>()
+        defaults.push(("svc.name", "orders"))
+        defaults.push(("svc.port", "8080"))
+        let overrides = Vec.new<(str, str)>()
+        overrides.push(("svc.port", "8443"))
+
+        let spec = FileLoadSpec {
+            defaults: move defaults,
+            toml_path: .Some("__nonexistent_heme_config_test_12345.toml"),
+            toml_optional: true,
+            dotenv_path: .Some("__nonexistent_heme_config_test_12345.env"),
+            dotenv_optional: true,
+            env_prefix: "HEME_NONEXISTENT_TEST_PREFIX_",
+            env_keys: ["SVC_PORT"],
+            overrides: move overrides,
+            max_keys: 64u64,
+        }
+        let store = ConfigStore.load_from_files_and_env(test_sip_key(), spec)?
+        assert store.require_str("svc.name")? == "orders"
+        assert store.require_u64_in_range("svc.port", 1u64, 65535u64)? == 8443u64
+
+        // Non-optional missing file fails cleanly with ParseFailed
+        let req_spec = FileLoadSpec {
+            toml_path: .Some("__nonexistent_heme_config_required_999.toml"),
+            toml_optional: false,
+        }
+        let missing_err = try {
+            let _ = ConfigStore.load_from_files_and_env(test_sip_key(), req_spec)?
+            false
+        } catch {
+            ConfigError.ParseFailed { issue_count, .. } => issue_count >= 1u64
+            _ => ?
+        }
+        assert missing_err
+    }
+}
+
+test "prop: layered precedence and secret redaction hold across arbitrary override sequences" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let keys: [str; 4] = ["app.port", "app.workers", "auth.secret_token", "app.mode"]
+    let vals: [str; 4] = ["8080", "9090", "4", "prod"]
+
+    let d_pairs = Vec.new<(str, str)>()
+    let e_pairs = Vec.new<(str, str)>()
+    let expected_port = "8080"
+    let port_from_env = false
+
+    let n = 1u64 + t.pick(4u64)
+    for _ in 0u64..n {
+        let kidx = t.pick(4u64)
+        let vidx = t.pick(4u64)
+        let to_env = t.pick(2u64) == 1u64
+        if to_env {
+            e_pairs.push((keys[kidx].clone(), vals[vidx].clone()))
+            if kidx == 0u64 {
+                expected_port = vals[vidx].clone()
+                port_from_env = true
+            }
+        } else {
+            d_pairs.push((keys[kidx].clone(), vals[vidx].clone()))
+            if kidx == 0u64 && !port_from_env {
+                expected_port = vals[vidx].clone()
+            }
+        }
+    }
+    // Always inject a unique secret into `auth.secret_token` (in both defaults & env) to prove
+    // it NEVER leaks into `render_redacted_summary` regardless of layer ordering.
+    e_pairs.push(("auth.secret_token", "TOP_SECRET_9911"))
+
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move d_pairs))
+    layers.push(ConfigLayer.env_map(move e_pairs))
+
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+    if store.contains("app.port") {
+        assert store.require_str("app.port")? == expected_port
+    }
+    let summary = store.render_redacted_summary()
+    assert !str_contains(summary, "TOP_SECRET_9911")
+    assert str_contains(summary, "auth.secret_token = <REDACTED>")
+}
+
+test "regression BB-W7-04: expanded sensitive-key coverage and whitespace-only secret rejection" {
+    let extra_keys: [str; 6] = [
+        "auth.passphrase",
+        "ssh.passphrase",
+        "aws.access_key",
+        "kms.encryption_key",
+        "tls.private_pem",
+        "webhook.hmac_key",
+    ]
+    let pairs = Vec.new<(str, str)>()
+    for i in 0u64..6u64 {
+        assert is_sensitive_config_key(extra_keys[i])
+        pairs.push((extra_keys[i].clone(), "SENSITIVE_VAL_$i"))
+    }
+    pairs.push(("auth.blank_secret", "   \t  "))
+
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move pairs))
+    let store = ConfigStore.from_layers(test_sip_key(), layers)?
+
+    for i in 0u64..6u64 {
+        let denied = try {
+            let _ = store.get_str(extra_keys[i])?
+            false
+        } catch {
+            ConfigError.SecretKeyPlaintextDenied { .. } => true
+            _ => ?
+        }
+        assert denied
+    }
+    let summary = store.render_redacted_summary()
+    for i in 0u64..6u64 {
+        assert !str_contains(summary, "SENSITIVE_VAL_$i")
+    }
+
+    // Whitespace-only secret rejected by both `require_secret` and `validate_required_secret`
+    let ws_err = try {
+        let _ = store.require_secret("auth.blank_secret")?
+        false
+    } catch {
+        ConfigError.InvalidValue { key, .. } => key == "auth.blank_secret"
+        _ => ?
+    }
+    assert ws_err
+
+    let report = ConfigValidationReport.new()
+    let got = store.validate_required_secret("auth.blank_secret", mut report)
+    assert got is .None && report.len() == 1u64
+}

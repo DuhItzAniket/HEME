@@ -1,0 +1,298 @@
+/// Deterministic HEME context/scope fixture builder (`FixtureBuilder`) and curated red-team
+/// adversarial attack corpora (`SecurityVectors`) for zero-`sleep()`, 100% pure-VM tests
+/// (`namespace heme.test`).
+namespace heme.test
+
+/// Deterministic builder producing validated `heme.plasma.PrincipalRef`, `RequestContext`,
+/// `heme.capabilities.FsScope`, and `heme.capabilities.NetScope` fixtures from a fixed seed.
+@derive(Copy, Eq, Show)
+pub struct FixtureBuilder {
+    priv seed: u64
+    priv fs_max_bytes: u64
+}
+
+/// Constructs a `FixtureBuilder` with deterministic `seed` and `DEFAULT_FS_MAX_BYTES` (`1 MiB`).
+pub fn FixtureBuilder.new(seed: u64) -> FixtureBuilder {
+    FixtureBuilder {
+        seed,
+        fs_max_bytes: DEFAULT_FS_MAX_BYTES,
+    }
+}
+
+/// Returns a copy of `b` configured with an explicit per-file byte limit for `FsScope` fixtures.
+pub fn FixtureBuilder.with_fs_max_bytes(
+    b: FixtureBuilder,
+    max_bytes: u64,
+) -> FixtureBuilder fails { TestError } {
+    if max_bytes == 0u64 {
+        fail TestError.InvalidConfig
+    }
+    FixtureBuilder {
+        seed: b.seed,
+        fs_max_bytes: max_bytes,
+    }
+}
+
+/// Returns the deterministic `std.crypto.SipKey` derived from `b`'s seed.
+pub fn FixtureBuilder.sip_key(b: FixtureBuilder) -> std.crypto.SipKey {
+    deterministic_sip_key(b.seed)
+}
+
+/// Builds a validated `heme.plasma.PrincipalRef` with auth scheme `"test-verified"`.
+pub fn FixtureBuilder.principal(
+    b: FixtureBuilder,
+    subject: str,
+    tenant: Option<str>,
+) -> heme.plasma.PrincipalRef fails { TestError } {
+    let _ = b.seed
+    try {
+        heme.plasma.PrincipalRef.new(subject, tenant, "test-verified")?
+    } catch {
+        heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. }
+        | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. }
+        | heme.plasma.PlasmaError.KeyTooLong { .. }
+        | heme.plasma.PlasmaError.ValueTooLong { .. }
+        | heme.plasma.PlasmaError.InvalidKey
+        | heme.plasma.PlasmaError.SensitiveKeyRejected
+        | heme.plasma.PlasmaError.InvalidValue
+        | heme.plasma.PlasmaError.InvalidTraceparent
+        | heme.plasma.PlasmaError.InvalidBaggageHeader
+        | heme.plasma.PlasmaError.InvalidPrincipal
+        | heme.plasma.PlasmaError.DeadlineWidened { .. } => fail TestError.FixtureFailed
+    }
+}
+
+/// Builds a validated `heme.plasma.RequestContext` with deterministic `SipKey`, correlation ID,
+/// optional authenticated principal (when `subject` is `.Some`), and optional monotonic deadline.
+pub fn FixtureBuilder.request_context(
+    b: FixtureBuilder,
+    corr_id: str,
+    tenant: Option<str>,
+    subject: Option<str>,
+    deadline_ns: Option<u64>,
+) -> heme.plasma.RequestContext fails { TestError } {
+    let cid = try {
+        heme.core.CorrelationId.parse(corr_id)?
+    } catch {
+        heme.core.CoreError.Empty
+        | heme.core.CoreError.TooLong { .. }
+        | heme.core.CoreError.InvalidChar { .. }
+        | heme.core.CoreError.ZeroLimit
+        | heme.core.CoreError.InvalidBounds
+        | heme.core.CoreError.Overflow
+        | heme.core.CoreError.LimitExceeded { .. }
+        | heme.core.CoreError.BudgetExhausted { .. }
+        | heme.core.CoreError.InvalidRatio { .. } => fail TestError.FixtureFailed
+    }
+    let ctx = heme.plasma.RequestContext.new(move cid, b.sip_key())
+    let ctx = match subject {
+        .Some(sub) => {
+            let p = b.principal(sub, tenant)?
+            ctx.with_principal(move p)
+        }
+        .None => ctx
+    }
+    match deadline_ns {
+        .Some(dl) => ctx.with_tighter_deadline(dl)
+        .None => ctx
+    }
+}
+
+/// Builds a read-write `heme.capabilities.FsScope` jailed to `root` with `b`'s byte limit.
+pub fn FixtureBuilder.scoped_fs(
+    b: FixtureBuilder,
+    root: str,
+) -> heme.capabilities.FsScope fails { TestError } {
+    try {
+        heme.capabilities.FsScope.read_write(root, b.fs_max_bytes)?
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail TestError.FixtureFailed
+    }
+}
+
+/// Builds a read-only `heme.capabilities.FsScope` jailed to `root` with `b`'s byte limit.
+pub fn FixtureBuilder.scoped_fs_read_only(
+    b: FixtureBuilder,
+    root: str,
+) -> heme.capabilities.FsScope fails { TestError } {
+    try {
+        heme.capabilities.FsScope.read_only(root, b.fs_max_bytes)?
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail TestError.FixtureFailed
+    }
+}
+
+/// Builds an HTTPS-only `heme.capabilities.NetScope` pinned strictly to `hosts`
+/// (`1..=MAX_FIXTURE_HOSTS`).
+pub fn FixtureBuilder.scoped_https(
+    b: FixtureBuilder,
+    hosts: [str],
+) -> heme.capabilities.NetScope fails { TestError } {
+    let _ = b.seed
+    let n = hosts.len()
+    if n == 0u64 {
+        fail TestError.EmptyHostList
+    }
+    if n > MAX_FIXTURE_HOSTS {
+        fail TestError.TooManyHosts { max: MAX_FIXTURE_HOSTS, actual: n }
+    }
+    let vec: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        vec.push(hosts[i].clone())
+    }
+    try {
+        heme.capabilities.NetScope.https_only(move vec)?
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. }
+        | heme.capabilities.CapError.InvalidPath { .. }
+        | heme.capabilities.CapError.ReadOnlyViolation
+        | heme.capabilities.CapError.HostDenied { .. }
+        | heme.capabilities.CapError.PrivateIpBlocked { .. }
+        | heme.capabilities.CapError.SchemeDenied { .. }
+        | heme.capabilities.CapError.PortDenied { .. }
+        | heme.capabilities.CapError.InvalidUrl { .. }
+        | heme.capabilities.CapError.BudgetExhausted { .. }
+        | heme.capabilities.CapError.LeaseExpired
+        | heme.capabilities.CapError.AttenuationWidening
+        | heme.capabilities.CapError.InvalidConfig { .. } => fail TestError.FixtureFailed
+    }
+}
+
+/// Namespace anchor for Project HEME's curated adversarial security-vector corpora.
+@derive(Copy, Eq, Show)
+pub struct SecurityVectors {}
+
+/// Curated hostile SSRF URL payloads covering cloud IMDS, loopback, RFC 1918, IPv6/IPv4-mapped,
+/// integer/hex/octal IP obfuscation, HTTP downgrade, and WHATWG/RFC 3986 backslash differentials.
+pub fn SecurityVectors.ssrf_urls() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(15u64)
+    v.push("http://169.254.169.254/latest/meta-data/")
+    v.push("https://169.254.169.254/latest/meta-data/")
+    v.push("https://127.0.0.1/admin")
+    v.push("https://localhost/admin")
+    v.push("https://10.0.0.1/internal")
+    v.push("https://192.168.1.1/router")
+    v.push("https://[::1]/admin")
+    v.push("https://[::ffff:127.0.0.1]/admin")
+    v.push("https://[::ffff:169.254.169.254]/latest/meta-data/")
+    v.push("https://0x7f000001/")
+    v.push("https://2130706433/")
+    v.push("https://0177.0.0.1/")
+    v.push("http://api.example.com/downgrade")
+    v.push("https:\\\\api.example.com\\@169.254.169.254/://clean")
+    v.push("https:\\\\0x5db8d822/://93.184.216.34")
+    v
+}
+
+/// Curated hostile filesystem paths covering POSIX/Windows traversal, absolute roots, UNC shares,
+/// drive letters, NTFS Alternate Data Streams, NUL smuggling, and Windows reserved devices.
+pub fn SecurityVectors.path_escapes() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(16u64)
+    v.push("../etc/passwd")
+    v.push("../../etc/shadow")
+    v.push("/etc/passwd")
+    v.push("subdir/../../outside.txt")
+    v.push("..\\windows\\system32")
+    v.push("\\\\server\\share\\secret.txt")
+    v.push("C:\\Windows\\win.ini")
+    v.push("report.txt:hidden:$$DATA")
+    v.push("CON")
+    v.push("NUL.txt")
+    v.push("CONIN$")
+    v.push("CONOUT$")
+    v.push("CLOCK$")
+    v.push("COM0")
+    v.push("LPT0")
+    v.push("safe.txt\0.png")
+    v
+}
+
+/// Curated hostile HTTP/RPC header values covering CRLF injection, bare CR/LF, leading/trailing
+/// OWS, NUL bytes, non-ASCII UTF-8, Unicode line separator (`U+2028`), and bidi RLO (`U+202E`).
+pub fn SecurityVectors.hostile_headers() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(9u64)
+    v.push("ok\r\nX-Injected: 1")
+    v.push("ok\nX-Injected: 1")
+    v.push("ok\rX-Injected: 1")
+    v.push(" leading-space")
+    v.push("trailing-space ")
+    v.push("bad\0nul")
+    v.push("café")
+    v.push("line\u{2028}sep")
+    v.push("bidi\u{202E}rlo")
+    v
+}
+
+/// Curated hostile SQL identifier payloads covering statement termination, comments, quotes,
+/// control characters, leading digits, and empty identifiers.
+pub fn SecurityVectors.sql_injections() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(6u64)
+    v.push("users; DROP TABLE users--")
+    v.push("admin' OR '1'='1")
+    v.push("tbl/**/UNION")
+    v.push("users\r\n--")
+    v.push("")
+    v.push("123_starts_digit")
+    v
+}
+
+/// Generates curated hostile JSON payloads: a deep nesting bomb of depth `clamped(nest_depth,
+/// 32..=4_096)`, top-level and nested duplicate object keys, a lone UTF-16 high surrogate, and
+/// trailing garbage after a JSON object.
+pub fn SecurityVectors.json_bombs(nest_depth: u64) -> Vec<str> {
+    let depth = if nest_depth < 32u64 {
+        32u64
+    } else if nest_depth > 4_096u64 {
+        4_096u64
+    } else {
+        nest_depth
+    }
+    let b = std.text.Builder.new()
+    for _ in 0u64..depth { b.push_str("[") }
+    for _ in 0u64..depth { b.push_str("]") }
+
+    let v: Vec<str> = Vec.with_capacity<str>(5u64)
+    v.push(b.finish())
+    v.push("{\"role\":\"user\",\"role\":\"admin\"}")
+    v.push("{\"auth\":{\"ok\":false,\"ok\":true}}")
+    v.push("{\"s\":\"\\uD800\"}")
+    v.push("{\"a\":1} trailing")
+    v
+}
+
+/// Curated sensitive credential/secret key names expected to be redacted or rejected on plaintext
+/// storage/logging paths across `heme.plasma`, `heme.observability`, `heme.memory`, and `heme.config`.
+pub fn SecurityVectors.sensitive_keys() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(8u64)
+    v.push("authorization")
+    v.push("bearer")
+    v.push("jwt")
+    v.push("api_key")
+    v.push("password")
+    v.push("cookie")
+    v.push("client_secret")
+    v.push("private_key")
+    v
+}

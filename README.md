@@ -14,7 +14,7 @@
 
 **Project HEME** is a modular, clean-room, open-source infrastructure, resilience, security, durable workflow, and sandboxed AI agent ecosystem for the [**Blood programming language**](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood)).
 
-Every one of HEME's **21 library packages** is written in 100% pure Blood (`allow_ffi: false`, zero `std.Unsafe`), enforces explicit least-privilege `package.blood` capability ceilings (**17 of 21 declare strictly `caps: []`**), and is verified across `blood check`, `blood lint` (`0` findings), `blood test` (auto-routed, `--engine native`, `--guard`, and deterministic `--engine vm`), and `tools/verify_workspace.py --strict-security`.
+Every one of HEME's **25 library packages** (100% of the core architecture) is written in pure Blood (`allow_ffi: false`, zero `std.Unsafe`), enforces explicit least-privilege `package.blood` capability ceilings (**18 of 25 declare strictly `caps: []`**), and is verified across `blood check --all-errors`, `blood lint` (`0` findings), `blood test` (auto-routed, `--engine native`, `--guard`, and 12-package deterministic `--engine vm`), `tools/build_docs_site.py --check`, and `tools/verify_workspace.py --strict-security`.
 
 > [!WARNING]
 > **Pre-Alpha Toolchain Disclosure:** `anomalyco/blood` (`v0.0.28`) is early pre-alpha with no backward-compatibility guarantee before `1.0` and known upstream ownership-checker caveats ([`SECURITY.md`](./SECURITY.md) §3). Production deployments requiring TLS or cryptography MUST wire audited `pkg/crypto/awslc` and `pkg/tls/awslc` at application roots only—never `*.Unaudited` layers ([ADR-0006](./docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
@@ -25,7 +25,7 @@ Every one of HEME's **21 library packages** is written in 100% pure Blood (`allo
 
 [Blood](https://blood-lang.org/) is *"a stupidly fast language for building anything"*—compile-time memory-safe with no garbage collector and no lifetime annotations, native + WebAssembly code generation, compile-time typed effects (`service` / `layer` / `needs` / `fails` / `provide`), built-in property testing (`std.Tape`) and model checking (`pkg/verify`), and a batteries-included standard library (`std/`, 559K LOC) plus 133 first-party packages (`pkg/`, 1.76M LOC).
 
-HEME **never duplicates** Blood's commodities ([ADR-0004](./docs/decisions/ADR-0004-build-vs-integrate-blood-stdlib.md)). Instead, it builds directly atop Blood's official packages (`http`, `mcp`, `jsonrpc`, `jwt`, `crypto`, `metrics`, `schedule`, `ratelimit`, `verify`) and exploits Blood's native guarantees to fill six higher-order systems gaps:
+HEME **never duplicates** Blood's commodities ([ADR-0004](./docs/decisions/ADR-0004-build-vs-integrate-blood-stdlib.md)). Instead, it builds directly atop Blood's official packages (`http`, `pool`, `config`, `toml`, `mcp`, `jsonrpc`, `jwt`, `crypto`, `metrics`, `schedule`, `ratelimit`, `verify`) and exploits Blood's native guarantees to fill six higher-order systems gaps:
 
 - **Compile-time non-leakable resources:** `linear` handles (`CapabilityLease`, `BreakerTicket`, `BulkheadPermit`, `DrainGuard`, `ConcurrencyLease`, `TenantLease`, `TopicBus`, `Subscription`) make leaked permits and dropped probes compile-time errors.
 - **Compile-time workflow determinism:** `heme.workflow` declares `caps: []` and abstracts persistence behind `service JournalStore`, so workflow code cannot accidentally invoke ambient `Clock`, `Random`, `Fs`, or `Net`.
@@ -38,7 +38,7 @@ HEME **never duplicates** Blood's commodities ([ADR-0004](./docs/decisions/ADR-0
 
 ## System Architecture
 
-All **21 shipped HEME library packages** form a provably acyclic, capability-monotonic DAG (`0` cycles, `0` FFI in libraries) sitting cleanly above `anomalyco/blood`'s `std/` and locked official `pkg/*` libraries ([DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md)):
+All **25/25 shipped HEME library packages** form a provably acyclic, capability-monotonic DAG (`0` cycles, `0` FFI in libraries) sitting cleanly above `anomalyco/blood`'s `std/` and 15 locked official `pkg/*` libraries ([DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md)):
 
 ```mermaid
 flowchart TB
@@ -46,7 +46,9 @@ flowchart TB
     classDef eff fill:#1c1014,stroke:#dc1f3a,stroke-width:1.4px,color:#f2f2f2
     classDef blood fill:#0a0a0a,stroke:#4b1a26,stroke-width:1.2px,color:#e4e4e4
 
-    subgraph Edge["Edge, Protocol & AI Entrypoints"]
+    subgraph Edge["Edge, Protocol, Outbound Transport & AI Entrypoints"]
+        ai["heme.ai<br/>LLM failover + JSON · caps: Clock, Scheduler"]:::eff
+        vascular["heme.vascular<br/>Outbound HTTP/pool · caps: Clock..Scheduler"]:::eff
         capillary["heme.capillary<br/>HTTP middleware · caps: Clock..Scheduler"]:::eff
         mcp["heme.mcp<br/>Hardened MCP guard · caps: []"]:::pure
         agent["heme.agent<br/>Sandboxed AI loop · caps: []"]:::pure
@@ -71,18 +73,22 @@ flowchart TB
         memory["heme.memory<br/>Tenant AI memory · caps: []"]:::pure
     end
 
-    subgraph Core["Domain A — Core Foundation, Capabilities, Lifecycle & Observability"]
+    subgraph Core["Domain A — Core Foundation, Config, Capabilities, Lifecycle, Observability & Test"]
         lifecycle["heme.lifecycle<br/>DAG · Drain · Signals · caps: Clock, Process, Scheduler"]:::eff
+        config["heme.config<br/>Layered TOML/Env · caps: Env, Fs"]:::eff
         capabilities["heme.capabilities<br/>FsScope · NetScope · Leases · caps: []"]:::pure
         observability["heme.observability<br/>Metrics · Redacted logs · caps: []"]:::pure
+        htest["heme.test<br/>PRNG · Faults · Vectors · caps: []"]:::pure
         plasma["heme.plasma<br/>Ctx · Deadlines · Baggage · caps: []"]:::pure
         core["heme.core<br/>ErrorClass · IDs · Bounds · caps: []"]:::pure
     end
 
-    subgraph Upstream["anomalyco/blood v0.0.28 (Pure-Blood std + Locked Official pkg/*)"]
-        blood_pkgs["std · std.SecureMap · std.tasks · pkg/http · pkg/mcp · pkg/jsonrpc · pkg/jwt · pkg/crypto · pkg/metrics · pkg/schedule · pkg/ratelimit · pkg/verify"]:::blood
+    subgraph Upstream["anomalyco/blood v0.0.28 (Pure-Blood std + 15 Locked Official pkg/*)"]
+        blood_pkgs["std · std.SecureMap · std.tasks · pkg/http · pkg/pool · pkg/config · pkg/toml · pkg/mcp · pkg/jsonrpc · pkg/jwt · pkg/crypto · pkg/metrics · pkg/schedule · pkg/ratelimit · pkg/verify"]:::blood
     end
 
+    ai --> agent & memory & platelets & chemokine & t_reg & neutrophil & capabilities & plasma
+    vascular --> coagulation & platelets & chemokine & t_reg & lifecycle & capabilities & plasma
     capillary --> coagulation & platelets & chemokine & t_reg & immune & neutrophil & lifecycle & capabilities & plasma
     mcp --> immune & neutrophil & t_reg & capabilities & plasma
     agent --> workflow & immune & neutrophil & t_reg & capabilities & plasma
@@ -104,12 +110,14 @@ flowchart TB
 
     lifecycle --> plasma
     observability --> plasma
+    htest --> capabilities & plasma
+    config --> core
     capabilities --> core
     plasma --> core
     core --> blood_pkgs
 ```
 
-*Red-bordered nodes (`lifecycle`, `platelets`, `coagulation`, `capillary`) declare explicit minimal host `caps`; all **17** charcoal-bordered nodes declare strictly **`caps: []`** and form a closed pure-Blood subgraph.*
+*Red-bordered nodes (`config`, `lifecycle`, `platelets`, `coagulation`, `ai`, `capillary`, `vascular`) declare explicit minimal host `caps`; all **18** charcoal-bordered nodes declare strictly **`caps: []`** and form a closed pure-Blood subgraph.*
 
 ---
 
@@ -153,26 +161,29 @@ pub fn run_guarded_job(
 
 ---
 
-## Package Catalog (21 Implemented Pure-Blood Libraries)
+## Package Catalog (25/25 Implemented Pure-Blood Libraries)
 
 Biological names follow the strict 5-Gate Naming Rubric ([NAMING_RATIONALE.md](./docs/biology/NAMING_RATIONALE.md) · [ADR-0005](./docs/decisions/ADR-0005-biological-naming-governance.md)): plain technical names are preferred where clearer, and 20 forced terms (`wbc`, `hemostasis`, etc.) are permanently banned.
 
-### Domain A — Core Foundation, Capabilities, Lifecycle & Observability
+### Domain A — Core Foundation, Config, Capabilities, Lifecycle, Observability & Testing
 | Package | `caps` | Engineering Role | Docs & Security |
 |---|---|---|---|
-| **`heme.core`** | `[]` | Canonical `ErrorClass` / `HemeError` / `ClassifyError`, validated IDs, overflow-safe `u64` bounds & `BasisPoints`, `secure_map_with_key` | [Guide](./docs/packages/core.md) |
-| **`heme.capabilities`** | `[]` | Path-jailed `FsScope` (`-> SafePath`), SSRF-safe `NetScope` (`-> SafeTarget`, IPv4/IPv6/NAT64/6to4/DNS-rebinding), atomic CAS `ToolBudget`, `linear CapabilityLease` | [Guide](./docs/packages/capabilities.md) · [Threat Model](./docs/security/THREAT_MODEL_CAPABILITIES.md) |
-| **`heme.lifecycle`** | `[.Clock, .Process, .Scheduler]` | Deterministic Kahn DAG startup/LIFO shutdown (`LifecycleGraph`), `DrainCoordinator` + `linear DrainGuard`, OS signal bridge, OTP `RestartBudget` | [Guide](./docs/packages/lifecycle.md) |
-| **`heme.observability`** | `[]` | Secret-redacting `StructuredEvent` (`heme.plasma` enrichment) & pre-wired Prometheus `0.0.4` / OpenMetrics `HemeMetrics` over official `pkg/metrics` | [Guide](./docs/packages/observability.md) |
+| **`heme.core`** | `[]` | Canonical `ErrorClass` / `HemeError` / `ClassifyError`, validated IDs, validating `ServiceMeta` JSON, overflow-safe `u64` bounds & `BasisPoints`, `secure_map_with_key` | [Guide](./docs/packages/core.md) |
+| **`heme.capabilities`** | `[]` | Path-jailed `FsScope` (`-> SafePath`), SSRF-safe `NetScope` (`-> SafeTarget` + `canonical_url()`), atomic CAS `ToolBudget` + `ScopedToolBudget`, `linear CapabilityLease` | [Guide](./docs/packages/capabilities.md) · [Threat Model](./docs/security/THREAT_MODEL_CAPABILITIES.md) |
+| **`heme.lifecycle`** | `[.Clock, .Process, .Scheduler]` | Deterministic Kahn DAG startup/LIFO shutdown (`LifecycleGraph`), `DrainCoordinator` + `coord_id`-checked `linear DrainGuard`, OS signal bridge, OTP `RestartBudget` | [Guide](./docs/packages/lifecycle.md) |
+| **`heme.config`** | `[.Env, .Fs]` | Layered typed configuration (`defaults -> TOML -> .env -> env -> overrides`) over `pkg/config` & `pkg/toml`, multi-issue startup reports, `get_secret -> std.Redacted<str>` | [Guide](./docs/packages/config.md) |
+| **`heme.observability`** | `[]` | UTF-8-safe secret-redacting `StructuredEvent` (`heme.plasma` enrichment) & pre-wired Prometheus `0.0.4` / OpenMetrics `HemeMetrics` over official `pkg/metrics` | [Guide](./docs/packages/observability.md) |
+| **`heme.test`** | `[]` | Pure 100%-VM deterministic testing kit: `DeterministicRng`, monotonic `TestClock`, `FaultScript`, `LatencyScript`, `FixtureBuilder` & adversarial `SecurityVectors` corpus | [Guide](./docs/packages/test.md) |
 
-### Domain B — Context, Transport, Signaling & Load Balancing
+### Domain B — Context, Transport, Signaling, Load Balancing & HTTP
 | Package | `caps` | Engineering Role | Docs |
 |---|---|---|---|
-| **`heme.plasma`** | `[]` | Typed `RequestContext` & `PrincipalRef`, monotonic deadlines, HashDoS-safe & redacted `Baggage` (`std.SecureMap` + `std.Redacted`), W3C `traceparent`, `shareable service Ctx` | [Guide](./docs/packages/plasma.md) |
-| **`heme.rbc`** | `[]` | Bounded `HME1` 22-byte wire framing, 256-entry LUT IEEE CRC-32 (`0` allocs), slow-loris-safe `FrameDecoder`, ordered `ChunkAssembler`, correlation framing | [Guide](./docs/packages/rbc.md) |
-| **`heme.cytokine`** | `[]` | Bounded typed in-process `linear TopicBus<E>` / `Subscription<E>` pub/sub over `std.sync.Channel` (`FailFast`/`DropNewest`/`DropOldest`, `CancelToken` wake) | [Guide](./docs/packages/cytokine.md) |
-| **`heme.chemokine`** | `[]` | HashDoS-safe `EndpointRegistry`, fixed-point EWMA latency, zone-preferring P2C+EWMA, Nginx smooth WRR (`WrrCursor`), keyed SipHash-1-3 Rendezvous HRW | [Guide](./docs/packages/chemokine.md) |
-| **`heme.capillary`** | `[.Clock..Scheduler]` | Reusable `pkg/http` middleware (`CapillaryGate`, error-to-HTTP mapping, `plasma` header codec, `/healthz` + `/readyz` probes) composing the full defense/resilience stack | [Guide](./docs/packages/capillary.md) |
+| **`heme.plasma`** | `[]` | Typed `RequestContext` & validating `PrincipalRef`, monotonic deadlines, HashDoS-safe & redacted `Baggage` (`std.SecureMap` + `std.Redacted`), strict W3C `traceparent`, `service Ctx` | [Guide](./docs/packages/plasma.md) |
+| **`heme.rbc`** | `[]` | Bounded `HME1` 22-byte wire framing, 256-entry LUT IEEE CRC-32 (`2.50×` faster, `0` allocs), amortized `FrameDecoder`, ordered `ChunkAssembler`, correlation framing | [Guide](./docs/packages/rbc.md) |
+| **`heme.cytokine`** | `[]` | Bounded typed in-process `linear TopicBus<E>` / `bus_id`-checked `Subscription<E>` pub/sub over `std.sync.Channel` (`FailFast`/`DropNewest`/`DropOldest`, `CancelToken` wake) | [Guide](./docs/packages/cytokine.md) |
+| **`heme.chemokine`** | `[]` | HashDoS-safe `EndpointRegistry`, fixed-point EWMA latency, zone-preferring P2C+EWMA, `ComponentId`-keyed zero-alloc smooth WRR (`WrrCursor`), SipHash-1-3 Rendezvous HRW | [Guide](./docs/packages/chemokine.md) |
+| **`heme.capillary`** | `[.Clock..Scheduler]` | Reusable `pkg/http` middleware (`CapillaryGate`, linear `DispatchGuard`, opt-in `trust_proxy_headers: false`, JSON errors, `plasma` header codec, `/healthz` + `/readyz`) | [Guide](./docs/packages/capillary.md) |
+| **`heme.vascular`** | `[.Clock..Scheduler]` | Outbound SSRF-guarded, pooled (`pkg/pool`), load-balanced, and resilient HTTP/service transport client (`VascularClient`) over `pkg/http`, `NetScope`, `platelets` & `plasma` | [Guide](./docs/packages/vascular.md) |
 
 ### Domain C — Immunity, Perimeter Defense & Credential Security
 | Package | `caps` | Engineering Role | Docs & Security |
@@ -191,14 +202,15 @@ Biological names follow the strict 5-Gate Naming Rubric ([NAMING_RATIONALE.md](.
 | **`heme.platelets`** | `[.Clock, .Scheduler]` | Flagship `CircuitBreaker` (`linear BreakerTicket`, `pkg/verify` model-checked), `Channel<()>`-backed `linear Bulkhead`, `execute_hedged`, canonical `execute_resilient` | [Guide](./docs/packages/platelets.md) · [Threat Model](./docs/security/THREAT_MODEL_PLATELETS.md) |
 | **`heme.coagulation`** | `[.Clock, .Scheduler]` | Multi-stage containment (`Normal -> Degraded -> Shedding -> Isolated -> Recovering`), hysteresis anti-flapping, priority shedding (`0` allocs), fibrinolysis canary ramp | [Guide](./docs/packages/coagulation.md) |
 
-### Domain F — AI Memory, Hardened MCP & Sandboxed Agent Runtime
+### Domain F — AI Inference, Memory, Hardened MCP & Sandboxed Agent Runtime
 | Package | `caps` | Engineering Role | Docs & Security |
 |---|---|---|---|
-| **`heme.memory`** | `[]` | Bounded tenant-partitioned working & episodic `MemoryStore` (`MemoryValue.Redacted` excluded from `Show` & prompt windows, FIFO/LRU/Importance eviction, TTL sweep) | [Guide](./docs/packages/memory.md) · [Threat Model](./docs/security/THREAT_MODEL_AGENT.md) |
-| **`heme.mcp`** | `[]` | Capability-sandboxed MCP tool guard over official sans-I/O `pkg/mcp` + `jsonrpc` (JSON bomb + rate guard, tenant AuthZ, `FsScope`/`NetScope` SSRF, `linear` leases) | [Guide](./docs/packages/mcp.md) · [Threat Model](./docs/security/THREAT_MODEL_AUTH_MCP.md) |
-| **`heme.agent`** | `[]` | Pure sans-I/O `@inline run_agent_loop` blocking prompt-injected SSRF, path escapes, JSON bombs, cross-tenant tools & loops, with crash-replay & LIFO tool rollback | [Guide](./docs/packages/agent.md) · [Threat Model](./docs/security/THREAT_MODEL_AGENT.md) |
+| **`heme.memory`** | `[]` | Bounded tenant-partitioned working & episodic `MemoryStore` (`MemoryValue.Redacted` excluded from `Show` & prompt windows, sensitive-key guard, O(N log N) merge sort) | [Guide](./docs/packages/memory.md) · [Threat Model](./docs/security/THREAT_MODEL_AGENT.md) |
+| **`heme.mcp`** | `[]` | Capability-sandboxed MCP tool guard over official sans-I/O `pkg/mcp` + `jsonrpc` (O(1) rate before dup-key JSON bomb guard, tenant AuthZ, `FsScope`/`NetScope` SSRF, `linear` leases) | [Guide](./docs/packages/mcp.md) · [Threat Model](./docs/security/THREAT_MODEL_AUTH_MCP.md) |
+| **`heme.agent`** | `[]` | Pure sans-I/O `@inline run_agent_loop` / `_with_clock` / `_witnessed` blocking prompt-injected SSRF, path escapes, JSON bombs, cross-tenant tools & loops, with replay & LIFO rollback | [Guide](./docs/packages/agent.md) · [Threat Model](./docs/security/THREAT_MODEL_AGENT.md) |
+| **`heme.ai`** | `[.Clock, .Scheduler]` | Provider-agnostic LLM router (`ProviderRouter` P2C+EWMA + per-provider breaker failover), bounded `StreamAccumulator`, `heme.memory` prompt assembly & dup-key JSON `complete_structured<T>` | [Guide](./docs/packages/ai.md) |
 
-*Remaining future extensions (`heme.config`, `heme.vascular`, `heme.ai`, `heme.test`, and deferred adaptive/multi-node modules) are tracked in [ROADMAP.md](./ROADMAP.md) and [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md).*
+*All 25 core architecture libraries are complete; deferred future multi-node/adaptive modules (`homeostasis`, `spleen`, `dendritic`, `nk`, `rag`) are tracked in [ROADMAP.md](./ROADMAP.md) and [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md).*
 
 ---
 
@@ -242,6 +254,7 @@ All five runnable applications compile and execute deterministically in CI with 
 | [`examples/http_service`](./examples/http_service/package.blood) | `heme.http_service.main` | Official `pkg/http` API service powered by `heme.capillary` — [integrations/README.md](./integrations/README.md) |
 | [`examples/sandboxed_agent`](./examples/sandboxed_agent/package.blood) | `heme.sandboxed_agent.main` | Capability-sandboxed AI agent demo blocking prompt-injected SSRF, path traversal, cross-tenant tools & loops |
 | [`tests/phase5_e2e`](./tests/phase5_e2e/package.blood) | `blood test tests/phase5_e2e` | Full-ecosystem chaos & adversarial integration suite (zero leaked `linear` leases) |
+| [`tests/blackbox_audit`](./tests/blackbox_audit/package.blood) | `blood test tests/blackbox_audit` | Permanent 25-library black-box regression suite covering all red-team security & runtime findings |
 
 ---
 
@@ -261,11 +274,12 @@ sh scripts/check_all.sh
 powershell -ExecutionPolicy Bypass -File .\scripts\check_all.ps1
 ```
 
-Direct workspace verification (**31 packages · 268 tests · 0 lint findings · 11 pure-VM packages = 118 VM tests**):
+Direct workspace verification (**36 packages · 349 tests · 0 lint findings · 12 pure-VM packages = 144 VM tests**):
 
 ```bash
 python tools/verify_workspace.py --strict-security
-blood check
+python tools/build_docs_site.py --check
+blood check --all-errors
 blood lint
 blood test
 blood test --engine native
@@ -281,7 +295,8 @@ See [docs/tutorials/GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) for
 
 ## Documentation & Governance Map
 
-- **Package Guides & Walkthroughs:** [docs/packages/README.md](./docs/packages/README.md) (all 21 libraries) · [GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) · [EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md) · [integrations/README.md](./integrations/README.md)
+- **Static Documentation Website:** [`site/index.html`](./site/index.html) (Blood-palette GitHub-Pages-ready static site; generated & CI-verified via [`tools/build_docs_site.py`](./tools/build_docs_site.py))
+- **Package Guides & Walkthroughs:** [docs/packages/README.md](./docs/packages/README.md) (all 25/25 libraries) · [GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) · [EVENT_PIPELINE_WALKTHROUGH.md](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md) · [integrations/README.md](./integrations/README.md)
 - **Threat Models & Security:** [SECURITY.md](./SECURITY.md) · [docs/security/README.md](./docs/security/README.md) (`CAPABILITIES`, `PLATELETS`, `IMMUNE`, `AGENT`, `AUTH_MCP`) · [DEPENDENCY_AUDIT.md](./docs/research/DEPENDENCY_AUDIT.md)
 - **Architecture & ADRs:** [VISION.md](./VISION.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [ROADMAP.md](./ROADMAP.md) · [MODULE_SPECS.md](./docs/architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md) · [ADR-0001–0008](./docs/decisions/README.md)
 - **Quality, Benchmarks & Research:** [CHANGELOG.md](./CHANGELOG.md) · [TEST_REPORTS.md](./docs/quality/TEST_REPORTS.md) · [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) · [BENCHMARK_METHODOLOGY.md](./docs/performance/BENCHMARK_METHODOLOGY.md) · [RESULTS.md](./docs/performance/RESULTS.md) · [BLOOD_LANGUAGE_AUDIT.md](./docs/research/BLOOD_LANGUAGE_AUDIT.md) · [NAMING_RATIONALE.md](./docs/biology/NAMING_RATIONALE.md)
