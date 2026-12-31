@@ -1,0 +1,79 @@
+/// Typed event envelope carrying sequence numbers, validated topic identifiers, optional
+/// `heme.core.CorrelationId` propagation from `heme.plasma.Ctx`, and monotonic timestamps
+/// (`namespace heme.cytokine`).
+///
+/// Plain-English engineering summary: wraps arbitrary typed payloads `E` with metadata needed
+/// for deterministic ordering, cross-module correlation, and auditing without global singletons
+/// or untyped string maps.
+namespace heme.cytokine
+
+/// Immutable metadata wrapper around a typed event payload `E`.
+/// `event_seq` is monotonically assigned (`1, 2, 3, ...`) by `TopicBus` upon publication.
+@derive(Eq, Show)
+pub struct EventEnvelope<E> {
+    pub event_seq: u64
+    pub topic: heme.core.ComponentId
+    pub correlation_id: Option<heme.core.CorrelationId>
+    pub published_at_ns: u64
+    pub payload: E
+}
+
+/// Constructs an `EventEnvelope<E>` with explicit sequence number, topic, optional correlation
+/// ID, monotonic timestamp (`ns`), and payload.
+pub fn EventEnvelope.new<E>(
+    event_seq: u64,
+    topic: heme.core.ComponentId,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    published_at_ns: u64,
+    move payload: E,
+) -> EventEnvelope<E> {
+    EventEnvelope {
+        event_seq,
+        topic: topic.clone(),
+        correlation_id,
+        published_at_ns,
+        payload,
+    }
+}
+
+/// Constructs a pre-publish `EventEnvelope<E>` (`event_seq == 0`) capturing the ambient
+/// `heme.core.CorrelationId` from `heme.plasma.Ctx`.
+pub fn EventEnvelope.from_ctx<E>(
+    topic: heme.core.ComponentId,
+    move payload: E,
+    published_at_ns: u64,
+) -> EventEnvelope<E> needs { heme.plasma.Ctx } {
+    let cid = heme.plasma.Ctx.correlation_id()
+    EventEnvelope {
+        event_seq: 0u64,
+        topic: topic.clone(),
+        correlation_id: .Some(cid),
+        published_at_ns,
+        payload,
+    }
+}
+
+/// Returns a copy of `env` with `event_seq` updated (used by `TopicBus` when stamping sequences).
+pub fn EventEnvelope.with_seq<E>(move env: EventEnvelope<E>, event_seq: u64) -> EventEnvelope<E> {
+    let EventEnvelope { topic, correlation_id, published_at_ns, payload, .. } = move env
+    EventEnvelope {
+        event_seq,
+        topic,
+        correlation_id,
+        published_at_ns,
+        payload,
+    }
+}
+
+/// Borrows the validated topic string without allocating.
+pub fn EventEnvelope.topic_str<E>(env: EventEnvelope<E>) -> view str from { env } {
+    env.topic.as_str()
+}
+
+/// Returns an owned copy of the optional correlation identifier string.
+pub fn EventEnvelope.correlation_str<E>(env: EventEnvelope<E>) -> Option<str> {
+    match env.correlation_id {
+        .Some(cid) => .Some(cid.as_str().to_owned())
+        .None => .None
+    }
+}

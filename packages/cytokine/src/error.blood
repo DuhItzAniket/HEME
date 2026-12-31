@@ -1,0 +1,143 @@
+/// Error taxonomy, backpressure policies, configuration bounds, and delivery statistics
+/// for Project HEME's bounded typed in-process pub/sub event bus (`namespace heme.cytokine`).
+///
+/// Plain-English engineering summary: defines `CytokineError` (mapped onto
+/// `heme.core.ClassifyError`), `BackpressurePolicy` (`FailFast`, `DropNewest`, `DropOldest`),
+/// validated `TopicConfig` ceilings preventing unbounded fan-out OOM, and exact accounting
+/// snapshots (`PublishReport`, `BusStats`).
+///
+/// Biological rationale (`ADR-0005` #32): cytokines transmit typed control and status signals
+/// between immune and vascular cells; unlike unchecked biological cytokine storms, every topic
+/// enforces hard subscriber and queue bounds.
+namespace heme.cytokine
+
+/// Hard ceiling on active subscribers per `TopicBus` to prevent unbounded fan-out memory growth.
+pub const MAX_SUBSCRIBERS: u64 = 1_024
+
+/// Hard ceiling on buffered events per subscriber channel queue.
+pub const MAX_SUBSCRIBER_CAPACITY: u64 = 65_536
+
+/// Default per-subscriber bounded queue capacity.
+pub const DEFAULT_SUBSCRIBER_CAPACITY: u64 = 64
+
+/// Default maximum subscriber count per topic.
+pub const DEFAULT_MAX_SUBSCRIBERS: u64 = 64
+
+/// Typed failure modes returned by `TopicBus` and `Subscription` operations.
+@derive(Eq, Show)
+pub enum CytokineError {
+    /// Invalid topic name, zero/oversized capacity, or zero/oversized subscriber limit.
+    InvalidConfig { reason: str }
+    /// A subscriber's bounded queue is full under `BackpressurePolicy.FailFast`.
+    TopicFull { subscriber_id: u64, capacity: u64 }
+    /// The targeted subscription channel has already been closed or unsubscribed.
+    SubscriberClosed { subscriber_id: u64 }
+    /// The owning `TopicBus` has been shut down or closed.
+    BusClosed
+    /// Active subscriber count reached the configured `max_subscribers` storm cap.
+    MaxSubscribersReached { max: u64 }
+    /// Cancellable timed delivery (`publish_timeout`) expired while a subscriber queue remained full.
+    SendTimedOut { subscriber_id: u64, timeout_ns: u64 }
+    /// The enclosing `std.tasks` scope `CancelToken` was cancelled while waiting.
+    Cancelled
+}
+
+impl heme.core.ClassifyError for CytokineError {
+    fn error_class(e: CytokineError) -> heme.core.ErrorClass {
+        match e {
+            .InvalidConfig { .. } => .InvalidInput
+            .TopicFull { .. } | .MaxSubscribersReached { .. } => .Overloaded
+            .SubscriberClosed { .. } => .Conflict
+            .BusClosed => .Internal
+            .SendTimedOut { .. } => .Timeout
+            .Cancelled => .Cancelled
+        }
+    }
+}
+
+/// Returns a stable machine-readable error code for `e`.
+pub fn CytokineError.code(e: CytokineError) -> str {
+    match e {
+        .InvalidConfig { .. } => "CYTOKINE_INVALID_CONFIG"
+        .TopicFull { .. } => "CYTOKINE_TOPIC_FULL"
+        .SubscriberClosed { .. } => "CYTOKINE_SUBSCRIBER_CLOSED"
+        .BusClosed => "CYTOKINE_BUS_CLOSED"
+        .MaxSubscribersReached { .. } => "CYTOKINE_MAX_SUBSCRIBERS"
+        .SendTimedOut { .. } => "CYTOKINE_SEND_TIMED_OUT"
+        .Cancelled => "CYTOKINE_CANCELLED"
+    }
+}
+
+/// Converts a `CytokineError` into a cross-module `heme.core.HemeError`.
+pub fn CytokineError.to_heme_error(e: CytokineError, move detail: str) -> heme.core.HemeError {
+    let code = CytokineError.code(e)
+    heme.core.HemeError.from_classified(e, move code, move detail)
+}
+
+/// Overflow behavior enforced by `TopicBus.publish` when a subscriber's bounded queue is full.
+///
+/// Exact semantics:
+/// - `FailFast`: pre-checks all live subscribers under the bus lock before delivery; if any
+///   live subscriber queue is already at capacity, fails with `CytokineError.TopicFull` without
+///   partial fan-out or advancing `event_seq`.
+/// - `DropNewest`: never blocks; drops the newly published event for any full subscriber
+///   (`dropped += 1`) while still delivering to every non-full subscriber.
+/// - `DropOldest`: never blocks; evicts the single oldest buffered event from a full subscriber's
+///   channel (`evicted += 1`) and enqueues the newest event (`delivered += 1`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum BackpressurePolicy {
+    FailFast
+    DropNewest
+    DropOldest
+}
+
+/// Validated configuration governing per-subscriber queue capacity, storm caps, and overflow policy.
+@derive(Copy, Eq, Show)
+pub struct TopicConfig {
+    pub subscriber_capacity: u64 = DEFAULT_SUBSCRIBER_CAPACITY
+    pub max_subscribers: u64 = DEFAULT_MAX_SUBSCRIBERS
+    pub policy: BackpressurePolicy = .DropNewest
+}
+
+/// Validates `cfg`, rejecting zero or out-of-range subscriber capacity and subscriber caps.
+pub fn TopicConfig.validate(cfg: TopicConfig) fails { CytokineError } {
+    if cfg.subscriber_capacity == 0u64 {
+        fail CytokineError.InvalidConfig { reason: "subscriber_capacity must be >= 1" }
+    }
+    if cfg.subscriber_capacity > MAX_SUBSCRIBER_CAPACITY {
+        fail CytokineError.InvalidConfig { reason: "subscriber_capacity exceeds MAX_SUBSCRIBER_CAPACITY" }
+    }
+    if cfg.max_subscribers == 0u64 {
+        fail CytokineError.InvalidConfig { reason: "max_subscribers must be >= 1" }
+    }
+    if cfg.max_subscribers > MAX_SUBSCRIBERS {
+        fail CytokineError.InvalidConfig { reason: "max_subscribers exceeds MAX_SUBSCRIBERS" }
+    }
+}
+
+/// Per-publish delivery accounting report returned by `TopicBus.publish*`.
+/// For every live subscriber targeted during fan-out, `delivered + dropped` equals the number
+/// of active fan-out delivery attempts; `evicted` counts older items displaced under `DropOldest`.
+@derive(Copy, Eq, Show)
+pub struct PublishReport {
+    pub event_seq: u64
+    pub delivered: u64
+    pub dropped: u64
+    pub evicted: u64
+    pub closed_removed: u64
+}
+
+/// Point-in-time operational snapshot of a `TopicBus`.
+/// Conservation invariant: `total_fanout_attempts == total_delivered + total_dropped`.
+@derive(Eq, Show)
+pub struct BusStats {
+    pub active_subscribers: u64
+    pub total_published: u64
+    pub total_fanout_attempts: u64
+    pub total_delivered: u64
+    pub total_dropped: u64
+    pub total_evicted: u64
+    pub total_closed_removed: u64
+    pub next_seq: u64
+    pub closed: bool
+}
