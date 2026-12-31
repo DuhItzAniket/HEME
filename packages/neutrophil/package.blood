@@ -1,0 +1,13 @@
+Package {
+    name: "heme.neutrophil"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+    ]
+    test_deps: []
+}

@@ -1,0 +1,259 @@
+/// Stateless, zero-allocation frontline validators for HTTP headers (RFC 9110), SQL identifiers,
+/// payload byte ceilings, control bytes, Unicode bidi-override sequences (Trojan Source defense),
+/// and bounded capability-scope perimeter helpers.
+namespace heme.neutrophil
+
+/// RFC 9110 §5.6.2 `tchar` token byte predicate.
+priv fn is_http_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!'
+        || b == '#'
+        || b == '$'
+        || b == '%'
+        || b == '&'
+        || b == '\''
+        || b == '*'
+        || b == '+'
+        || b == '-'
+        || b == '.'
+        || b == '^'
+        || b == '_'
+        || b == '`'
+        || b == '|'
+        || b == '~'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns byte length (`2` or `3`) if `s` starting at byte `i` begins a forbidden Unicode
+/// bidirectional override/isolate/mark or C1 control UTF-8 sequence, or `0` otherwise:
+/// - C1 controls `U+0080..=U+009F`: `0xC2 0x80..=0x9F`
+/// - Arabic Letter Mark `U+061C`: `0xD8 0x9C`
+/// - LRM/RLM `U+200E..=U+200F`: `0xE2 0x80 0x8E..=0x8F`
+/// - Bidi overrides `U+202A..=U+202E`: `0xE2 0x80 0xAA..=0xAE`
+/// - Bidi isolates `U+2066..=U+2069`: `0xE2 0x81 0xA6..=0xA9`
+priv fn forbidden_utf8_seq_len(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let b0 = s.byte(i)
+    if b0 == 0xC2u8 && i + 1u64 < n {
+        let b1 = s.byte(i + 1u64)
+        if b1 >= 0x80u8 && b1 <= 0x9Fu8 {
+            return 2u64
+        }
+    } else if b0 == 0xD8u8 && i + 1u64 < n {
+        if s.byte(i + 1u64) == 0x9Cu8 {
+            return 2u64
+        }
+    } else if b0 == 0xE2u8 && i + 2u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        if b1 == 0x80u8 && ((b2 >= 0xAAu8 && b2 <= 0xAEu8) || b2 == 0x8Eu8 || b2 == 0x8Fu8) {
+            return 3u64
+        }
+        if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+/// Returns `true` iff `s` contains any Unicode bidirectional override/isolate/mark sequence
+/// (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`). Zero heap allocations.
+pub fn contains_bidi_override(s: str) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 == 0xD8u8 && i + 1u64 < n && s.byte(i + 1u64) == 0x9Cu8 {
+            return true
+        }
+        if b0 == 0xE2u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if b1 == 0x80u8 && ((b2 >= 0xAAu8 && b2 <= 0xAEu8) || b2 == 0x8Eu8 || b2 == 0x8Fu8) {
+                return true
+            }
+            if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Validates an HTTP header field name against RFC 9110 §5.6.2 `tchar` (`1..=256` bytes),
+/// rejecting empty names, whitespace, CR/LF, colons, NUL, and non-token bytes. Zero allocations.
+pub fn validate_header_name(name: str) fails { NeutrophilError } {
+    let n = name.len()
+    if n == 0u64 {
+        fail NeutrophilError.HeaderInjection { at: 0u64 }
+    }
+    if n > MAX_HEADER_NAME_BYTES {
+        fail NeutrophilError.PayloadTooLarge { max: MAX_HEADER_NAME_BYTES, actual: n }
+    }
+    for i in 0u64..n {
+        if !is_http_tchar(name.byte(i)) {
+            fail NeutrophilError.HeaderInjection { at: i }
+        }
+    }
+}
+
+/// Validates an HTTP header field value against RFC 9110 §5.5 (`<= max_bytes`), rejecting
+/// CR (`\r`), LF (`\n`), NUL (`0x00`), ASCII/C1 control bytes, DEL (`0x7F`), and Unicode
+/// bidirectional override/isolate sequences (`U+202A..=U+202E`, `U+2066..=U+2069`). Zero allocations.
+pub fn validate_header_value(value: str, max_bytes: u64) fails { NeutrophilError } {
+    if max_bytes == 0u64 || max_bytes > MAX_HEADER_VALUE_BYTES {
+        fail NeutrophilError.InvalidConfig
+    }
+    let n = value.len()
+    if n > max_bytes {
+        fail NeutrophilError.PayloadTooLarge { max: max_bytes, actual: n }
+    }
+    let i = 0u64
+    while i < n {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' {
+            fail NeutrophilError.HeaderInjection { at: i }
+        }
+        if b == 0x00u8 || (b < 0x20u8 && b != 0x09u8) || b == 0x7Fu8 {
+            fail NeutrophilError.ControlCharForbidden { at: i }
+        }
+        if forbidden_utf8_seq_len(value, i) > 0u64 {
+            fail NeutrophilError.ControlCharForbidden { at: i }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Validates a dynamic SQL table/column identifier against the strict safelist `[A-Za-z_][A-Za-z0-9_]*`
+/// (`1..=max_bytes`, `max_bytes <= MAX_IDENTIFIER_BYTES`), preventing identifier-based SQL injection.
+/// Zero heap allocations.
+pub fn validate_sql_identifier(ident: str, max_bytes: u64) fails { NeutrophilError } {
+    if max_bytes == 0u64 || max_bytes > MAX_IDENTIFIER_BYTES {
+        fail NeutrophilError.InvalidConfig
+    }
+    let n = ident.len()
+    if n == 0u64 {
+        fail NeutrophilError.InvalidIdentifier { at: 0u64 }
+    }
+    if n > max_bytes {
+        fail NeutrophilError.PayloadTooLarge { max: max_bytes, actual: n }
+    }
+    if !is_ident_start(ident.byte(0u64)) {
+        fail NeutrophilError.InvalidIdentifier { at: 0u64 }
+    }
+    for i in 1u64..n {
+        if !is_ident_cont(ident.byte(i)) {
+            fail NeutrophilError.InvalidIdentifier { at: i }
+        }
+    }
+}
+
+/// Verifies `len_bytes <= limit.max_bytes()`, failing `NeutrophilError.PayloadTooLarge` otherwise.
+/// Zero heap allocations.
+pub fn validate_payload_size(len_bytes: u64, limit: heme.core.ByteLimit) fails { NeutrophilError } {
+    if !limit.fits(len_bytes) {
+        fail NeutrophilError.PayloadTooLarge { max: limit.max_bytes(), actual: len_bytes }
+    }
+}
+
+/// Rejects NUL (`0x00`), ASCII control bytes (`< 0x20`, allowing `\t`/`\n`/`\r` only when
+/// `allow_whitespace == true`), DEL (`0x7F`), C1 controls, and Unicode bidi overrides/isolates.
+/// Zero heap allocations.
+pub fn reject_control_chars(text: str, allow_whitespace: bool) fails { NeutrophilError } {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        let allowed_ws = allow_whitespace && (b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8)
+        if b == 0x00u8 || (b < 0x20u8 && !allowed_ws) || b == 0x7Fu8 {
+            fail NeutrophilError.ControlCharForbidden { at: i }
+        }
+        if forbidden_utf8_seq_len(text, i) > 0u64 {
+            fail NeutrophilError.ControlCharForbidden { at: i }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Returns a sanitized copy of `text` with all forbidden ASCII/C1 control bytes, DEL (`0x7F`),
+/// and Unicode bidirectional override/isolate sequences removed.
+pub fn strip_control_chars(text: str, allow_whitespace: bool) -> str {
+    let n = text.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        let allowed_ws = allow_whitespace && (b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8)
+        if b == 0x00u8 || (b < 0x20u8 && !allowed_ws) || b == 0x7Fu8 {
+            i = i + 1u64
+        } else {
+            let skip = forbidden_utf8_seq_len(text, i)
+            if skip > 0u64 {
+                i = i + skip
+            } else {
+                buf.push_byte(b)
+                i = i + 1u64
+            }
+        }
+    }
+    buf.into_str_lossy()
+}
+
+/// Policy selecting whether `strip_or_reject_controls` strips or fails closed on forbidden bytes.
+@derive(Copy, Eq, Show)
+pub enum ControlPolicy {
+    Reject
+    Strip
+}
+
+/// Applies `policy` to forbidden ASCII/C1 control bytes, DEL (`0x7F`), and Unicode bidi-override
+/// sequences (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E..=U+200F`, `U+061C`).
+/// Under `ControlPolicy.Reject`, fails `NeutrophilError.ControlCharForbidden`; under
+/// `ControlPolicy.Strip`, returns a sanitized copy with all forbidden bytes removed.
+pub fn strip_or_reject_controls(
+    text: str,
+    allow_whitespace: bool,
+    policy: ControlPolicy,
+) -> str fails { NeutrophilError } {
+    match policy {
+        .Reject => {
+            reject_control_chars(text, allow_whitespace)?
+            text.clone()
+        }
+        .Strip => strip_control_chars(text, allow_whitespace)
+    }
+}
+
+/// Perimeter helper combining byte-ceiling and control/bidi sanitization with
+/// `heme.capabilities.NetScope.check_url` to mint an SSRF-checked `SafeTarget`.
+pub fn validate_scoped_url(
+    scope: heme.capabilities.NetScope,
+    raw_url: str,
+    max_bytes: heme.core.ByteLimit,
+) -> heme.capabilities.SafeTarget fails { NeutrophilError, heme.capabilities.CapError } {
+    validate_payload_size(raw_url.len(), max_bytes)?
+    reject_control_chars(raw_url, false)?
+    scope.check_url(raw_url)?
+}
+
+/// Perimeter helper combining byte-ceiling and control/bidi sanitization with
+/// `heme.capabilities.FsScope.resolve_read` to mint a directory-jailed `SafePath`.
+pub fn validate_scoped_read_path(
+    scope: heme.capabilities.FsScope,
+    rel_path: str,
+    max_bytes: heme.core.ByteLimit,
+) -> heme.capabilities.SafePath fails { NeutrophilError, heme.capabilities.CapError } {
+    validate_payload_size(rel_path.len(), max_bytes)?
+    reject_control_chars(rel_path, false)?
+    scope.resolve_read(rel_path)?
+}

@@ -1,0 +1,217 @@
+/// HashDoS-safe, cardinality-bounded perimeter rate limiter (`BoundaryRateGuard`) wrapping
+/// Blood's official `ratelimit.Limiter` inside a keyed `std.SecureMap<str, ClientEntry>`.
+///
+/// Mitigates the unseeded `std.Map` HashDoS and unbounded key growth risks of raw keyed limiters:
+/// enforces `1 <= max_clients <= MAX_CLIENTS`, validates client key size, performs zero heap
+/// allocations on repeat checks for existing clients (`index_of_str_opt`), and supports deterministic
+/// idle-entry reclamation (`evict_idle`).
+namespace heme.neutrophil
+
+/// Result of a non-blocking perimeter rate-limit evaluation.
+@derive(Copy, Eq, Show)
+pub enum RateDecision {
+    Allowed
+    Limited { retry_after_ns: u64 }
+}
+
+/// Returns `true` iff `d` is `RateDecision.Allowed`.
+pub fn RateDecision.is_allowed(d: RateDecision) -> bool {
+    match d {
+        .Allowed => true
+        .Limited { .. } => false
+    }
+}
+
+/// Returns `.Some(retry_after_ns)` when `d` is `RateDecision.Limited`, or `.None` when allowed.
+pub fn RateDecision.retry_after_ns(d: RateDecision) -> Option<u64> {
+    match d {
+        .Allowed => .None
+        .Limited { retry_after_ns } => .Some(retry_after_ns)
+    }
+}
+
+priv struct ClientEntry {
+    limiter: ratelimit.Limiter
+    last_seen_ns: u64
+}
+
+priv fn validate_client_key(client_key: str) fails { NeutrophilError } {
+    let n = client_key.len()
+    if n == 0u64 {
+        fail NeutrophilError.InvalidIdentifier { at: 0u64 }
+    }
+    if n > MAX_CLIENT_KEY_BYTES {
+        fail NeutrophilError.PayloadTooLarge { max: MAX_CLIENT_KEY_BYTES, actual: n }
+    }
+    reject_control_chars(client_key, false)?
+}
+
+priv fn map_decision(d: ratelimit.Decision) -> RateDecision {
+    match d.retry_after_ns() {
+        .None => .Allowed
+        .Some(wait_ns) => .Limited { retry_after_ns: wait_ns }
+    }
+}
+
+/// HashDoS-safe, cardinality-bounded per-client token-bucket rate limiter backed by
+/// `std.SecureMap` (SipHash-1-3) and official `ratelimit.Limiter`.
+pub struct BoundaryRateGuard {
+    priv clients: std.SecureMap<str, ClientEntry>
+    priv config: ratelimit.Config
+    priv max_clients: u64
+}
+
+/// Constructs a `BoundaryRateGuard` keyed by `sip_key` with per-client policy `config`
+/// and strict client-table ceiling `1 <= max_clients <= MAX_CLIENTS`.
+pub fn BoundaryRateGuard.new(
+    sip_key: std.crypto.SipKey,
+    config: ratelimit.Config,
+    max_clients: u64,
+) -> BoundaryRateGuard fails { NeutrophilError } {
+    if max_clients == 0u64 || max_clients > MAX_CLIENTS {
+        fail NeutrophilError.InvalidConfig
+    }
+    if config.burst == 0u64 && !config.rate.is_unlimited() {
+        fail NeutrophilError.InvalidConfig
+    }
+    BoundaryRateGuard {
+        clients: heme.core.secure_map_with_key<str, ClientEntry>(sip_key),
+        config,
+        max_clients,
+    }
+}
+
+/// Convenience constructor for a per-second `BoundaryRateGuard` (`tokens_per_sec`, `burst >= 1`,
+/// `1 <= max_clients <= MAX_CLIENTS`).
+pub fn BoundaryRateGuard.per_second(
+    sip_key: std.crypto.SipKey,
+    tokens_per_sec: u64,
+    burst: u64,
+    max_clients: u64,
+) -> BoundaryRateGuard fails { NeutrophilError } {
+    if burst == 0u64 {
+        fail NeutrophilError.InvalidConfig
+    }
+    let cfg = ratelimit.Config.per_second(tokens_per_sec, burst)
+    BoundaryRateGuard.new(sip_key, cfg, max_clients)?
+}
+
+pub fn BoundaryRateGuard.len(g: BoundaryRateGuard) -> u64 {
+    g.clients.len()
+}
+
+pub fn BoundaryRateGuard.is_empty(g: BoundaryRateGuard) -> bool {
+    g.clients.is_empty()
+}
+
+pub fn BoundaryRateGuard.max_clients(g: BoundaryRateGuard) -> u64 {
+    g.max_clients
+}
+
+pub fn BoundaryRateGuard.config(g: BoundaryRateGuard) -> ratelimit.Config {
+    g.config
+}
+
+pub fn BoundaryRateGuard.contains_client(g: BoundaryRateGuard, client_key: str) -> bool {
+    g.clients.contains_str(client_key)
+}
+
+/// Checks and consumes `weight` tokens for `client_key` at monotonic timestamp `now_ns`.
+/// Existing clients update in place in O(1) with **zero heap allocations**.
+/// Unseen clients fail `NeutrophilError.ClientRegistryFull` once `g.len() >= g.max_clients()`.
+pub fn BoundaryRateGuard.check_client_n(
+    mut g: BoundaryRateGuard,
+    client_key: str,
+    now_ns: u64,
+    weight: u64,
+) -> RateDecision fails { NeutrophilError } {
+    validate_client_key(client_key)?
+    if weight == 0u64 {
+        fail NeutrophilError.InvalidConfig
+    }
+
+    match g.clients.index_of_str_opt(client_key) {
+        .Some(idx) => {
+            let vals = g.clients.values_view_mut()
+            if now_ns > vals[idx].last_seen_ns {
+                vals[idx].last_seen_ns = now_ns
+            }
+            let dec = vals[idx].limiter.check_n(now_ns, weight)
+            map_decision(dec)
+        }
+        .None => {
+            if g.clients.len() >= g.max_clients {
+                fail NeutrophilError.ClientRegistryFull { max_clients: g.max_clients }
+            }
+            let lim = ratelimit.Limiter.new(g.config)
+            let dec = lim.check_n(now_ns, weight)
+            let entry = ClientEntry {
+                limiter: lim,
+                last_seen_ns: now_ns,
+            }
+            g.clients.insert(client_key.clone(), move entry)
+            map_decision(dec)
+        }
+    }
+}
+
+/// Checks and consumes `1` token for `client_key` at monotonic timestamp `now_ns`.
+/// Existing clients update in place in O(1) with **zero heap allocations**.
+pub fn BoundaryRateGuard.check_client(
+    mut g: BoundaryRateGuard,
+    client_key: str,
+    now_ns: u64,
+) -> RateDecision fails { NeutrophilError } {
+    g.check_client_n(client_key, now_ns, 1u64)?
+}
+
+/// Enforces `check_client`, failing `NeutrophilError.RateLimited { retry_after_ns }` when denied.
+pub fn BoundaryRateGuard.enforce_client(
+    mut g: BoundaryRateGuard,
+    client_key: str,
+    now_ns: u64,
+) fails { NeutrophilError } {
+    match g.check_client(client_key, now_ns)? {
+        .Allowed => ()
+        .Limited { retry_after_ns } => fail NeutrophilError.RateLimited { retry_after_ns }
+    }
+}
+
+/// Returns currently available whole tokens for `client_key` at `now_ns` (or initial `burst` if unseen).
+pub fn BoundaryRateGuard.available_tokens(
+    g: BoundaryRateGuard,
+    client_key: str,
+    now_ns: u64,
+) -> u64 {
+    match g.clients.get_view_str(client_key) {
+        .Some(entry) => entry.limiter.available_tokens(now_ns)
+        .None => if g.config.rate.is_unlimited() { std.u64.MAX } else { g.config.burst }
+    }
+}
+
+/// Evicts every tracked client whose idle duration `elapsed_ns(last_seen_ns, now_ns) >= idle_ttl_ns`
+/// and returns the number of reclaimed client entries.
+pub fn BoundaryRateGuard.evict_idle(
+    mut g: BoundaryRateGuard,
+    now_ns: u64,
+    idle_ttl_ns: u64,
+) -> u64 {
+    let before = g.clients.len()
+    g.clients.retain(|_, entry| {
+        heme.core.elapsed_ns(entry.last_seen_ns, now_ns) < idle_ttl_ns
+    })
+    before - g.clients.len()
+}
+
+/// Removes a single tracked client entry if present, returning `true` iff it existed.
+pub fn BoundaryRateGuard.remove_client(mut g: BoundaryRateGuard, client_key: str) -> bool {
+    match g.clients.remove(client_key.clone()) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Clears all tracked clients while retaining allocated `SecureMap` capacity and `SipKey`.
+pub fn BoundaryRateGuard.clear(mut g: BoundaryRateGuard) {
+    g.clients.clear()
+}
