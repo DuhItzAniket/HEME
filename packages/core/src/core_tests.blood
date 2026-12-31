@@ -1,0 +1,1218 @@
+/// Comprehensive unit, boundary, adversarial, allocation-budget, recovery,
+/// and VM `std.Tape` property-based tests for `heme.core`.
+namespace heme.core
+
+// Local test-only custom domain error verifying `ClassifyError` default methods.
+@derive(Copy, Eq, Show)
+priv enum SampleDomainError {
+    UpstreamBusy
+    BadPayload
+    AuthExpired
+}
+
+impl ClassifyError for SampleDomainError {
+    fn error_class(e: SampleDomainError) -> ErrorClass {
+        match e {
+            .UpstreamBusy => .Overloaded
+            .BadPayload => .InvalidInput
+            .AuthExpired => .Unauthorized
+        }
+    }
+}
+
+// Helper demonstrating typed `?` error propagation across multiple `heme.core` primitives.
+priv fn validate_and_reserve(
+    raw_corr: str,
+    raw_req: str,
+    payload_bytes: u64,
+    lim: ByteLimit,
+    mut budget: TokenBudget,
+    cost: u64,
+) -> (CorrelationId, RequestId) fails { CoreError } {
+    let cid = CorrelationId.parse(raw_corr)?
+    let rid = RequestId.parse(raw_req)?
+    lim.check(payload_bytes)?
+    budget.spend(cost)?
+    (cid, rid)
+}
+
+// Zero-allocation verification helpers (`@budget(max_heap_allocs: 0)` per NFR-2).
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_hot_paths() -> bool {
+    let retry_ok = ErrorClass.Transient.is_retryable()
+        && ErrorClass.Timeout.is_retryable()
+        && ErrorClass.Overloaded.is_retryable()
+        && !ErrorClass.Forbidden.is_retryable()
+        && ErrorClass.Forbidden.is_security_fault()
+        && ErrorClass.InvalidInput.is_caller_fault()
+        && ErrorClass.Transient.http_status() == 503u16
+        && ErrorClass.Internal.default_severity() == .High
+        && ErrorClass.Timeout.default_origin() == .Downstream
+
+    let health_ok = HealthStatus.Healthy.is_live()
+        && HealthStatus.Healthy.is_ready()
+        && !HealthStatus.Unhealthy.is_live()
+        && HealthStatus.combine(.Degraded, .Draining) == .Draining
+        && HealthStatus.Draining.readiness() == .Draining
+
+    let math_ok = saturating_add_u64(std.u64.MAX - 1u64, 10u64) == std.u64.MAX
+        && saturating_sub_u64(3u64, 10u64) == 0u64
+        && saturating_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX
+        && elapsed_ns(100u64, 50u64) == 0u64
+        && remaining_ns(20u64, 100u64) == 80u64
+        && is_expired(100u64, 100u64)
+
+    let lim_ok = try {
+        let a = ByteLimit.new(4096u64)?
+        let b = ByteLimit.new(1024u64)?
+        let n = ByteLimit.narrow(a, b)
+        n.check(1024u64)?
+        let tp = TimeoutPolicy.new(100u64, 500u64)?
+        let tp2 = TimeoutPolicy.narrow(tp, TimeoutPolicy.new(200u64, 300u64)?)
+        let tb = TokenBudget.new(50u64)?
+        tb.spend(20u64)?
+        tb.refund(5u64)
+        let cnt = BoundedCounter.new(0u64, 100u64, 10u64)?
+        let _ = cnt.try_add(5u64)?
+        let _ = cnt.try_sub(3u64)?
+        let bp = BasisPoints.from_percent(50u64)?
+        n.fits(512u64)
+            && !n.fits(1025u64)
+            && n.remaining(24u64) == 1000u64
+            && tp2.effective_ns(.Some(999u64)) == 300u64
+            && tb.remaining() == 35u64
+            && cnt.value() == 12u64
+            && bp.ratio_meets_or_exceeds(5u64, 10u64)?
+            && ratio_bps_floor(1u64, 4u64)? == 2500u64
+    } catch {
+        CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } | CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => false
+    }
+
+    retry_ok && health_ok && math_ok && lim_ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_id_rejections(bad_long_corr: str, bad_long_comp: str) -> bool {
+    let r1 = try {
+        let _ = CorrelationId.parse(bad_long_corr)?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 32u64
+        CoreError.Empty | CoreError.TooLong { .. } | CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => false
+    }
+    let r2 = try {
+        let _ = RequestId.parse("")?
+        false
+    } catch {
+        CoreError.Empty => true
+        CoreError.TooLong { .. } | CoreError.InvalidChar { .. } | CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => false
+    }
+    let r3 = try {
+        let _ = ComponentId.parse(bad_long_comp)?
+        false
+    } catch {
+        CoreError.InvalidChar { .. } => true
+        CoreError.Empty | CoreError.TooLong { .. } | CoreError.ZeroLimit | CoreError.InvalidBounds | CoreError.Overflow | CoreError.LimitExceeded { .. } | CoreError.BudgetExhausted { .. } | CoreError.InvalidRatio { .. } => false
+    }
+    r1 && r2 && r3
+}
+
+// ---------------------------------------------------------------------------
+// Error taxonomy & ClassifyError tests
+// ---------------------------------------------------------------------------
+
+test "error_class retryability, caller fault, security fault, severity, origin, http_status" {
+    assert ErrorClass.Transient.is_retryable()
+    assert ErrorClass.Timeout.is_retryable()
+    assert ErrorClass.Overloaded.is_retryable()
+    assert !ErrorClass.Cancelled.is_retryable()
+    assert !ErrorClass.InvalidInput.is_retryable()
+    assert !ErrorClass.Unauthorized.is_retryable()
+    assert !ErrorClass.Forbidden.is_retryable()
+    assert !ErrorClass.NotFound.is_retryable()
+    assert !ErrorClass.Conflict.is_retryable()
+    assert !ErrorClass.BudgetExceeded.is_retryable()
+    assert !ErrorClass.Internal.is_retryable()
+
+    assert ErrorClass.InvalidInput.is_caller_fault()
+    assert ErrorClass.Unauthorized.is_caller_fault()
+    assert ErrorClass.Forbidden.is_caller_fault()
+    assert ErrorClass.NotFound.is_caller_fault()
+    assert ErrorClass.Conflict.is_caller_fault()
+    assert !ErrorClass.Transient.is_caller_fault()
+    assert !ErrorClass.Timeout.is_caller_fault()
+    assert !ErrorClass.Overloaded.is_caller_fault()
+    assert !ErrorClass.Cancelled.is_caller_fault()
+    assert !ErrorClass.BudgetExceeded.is_caller_fault()
+    assert !ErrorClass.Internal.is_caller_fault()
+
+    assert ErrorClass.Unauthorized.is_security_fault()
+    assert ErrorClass.Forbidden.is_security_fault()
+    assert !ErrorClass.InvalidInput.is_security_fault()
+    assert !ErrorClass.Internal.is_security_fault()
+
+    assert ErrorClass.InvalidInput.http_status() == 400u16
+    assert ErrorClass.Unauthorized.http_status() == 401u16
+    assert ErrorClass.Forbidden.http_status() == 403u16
+    assert ErrorClass.NotFound.http_status() == 404u16
+    assert ErrorClass.Timeout.http_status() == 408u16
+    assert ErrorClass.Conflict.http_status() == 409u16
+    assert ErrorClass.BudgetExceeded.http_status() == 429u16
+    assert ErrorClass.Overloaded.http_status() == 429u16
+    assert ErrorClass.Cancelled.http_status() == 499u16
+    assert ErrorClass.Internal.http_status() == 500u16
+    assert ErrorClass.Transient.http_status() == 503u16
+
+    assert ErrorClass.Unauthorized.default_origin() == .Security
+    assert ErrorClass.Forbidden.default_origin() == .Security
+    assert ErrorClass.Transient.default_origin() == .Downstream
+    assert ErrorClass.Timeout.default_origin() == .Downstream
+    assert ErrorClass.Overloaded.default_origin() == .Downstream
+    assert ErrorClass.Cancelled.default_origin() == .Cancelled
+    assert ErrorClass.InvalidInput.default_origin() == .Caller
+    assert ErrorClass.NotFound.default_origin() == .Caller
+    assert ErrorClass.Conflict.default_origin() == .Caller
+    assert ErrorClass.BudgetExceeded.default_origin() == .Local
+    assert ErrorClass.Internal.default_origin() == .Local
+
+    assert ErrorClass.Internal.default_severity() == .High
+    assert ErrorClass.Unauthorized.default_severity() == .High
+    assert ErrorClass.Transient.default_severity() == .Medium
+    assert ErrorClass.NotFound.default_severity() == .Low
+    assert ErrorClass.Cancelled.default_severity() == .Low
+}
+
+test "heme_error constructors, custom ClassifyError impl, and JSON round-trip" {
+    let e = HemeError.overloaded("RATE_LIMITED", "downstream saturated", .Some(250u64))
+    assert e.is_retryable()
+    assert is_error_retryable(e)
+    assert e.http_status() == 429u16
+    assert e.origin == .Downstream
+    assert e.severity == .Medium
+    assert e.retry_after_ms == .Some(250u64)
+
+    let encoded = std.json.encode<HemeError>(e)
+    let decoded = std.json.decode<HemeError>(encoded)?
+    assert decoded == e
+
+    let tr = HemeError.transient("UPSTREAM_RESET", "connection reset")
+    assert tr.is_retryable() && tr.http_status() == 503u16
+    let to = HemeError.timeout("RPC_TIMEOUT", "deadline exceeded")
+    assert to.is_retryable() && to.http_status() == 408u16
+    let ca = HemeError.cancelled("REQ_CANCELLED", "client disconnected")
+    assert !ca.is_retryable() && ca.http_status() == 499u16
+    let inv = HemeError.invalid_input("BAD_FIELD", "field out of range")
+    assert !inv.is_retryable() && inv.http_status() == 400u16
+    let nf = HemeError.not_found("MISSING_KEY", "record absent")
+    assert !nf.is_retryable() && nf.http_status() == 404u16
+    let cf = HemeError.conflict("VERSION_CONFLICT", "stale etag")
+    assert !cf.is_retryable() && cf.http_status() == 409u16
+    let bg = HemeError.budget_exceeded("QUOTA_HIT", "token budget exhausted")
+    assert !bg.is_retryable() && bg.http_status() == 429u16
+    let it = HemeError.internal("INVARIANT_ERR", "unexpected state")
+    assert !it.is_retryable() && it.http_status() == 500u16
+
+    let sec = HemeError.security(.Forbidden, "CAP_DENIED", "path outside root")
+    assert !sec.is_retryable()
+    assert sec.origin == .Security
+    assert sec.severity == .High
+    assert sec.http_status() == 403u16
+
+    let from_core = HemeError.from_classified(CoreError.BudgetExhausted { requested: 10u64, available: 2u64 }, "CORE_BUDGET", "budget exhausted")
+    assert from_core.class == .BudgetExceeded
+    assert !from_core.is_retryable()
+
+    let from_ov = HemeError.from_classified(CoreError.Overflow, "CORE_OV", "u64 overflow")
+    assert from_ov.class == .Internal
+
+    // Custom domain error using default `ClassifyError` methods
+    assert is_error_retryable(SampleDomainError.UpstreamBusy)
+    assert !is_error_retryable(SampleDomainError.BadPayload)
+    assert !is_error_retryable(SampleDomainError.AuthExpired)
+    let from_sample = HemeError.from_classified(SampleDomainError.AuthExpired, "AUTH_EXPIRED", "token expired")
+    assert from_sample.class == .Unauthorized
+    assert from_sample.origin == .Security
+    assert from_sample.severity == .High
+}
+
+// ---------------------------------------------------------------------------
+// Identifier, ServiceMeta, HealthStatus, Outcome tests
+// ---------------------------------------------------------------------------
+
+test "correlation_id and request_id accept valid ASCII and reject CRLF, NUL, non-ASCII, and overlong inputs" {
+    let ok = CorrelationId.parse("req-2026_12.31:abc-XYZ-09")?
+    assert ok.as_str() == "req-2026_12.31:abc-XYZ-09"
+    assert ok.len() == 25u64
+
+    let rid = RequestId.parse("hop:01_a.b-Z")?
+    assert rid.as_str() == "hop:01_a.b-Z"
+    assert rid.len() == 12u64
+
+    // Single-character minimum boundary (length 1)
+    let min_cid = CorrelationId.parse("x")?
+    assert min_cid.len() == 1u64
+    let min_rid = RequestId.parse("9")?
+    assert min_rid.len() == 1u64
+
+    // Empty rejected
+    let empty_err = try {
+        let _ = CorrelationId.parse("")?
+        false
+    } catch {
+        CoreError.Empty => true
+        _ => ?
+    }
+    assert empty_err
+
+    let empty_rid = try {
+        let _ = RequestId.parse("")?
+        false
+    } catch {
+        CoreError.Empty => true
+        _ => ?
+    }
+    assert empty_rid
+
+    // CRLF header injection attempt
+    let crlf_at: u64 = try {
+        let _ = CorrelationId.parse("abc\r\nX-Injected: 1")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert crlf_at == 3u64
+
+    // Bare LF and bare CR rejected
+    let lf_at: u64 = try {
+        let _ = RequestId.parse("ok\nbad")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert lf_at == 2u64
+
+    let cr_at: u64 = try {
+        let _ = CorrelationId.parse("ok\rbad")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert cr_at == 2u64
+
+    // Space, tab, slash, backslash, and non-ASCII UTF-8 rejected
+    let space_at: u64 = try {
+        let _ = CorrelationId.parse("req 1")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert space_at == 3u64
+
+    let tab_at: u64 = try {
+        let _ = RequestId.parse("req\t1")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert tab_at == 3u64
+
+    let utf8_at: u64 = try {
+        let _ = CorrelationId.parse("req-café")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert utf8_at == 7u64
+
+    // NUL byte rejected
+    let nul_at: u64 = try {
+        let _ = CorrelationId.parse("ab\0cd")?
+        999u64
+    } catch {
+        CoreError.InvalidChar { at } => at
+        _ => ?
+    }
+    assert nul_at == 2u64
+
+    // Exact boundary 128 succeeds; 129 and large 1024-byte inputs fail TooLong
+    let b128 = std.bytes.Bytes.with_capacity(MAX_ID_BYTES)
+    for _ in 0u64..MAX_ID_BYTES { b128.push_byte('a') }
+    let s128 = b128.to_str()?
+    let id128 = CorrelationId.parse(s128)?
+    let rid128 = RequestId.parse(s128)?
+    assert id128.len() == MAX_ID_BYTES
+    assert rid128.len() == MAX_ID_BYTES
+
+    let b129 = std.bytes.Bytes.with_capacity(MAX_ID_BYTES + 1u64)
+    for _ in 0u64..(MAX_ID_BYTES + 1u64) { b129.push_byte('a') }
+    let s129 = b129.to_str()?
+    let too_long_actual: u64 = try {
+        let _ = CorrelationId.parse(s129)?
+        0u64
+    } catch {
+        CoreError.TooLong { max, actual } => {
+            assert max == MAX_ID_BYTES
+            actual
+        }
+        _ => ?
+    }
+    assert too_long_actual == MAX_ID_BYTES + 1u64
+
+    let b1024 = std.bytes.Bytes.with_capacity(1024u64)
+    for _ in 0u64..1024u64 { b1024.push_byte('z') }
+    let s1024 = b1024.to_str()?
+    let huge_actual: u64 = try {
+        let _ = RequestId.parse(s1024)?
+        0u64
+    } catch {
+        CoreError.TooLong { max, actual } => {
+            assert max == MAX_ID_BYTES
+            actual
+        }
+        _ => ?
+    }
+    assert huge_actual == 1024u64
+}
+
+test "identifier validated JSON encoding and adversarial JSON decoding" {
+    let cid = CorrelationId.parse("corr-42:trace")?
+    let cid_json = std.json.encode<CorrelationId>(cid)
+    assert cid_json == "\"corr-42:trace\""
+    let cid_rt = std.json.decode<CorrelationId>(cid_json)?
+    assert cid_rt == cid
+
+    let rid = RequestId.parse("req-99")?
+    let rid_json = std.json.encode<RequestId>(rid)
+    assert rid_json == "\"req-99\""
+    let rid_rt = std.json.decode<RequestId>(rid_json)?
+    assert rid_rt == rid
+
+    let comp = ComponentId.parse("heme.platelets")?
+    let comp_json = std.json.encode<ComponentId>(comp)
+    assert comp_json == "\"heme.platelets\""
+    let comp_rt = std.json.decode<ComponentId>(comp_json)?
+    assert comp_rt == comp
+
+    // Adversarial JSON decode MUST fail closed (no smart-constructor bypass)
+    let bad_crlf_json = try {
+        let _ = std.json.decode<CorrelationId>("\"bad\\r\\ninject\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_crlf_json
+
+    let bad_empty_json = try {
+        let _ = std.json.decode<RequestId>("\"\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_empty_json
+
+    let bad_comp_json = try {
+        let _ = std.json.decode<ComponentId>("\"heme..evil\"")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_comp_json
+
+    let bad_type_json = try {
+        let _ = std.json.decode<CorrelationId>("12345")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_type_json
+
+    // ServiceMeta JSON round-trip and re-validation
+    let meta = ServiceMeta.new(move comp, "0.1.0+build.1", "prod")?
+    let meta_json = std.json.encode<ServiceMeta>(meta)
+    let meta_rt = std.json.decode<ServiceMeta>(meta_json)?
+    meta_rt.validate()?
+    assert meta_rt == meta
+
+    // ServiceMeta with bad ComponentId inside JSON fails at decode time
+    let bad_meta_name = try {
+        let _ = std.json.decode<ServiceMeta>("{\"name\":\"BAD_UPPER\",\"version\":\"0.1.0\",\"environment\":\"prod\"}")?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert bad_meta_name
+
+    // ServiceMeta.validate catches bad version/environment if decoded from untrusted JSON
+    let untrusted_meta = std.json.decode<ServiceMeta>("{\"name\":\"heme.core\",\"version\":\"0.1.0 bad\",\"environment\":\"prod\"}")?
+    let bad_meta_val = try {
+        untrusted_meta.validate()?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 5u64
+        _ => ?
+    }
+    assert bad_meta_val
+}
+
+test "component_id and service_meta validation boundaries" {
+    let cid = ComponentId.parse("heme.platelets_v1")?
+    assert cid.as_str() == "heme.platelets_v1"
+    assert cid.len() == 17u64
+
+    let single = ComponentId.parse("a")?
+    assert single.len() == 1u64
+
+    // Exact 64-byte boundary succeeds; 65 fails TooLong
+    let b64 = std.bytes.Bytes.with_capacity(MAX_COMPONENT_BYTES)
+    for _ in 0u64..MAX_COMPONENT_BYTES { b64.push_byte('a') }
+    let s64 = b64.to_str()?
+    let ok64 = ComponentId.parse(s64)?
+    assert ok64.len() == MAX_COMPONENT_BYTES
+
+    let b65 = std.bytes.Bytes.with_capacity(MAX_COMPONENT_BYTES + 1u64)
+    for _ in 0u64..(MAX_COMPONENT_BYTES + 1u64) { b65.push_byte('a') }
+    let s65 = b65.to_str()?
+    let too_long_comp = try {
+        let _ = ComponentId.parse(s65)?
+        false
+    } catch {
+        CoreError.TooLong { max, actual } => max == MAX_COMPONENT_BYTES && actual == MAX_COMPONENT_BYTES + 1u64
+        _ => ?
+    }
+    assert too_long_comp
+
+    let empty_comp = try {
+        let _ = ComponentId.parse("")?
+        false
+    } catch {
+        CoreError.Empty => true
+        _ => ?
+    }
+    assert empty_comp
+
+    let bad_start = try {
+        let _ = ComponentId.parse("1platelets")?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 0u64
+        _ => ?
+    }
+    assert bad_start
+
+    let bad_upper = try {
+        let _ = ComponentId.parse("heme.Core")?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 5u64
+        _ => ?
+    }
+    assert bad_upper
+
+    let bad_double_dot = try {
+        let _ = ComponentId.parse("heme..core")?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 5u64
+        _ => ?
+    }
+    assert bad_double_dot
+
+    let bad_trailing_dot = try {
+        let _ = ComponentId.parse("heme.core.")?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 9u64
+        _ => ?
+    }
+    assert bad_trailing_dot
+
+    let meta = ServiceMeta.new(move cid, "0.1.0+build.1", "staging")?
+    assert meta.version == "0.1.0+build.1"
+    assert meta.environment == "staging"
+
+    let cid2 = ComponentId.parse("heme.core")?
+    let bad_ver = try {
+        let _ = ServiceMeta.new(move cid2, "0.1.0\nbad", "prod")?
+        false
+    } catch {
+        CoreError.InvalidChar { at } => at == 5u64
+        _ => ?
+    }
+    assert bad_ver
+
+    let cid3 = ComponentId.parse("heme.core")?
+    let empty_env = try {
+        let _ = ServiceMeta.new(move cid3, "0.1.0", "")?
+        false
+    } catch {
+        CoreError.Empty => true
+        _ => ?
+    }
+    assert empty_env
+}
+
+test "health_status liveness, readiness, and algebraic combine laws" {
+    assert HealthStatus.Healthy.is_live() && HealthStatus.Healthy.is_ready()
+    assert HealthStatus.Degraded.is_live() && HealthStatus.Degraded.is_ready()
+    assert HealthStatus.Starting.is_live() && !HealthStatus.Starting.is_ready()
+    assert HealthStatus.Draining.is_live() && !HealthStatus.Draining.is_ready()
+    assert !HealthStatus.Unhealthy.is_live() && !HealthStatus.Unhealthy.is_ready()
+
+    assert HealthStatus.Draining.readiness() == .Draining
+    assert HealthStatus.Starting.readiness() == .NotReady
+    assert HealthStatus.Unhealthy.readiness() == .NotReady
+    assert HealthStatus.Healthy.readiness() == .Ready
+    assert HealthStatus.Degraded.readiness() == .Ready
+
+    let all: [HealthStatus; 5] = [.Healthy, .Degraded, .Starting, .Draining, .Unhealthy]
+    for i in 0u64..5u64 {
+        let a = all[i]
+        // Idempotence and identity/absorbing laws
+        assert HealthStatus.combine(a, a) == a
+        assert HealthStatus.combine(.Healthy, a) == a
+        assert HealthStatus.combine(.Unhealthy, a) == .Unhealthy
+        for j in 0u64..5u64 {
+            let b = all[j]
+            let ab = HealthStatus.combine(a, b)
+            // Commutativity
+            assert ab == HealthStatus.combine(b, a)
+            // Liveness and readiness homomorphism
+            assert ab.is_live() == (a.is_live() && b.is_live())
+            assert ab.is_ready() == (a.is_ready() && b.is_ready())
+            for k in 0u64..5u64 {
+                let c = all[k]
+                // Associativity
+                assert HealthStatus.combine(ab, c) == HealthStatus.combine(a, HealthStatus.combine(b, c))
+            }
+        }
+    }
+}
+
+test "outcome predicates, from_result, error_class, and non-Copy instantiations" {
+    // Copy instantiation
+    let ok: Outcome<u64, CoreError> = .Ok(42u64)
+    let ok_copy = ok
+    let err: Outcome<u64, CoreError> = .Err(CoreError.Overflow)
+    let can: Outcome<u64, CoreError> = .Cancelled
+    let to: Outcome<u64, CoreError> = .TimedOut
+
+    assert ok.is_ok() && ok_copy.is_ok() && !ok.is_err()
+    assert err.is_err() && !err.is_ok()
+    assert can.is_cancelled()
+    assert to.is_timed_out()
+
+    assert ok.error_class() == .None
+    assert err.error_class() == .Some(.Internal)
+    assert can.error_class() == .Some(.Cancelled)
+    assert to.error_class() == .Some(.Timeout)
+
+    let r_ok: Result<u64, CoreError> = .Ok(7u64)
+    let r_err: Result<u64, CoreError> = .Err(CoreError.ZeroLimit)
+    assert Outcome.from_result(move r_ok) == .Ok(7u64)
+    assert Outcome.from_result(move r_err).error_class() == .Some(.InvalidInput)
+
+    // Non-Copy instantiation (`str`, `HemeError`) works alongside conditional `@derive(Copy)`
+    let owned_ok: Outcome<str, HemeError> = .Ok("payload")
+    let owned_err: Outcome<str, HemeError> = .Err(HemeError.timeout("T", "timed out"))
+    assert owned_ok.is_ok()
+    assert owned_ok.error_class() == .None
+    assert owned_err.is_err()
+    assert owned_err.error_class() == .Some(.Timeout)
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, limits, budgets, counters, basis-point math tests
+// ---------------------------------------------------------------------------
+
+test "checked and saturating u64 arithmetic, boundaries, and deadlines" {
+    assert checked_add_u64(0u64, 0u64)? == 0u64
+    assert checked_add_u64(std.u64.MAX, 0u64)? == std.u64.MAX
+    assert checked_add_u64(10u64, 20u64)? == 30u64
+    assert checked_sub_u64(20u64, 10u64)? == 10u64
+    assert checked_sub_u64(std.u64.MAX, std.u64.MAX)? == 0u64
+    assert checked_mul_u64(0u64, std.u64.MAX)? == 0u64
+    assert checked_mul_u64(std.u64.MAX, 0u64)? == 0u64
+    assert checked_mul_u64(std.u64.MAX, 1u64)? == std.u64.MAX
+    assert checked_mul_u64(7u64, 6u64)? == 42u64
+
+    let add_ov = try {
+        let _ = checked_add_u64(std.u64.MAX, 1u64)?
+        false
+    } catch {
+        CoreError.Overflow => true
+        _ => ?
+    }
+    assert add_ov
+
+    let sub_ov = try {
+        let _ = checked_sub_u64(5u64, 6u64)?
+        false
+    } catch {
+        CoreError.Overflow => true
+        _ => ?
+    }
+    assert sub_ov
+
+    let mul_ov = try {
+        let _ = checked_mul_u64(std.u64.MAX, 2u64)?
+        false
+    } catch {
+        CoreError.Overflow => true
+        _ => ?
+    }
+    assert mul_ov
+
+    assert saturating_add_u64(std.u64.MAX - 5u64, 100u64) == std.u64.MAX
+    assert saturating_sub_u64(5u64, 100u64) == 0u64
+    assert saturating_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX
+    assert saturating_mul_u64(0u64, std.u64.MAX) == 0u64
+    assert saturating_mul_u64(12u64, 12u64) == 144u64
+
+    assert clamp_u64(50u64, 10u64, 20u64)? == 20u64
+    assert clamp_u64(5u64, 10u64, 20u64)? == 10u64
+    assert clamp_u64(15u64, 10u64, 20u64)? == 15u64
+    assert clamp_u64(std.u64.MAX, std.u64.MAX, std.u64.MAX)? == std.u64.MAX
+
+    let bad_clamp = try {
+        let _ = clamp_u64(15u64, 20u64, 10u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert bad_clamp
+
+    let dl = deadline_at(1000u64, 500u64)
+    assert dl == 1500u64
+    assert deadline_at(std.u64.MAX - 10u64, 500u64) == std.u64.MAX
+    assert remaining_ns(1200u64, dl) == 300u64
+    assert !is_expired(1499u64, dl)
+    assert is_expired(1500u64, dl)
+    assert remaining_ns(2000u64, dl) == 0u64
+    assert elapsed_ns(1000u64, 1350u64) == 350u64
+    // Clock skew (now < start) saturates safely at 0
+    assert elapsed_ns(1000u64, 900u64) == 0u64
+}
+
+test "byte_limit and timeout_policy boundaries and monotonic narrowing" {
+    let zero_rejected = try {
+        let _ = ByteLimit.new(0u64)?
+        false
+    } catch {
+        CoreError.ZeroLimit => true
+        _ => ?
+    }
+    assert zero_rejected
+
+    let min_lim = ByteLimit.new(1u64)?
+    assert min_lim.fits(0u64) && min_lim.fits(1u64) && !min_lim.fits(2u64)
+    let max_lim = ByteLimit.new(std.u64.MAX)?
+    max_lim.check(std.u64.MAX)?
+
+    let a = ByteLimit.new(1024u64)?
+    let b = ByteLimit.new(512u64)?
+    let narrow = ByteLimit.narrow(a, b)
+    assert narrow.max_bytes() == 512u64
+    assert narrow.fits(512u64) && !narrow.fits(513u64)
+    narrow.check(512u64)?
+    assert narrow.remaining(100u64) == 412u64
+    assert narrow.remaining(900u64) == 0u64
+
+    let exceeded = try {
+        narrow.check(513u64)?
+        false
+    } catch {
+        CoreError.LimitExceeded { max, actual } => max == 512u64 && actual == 513u64
+        _ => ?
+    }
+    assert exceeded
+
+    let tp = TimeoutPolicy.new(1000u64, 5000u64)?
+    assert tp.default_ns() == 1000u64 && tp.max_ns() == 5000u64
+    assert tp.effective_ns(.None) == 1000u64
+    assert tp.effective_ns(.Some(0u64)) == 1000u64
+    assert tp.effective_ns(.Some(2500u64)) == 2500u64
+    assert tp.effective_ns(.Some(99999u64)) == 5000u64
+
+    let tp_tight = TimeoutPolicy.new(2000u64, 3000u64)?
+    let tp_narrow = TimeoutPolicy.narrow(tp, tp_tight)
+    assert tp_narrow.default_ns() == 1000u64 && tp_narrow.max_ns() == 3000u64
+
+    let tp_tighter = TimeoutPolicy.new(200u64, 500u64)?
+    let tp_narrow2 = TimeoutPolicy.narrow(tp, tp_tighter)
+    assert tp_narrow2.default_ns() == 200u64 && tp_narrow2.max_ns() == 500u64
+
+    let bad_tp_zero = try {
+        let _ = TimeoutPolicy.new(0u64, 100u64)?
+        false
+    } catch {
+        CoreError.ZeroLimit => true
+        _ => ?
+    }
+    assert bad_tp_zero
+
+    let bad_tp_bounds = try {
+        let _ = TimeoutPolicy.new(500u64, 100u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert bad_tp_bounds
+}
+
+test "token_budget spend, recovery via refund, boundaries, and monotonic narrow" {
+    let zero_cap = try {
+        let _ = TokenBudget.new(0u64)?
+        false
+    } catch {
+        CoreError.ZeroLimit => true
+        _ => ?
+    }
+    assert zero_cap
+
+    let bad_init = try {
+        let _ = TokenBudget.with_initial(10u64, 11u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert bad_init
+
+    let half_init = TokenBudget.with_initial(10u64, 0u64)?
+    assert half_init.is_exhausted() && half_init.spent() == 10u64
+
+    let max_b = TokenBudget.new(std.u64.MAX)?
+    max_b.spend(std.u64.MAX)?
+    assert max_b.is_exhausted() && max_b.spent() == std.u64.MAX
+    max_b.refund(std.u64.MAX)
+    assert max_b.remaining() == std.u64.MAX && max_b.spent() == 0u64
+
+    let b = TokenBudget.new(100u64)?
+    assert b.remaining() == 100u64 && b.spent() == 0u64 && !b.is_exhausted()
+
+    b.spend(60u64)?
+    assert b.remaining() == 40u64 && b.spent() == 60u64
+
+    // Failed spend must not mutate budget
+    let rejected = try {
+        b.spend(41u64)?
+        false
+    } catch {
+        CoreError.BudgetExhausted { requested, available } => requested == 41u64 && available == 40u64
+        _ => ?
+    }
+    assert rejected
+    assert b.remaining() == 40u64
+
+    // Recovery after failure via refund saturates at capacity
+    b.refund(500u64)
+    assert b.remaining() == 100u64 && b.spent() == 0u64
+
+    // Monotonic narrowing cannot exceed parent
+    let child = b.narrow(25u64)?
+    assert child.capacity() == 25u64 && child.remaining() == 25u64
+    let wider = child.narrow(999u64)?
+    assert wider.capacity() == 25u64
+    assert child.try_spend(25u64)
+    assert child.is_exhausted()
+    assert !child.try_spend(1u64)
+
+    let zero_narrow = try {
+        let _ = b.narrow(0u64)?
+        false
+    } catch {
+        CoreError.ZeroLimit => true
+        _ => ?
+    }
+    assert zero_narrow
+}
+
+test "bounded_counter clamping, strict try_add/try_sub, and MAX boundaries" {
+    let bad_range = try {
+        let _ = BoundedCounter.new(20u64, 10u64, 15u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert bad_range
+
+    let bad_init = try {
+        let _ = BoundedCounter.new(10u64, 20u64, 21u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert bad_init
+
+    let c = BoundedCounter.new(10u64, 20u64, 15u64)?
+    assert c.value() == 15u64 && c.min_value() == 10u64 && c.max_value() == 20u64
+    assert c.add_clamped(100u64) == 20u64 && c.is_at_max()
+    assert c.sub_clamped(100u64) == 10u64 && c.is_at_min()
+    assert c.try_add(5u64)? == 15u64
+    assert c.try_sub(3u64)? == 12u64
+
+    let over = try {
+        let _ = c.try_add(9u64)?
+        false
+    } catch {
+        CoreError.LimitExceeded { max, .. } => max == 20u64
+        _ => ?
+    }
+    assert over
+    assert c.value() == 12u64
+
+    let under = try {
+        let _ = c.try_sub(3u64)?
+        false
+    } catch {
+        CoreError.InvalidBounds => true
+        _ => ?
+    }
+    assert under
+    assert c.value() == 12u64
+
+    // MAX boundary never overflows
+    let cmax = BoundedCounter.new(0u64, std.u64.MAX, std.u64.MAX)?
+    assert cmax.add_clamped(100u64) == std.u64.MAX
+    let over_max = try {
+        let _ = cmax.try_add(1u64)?
+        false
+    } catch {
+        CoreError.LimitExceeded { max, actual } => max == std.u64.MAX && actual == std.u64.MAX
+        _ => ?
+    }
+    assert over_max
+}
+
+test "basis_points exact overflow-free ratio comparisons and boundaries" {
+    let zero_bp = BasisPoints.new(0u64)?
+    let full_bp = BasisPoints.new(BPS_SCALE)?
+    assert zero_bp.raw() == 0u64 && full_bp.raw() == 10_000u64
+    assert zero_bp.ratio_meets_or_exceeds(0u64, 1u64)?
+    assert full_bp.ratio_meets_or_exceeds(1u64, 1u64)?
+    assert !full_bp.ratio_meets_or_exceeds(0u64, 1u64)?
+
+    let bad_bp = try {
+        let _ = BasisPoints.new(BPS_SCALE + 1u64)?
+        false
+    } catch {
+        CoreError.InvalidRatio { numerator, denominator } => numerator == BPS_SCALE + 1u64 && denominator == BPS_SCALE
+        _ => ?
+    }
+    assert bad_bp
+
+    let bad_pct = try {
+        let _ = BasisPoints.from_percent(101u64)?
+        false
+    } catch {
+        CoreError.InvalidRatio { numerator, denominator } => numerator == 101u64 && denominator == 100u64
+        _ => ?
+    }
+    assert bad_pct
+
+    let half = BasisPoints.from_percent(50u64)?
+    assert half.raw() == 5000u64
+    assert half.ratio_meets_or_exceeds(5u64, 10u64)?
+    assert !half.ratio_meets_or_exceeds(4u64, 10u64)?
+
+    // Large denominator near MAX_SAFE_RATE_DENOM never overflows u64
+    assert half.ratio_meets_or_exceeds(500_000_000_000u64, MAX_SAFE_RATE_DENOM)?
+    assert !half.ratio_meets_or_exceeds(499_999_999_999u64, MAX_SAFE_RATE_DENOM)?
+    assert ratio_bps_floor(1u64, 3u64)? == 3333u64
+    assert ratio_bps_floor(MAX_SAFE_RATE_DENOM, MAX_SAFE_RATE_DENOM)? == BPS_SCALE
+
+    let zero_denom = try {
+        let _ = half.ratio_meets_or_exceeds(0u64, 0u64)?
+        false
+    } catch {
+        CoreError.InvalidRatio { denominator, .. } => denominator == 0u64
+        _ => ?
+    }
+    assert zero_denom
+
+    let num_gt_denom = try {
+        let _ = ratio_bps_floor(11u64, 10u64)?
+        false
+    } catch {
+        CoreError.InvalidRatio { numerator, denominator } => numerator == 11u64 && denominator == 10u64
+        _ => ?
+    }
+    assert num_gt_denom
+
+    let too_large_denom = try {
+        let _ = half.ratio_meets_or_exceeds(1u64, MAX_SAFE_RATE_DENOM + 1u64)?
+        false
+    } catch {
+        CoreError.InvalidRatio { .. } => true
+        _ => ?
+    }
+    assert too_large_denom
+}
+
+test "error propagation chain and repeated execution idempotence" {
+    let lim = ByteLimit.new(1024u64)?
+    let budget = TokenBudget.new(10u64)?
+
+    // Repeated valid calls consume deterministically
+    for _ in 0u64..5u64 {
+        let (cid, rid) = validate_and_reserve("corr-1", "req-1", 512u64, lim, mut budget, 2u64)?
+        assert cid.as_str() == "corr-1"
+        assert rid.as_str() == "req-1"
+    }
+    assert budget.is_exhausted()
+
+    // Exhausted budget propagates cleanly through `?`
+    let exhausted = try {
+        let _ = validate_and_reserve("corr-2", "req-2", 64u64, lim, mut budget, 1u64)?
+        false
+    } catch {
+        CoreError.BudgetExhausted { requested, available } => requested == 1u64 && available == 0u64
+        _ => ?
+    }
+    assert exhausted
+
+    // Refund recovers pipeline; oversized payload propagates LimitExceeded without spending budget
+    budget.refund(4u64)
+    let too_big = try {
+        let _ = validate_and_reserve("corr-3", "req-3", 2048u64, lim, mut budget, 2u64)?
+        false
+    } catch {
+        CoreError.LimitExceeded { max, actual } => max == 1024u64 && actual == 2048u64
+        _ => ?
+    }
+    assert too_big
+    assert budget.remaining() == 4u64
+}
+
+test "secure_map_with_key inserts and retrieves cleanly at scale" {
+    let key = std.crypto.SipKey.from_bytes([
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+        0xfeu8, 0xdcu8, 0xbau8, 0x98u8, 0x76u8, 0x54u8, 0x32u8, 0x10u8,
+    ])
+    let m = secure_map_with_key<str, u64>(key)
+    m.insert("alpha", 1u64)
+    m.insert("beta", 2u64)
+    assert m.len() == 2u64
+    assert m.get_cloned("alpha") == .Some(1u64)
+    assert m.get_cloned("gamma") == .None
+
+    // Verify CorrelationId, RequestId, and ComponentId work directly as SipHash keys in SecureMap
+    let cid = ComponentId.parse("heme.platelets.breaker")?
+    let cid_lookup = ComponentId.parse("heme.platelets.breaker")?
+    let comp_map = secure_map_with_key<ComponentId, HealthStatus>(key)
+    comp_map.insert(move cid, .Healthy)
+    assert comp_map.get_cloned(cid_lookup) == .Some(.Healthy)
+
+    let corr_map = secure_map_with_key<CorrelationId, u64>(key)
+    let req_map = secure_map_with_key<RequestId, u64>(key)
+    for i in 0u64..128u64 {
+        let k_corr = CorrelationId.parse("corr-$i")?
+        let k_req = RequestId.parse("req-$i")?
+        corr_map.insert(move k_corr, i)
+        req_map.insert(move k_req, i * 2u64)
+    }
+    assert corr_map.len() == 128u64
+    assert req_map.len() == 128u64
+    let probe_c = CorrelationId.parse("corr-127")?
+    let probe_r = RequestId.parse("req-64")?
+    assert corr_map.get_cloned(probe_c) == .Some(127u64)
+    assert req_map.get_cloned(probe_r) == .Some(128u64)
+}
+
+test "zero-allocation hot paths and invalid-ID rejection paths (@budget max_heap_allocs: 0)" {
+    assert check_zero_alloc_hot_paths()
+    // >23-byte strings exceed SSO, proving rejection paths never clone onto the heap
+    let bad_corr = "abcdefghijklmnopqrstuvwxyz012345\r\nX-Injected: true"
+    let bad_comp = "heme.abcdefghijklmnopqrstuvwxyz..bad_component_name"
+    assert check_zero_alloc_id_rejections(bad_corr, bad_comp)
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests (`std.Tape` under Blood VM with automatic shrinking)
+// ---------------------------------------------------------------------------
+
+test "property: token_budget conserves capacity across random spend, refund, and narrow sequences" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cap: u64 = tape.pick(1000u64) + 1u64
+    let b = TokenBudget.new(cap)?
+    let steps: u64 = tape.pick(32u64) + 1u64
+    for _ in 0u64..steps {
+        let op: u64 = tape.pick(3u64)
+        let amt: u64 = tape.pick(cap + 50u64)
+        if op == 0u64 {
+            let before = b.remaining()
+            let ok = b.try_spend(amt)
+            if amt <= before {
+                assert ok
+                assert b.remaining() == before - amt
+            } else {
+                assert !ok
+                assert b.remaining() == before
+            }
+        } else if op == 1u64 {
+            b.refund(amt)
+        } else {
+            let child_cap = tape.pick(cap + 50u64) + 1u64
+            let child = b.narrow(child_cap)?
+            assert child.capacity() <= b.capacity()
+            assert child.remaining() <= b.remaining()
+            assert child.spent() + child.remaining() == child.capacity()
+        }
+        assert b.remaining() <= b.capacity()
+        assert b.spent() + b.remaining() == b.capacity()
+    }
+}
+
+test "property: bounded_counter always stays within [min, max]" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let lo: u64 = tape.pick(500u64)
+    let span: u64 = tape.pick(500u64)
+    let hi: u64 = lo + span
+    let init: u64 = lo + tape.pick(span + 1u64)
+    let c = BoundedCounter.new(lo, hi, init)?
+    let steps: u64 = tape.pick(24u64) + 1u64
+    for _ in 0u64..steps {
+        let delta: u64 = tape.pick(1000u64)
+        let op: u64 = tape.pick(4u64)
+        if op == 0u64 {
+            let v = c.add_clamped(delta)
+            assert v >= lo && v <= hi
+        } else if op == 1u64 {
+            let v = c.sub_clamped(delta)
+            assert v >= lo && v <= hi
+        } else if op == 2u64 {
+            let before = c.value()
+            let _ = try {
+                let v = c.try_add(delta)?
+                assert v == before + delta && v <= hi
+                true
+            } catch {
+                CoreError.LimitExceeded { .. } => {
+                    assert c.value() == before
+                    false
+                }
+                _ => ?
+            }
+        } else {
+            let before = c.value()
+            let _ = try {
+                let v = c.try_sub(delta)?
+                assert v + delta == before && v >= lo
+                true
+            } catch {
+                CoreError.InvalidBounds => {
+                    assert c.value() == before
+                    false
+                }
+                _ => ?
+            }
+        }
+        assert c.value() >= lo && c.value() <= hi
+    }
+}
+
+test "property: basis_points ratio_meets_or_exceeds is monotonic in numerator" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let thresh_raw: u64 = tape.pick(BPS_SCALE + 1u64)
+    let thresh = BasisPoints.new(thresh_raw)?
+    let denom: u64 = tape.pick(1_000_000u64) + 1u64
+    let a: u64 = tape.pick(denom + 1u64)
+    let b: u64 = tape.pick(denom + 1u64)
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let lo_hit = thresh.ratio_meets_or_exceeds(lo, denom)?
+    let hi_hit = thresh.ratio_meets_or_exceeds(hi, denom)?
+    if lo_hit {
+        assert hi_hit
+    }
+    let floor_bps = ratio_bps_floor(hi, denom)?
+    assert floor_bps <= BPS_SCALE
+}
+
+test "property: correlation_id and request_id accept generated valid ASCII tokens and JSON round-trip" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 16] = [
+        'a', 'z', 'A', 'Z', '0', '9', '.', '_', ':', '-', 'k', 'm', 'P', 'Q', '4', '7',
+    ]
+    let n: u64 = tape.pick(MAX_ID_BYTES) + 1u64
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let idx = tape.pick(16u64)
+        buf.push_byte(alphabet[idx])
+    }
+    let s = buf.to_str()?
+    let id = CorrelationId.parse(s)?
+    assert id.len() == n
+    assert id.as_str() == s
+    let rt = std.json.decode<CorrelationId>(std.json.encode<CorrelationId>(id))?
+    assert rt == id
+
+    let rid = RequestId.parse(s)?
+    assert rid.len() == n
+    assert rid.as_str() == s
+}
+
+test "property: correlation_id fuzz over arbitrary ASCII bytes only accepts safe [A-Za-z0-9._:-] within 1..=128" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let n: u64 = tape.pick(144u64)
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let all_allowed = n >= 1u64 && n <= MAX_ID_BYTES
+    for _ in 0u64..n {
+        // Generate full 7-bit ASCII including NUL (0), CR (13), LF (10), space (32), DEL (127)
+        let b: u8 = tape.pick(128u64).to_u8()
+        let allowed = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == ':'
+            || b == '-'
+        if !allowed {
+            all_allowed = false
+        }
+        buf.push_byte(b)
+    }
+    let s = buf.to_str()?
+    let parsed_ok = try {
+        let id = CorrelationId.parse(s)?
+        assert id.len() >= 1u64 && id.len() <= MAX_ID_BYTES
+        for i in 0u64..id.len() {
+            let c = id.as_str().byte(i)
+            assert (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '.'
+                || c == '_'
+                || c == ':'
+                || c == '-'
+        }
+        true
+    } catch {
+        CoreError.Empty | CoreError.TooLong { .. } | CoreError.InvalidChar { .. } => false
+        _ => ?
+    }
+    assert parsed_ok == all_allowed
+}
+
+test "property: health_status combine preserves liveness, readiness, and worst-case ordering" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let states: [HealthStatus; 5] = [.Healthy, .Degraded, .Starting, .Draining, .Unhealthy]
+    let a = states[tape.pick(5u64)]
+    let b = states[tape.pick(5u64)]
+    let c = states[tape.pick(5u64)]
+    let ab = HealthStatus.combine(a, b)
+    assert ab == HealthStatus.combine(b, a)
+    assert HealthStatus.combine(ab, c) == HealthStatus.combine(a, HealthStatus.combine(b, c))
+    assert ab.is_live() == (a.is_live() && b.is_live())
+    assert ab.is_ready() == (a.is_ready() && b.is_ready())
+}

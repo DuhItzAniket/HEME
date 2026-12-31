@@ -1,0 +1,335 @@
+/// Overflow-safe checked `u64` arithmetic, bounded limits, token budgets, basis-point ratios,
+/// deadline helpers, and HashDoS-safe map construction for Project HEME.
+namespace heme.core
+
+/// Basis-point denominator (`10_000` bps = 100.00%).
+pub const BPS_SCALE: u64 = 10_000u64
+
+/// Maximum safe denominator for exact overflow-free `u64` basis-point ratio comparisons
+/// (`10^12 * 10_000 = 10^16 << std.u64.MAX = 1.8446 * 10^19`).
+pub const MAX_SAFE_RATE_DENOM: u64 = 1_000_000_000_000u64
+
+/// Checked `u64` addition failing `CoreError.Overflow` instead of trapping.
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { CoreError } {
+    if b > std.u64.MAX - a {
+        fail CoreError.Overflow
+    }
+    a + b
+}
+
+/// Checked `u64` subtraction failing `CoreError.Overflow` on underflow instead of trapping.
+pub fn checked_sub_u64(a: u64, b: u64) -> u64 fails { CoreError } {
+    if b > a {
+        fail CoreError.Overflow
+    }
+    a - b
+}
+
+/// Checked `u64` multiplication failing `CoreError.Overflow` instead of trapping.
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { CoreError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail CoreError.Overflow
+    }
+    a * b
+}
+
+/// Saturating `u64` addition clamping at `std.u64.MAX`.
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Saturating `u64` subtraction clamping at `0`.
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+/// Saturating `u64` multiplication clamping at `std.u64.MAX`.
+pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a != 0u64 && b > std.u64.MAX / a { std.u64.MAX } else { a * b }
+}
+
+/// Clamps `value` to `[min_val, max_val]`, failing `CoreError.InvalidBounds` if `min_val > max_val`.
+pub fn clamp_u64(value: u64, min_val: u64, max_val: u64) -> u64 fails { CoreError } {
+    if min_val > max_val {
+        fail CoreError.InvalidBounds
+    }
+    if value < min_val {
+        min_val
+    } else if value > max_val {
+        max_val
+    } else {
+        value
+    }
+}
+
+/// Computes an overflow-safe deadline timestamp `now_ns + timeout_ns`, saturating at `std.u64.MAX`.
+pub fn deadline_at(now_ns: u64, timeout_ns: u64) -> u64 {
+    saturating_add_u64(now_ns, timeout_ns)
+}
+
+/// Returns remaining nanoseconds until `deadline_ns` (`0` once `now_ns >= deadline_ns`).
+pub fn remaining_ns(now_ns: u64, deadline_ns: u64) -> u64 {
+    saturating_sub_u64(deadline_ns, now_ns)
+}
+
+/// Returns non-negative elapsed nanoseconds since `start_ns` (`0` if `now_ns < start_ns` under clock skew).
+pub fn elapsed_ns(start_ns: u64, now_ns: u64) -> u64 {
+    saturating_sub_u64(now_ns, start_ns)
+}
+
+/// Returns `true` once monotonic `now_ns` has reached or passed `deadline_ns`.
+pub fn is_expired(now_ns: u64, deadline_ns: u64) -> bool {
+    now_ns >= deadline_ns
+}
+
+/// Strictly positive upper byte ceiling preventing unbounded untrusted allocations.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ByteLimit {
+    priv max: u64
+}
+
+/// Constructs a `ByteLimit`, rejecting `0` with `CoreError.ZeroLimit`.
+pub fn ByteLimit.new(max_bytes: u64) -> ByteLimit fails { CoreError } {
+    if max_bytes == 0u64 {
+        fail CoreError.ZeroLimit
+    }
+    ByteLimit { max: max_bytes }
+}
+
+pub fn ByteLimit.max_bytes(lim: ByteLimit) -> u64 {
+    lim.max
+}
+
+/// Returns `true` iff `actual <= lim.max_bytes()` without allocating or failing.
+pub fn ByteLimit.fits(lim: ByteLimit, actual: u64) -> bool {
+    actual <= lim.max
+}
+
+/// Fails `CoreError.LimitExceeded` if `actual > lim.max_bytes()`.
+pub fn ByteLimit.check(lim: ByteLimit, actual: u64) fails { CoreError } {
+    if actual > lim.max {
+        fail CoreError.LimitExceeded { max: lim.max, actual }
+    }
+}
+
+/// Monotonic narrowing: returns the tighter of `a` and `b`.
+pub fn ByteLimit.narrow(a: ByteLimit, b: ByteLimit) -> ByteLimit {
+    if a.max <= b.max { a } else { b }
+}
+
+/// Returns remaining byte headroom (`0` if `used >= lim.max_bytes()`).
+pub fn ByteLimit.remaining(lim: ByteLimit, used: u64) -> u64 {
+    saturating_sub_u64(lim.max, used)
+}
+
+/// Validated timeout policy with non-zero `default_ns <= max_ns`.
+@derive(Copy, Eq, Show)
+pub struct TimeoutPolicy {
+    priv default_ns: u64
+    priv max_ns: u64
+}
+
+pub fn TimeoutPolicy.new(default_ns: u64, max_ns: u64) -> TimeoutPolicy fails { CoreError } {
+    if default_ns == 0u64 || max_ns == 0u64 {
+        fail CoreError.ZeroLimit
+    }
+    if default_ns > max_ns {
+        fail CoreError.InvalidBounds
+    }
+    TimeoutPolicy { default_ns, max_ns }
+}
+
+pub fn TimeoutPolicy.default_ns(p: TimeoutPolicy) -> u64 { p.default_ns }
+pub fn TimeoutPolicy.max_ns(p: TimeoutPolicy) -> u64 { p.max_ns }
+
+/// Resolves an optional caller timeout: uses `default_ns` on `.None` or `0`, and clamps to `max_ns`.
+pub fn TimeoutPolicy.effective_ns(p: TimeoutPolicy, requested: Option<u64>) -> u64 {
+    match requested {
+        .None => p.default_ns
+        .Some(v) => {
+            if v == 0u64 {
+                p.default_ns
+            } else if v > p.max_ns {
+                p.max_ns
+            } else {
+                v
+            }
+        }
+    }
+}
+
+/// Monotonic narrowing: returns a policy whose `max_ns` and `default_ns` never exceed either parent.
+pub fn TimeoutPolicy.narrow(a: TimeoutPolicy, b: TimeoutPolicy) -> TimeoutPolicy {
+    let next_max = if a.max_ns <= b.max_ns { a.max_ns } else { b.max_ns }
+    let min_def = if a.default_ns <= b.default_ns { a.default_ns } else { b.default_ns }
+    let next_def = if min_def <= next_max { min_def } else { next_max }
+    TimeoutPolicy { default_ns: next_def, max_ns: next_max }
+}
+
+/// Value-oriented bounded token quota with exact conservation (`spent + remaining == capacity`).
+@derive(Copy, Eq, Show)
+pub struct TokenBudget {
+    priv cap: u64
+    priv rem: u64
+}
+
+/// Creates a full `TokenBudget` with `capacity > 0`.
+pub fn TokenBudget.new(capacity: u64) -> TokenBudget fails { CoreError } {
+    if capacity == 0u64 {
+        fail CoreError.ZeroLimit
+    }
+    TokenBudget { cap: capacity, rem: capacity }
+}
+
+/// Creates a `TokenBudget` with `initial <= capacity` and `capacity > 0`.
+pub fn TokenBudget.with_initial(capacity: u64, initial: u64) -> TokenBudget fails { CoreError } {
+    if capacity == 0u64 {
+        fail CoreError.ZeroLimit
+    }
+    if initial > capacity {
+        fail CoreError.InvalidBounds
+    }
+    TokenBudget { cap: capacity, rem: initial }
+}
+
+pub fn TokenBudget.capacity(b: TokenBudget) -> u64 { b.cap }
+pub fn TokenBudget.remaining(b: TokenBudget) -> u64 { b.rem }
+pub fn TokenBudget.spent(b: TokenBudget) -> u64 { b.cap - b.rem }
+pub fn TokenBudget.is_exhausted(b: TokenBudget) -> bool { b.rem == 0u64 }
+
+/// Attempts to spend `cost` tokens, returning `false` without mutating `b` if insufficient.
+pub fn TokenBudget.try_spend(mut b: TokenBudget, cost: u64) -> bool {
+    if cost > b.rem {
+        return false
+    }
+    b.rem = b.rem - cost
+    true
+}
+
+/// Spends `cost` tokens or fails `CoreError.BudgetExhausted` leaving `b` unchanged.
+pub fn TokenBudget.spend(mut b: TokenBudget, cost: u64) fails { CoreError } {
+    if cost > b.rem {
+        fail CoreError.BudgetExhausted { requested: cost, available: b.rem }
+    }
+    b.rem = b.rem - cost
+}
+
+/// Refunds up to `amount` tokens, saturating at `b.capacity()`.
+pub fn TokenBudget.refund(mut b: TokenBudget, amount: u64) {
+    let next = saturating_add_u64(b.rem, amount)
+    b.rem = if next > b.cap { b.cap } else { next }
+}
+
+/// Monotonically narrows a budget ceiling (`child_max` must be `> 0`), preserving `rem <= cap`.
+pub fn TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError } {
+    if child_max == 0u64 {
+        fail CoreError.ZeroLimit
+    }
+    let next_cap = if child_max < b.cap { child_max } else { b.cap }
+    let next_rem = if b.rem < next_cap { b.rem } else { next_cap }
+    TokenBudget { cap: next_cap, rem: next_rem }
+}
+
+/// Bounded counter guaranteeing `min_val <= value <= max_val` at all times.
+@derive(Copy, Eq, Show)
+pub struct BoundedCounter {
+    priv min_val: u64
+    priv max_val: u64
+    priv cur: u64
+}
+
+pub fn BoundedCounter.new(min_val: u64, max_val: u64, initial: u64) -> BoundedCounter fails { CoreError } {
+    if min_val > max_val || initial < min_val || initial > max_val {
+        fail CoreError.InvalidBounds
+    }
+    BoundedCounter { min_val, max_val, cur: initial }
+}
+
+pub fn BoundedCounter.value(c: BoundedCounter) -> u64 { c.cur }
+pub fn BoundedCounter.min_value(c: BoundedCounter) -> u64 { c.min_val }
+pub fn BoundedCounter.max_value(c: BoundedCounter) -> u64 { c.max_val }
+pub fn BoundedCounter.is_at_min(c: BoundedCounter) -> bool { c.cur == c.min_val }
+pub fn BoundedCounter.is_at_max(c: BoundedCounter) -> bool { c.cur == c.max_val }
+
+/// Adds `delta`, clamping cleanly at `max_value()`.
+pub fn BoundedCounter.add_clamped(mut c: BoundedCounter, delta: u64) -> u64 {
+    let next = saturating_add_u64(c.cur, delta)
+    c.cur = if next > c.max_val { c.max_val } else { next }
+    c.cur
+}
+
+/// Subtracts `delta`, clamping cleanly at `min_value()`.
+pub fn BoundedCounter.sub_clamped(mut c: BoundedCounter, delta: u64) -> u64 {
+    let next = saturating_sub_u64(c.cur, delta)
+    c.cur = if next < c.min_val { c.min_val } else { next }
+    c.cur
+}
+
+/// Adds `delta`, failing `CoreError.LimitExceeded` (leaving `c` untouched) if it would exceed `max_value()`.
+pub fn BoundedCounter.try_add(mut c: BoundedCounter, delta: u64) -> u64 fails { CoreError } {
+    let headroom = c.max_val - c.cur
+    if delta > headroom {
+        fail CoreError.LimitExceeded { max: c.max_val, actual: saturating_add_u64(c.cur, delta) }
+    }
+    c.cur = c.cur + delta
+    c.cur
+}
+
+/// Subtracts `delta`, failing `CoreError.InvalidBounds` (leaving `c` untouched) if it would go below `min_value()`.
+pub fn BoundedCounter.try_sub(mut c: BoundedCounter, delta: u64) -> u64 fails { CoreError } {
+    let room = c.cur - c.min_val
+    if delta > room {
+        fail CoreError.InvalidBounds
+    }
+    c.cur = c.cur - delta
+    c.cur
+}
+
+/// Validated basis-point ratio (`0..=10_000`, where `5_000` = `50.00%`).
+/// Designed for exact, float-free threshold math in `heme.platelets` and `heme.t_reg`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BasisPoints {
+    priv bps: u64
+}
+
+pub fn BasisPoints.new(bps: u64) -> BasisPoints fails { CoreError } {
+    if bps > BPS_SCALE {
+        fail CoreError.InvalidRatio { numerator: bps, denominator: BPS_SCALE }
+    }
+    BasisPoints { bps }
+}
+
+pub fn BasisPoints.from_percent(pct: u64) -> BasisPoints fails { CoreError } {
+    if pct > 100u64 {
+        fail CoreError.InvalidRatio { numerator: pct, denominator: 100u64 }
+    }
+    BasisPoints { bps: pct * 100u64 }
+}
+
+pub fn BasisPoints.raw(bp: BasisPoints) -> u64 { bp.bps }
+
+/// Exact overflow-free `u64` check: returns `true` iff `numerator / denominator >= threshold`.
+/// Rejects `denominator == 0`, `denominator > MAX_SAFE_RATE_DENOM`, or `numerator > denominator`.
+pub fn BasisPoints.ratio_meets_or_exceeds(
+    threshold: BasisPoints,
+    numerator: u64,
+    denominator: u64,
+) -> bool fails { CoreError } {
+    if denominator == 0u64 || denominator > MAX_SAFE_RATE_DENOM || numerator > denominator {
+        fail CoreError.InvalidRatio { numerator, denominator }
+    }
+    numerator * BPS_SCALE >= denominator * threshold.bps
+}
+
+/// Computes `floor(numerator * 10_000 / denominator)` in exact overflow-free `u64` math.
+pub fn ratio_bps_floor(numerator: u64, denominator: u64) -> u64 fails { CoreError } {
+    if denominator == 0u64 || denominator > MAX_SAFE_RATE_DENOM || numerator > denominator {
+        fail CoreError.InvalidRatio { numerator, denominator }
+    }
+    (numerator * BPS_SCALE) / denominator
+}
+
+/// Creates a HashDoS-resistant `std.SecureMap` initialized with an explicit caller-supplied `SipKey`.
+pub fn secure_map_with_key<K: std.Eq + std.SipHash, V>(key: std.crypto.SipKey) -> std.SecureMap<K, V> {
+    std.SecureMap.with_key<K, V>(key)
+}

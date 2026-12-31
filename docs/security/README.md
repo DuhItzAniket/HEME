@@ -1,0 +1,57 @@
+# Project HEME — Security Engineering & Threat Modeling
+
+> **Status:** Phase 3 Security Architecture Baseline (`2026-12-31`)  
+> **Governing Policies:** [SECURITY.md](../../SECURITY.md) · [ADR-0003 (Capability Attenuation & Security Model)](../decisions/ADR-0003-capability-attenuation-and-security-model.md) · [ADR-0006 (Cryptography, TLS & FFI Provenance)](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md) · [DEPENDENCY_AUDIT.md](../research/DEPENDENCY_AUDIT.md)
+
+---
+
+## 1. Security Engineering Philosophy
+
+Project HEME treats security as a **structural architectural invariant**, never an afterthought bolted onto an already-exposed API. Every security-sensitive package in HEME must define an explicit threat model **before implementation begins** so engineers write invariants and adversarial tests directly from documented attacker capabilities.
+
+HEME's security model is built around four layered controls tailored to `anomalyco/blood` `v0.0.28`:
+
+1. **Supply-Chain Capability Ceiling (`package.blood` + `tools/verify_workspace.py --strict-security`):** Explicit minimal `caps: [...]` on every local workspace member (`caps: []` on all 11 pure library packages), `allow_ffi: false` on all 24 HEME library packages, zero `std.Unsafe`, and fail-closed SHA-256/BLAKE3 lockfiles.
+2. **Runtime Object-Capability Attenuation (`heme.capabilities`):** Narrowing coarse `.Fs` and `.Net` authority into canonicalized, unforgeable witness tokens (`SafePath`, `SafeTarget`) and compile-time non-leakable `linear CapabilityLease` budgets.
+3. **Resilience Against Abuse & Self-Amplification (`heme.platelets`, `heme.t_reg`):** Preventing retry storms, speculative hedge amplification, bulkhead starvation, HashDoS on keyed state (`std.SecureMap`), and overflow-induced fail-open bypasses.
+4. **Honest Pre-Alpha Boundary Disclosure (`SECURITY.md` §3):** Explicitly accounting for Blood `v0.0.28`'s pre-alpha ownership checker caveats (`BLK-002`), banning `std.crypto`/`*.Unaudited` in production (`BLK-003`), mandating clean-Clang `--release` builds for production (`BLK-001`), and keeping OS-level isolation complementary to in-process controls.
+
+---
+
+## 2. HEME Threat-Modeling Methodology (STRIDE + Blood Surface)
+
+Every package threat model under `docs/security/` evaluates **classic STRIDE threats** combined with **Blood-specific language & runtime attack surfaces**:
+
+| Dimension | Questions Every Package Threat Model MUST Answer |
+|---|---|
+| **S — Spoofing** | Can an untrusted caller forge witness types (`SafePath`, `SafeTarget`), identity claims, or capability tokens outside the package's private constructor boundary? |
+| **T — Tampering** | Can path canonicalization tricks, URL/IP obfuscation, DNS rebinding, TOCTOU symlink races, or stale-epoch tickets mutate security-critical decisions? |
+| **R — Repudiation** | Are denials, budget exhaustion, breaker trips, and capability uses surfaced as structured, non-swallowed errors (`fails { E }`) and observable records without leaking secrets (`std.Redacted<T>`)? |
+| **I — Information Disclosure** | Do error variants, panic traps, or logs leak filesystem layout, internal IPs, or raw credentials? |
+| **D — Denial of Service** | Can adversarial inputs trigger HashDoS (`std.Map` vs `std.SecureMap`), unbounded memory allocation, retry/hedge amplification storms, bulkhead cancellation starvation (`Semaphore` vs `Channel`), breaker flapping, or integer overflow traps (which skip `defer`!)? |
+| **E — Elevation of Privilege** | Can capability attenuation widen (`ReadOnly -> ReadWrite`, larger byte cap), can prompt-injected LLM tool calls escape their jail, or can unaudited crypto (`*.Unaudited`) enter production paths? |
+| **Blood-Specific Surface** | Verify: explicit `caps:` ceiling, `linear` handle conservation on `?`/`fail`/cancellation, zero `u64` checked-arithmetic trap DoS on untrusted inputs, `std.SecureMap` on untrusted keys, `Channel.recv_timeout` vs non-cancellable `Semaphore`, and zero `std.Unsafe` / FFI. |
+
+### Mandatory Security-Test Rule
+
+Every threat identified in a package's threat model MUST map to:
+1. A concrete **Security Invariant** (`INV-*`) enforced by types, linear ownership, or runtime checks.
+2. One or more **Mandatory Adversarial Test Cases** (`ADV-*`) executed deterministically under `blood test --engine vm`, `blood test --engine native`, `blood test --guard`, and (where stateful) `std.Tape` fuzzing / `pkg/verify` model checking.
+
+---
+
+## 3. Package Threat Model Index
+
+| Package | Threat Model Document | Scope & Primary Attack Surface | Target Wave |
+|---|---|---|---|
+| **`heme.capabilities`** | [THREAT_MODEL_CAPABILITIES.md](./THREAT_MODEL_CAPABILITIES.md) | `FsScope`/`SafePath` path jails, `NetScope`/`SafeTarget` SSRF & DNS rebinding, `ToolBudget`, `linear CapabilityLease`, TOCTOU symlink race boundaries | **Phase 3 — Wave 3B** |
+| **`heme.platelets`** | [THREAT_MODEL_PLATELETS.md](./THREAT_MODEL_PLATELETS.md) | `CircuitBreaker` (`linear BreakerTicket`), `Channel`-backed `linear Bulkhead`, `execute_hedged`, `execute_resilient`, amplification DoS, overflow & HashDoS | **Phase 3 — Wave 3C** |
+| **`heme.immune` / `neutrophil` / `antibody` / `complement` / `macrophage`** | *(Planned for Phase 4B)* | RBAC/ABAC fail-closed authZ, JWT/JWKS/Ed25519 verification (`crypto.awslc`), perimeter sanitization, blast-radius caps, PII scrubbing | **Phase 4 — Wave 4B** |
+| **`heme.mcp` / `heme.agent`** | *(Planned for Phase 4D)* | Prompt-injected confused-deputy tool execution, cross-tool privilege escalation, budget bypass, OAuth 2.1 token binding | **Phase 4 — Wave 4D** |
+
+---
+
+## 4. Reporting & Remediation Workflow
+
+- Suspected vulnerabilities in HEME packages MUST be reported privately via GitHub Private Security Advisories per [SECURITY.md](../../SECURITY.md) §1.
+- Non-security defects and post-disclosure regression records are tracked in [docs/quality/BUG_REGISTER.md](../quality/BUG_REGISTER.md).

@@ -1,0 +1,13 @@
+/// Pure foundational contracts for Project HEME (`namespace heme.core`):
+/// structured error classification, validated identifiers, health/readiness states,
+/// and overflow-safe checked `u64` resource/budget/basis-point primitives.
+/// Zero host capabilities (`caps: []`), zero FFI, zero external dependencies.
+Package {
+    name: "heme.core"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: []
+    test_deps: []
+}
