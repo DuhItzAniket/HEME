@@ -300,36 +300,61 @@ pub fn HemeMetrics.inc_security_denial(m: HemeMetrics) {
     m.security_denials_total.inc()
 }
 
-/// Records a security denial both in `security_denials_total` and in
-/// `security_denials_by_stage_total{stage=...}` after validating `stage` against label-value
-/// rules and enforcing the `MAX_SECURITY_STAGES` (`64`) cardinality ceiling.
-pub fn HemeMetrics.record_security_denial(m: HemeMetrics, stage: str) fails { ObsError } {
-    validate_label_value(stage)?
-    let existing = try {
+/// Returns `true` when `stage` already has its own series.
+priv fn has_stage_series(m: HemeMetrics, stage: str) -> bool fails { ObsError } {
+    let found = try {
         m.security_denials_by_stage.get([stage.clone()])?
     } catch {
         metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
             fail ObsError.MetricsBackendError
         }
     }
-    if existing is .None && m.security_denials_by_stage.len() >= MAX_SECURITY_STAGES {
-        fail ObsError.StageLimitExceeded { max: MAX_SECURITY_STAGES }
-    }
+    found is .Some(_)
+}
+
+/// Counts one security denial in `security_denials_total`, always and first, and then in
+/// `security_denials_by_stage_total{stage=...}`.
+///
+/// A denial is never lost to a bad label: `MAX_SECURITY_STAGES` (`64`) bounds the series, one of
+/// which is reserved for `SECURITY_STAGE_OTHER` (`"other"`). Once the other 63 exist, a new stage is
+/// counted under `"other"` and the call succeeds. A `stage` that is not a valid label value is also
+/// counted under `"other"`, and the call then fails `ObsError.InvalidLabelValue` to report it.
+pub fn HemeMetrics.record_security_denial(m: HemeMetrics, stage: str) fails { ObsError } {
     m.security_denials_total.inc()
+    let label_ok = match try validate_label_value(stage) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let series = if label_ok && (stage == SECURITY_STAGE_OTHER || has_stage_series(m, stage)?) {
+        stage
+    } else if label_ok {
+        let named = m.security_denials_by_stage.len() - (if has_stage_series(m, SECURITY_STAGE_OTHER)? { 1u64 } else { 0u64 })
+        if named + 1u64 < MAX_SECURITY_STAGES { stage } else { SECURITY_STAGE_OTHER }
+    } else {
+        SECURITY_STAGE_OTHER
+    }
     try {
-        m.security_denials_by_stage.inc([stage.clone()])?
+        m.security_denials_by_stage.inc([series.clone()])?
     } catch {
         metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
             fail ObsError.MetricsBackendError
         }
     }
+    if !label_ok {
+        fail ObsError.InvalidLabelValue
+    }
 }
 
-/// Records one AI agent turn and `tokens` consumed (zero heap allocations).
+priv fn clamp_token_delta(tokens: u64) -> u64 {
+    if tokens > MAX_AGENT_TOKENS_PER_CALL { MAX_AGENT_TOKENS_PER_CALL } else { tokens }
+}
+
+/// Records one AI agent turn and `tokens` consumed (zero heap allocations). `tokens` is clamped to
+/// `MAX_AGENT_TOKENS_PER_CALL`: a bogus count from a model provider must not wrap the counter.
 @inline
 pub fn HemeMetrics.record_agent_turn(m: HemeMetrics, tokens: u64) {
     m.agent_turns_total.inc()
-    m.agent_tokens_total.add(tokens)
+    m.agent_tokens_total.add(clamp_token_delta(tokens))
 }
 
 /// Increments the AI agent turn counter by `1` (zero heap allocations).
@@ -338,10 +363,11 @@ pub fn HemeMetrics.inc_agent_turns(m: HemeMetrics) {
     m.agent_turns_total.inc()
 }
 
-/// Adds `tokens` to the AI agent token counter (zero heap allocations).
+/// Adds `tokens` to the AI agent token counter (zero heap allocations), clamped to
+/// `MAX_AGENT_TOKENS_PER_CALL` like `record_agent_turn`.
 @inline
 pub fn HemeMetrics.add_agent_tokens(m: HemeMetrics, tokens: u64) {
-    m.agent_tokens_total.add(tokens)
+    m.agent_tokens_total.add(clamp_token_delta(tokens))
 }
 
 /// Returns the number of metric families registered in the underlying `metrics.Registry`.

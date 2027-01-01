@@ -440,14 +440,182 @@ test "CORE-28 & BB-09: observe_latency_seconds rejects NaN/Inf/negative and stag
     m.record_security_denial("stage_0")?
     assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 1u64
 
-    // 65th distinct stage fails closed with StageLimitExceeded!
-    let cap_hit = try {
-        m.record_security_denial("stage_overflow_65")?
-        false
-    } catch {
-        ObsError.StageLimitExceeded { max } => max == MAX_SECURITY_STAGES
-        _ => ?
+    // One more distinct stage is counted under the reserved `other` series instead of being lost,
+    // and the number of series stays at the ceiling.
+    m.record_security_denial("stage_overflow_65")?
+    assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 2u64
+    let capped = m.render_prometheus()
+    assert !str_contains(capped, "stage_overflow_65")
+    assert str_contains(capped, "stage=\"other\"} 2")
+    assert count_occurrences(capped, "heme_security_denials_by_stage_total{") == MAX_SECURITY_STAGES
+}
+
+// ---------------------------------------------------------------------------
+// 7. Audit regressions
+// ---------------------------------------------------------------------------
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let count = 0u64
+    let nn = needle.len()
+    let at = 0u64
+    while at + nn <= haystack.len() {
+        let same = for j in 0u64..nn {
+            if haystack.byte(at + j) != needle.byte(j) { break false }
+        } else { true }
+        if same { count += 1u64 }
+        at += 1u64
     }
-    assert cap_hit
-    assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 1u64
+    count
+}
+
+test "CORE-06: every denial reaches the aggregate counter, even with a full table or a bad label" {
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+    for i in 0u64..MAX_SECURITY_STAGES {
+        m.record_security_denial("s$i")?
+    }
+    for _ in 0u64..1_000u64 {
+        m.record_security_denial("authz")?
+    }
+    let long = std.text.repeat("x", MAX_LABEL_VALUE_BYTES + 1u64)
+    let bad: [str; 3] = ["", "bad\nstage", long]
+    for i in 0u64..3u64 {
+        assert (try m.record_security_denial(bad[i])) is .Err(.InvalidLabelValue)
+    }
+    m.record_security_denial(SECURITY_STAGE_OTHER)?
+    assert m.snapshot().security_denials_total == MAX_SECURITY_STAGES + 1_004u64
+    // s0..s62 own a series; s63, authz, the bad labels, and `other` itself share the last one.
+    let prom = m.render_prometheus()
+    assert str_contains(prom, "stage=\"s62\"} 1")
+    assert !str_contains(prom, "stage=\"s63\"")
+    assert str_contains(prom, "stage=\"other\"} 1005")
+}
+
+test "CORE-06: naming the reserved stage first does not change how many stages fit" {
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+    m.record_security_denial(SECURITY_STAGE_OTHER)?
+    for i in 0u64..MAX_SECURITY_STAGES {
+        m.record_security_denial("s$i")?
+    }
+    let prom = m.render_prometheus()
+    assert str_contains(prom, "stage=\"s62\"} 1") && !str_contains(prom, "stage=\"s63\"")
+    assert str_contains(prom, "stage=\"other\"} 2")
+}
+
+test "CORE-17: a bogus token count is clamped and never makes the counter go backwards" {
+    let m = HemeMetrics.with_defaults()?
+    defer m.close()
+    m.record_agent_turn(1_000u64)
+    m.record_agent_turn(std.u64.MAX)
+    assert m.snapshot().agent_tokens_total == 1_000u64 + MAX_AGENT_TOKENS_PER_CALL
+    m.add_agent_tokens(std.u64.MAX - 99u64)
+    m.add_agent_tokens(MAX_AGENT_TOKENS_PER_CALL)
+    assert m.snapshot().agent_tokens_total == 1_000u64 + 3u64 * MAX_AGENT_TOKENS_PER_CALL
+}
+
+test "CORE-02: shared secret names, numeric codes, and credential-bearing values are masked in every output" {
+    let ev = StructuredEvent.new(.Info, "login", 1u64)?
+    let keys: [str; 9] = [
+        "passphrase", "access_key", "encryption_key", "hmac_key", "pwd", "dsn", "auth_key",
+        "connection_string", "smtp.pass",
+    ]
+    for i in 0u64..9u64 {
+        ev.with_field(keys[i], "LEAK_CANARY")?
+    }
+    ev.with_u64("otp_token", 123456u64)?
+    ev.with_i64("card_pin", -4321i64)?
+    ev.with_field("upstream", "postgres://app:LEAK_CANARY@db/prod")?
+    assert ev.redacted_count() == 12u64
+
+    // Counts, flags, and plain URLs stay readable.
+    ev.with_u64("max_tokens", 4096u64)?
+    ev.with_field("tokens_used", "77")?
+    ev.with_bool("token_present", true)?
+    ev.with_field("db_url", "postgres://db/prod")?
+    assert ev.redacted_count() == 12u64
+
+    let line = ev.render_logfmt()
+    assert !str_contains(line, "LEAK_CANARY") && !str_contains(line, "123456") && !str_contains(line, "4321")
+    assert str_contains(line, "max_tokens=4096") && str_contains(line, "tokens_used=\"77\"")
+    assert str_contains(line, "token_present=true") && str_contains(line, "db_url=\"postgres://db/prod\"")
+    let shown = "$ev"
+    assert !str_contains(shown, "LEAK_CANARY") && !str_contains(shown, "123456") && !str_contains(shown, "4321")
+}
+
+test "CORE-11: custom fields cannot shadow the identity and severity the event writes itself" {
+    let ev = StructuredEvent.new(.Info, "x", 7u64)?
+    let reserved: [str; 9] = [
+        "ts_ns", "level", "event", "correlation_id", "request_id", "trace_id", "span_id", "tenant_id", "principal",
+    ]
+    for i in 0u64..9u64 {
+        assert (try ev.with_field(reserved[i], "root")) is .Err(.InvalidFieldKey)
+        assert (try ev.with_u64(reserved[i], 1u64)) is .Err(.InvalidFieldKey)
+        assert (try ev.with_i64(reserved[i], 1i64)) is .Err(.InvalidFieldKey)
+        assert (try ev.with_bool(reserved[i], true)) is .Err(.InvalidFieldKey)
+        assert (try ev.with_redacted(reserved[i], std.Redacted.new("x"))) is .Err(.InvalidFieldKey)
+    }
+    assert ev.render_logfmt() == "ts_ns=7 level=info event=x"
+}
+
+test "CORE-11: C0, C1, line-separator, and bidirectional characters are escaped; other text is untouched" {
+    let ev = StructuredEvent.new(.Info, "x", 7u64)?
+    ev.with_field("note", "a\u{85}b\u{202E}c\u{9B}31m\u{2028}\u{2029}\u{2066}\u{2069}\u{1}\u{7F}\u{80}")?
+    ev.with_field("keep", "\u{A0}é\u{2027}\u{202F}\u{2065}\u{206A}日🚀")?
+    let line = ev.render_logfmt()
+    assert str_contains(line, "note=\"a\\u0085b\\u202ec\\u009b31m\\u2028\\u2029\\u2066\\u2069\\u0001\\u007f\\u0080\"")
+    assert str_contains(line, "keep=\"\u{A0}é\u{2027}\u{202F}\u{2065}\u{206A}日🚀\"")
+    // The identifiers taken from the context go through the same escaping.
+    ev.tenant_id = .Some("t\u{202E}x")
+    assert str_contains(ev.render_logfmt(), "tenant_id=\"t\\u202ex\"")
+}
+
+// Records what reaches `std.Log`, accepting every level except `Debug`.
+priv layer CaptureLog(sink: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level != .Debug }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = "$level $target $msg sampled=${ctx is .Some(c) && c.is_sampled()}"
+        for i in 0u64..fields.len() {
+            match fields[i] {
+                .Str(k, v) => line.push(" $k=$v")
+                .Int(k, v) => line.push(" $k=$v")
+                .Uint(k, v) => line.push(" $k=$v")
+                .Float(k, v) => line.push(" $k=$v")
+                .Bool(k, v) => line.push(" $k=$v")
+            }
+        }
+        sink.with { m => m.with { lines => lines.push(line.clone()) } }
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "ECO-09: emit forwards identity, trace, and fields to std.Log with secrets masked" {
+    let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-9")?, obs_sip_key())
+        .with_span(heme.plasma.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?)
+        .with_principal(heme.plasma.PrincipalRef.new("alice", .Some("acme"), "mtls")?)
+    let ev = StructuredEvent.from_request_ctx(.Warn, "breaker.open", 42u64, ctx)?
+    ev.with_field("api_key", "LEAK_CANARY")?
+    ev.with_u64("attempt", 3u64)?
+    ev.with_i64("delta", -1i64)?
+    ev.with_bool("open", true)?
+    let quiet = StructuredEvent.new(.Debug, "ignored", 1u64)?
+
+    let sink = std.sync.Shared.new_mutex<Vec<str>>(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move sink)
+    provide { CaptureLog(sink) } {
+        ev.emit("heme.platelets")
+        quiet.emit("heme.platelets")
+    }
+    let lines = sink.with { m => m.with { l => l.clone() } }
+    assert lines.len() == 1u64
+    assert lines[0] == "Level.Warn heme.platelets breaker.open sampled=true ts_ns=42 correlation_id=corr-9 tenant_id=acme principal=alice api_key=<REDACTED> attempt=3 delta=-1 open=true"
 }

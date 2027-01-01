@@ -1,7 +1,7 @@
 /// Secret-safe structured log record builder (`StructuredEvent`, `LogField`, `FieldValue`)
 /// automatically enriched from `heme.plasma.RequestContext` / `heme.plasma.Ctx` with mandatory
-/// masking of sensitive credential keys via `heme.plasma.is_sensitive_baggage_key` and
-/// `std.Redacted<str>`.
+/// masking of sensitive credential keys via `heme.core.is_sensitive_key` and `std.Redacted<str>`,
+/// rendered as one logfmt line or sent to the ambient `std.Log` layer.
 namespace heme.observability
 
 /// Typed value carried by a `LogField`.
@@ -48,6 +48,8 @@ pub struct StructuredEvent {
     pub request_id: Option<heme.core.RequestId> = .None
     pub trace_id: Option<str> = .None
     pub span_id: Option<str> = .None
+    /// Typed W3C span forwarded by `StructuredEvent.emit` so `std.Log` sinks can correlate it.
+    pub span: Option<std.log.SpanContext> = .None
     pub tenant_id: Option<str> = .None
     pub principal_subject: Option<str> = .None
     pub fields: Vec<LogField>
@@ -69,6 +71,7 @@ pub fn StructuredEvent.new(
         request_id: .None,
         trace_id: .None,
         span_id: .None,
+        span: .None,
         tenant_id: .None,
         principal_subject: .None,
         fields: Vec.new<LogField>(),
@@ -90,6 +93,7 @@ pub fn StructuredEvent.from_request_ctx(
     ev.request_id = ctx.request_id.clone()
     match ctx.span {
         .Some(sp) => {
+            ev.span = .Some(sp)
             let tp = heme.plasma.format_traceparent(sp)
             if tp.len() >= 52u64 {
                 ev.trace_id = .Some(tp[3u64..35u64].clone())
@@ -118,32 +122,19 @@ pub fn StructuredEvent.from_ctx(
     StructuredEvent.from_request_ctx(level, event, timestamp_ns, ctx)?
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
-    let hn = haystack.len()
-    let nn = needle.len()
-    if nn == 0u64 || nn > hn { return false }
-    let limit = hn - nn + 1u64
-    for start in 0u64..limit {
-        let matched = for j in 0u64..nn {
-            if ascii_lower_byte(haystack.byte(start + j)) != needle.byte(j) {
-                break false
-            }
-        } else { true }
-        if matched { return true }
-    }
-    false
-}
-
-/// Returns `true` if `key` names a sensitive credential field (extending `heme.plasma` with
-/// `"bearer"` and `"jwt"` for defense in depth).
-priv fn is_sensitive_field_key(key: str) -> bool {
-    heme.plasma.is_sensitive_baggage_key(key)
-        || contains_ascii_ci(key, "bearer")
-        || contains_ascii_ci(key, "jwt")
+/// Names `render_logfmt` and `emit` write themselves. A custom field with one of these names would
+/// appear twice on the line, and most logfmt parsers keep the last one, so it could replace the
+/// authenticated principal or the severity.
+priv fn is_reserved_field_key(key: str) -> bool {
+    key == "ts_ns"
+        || key == "level"
+        || key == "event"
+        || key == "correlation_id"
+        || key == "request_id"
+        || key == "trace_id"
+        || key == "span_id"
+        || key == "tenant_id"
+        || key == "principal"
 }
 
 priv fn push_field_checked(
@@ -152,6 +143,9 @@ priv fn push_field_checked(
     move value: FieldValue,
 ) fails { ObsError } {
     validate_field_key(key)?
+    if is_reserved_field_key(key) {
+        fail ObsError.InvalidFieldKey
+    }
     let new_red = value.is_redacted()
     // Deduplicate: overwrite existing key in place (updating redacted_field_count accurately)
     let n = ev.fields.len()
@@ -178,10 +172,15 @@ priv fn push_field_checked(
 
 /// Attaches (or overwrites) a text field `(key, value)` on `ev`.
 ///
-/// Fail-safe secret defense: if `key` matches common credential names (`authorization`, `bearer`,
-/// `jwt`, `token`, `secret`, `password`, `api_key`, `cookie`, etc.), `value` is automatically
-/// wrapped in `FieldValue.Redacted(std.Redacted.new(...))` so plaintext credentials can never
-/// leak into `Show` or `render_logfmt`.
+/// Fail-safe secret defense: `value` is stored as `FieldValue.Redacted` when `key` is named like a
+/// credential (`heme.core.is_sensitive_key`) or when `value` itself carries one
+/// (`heme.core.value_has_credentials`, such as `postgres://app:pw@db`), so neither `Show`,
+/// `render_logfmt`, nor `emit` prints it. A bare secret under an innocent key cannot be recognised:
+/// use `with_redacted` for anything you know is secret.
+///
+/// Fails `ObsError.InvalidFieldKey` for the names the event writes itself (`ts_ns`, `level`,
+/// `event`, `correlation_id`, `request_id`, `trace_id`, `span_id`, `tenant_id`, `principal`); this
+/// holds for every `with_*` method.
 pub fn StructuredEvent.with_field(
     mut ev: StructuredEvent,
     key: str,
@@ -191,7 +190,7 @@ pub fn StructuredEvent.with_field(
     if value.len() > MAX_FIELD_VALUE_BYTES {
         fail ObsError.FieldValueTooLong { max: MAX_FIELD_VALUE_BYTES, actual: value.len() }
     }
-    if is_sensitive_field_key(key) {
+    if heme.core.is_sensitive_key(key) || heme.core.value_has_credentials(value) {
         push_field_checked(mut ev, key, .Redacted(std.Redacted.new(value.clone())))?
     } else {
         push_field_checked(mut ev, key, .Text(value.clone()))?
@@ -212,17 +211,27 @@ pub fn StructuredEvent.with_redacted(
     push_field_checked(mut ev, key, .Redacted(move secret))?
 }
 
-/// Attaches an unsigned `u64` field to `ev`.
+/// Attaches an unsigned `u64` field to `ev`. A number under a credential name (a one-time code or
+/// PIN) is stored as `FieldValue.Redacted`; counts such as `max_tokens` are not credentials.
 pub fn StructuredEvent.with_u64(mut ev: StructuredEvent, key: str, value: u64) fails { ObsError } {
-    push_field_checked(mut ev, key, .Uint(value))?
+    if heme.core.is_sensitive_key(key) {
+        push_field_checked(mut ev, key, .Redacted(std.Redacted.new("$value")))?
+    } else {
+        push_field_checked(mut ev, key, .Uint(value))?
+    }
 }
 
-/// Attaches a signed `i64` field to `ev`.
+/// Attaches a signed `i64` field to `ev`, redacting it under a credential name like `with_u64`.
 pub fn StructuredEvent.with_i64(mut ev: StructuredEvent, key: str, value: i64) fails { ObsError } {
-    push_field_checked(mut ev, key, .Int(value))?
+    if heme.core.is_sensitive_key(key) {
+        push_field_checked(mut ev, key, .Redacted(std.Redacted.new("$value")))?
+    } else {
+        push_field_checked(mut ev, key, .Int(value))?
+    }
 }
 
-/// Attaches a boolean field to `ev`.
+/// Attaches a boolean field to `ev`. Never redacted: one bit cannot hold a credential, and flags
+/// such as `token_present` are worth logging.
 pub fn StructuredEvent.with_bool(mut ev: StructuredEvent, key: str, value: bool) fails { ObsError } {
     push_field_checked(mut ev, key, .Bool(value))?
 }
@@ -248,7 +257,42 @@ pub fn StructuredEvent.get_field_view(ev: StructuredEvent, key: str) -> Option<v
     .None
 }
 
-/// Appends `s` as a double-quoted, UTF-8-safe, CRLF/Unicode-line-separator-safe logfmt string.
+/// Returns the code point starting at `s[i]` and its byte length when it must not reach a log line
+/// raw: C0 and DEL, the C1 controls `U+0080..U+009F` (NEL breaks lines, CSI drives terminals), the
+/// line and paragraph separators `U+2028`/`U+2029`, and the bidirectional overrides and isolates
+/// `U+202A..U+202E` / `U+2066..U+2069`.
+priv fn unsafe_code_point(s: str, i: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let b0 = s.byte(i)
+    if b0 < 0x20u8 || b0 == 0x7Fu8 {
+        return .Some((b0.to_u64(), 1u64))
+    }
+    if b0 == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) <= 0x9Fu8 {
+        return .Some((s.byte(i + 1u64).to_u64(), 2u64))
+    }
+    if b0 == 0xE2u8 && i + 2u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        if b1 == 0x80u8 && b2 >= 0xA8u8 && b2 <= 0xAEu8 {
+            return .Some((0x2000u64 + (b2 - 0x80u8).to_u64(), 3u64))
+        }
+        if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+            return .Some((0x2040u64 + (b2 - 0x80u8).to_u64(), 3u64))
+        }
+    }
+    .None
+}
+
+priv fn push_hex4(mut b: std.text.Builder, code: u64) {
+    for shift in 0u64..4u64 {
+        let nibble = ((code >> (12u64 - 4u64 * shift)) & 15u64).to_u8()
+        b.push_byte(if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) })
+    }
+}
+
+/// Appends `s` as a double-quoted, UTF-8-safe logfmt string that stays on one line: quotes and
+/// backslashes are escaped, `\n`, `\r`, `\t` keep their short escapes, and every other control,
+/// line-separator, or bidirectional character becomes `\uXXXX`.
 /// Multi-byte UTF-8 sequences are flushed via `push_str` slices (never passing bytes `>= 0x80`
 /// to ASCII-only `Builder.push_byte`).
 priv fn push_quoted_safe(mut b: std.text.Builder, s: str) {
@@ -258,42 +302,34 @@ priv fn push_quoted_safe(mut b: std.text.Builder, s: str) {
     let i = 0u64
     while i < n {
         let ch = s.byte(i)
-        if ch == '"' || ch == '\\' || ch == '\n' || ch == '\r' || ch == '\t' || ch < 0x20u8 || ch == 0x7Fu8 {
-            if i > seg_start {
-                b.push_str(s[seg_start..i])
-            }
-            if ch == '"' {
-                b.push_str("\\\"")
-            } else if ch == '\\' {
-                b.push_str("\\\\")
-            } else if ch == '\n' {
-                b.push_str("\\n")
-            } else if ch == '\r' {
-                b.push_str("\\r")
-            } else if ch == '\t' {
-                b.push_str("\\t")
-            } else {
-                b.push_byte('?')
-            }
-            i = i + 1u64
-            seg_start = i
-        } else if ch == 0xE2u8 && i + 2u64 < n && s.byte(i + 1u64) == 0x80u8
-            && (s.byte(i + 2u64) == 0xA8u8 || s.byte(i + 2u64) == 0xA9u8)
-        {
-            // Escape Unicode U+2028 Line Separator / U+2029 Paragraph Separator
-            if i > seg_start {
-                b.push_str(s[seg_start..i])
-            }
-            if s.byte(i + 2u64) == 0xA8u8 {
-                b.push_str("\\u2028")
-            } else {
-                b.push_str("\\u2029")
-            }
-            i = i + 3u64
-            seg_start = i
+        let (code, width) = if ch == '"' || ch == '\\' {
+            (ch.to_u64(), 1u64)
         } else {
-            i = i + 1u64
+            unsafe_code_point(s, i) ?? (0u64, 0u64)
         }
+        if width == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if i > seg_start {
+            b.push_str(s[seg_start..i])
+        }
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else {
+            b.push_str("\\u")
+            push_hex4(mut b, code)
+        }
+        i = i + width
+        seg_start = i
     }
     if seg_start < n {
         b.push_str(s[seg_start..n])
@@ -396,4 +432,60 @@ pub fn StructuredEvent.render_logfmt(ev: StructuredEvent) -> str {
         }
     }
     b.finish()
+}
+
+priv fn std_level(level: LogLevel) -> std.log.Level {
+    match level {
+        .Trace => .Trace
+        .Debug => .Debug
+        .Info => .Info
+        .Warn => .Warn
+        .Error => .Error
+    }
+}
+
+priv fn std_field(f: view LogField) -> std.log.Field from { f } {
+    match f.value {
+        .Text(s) => .Str(f.key, s)
+        .Int(v) => .Int(f.key, v)
+        .Uint(v) => .Uint(f.key, v)
+        .Bool(v) => .Bool(f.key, v)
+        .Redacted(_) => .Str(f.key, "<REDACTED>")
+    }
+}
+
+/// Sends `ev` to the ambient `std.Log` layer, so it reaches whatever the application wired there
+/// (`pkg/log` stderr, file, or memory sinks, or an `otel.http` exporter).
+///
+/// `target` names the emitting component. `ev.event` becomes the message, `ev.span` the trace
+/// context, and the identifiers plus every custom field become `std.log.Field`s. A `.Redacted`
+/// field is passed on as the text `<REDACTED>`: the secret itself never leaves `ev`. Does nothing
+/// when the layer has `level` disabled for `target`, which the default `std.Log.Null` always does.
+///
+/// `ev.timestamp_ns` is sent as the field `ts_ns`, because `std.Log` sinks stamp their own time.
+/// Text values are passed unescaped; quoting them safely is the sink's job.
+pub fn StructuredEvent.emit(ev: StructuredEvent, target: str) needs { std.Log } {
+    let level = std_level(ev.level)
+    if !std.Log.enabled(level, target) {
+        return
+    }
+    let fields: Vec<std.log.Field> = Vec.with_capacity(ev.fields.len() + 5u64)
+    fields.push(.Uint("ts_ns", ev.timestamp_ns))
+    if ev.correlation_id is .Some(cid) {
+        fields.push(.Str("correlation_id", cid.as_str()))
+    }
+    if ev.request_id is .Some(rid) {
+        fields.push(.Str("request_id", rid.as_str()))
+    }
+    if ev.tenant_id is .Some(tenant) {
+        fields.push(.Str("tenant_id", tenant))
+    }
+    if ev.principal_subject is .Some(subject) {
+        fields.push(.Str("principal", subject))
+    }
+    let custom = ev.fields.view_of()
+    for i in 0u64..custom.len() {
+        fields.push(std_field(custom[i]))
+    }
+    std.Log.emit(level, target, ev.span, ev.event, fields.view_of())
 }
