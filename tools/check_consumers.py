@@ -62,8 +62,9 @@ def public_type(leaf: str, name: str) -> str:
     raise RuntimeError(f"{name}: no public type found")
 
 
-def project_manifest(leaf: str, url: str, rev: str, grants: list[str]) -> str:
-    name, caps = manifest(leaf)
+def project_manifest(leaves: list[str], url: str, rev: str, grants: list[str]) -> str:
+    infos = [(leaf, *manifest(leaf)) for leaf in leaves]
+    all_caps = sorted({c for _, _, caps in infos for c in re.findall(r"\.\w+", caps)})
     grant_src = ""
     if grants:
         grant_src = "    grants: [\n" + "".join(f"        {g}\n" for g in grants) + "    ]\n"
@@ -72,10 +73,13 @@ def project_manifest(leaf: str, url: str, rev: str, grants: list[str]) -> str:
         '    name: "my_app"\n'
         '    src: "src"\n'
         f'    toolchain: "{toolchain()}"\n'
-        f"    caps: {caps}\n"
+        f"    caps: [{', '.join(all_caps)}]\n"
         "    deps: [\n"
-        f'        Dep {{ name: "{name}", source: .Git {{ url: "{url}", rev: "{rev}", path: "packages/{leaf}" }}, caps: {caps} }}\n'
-        "    ]\n"
+        + "".join(
+            f'        Dep {{ name: "{name}", source: .Git {{ url: "{url}", rev: "{rev}", path: "packages/{leaf}" }}, caps: {caps} }}\n'
+            for leaf, name, caps in infos
+        )
+        + "    ]\n"
         f"{grant_src}"
         "}\n"
     )
@@ -88,6 +92,21 @@ def run(args: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def lock(
+    proj: Path, leaves: list[str], url: str, rev: str, env: dict[str, str], offline: bool
+) -> tuple[int, str, list[str]]:
+    """Lock `proj`, adding exactly the root grants that Blood itself asks for."""
+    pkg = proj / "package.blood"
+    cmd = ["blood", "pkg", "lock"] + (["--offline"] if offline else [])
+    pkg.write_text(project_manifest(leaves, url, rev, []), encoding="utf-8", newline="\n")
+    code, out = run(cmd, proj, env)
+    grants = GRANT_RE.findall(out) if code != 0 else []
+    if grants:
+        pkg.write_text(project_manifest(leaves, url, rev, grants), encoding="utf-8", newline="\n")
+        code, out = run(cmd, proj, env)
+    return code, out, grants
+
+
 def check_one(leaf: str, url: str, rev: str, base: Path, env: dict[str, str]) -> tuple[str, bool, str, list[str]]:
     name, _ = manifest(leaf)
     proj = base / leaf
@@ -97,25 +116,16 @@ def check_one(leaf: str, url: str, rev: str, base: Path, env: dict[str, str]) ->
         encoding="utf-8",
         newline="\n",
     )
-    pkg = proj / "package.blood"
-    pkg.write_text(project_manifest(leaf, url, rev, []), encoding="utf-8", newline="\n")
-    code, out = run(["blood", "pkg", "lock"], proj, env)
-    grants: list[str] = []
+    code, out, grants = lock(proj, [leaf], url, rev, env, offline=True)
     if code != 0:
-        grants = GRANT_RE.findall(out)
-        if not grants:
-            return leaf, False, out.strip(), grants
-        pkg.write_text(project_manifest(leaf, url, rev, grants), encoding="utf-8", newline="\n")
-        code, out = run(["blood", "pkg", "lock"], proj, env)
-        if code != 0:
-            return leaf, False, out.strip(), grants
+        return leaf, False, f"blood pkg lock: exit code {code}\n{out.strip()}", grants
     code, out = run(["blood", "--db", str(proj / "db"), "check"], proj, env)
-    return leaf, code == 0, out.strip(), grants
+    return leaf, code == 0, f"blood check: exit code {code}\n{out.strip()}", grants
 
 
 def install_block(leaf: str, grants: list[str], url: str) -> str:
     public = [g.replace(url, PUBLIC_URL) for g in grants]
-    body = project_manifest(leaf, PUBLIC_URL, "<40-hex commit SHA>", public)
+    body = project_manifest([leaf], PUBLIC_URL, "<40-hex commit SHA>", public)
     note = (
         "The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. "
         "In a multi-package workspace, put `grants` in `workspace.blood` instead.\n"
@@ -167,13 +177,20 @@ def main() -> int:
     print(f"checking {len(leaves)} packages at {rev[:12]} from outside the repository")
     started = time.monotonic()
     try:
+        # An online lock asks the network about every dependency (a minute or more per package).
+        # Fetching the pinned package.lock plus one mirror of this repository fills the cache, so
+        # every real check below can lock offline.
+        code, out = run(["blood", "pkg", "fetch"], ROOT, env)
+        if code == 0:
+            mirror = base / "_mirror"
+            mirror.mkdir()
+            code, out, _ = lock(mirror, ["core"], url, rev, env, offline=False)
+        if code != 0:
+            print(f"FAIL could not fetch the packages (exit code {code})\n{out.strip()}")
+            return 1
+        print(f"fetched in {time.monotonic() - started:.0f}s", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, opts.jobs)) as pool:
-            # A cold package cache is filled by one package with many deps before the others start,
-            # so that parallel workers do not all fetch the same repositories.
-            leaves.sort(key=lambda leaf: leaf != "vascular")
-            first = pool.submit(check_one, leaves[0], url, rev, base, env)
-            concurrent.futures.wait([first])
-            futures = [first] + [pool.submit(check_one, leaf, url, rev, base, env) for leaf in leaves[1:]]
+            futures = [pool.submit(check_one, leaf, url, rev, base, env) for leaf in leaves]
             for fut in concurrent.futures.as_completed(futures):
                 leaf, ok, out, grants = fut.result()
                 print(f"{'ok  ' if ok else 'FAIL'} {leaf} (grants: {len(grants)})", flush=True)
