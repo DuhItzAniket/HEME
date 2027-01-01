@@ -399,13 +399,14 @@ priv fn is_digit(b: u8) -> bool {
 }
 
 /// Splits `key` into lowercase words at `.`, `_`, `:`, `-` and at camel-case boundaries.
+/// Stored keys are ASCII; any other byte ends a word.
 priv fn key_words(key: str) -> Vec<str> {
     let words: Vec<str> = Vec.new()
     let word = ""
     let n = key.len()
     for i in 0u64..n {
         let b = key.byte(i)
-        let is_separator = b == '.' || b == '_' || b == ':' || b == '-'
+        let is_separator = b >= 128u8 || b == '.' || b == '_' || b == ':' || b == '-'
         // `apiKey` splits before the `K`, and `APIKey` before the `K` but not inside `API`.
         let starts_word = i > 0u64 && is_upper(b)
             && (!is_upper(key.byte(i - 1u64))
@@ -414,7 +415,7 @@ priv fn key_words(key: str) -> Vec<str> {
             words.push(std.mem.replace(mut word, ""))
         }
         if !is_separator {
-            word.push_byte(if is_upper(b) { b + 32u8 } else { b })
+            word.push_byte((if is_upper(b) { b + 32u8 } else { b }) & 127u8)
         }
     }
     if !word.is_empty() {

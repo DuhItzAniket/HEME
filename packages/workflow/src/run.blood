@@ -28,7 +28,7 @@ priv struct HistoryEntry {
     pub kind: HistoryKind
     pub name: str
     pub seq: u64
-    /// Step output, recorded value, or error code, by `kind`.
+    /// Recorded value or error code, by `kind`. A step's output stays in `completed_steps`.
     pub text: str
     pub input_digest: Option<str>
 }
@@ -182,7 +182,7 @@ pub fn WorkflowRun.resume(
                     kind: .Step,
                     name: step_name.clone(),
                     seq,
-                    text: output.clone(),
+                    text: "",
                     input_digest: take_open_digest(mut open_attempt),
                 })
             }
@@ -540,7 +540,7 @@ priv fn step_gate_prepare(
         if kind == .Errored {
             return .ReplayedError(.StepFailed { seq, class: parse_error_class_code(run.history[idx].text) })
         }
-        return .Replayed(run.history[idx].text.clone())
+        return .Replayed(run.completed_steps[seq - 1u64].output.clone())
     }
 
     // 2. If a prior run already recorded `StepFailed`, replay that failure deterministically without re-executing `op`.
@@ -652,7 +652,7 @@ priv fn step_commit_ok(
         step_name: step_name.clone(),
         output: output.clone(),
     })?
-    push_history(mut run, .Step, step_name, seq, output)
+    push_history(mut run, .Step, step_name, seq, "")
     push_completed(mut run, step_name, seq, output, false)
     run.replay_cursor = run.history.len()
     output

@@ -7,7 +7,9 @@
 ///
 /// - killed at a step boundary, every effect is in the log exactly once;
 /// - killed between an effect and its commit, that one effect is there twice under the same
-///   idempotency key, with `attempt` 1 and 2, and every other effect once.
+///   idempotency key, with `attempt` 1 and 2, and every other effect once;
+/// - started several times at once, no two workers run the same attempt of a step, and every
+///   worker that loses stops with `JournalConflict`.
 ///
 /// ```text
 /// blood build --dev heme.workflow_crash.main -o target/workflow_crash && target/workflow_crash
@@ -151,18 +153,13 @@ priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 // Driver: starts workers, lets them die, checks what they left behind
 // ---------------------------------------------------------------------------
 
-priv fn start_worker(
-    exe: str,
-    dir: str,
-    crash_at: str,
-    refuse_last: bool,
-) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn worker_command(exe: str, dir: str, crash_at: str, refuse_last: bool) -> std.sys.Command {
     let cmd = std.sys.command(exe)
     cmd.args.push("worker")
     cmd.args.push(dir.clone())
     cmd.args.push(crash_at.clone())
     cmd.args.push(if refuse_last { "refuse" } else { "accept" })
-    std.sys.Process.run_status(cmd)?
+    cmd
 }
 
 priv fn count_lines(lines: Vec<str>, wanted: str) -> u64 {
@@ -187,14 +184,14 @@ priv fn check_scenario(
     let scenario = std.text.join(crashes, " + ")
     std.sys.Fs.make_dir_all(dir)?
     for crash_at in crashes {
-        let out = start_worker(exe, dir, crash_at, refuse_last)?
+        let out = std.sys.Process.run_status(worker_command(exe, dir, crash_at, refuse_last))?
         if !(out.status is .Signal { number: 9u8 }) {
             fail CheckFailed { scenario, detail: "the worker was not killed: ${out.stderr}" }
         }
     }
     // Twice: the second run finds the workflow finished and must change nothing.
     for _ in 0u64..2u64 {
-        let out = start_worker(exe, dir, "", refuse_last)?
+        let out = std.sys.Process.run_status(worker_command(exe, dir, "", refuse_last))?
         let finished = out.status is .Code { code: 0u8 }
         // A finished rollback is reported as already terminal; a finished saga replays.
         let already = refuse_last && out.status is .Code { code: 2u8 } && out.stderr.contains("WF_ALREADY_TERMINAL")
@@ -210,6 +207,43 @@ priv fn check_scenario(
     }
     if log.len() != expected.len() {
         fail CheckFailed { scenario, detail: "${log.len()} effects, expected ${expected.len()}" }
+    }
+}
+
+/// Starts `width` workers on one workflow at the same moment, lets one more finish it, and checks
+/// what they did to each other. Holds for every interleaving.
+priv fn check_race(
+    exe: str,
+    dir: str,
+    width: u64,
+) needs { std.sys.Fs, std.sys.Process } fails { CheckFailed, std.sys.IoError, std.Malformed } {
+    let scenario = "race of $width"
+    std.sys.Fs.make_dir_all(dir)?
+    let cmds: Vec<std.sys.Command> = Vec.new()
+    for _ in 0u64..width {
+        cmds.push(worker_command(exe, dir, "", false))
+    }
+    for out in std.sys.run_batch(cmds, width)? {
+        let won = out.status is .Code { code: 0u8 }
+        if !won && !out.stderr.contains("WF_JOURNAL_CONFLICT") {
+            fail CheckFailed { scenario, detail: "a worker failed for another reason: ${out.stderr}" }
+        }
+    }
+    let last = std.sys.Process.run_status(worker_command(exe, dir, "", false))?
+    if !(last.status is .Code { code: 0u8 }) {
+        fail CheckFailed { scenario, detail: "the workflow could not be finished: ${last.stderr}" }
+    }
+    let log = std.sys.Fs.read_text(std.path.join(dir, "effects.log"))?.lines()
+    for line in log {
+        // An attempt is only run by the worker whose commit started it.
+        if count_lines(log, line) != 1u64 {
+            fail CheckFailed { scenario, detail: "`$line` was run by two workers" }
+        }
+    }
+    for step in STEPS {
+        if count_lines(log, effect_line(step, 1u64)) != 1u64 {
+            fail CheckFailed { scenario, detail: "`$step` never ran" }
+        }
     }
 }
 
@@ -278,7 +312,13 @@ priv fn run_driver(
         n = n + 1u64
     }
     check_scenario(exe, std.path.join(base, "every-undo"), stops, true, undone)?
-    n + 1u64
+    n = n + 1u64
+
+    for round in 0u64..3u64 {
+        check_race(exe, std.path.join(base, "race-$round"), 4u64)?
+        n = n + 1u64
+    }
+    n
 }
 
 pub fn main() -> u8 {

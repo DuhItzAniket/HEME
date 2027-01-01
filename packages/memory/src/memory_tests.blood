@@ -829,6 +829,8 @@ test "AI-26: ordinary agent keys are accepted and credential names are refused b
         assert is_sensitive_memory_key(credential)
         assert (try store.put("t1", credential, "v", PutOptions.working()?, 1u64)) == .Err(.SensitiveKey)
     }
+    // Callers may ask about text that could never be a key.
+    assert !is_sensitive_memory_key("") && !is_sensitive_memory_key("caf\u{E9}") && is_sensitive_memory_key("\u{E9}token")
     // Stating that the value is not a secret lets it through; a secret still goes in redacted.
     store.put("t1", "password", "policy: 12+ characters", PutOptions.working()?.allowing_sensitive_key(), 1u64)?
     store.put_redacted("t1", "github_token", std.Redacted.new("ghx"), PutOptions.working()?, 1u64)?
