@@ -266,8 +266,8 @@ pub fn AimdLimiter.complete_ok(
 }
 
 /// Completes `lease` after a congestion drop or timeout, decrementing `in_flight` and triggering
-/// multiplicative backoff (clamped to `min_limit`) once per congestion event. Stale-epoch or mismatched leases are consumed
-/// harmlessly without corrupting limiter state.
+/// multiplicative backoff (clamped to `min_limit`) once per congestion event. Stale-epoch or
+/// mismatched leases are consumed harmlessly without corrupting limiter state.
 pub fn AimdLimiter.complete_dropped(mut l: AimdLimiter, move lease: ConcurrencyLease) {
     let ConcurrencyLease { kind, limiter_id, epoch, generation, .. } = move lease
     if kind != LEASE_KIND_AIMD || limiter_id != l.limiter_id || epoch != l.epoch {

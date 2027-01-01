@@ -237,3 +237,50 @@ test "RESIL-18: a lease of a deregistered endpoint does not touch the endpoint t
         .None => assert false
     }
 }
+
+/// Sequential requests of which every one to endpoint 0 fails: its lease is given back without a
+/// latency sample, the way callers report errors. Returns how many requests went to endpoint 0.
+priv fn run_with_failing_ep0(mut reg: EndpointRegistry, mut seed: u64, picks: u64) -> u64 fails { ChemokineError } {
+    let to_failing = 0u64
+    for _ in 0u64..picks {
+        seed = seed + 1u64
+        let lease = lease_next(mut reg, seed)?
+        if lease.id().as_str() == "ep-0" {
+            to_failing = to_failing + 1u64
+            let _ = reg.release_lease(move lease)
+        } else {
+            let _ = reg.complete_lease(move lease, 10u64 * MS)
+        }
+    }
+    to_failing
+}
+
+test "RESIL-09: an endpoint whose requests fail without a latency sample does not attract the traffic" {
+    // Ageing must count tries, not only samples: otherwise the failing endpoint looks idle, its score
+    // decays to nothing, and it wins every comparison from then on.
+    let even = sim_registry([1u64, 1u64])?
+    even.record_rtt(ep_id(0u64)?, 10u64 * MS)?
+    even.record_rtt(ep_id(1u64)?, 10u64 * MS)?
+    let seed = 0u64
+    let half = run_with_failing_ep0(mut even, mut seed, 4_000u64)?
+    assert half >= 1_600u64 && half <= 2_400u64
+
+    // With a 40x worse estimate it is tried now and then, like any other slow endpoint.
+    let slow = sim_registry([1u64, 1u64])?
+    slow.record_rtt(ep_id(0u64)?, 400u64 * MS)?
+    slow.record_rtt(ep_id(1u64)?, 10u64 * MS)?
+    let rare = run_with_failing_ep0(mut slow, mut seed, 20_000u64)?
+    assert rare >= 10u64 && rare <= 200u64
+
+    // The id-only calls behave the same, and the time a request hung does not count as idle time.
+    let hung = sim_registry([1u64, 1u64])?
+    hung.record_rtt(ep_id(0u64)?, 20u64 * MS)?
+    hung.acquire_request(ep_id(0u64)?)?
+    for _ in 0u64..1_000u64 {
+        hung.record_rtt(ep_id(1u64)?, 10u64 * MS)?
+    }
+    hung.release_request(ep_id(0u64)?)?
+    for s in 0u64..32u64 {
+        assert select_p2c_ewma(hung, "", s)?.id == ep_id(1u64)?
+    }
+}

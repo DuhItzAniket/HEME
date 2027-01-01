@@ -202,6 +202,39 @@ test "RESIL-07: a deadline just short of the per-attempt timeout still counts a 
     }
 }
 
+test "RESIL-07: a body that reports the caller's short deadline as its own Timeout error does not count either" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        // A client library that honors `Ctx.deadline_ns()` gives up before the attempt limit expires.
+        let gave_up = Result<u64, PlateletError>.Err(.Timeout { limit_ns: MS })
+        for _ in 0u64..20u64 {
+            let ctx = ctx_with_deadline(1_000u64 * MS)?
+            let out = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+                execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) { gave_up }?
+            }
+            assert out == gave_up
+        }
+        assert breaker_stats(cb).state == .Closed && breaker_stats(cb).window_total == 0u64
+
+        // The same error from an attempt that had its full time is about the downstream.
+        let full = execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(0u64), budget, 1u64) { gave_up }?
+        assert full == gave_up && breaker_stats(cb).window_failures == 1u64
+        // Other failures count however little time the caller left.
+        let ctx = ctx_with_deadline(1_000u64 * MS)?
+        let reset = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) {
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            }?
+        }
+        assert reset == .Err(.TransientReset) && breaker_stats(cb).window_failures == 2u64
+    }
+}
+
 test "RESIL-07: twenty client disconnects mid-call return Cancelled, never retry, and leave the breaker Closed" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
         let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)

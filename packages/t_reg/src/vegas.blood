@@ -432,7 +432,8 @@ priv fn vegas_end_window(mut l: VegasLimiter) {
 /// Estimates queueing depth from the active target window `floor(limit * (rtt_ns - min_rtt_ns) / rtt_ns)`
 /// (scaling effective `[alpha, beta]` when `limit <= beta` so latency contraction always reaches
 /// `min_limit`), gates expansion on utilization (`in_flight_sample * 2 >= limit`) and non-severe
-/// latency (`rtt_ns < 2 * min_rtt_ns`). While a baseline re-measurement is running the limit is
+/// latency (`rtt_ns < 2 * min_rtt_ns`), and never expands for a lease admitted before the latest
+/// multiplicative contraction. While a baseline re-measurement is running the limit is
 /// fixed by the re-measurement instead, and only leases admitted at its current level count.
 pub fn VegasLimiter.complete_ok(
     mut l: VegasLimiter,
@@ -507,7 +508,9 @@ pub fn VegasLimiter.complete_ok(
         l.window_had_congestion = true
     } else if queue_est <= eff_alpha {
         l.window_could_grow = true
-        if utilized {
+        // Leases admitted before the latest contraction cannot undo it: with one contraction per
+        // event, their fast completions would otherwise outgrow a 50% drop rate.
+        if utilized && generation == l.generation {
             let next = heme.core.saturating_add_u64(l.limit, l.cfg.increase_step)
             l.limit = if next > l.cfg.max_limit { l.cfg.max_limit } else { next }
         }

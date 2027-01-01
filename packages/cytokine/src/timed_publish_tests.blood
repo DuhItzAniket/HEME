@@ -273,3 +273,109 @@ test "RESIL-05 stress: mixed timed and plain publishers never reorder, lose or d
         }
     }
 }
+
+test "RESIL-05 stress: timed publishes finish while subscribers come and go, time out, and the bus shuts down" {
+    provide { std.tasks.PoolTasks } {
+        for policy in [BackpressurePolicy.DropNewest, .DropOldest] {
+            let bus = TopicBus.new<u64>("stress.churn", topic_cfg(1u64, policy))?
+            defer TopicBus.close(move bus)
+            let h = bus.handle()
+            let bad = std.sync.Atomic.new<u64>(0u64)
+            let publishers_left = std.sync.Atomic.new<u64>(3u64)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for p in 0u64..3u64 {
+                    let t = fork {
+                        for i in 0u64..200u64 {
+                            // Some give up early, the others only return because a queue drains or closes.
+                            let limit_ns = if (i + p) % 3u64 == 0u64 { 50_000u64 } else { LONG_NS }
+                            match try h.publish_timeout_report(i, .None, i, limit_ns) {
+                                .Ok(rep) => {
+                                    if limit_ns == LONG_NS && policy == .DropNewest && rep.undelivered.len() != 0u64 {
+                                        let _ = bad.fetch_add(1u64, .AcqRel)
+                                    }
+                                }
+                                .Err(_) => { let _ = bad.fetch_add(1u64, .AcqRel) }
+                            }
+                        }
+                        let _ = publishers_left.fetch_sub(1u64, .AcqRel)
+                    }
+                    tasks.push_linear(move t)
+                }
+                // Only the task that owns the linear bus can subscribe, so the churn happens here.
+                let round = 0u64
+                while publishers_left.load(.Acquire) > 0u64 {
+                    round = round + 1u64
+                    match try bus.subscribe() {
+                        .Ok(sub) => {
+                            let last = 0u64
+                            for _ in 0u64..5u64 {
+                                match try sub.recv_timeout(200_000u64) {
+                                    .Ok(.Some(env)) => {
+                                        if env.event_seq <= last { let _ = bad.fetch_add(1u64, .AcqRel) }
+                                        last = env.event_seq
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            // Leaves with waiters possibly registered; half the time without telling the bus.
+                            if round % 2u64 == 0u64 { Subscription.close(move sub) } else { let _ = bus.unsubscribe(move sub) }
+                        }
+                        .Err(_) => { let _ = bad.fetch_add(1u64, .AcqRel) }
+                    }
+                }
+                Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert bad.load(.Acquire) == 0u64
+            let st = bus.stats()
+            assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+
+            // Shutdown releases every publish that still waits.
+            let stuck = bus.subscribe()?
+            defer Subscription.close(move stuck)
+            let _ = bus.publish(1u64, 1u64)?
+            let before = bus.stats().total_published
+            let closed = std.sync.Atomic.new<u64>(0u64)
+            scope {
+                let waiting = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0u64..3u64 {
+                    let t = fork {
+                        if (try h.publish_timeout(2u64, .None, 2u64, LONG_NS)) is .Err(CytokineError.BusClosed) {
+                            let _ = closed.fetch_add(1u64, .AcqRel)
+                        }
+                    }
+                    waiting.push_linear(move t)
+                }
+                await_published(h, before + 3u64)
+                h.shutdown()
+                Vec.drain_with(move waiting) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert closed.load(.Acquire) == 3u64
+        }
+    }
+}
+
+test "RESIL-05: a subscriber that closes its handle releases the publish waiting for it at once" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.close", topic_cfg(1u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let sub = bus.subscribe()?
+        let _ = publish_ok(bus.handle(), 1u64)
+        let h = bus.handle()
+        let result = std.sync.Atomic.new<u64>(99u64)
+        scope {
+            let timed = fork {
+                match try h.publish_timeout_report(2u64, .None, 2u64, LONG_NS) {
+                    .Ok(rep) => result.store(rep.report.closed_removed * 10u64 + rep.undelivered.len(), .Release)
+                    .Err(_) => ()
+                }
+            }
+            await_published(h, 2u64)
+            // No `unsubscribe`: the bus still lists the slot, and nothing else touches the topic.
+            Subscription.close(move sub)
+            std.tasks.Task.join_ok(move timed)
+        }
+        // Gone, not timed out: `SendTimedOut` after LONG_NS would count as undelivered.
+        assert result.load(.Acquire) == 10u64
+    }
+}

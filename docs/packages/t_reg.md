@@ -117,7 +117,7 @@ All public symbols below match live `blood map --docs packages/t_reg` output on 
 - **`pub struct VegasLimiter`** (scales effective `alpha`/`beta` when `limit <= beta` so severe RTT spikes contract down to `min_limit`, gates expansion on utilization `>= 50%` & `!severe_latency`, and raises the baseline only from samples taken at low concurrency, never from samples taken under load):
   - `VegasLimiter.new(cfg: VegasConfig) -> VegasLimiter fails { TregError }`, `VegasLimiter.with_id(cfg: VegasConfig, limiter_id: u64) -> VegasLimiter fails { TregError }`
   - `VegasLimiter.limiter_id(l: VegasLimiter) -> u64`, `config`, `limit`, `in_flight`, `available`, `epoch`, `min_rtt_ns`, `last_queue_estimate`, `total_probe_decays`, `is_probing`, `stats`
-  - `try_acquire`, `acquire`, `complete_ok`, `complete_dropped`, `cancel` *(rejects foreign `limiter_id` leases)*, `reset`. `complete_dropped` contracts once per congestion event, as for AIMD.
+  - `try_acquire`, `acquire`, `complete_ok`, `complete_dropped`, `cancel` *(rejects foreign `limiter_id` leases)*, `reset`. `complete_dropped` contracts once per congestion event, as for AIMD, and leases admitted before that contraction cannot raise `limit` again.
 
 ### 5.5 Multi-Tenant Quota Governance (`packages/t_reg/src/quota.blood`)
 

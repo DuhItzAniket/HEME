@@ -68,9 +68,10 @@ priv fn hrw_pair_hash(ep_id: str, rk_hash: u64, sip_key: std.crypto.SipKey) -> u
 /// Automatically skips unhealthy/ejected endpoints, prefers `preferred_zone` whenever at least one
 /// healthy endpoint exists in that zone, and falls back to all healthy endpoints otherwise.
 ///
-/// An idle endpoint that stopped producing latency samples while others kept producing them is scored
+/// An endpoint that finishes no request while others keep producing latency samples is scored
 /// progressively lower (`STALE_HALF_LIFE_SAMPLES`), so one slow call, a low weight or an unmeasured
-/// initial RTT cannot keep an endpoint out of rotation for good.
+/// initial RTT cannot keep an endpoint out of rotation for good. Failed requests must be reported
+/// (`release_request` / `release_lease`), or a failing endpoint looks idle and attracts traffic.
 pub fn select_p2c_ewma(
     registry: EndpointRegistry,
     preferred_zone: str,

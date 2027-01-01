@@ -429,9 +429,11 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                             record_breaker_ignored(breaker, move ticket)
                         }
                     } else {
-                        if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded {
-                            // Caller faults, client cancellations, and local budget caps MUST NOT
-                            // trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
+                        // A body that honors the caller's deadline reports it as its own timeout.
+                        let callers_deadline = err_class == .Timeout && !is_full_length_attempt(cfg, attempt_limit_ns)
+                        if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded || callers_deadline {
+                            // Caller faults, client cancellations and deadlines, and local budget caps
+                            // MUST NOT trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
                             record_breaker_ignored(breaker, move ticket)
                         } else {
                             record_breaker_failure(breaker, move ticket, after_ns)

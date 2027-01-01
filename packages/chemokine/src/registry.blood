@@ -7,15 +7,15 @@
 /// An endpoint that receives no traffic produces no samples, so a bad latency estimate would keep it
 /// idle forever. The registry has no clock; it ages estimates by counting samples instead: for every
 /// `STALE_HALF_LIFE_SAMPLES` samples per registered endpoint that others record, an idle endpoint's
-/// routing score halves until it is tried again.
+/// routing score halves until it is tried again, successfully or not.
 namespace heme.chemokine
 
 /// Maximum active request factor used in `Endpoint.load_score` to guarantee overflow-free `u64` math
 /// (`1_000_000 * 1_000_000_000_000 = 10^18 << std.u64.MAX`).
 priv const MAX_SCORE_ACTIVE_FACTOR: u64 = 1_000_000u64
 
-/// Registry-wide RTT samples per registered endpoint after which an endpoint that contributed none
-/// has its routing score halved.
+/// Registry-wide RTT samples per registered endpoint after which an endpoint that finished no request
+/// in the meantime has its routing score halved.
 pub const STALE_HALF_LIFE_SAMPLES: u64 = 32u64
 
 priv fn is_address_byte(b: u8) -> bool {
@@ -127,6 +127,8 @@ pub struct Endpoint {
     /// Unique per registration within one registry; a re-registered `id` gets a new one.
     pub generation: u64
     priv last_sample_tick: u64
+    /// Registry sample count when this endpoint last finished a request, with or without a sample.
+    priv last_used_tick: u64
 }
 
 /// Returns `true` iff `ep` is not ejected and its `HealthStatus` accepts new traffic (`Healthy` or `Degraded`).
@@ -283,6 +285,7 @@ pub fn EndpointRegistry.register(
         rtt_samples: 0u64,
         generation,
         last_sample_tick: reg.sample_tick,
+        last_used_tick: reg.sample_tick,
     }
     reg.entries.insert(move key_str, move ep)
 }
@@ -342,22 +345,23 @@ pub fn EndpointRegistry.restore(mut reg: EndpointRegistry, id: heme.core.Compone
     vals[idx].ejected = false
 }
 
-/// How many half-lives `ep`'s latency estimate is old, in registry-wide samples (`0`: current).
-priv fn stale_half_lives(reg: EndpointRegistry, ep: Endpoint) -> u64 {
-    let age = reg.sample_tick.wrapping_sub(ep.last_sample_tick)
+/// How many half-lives ago `since_tick` was, in registry-wide samples (`0`: current).
+priv fn half_lives_since(reg: EndpointRegistry, since_tick: u64) -> u64 {
+    let age = reg.sample_tick.wrapping_sub(since_tick)
     let n = reg.entries.len()
     age / (STALE_HALF_LIFE_SAMPLES * if n == 0u64 { 1u64 } else { n })
 }
 
 /// `Endpoint.load_score_numerator` with the latency estimate of an idle endpoint halved once per
 /// stale half-life. With a request in flight the full score applies, so a slow endpoint is re-tried
-/// with one request at a time.
+/// with one request at a time. Every finished request starts the idle time over, even one that
+/// yielded no sample: an endpoint that only fails must not look more attractive the longer it fails.
 priv fn aged_score_numerator(reg: EndpointRegistry, ep: Endpoint) -> u64 {
     let full = ep.load_score_numerator()
     if ep.active_requests > 0u64 {
         return full
     }
-    let half_lives = stale_half_lives(reg, ep)
+    let half_lives = half_lives_since(reg, ep.last_used_tick)
     let aged = if half_lives > 63u64 { 0u64 } else { full >> half_lives }
     if aged == 0u64 { 1u64 } else { aged }
 }
@@ -376,6 +380,7 @@ pub fn EndpointRegistry.acquire_lease(
 /// Gives `lease` back without a latency sample. Returns `false` if its registration is gone.
 pub fn EndpointRegistry.release_lease(mut reg: EndpointRegistry, move lease: EndpointLease) -> bool {
     let EndpointLease { id, generation } = move lease
+    let tick = reg.sample_tick
     match reg.entries.index_of_str_opt(id.as_str()) {
         .Some(idx) => {
             let vals = reg.entries.values_view_mut()
@@ -383,6 +388,7 @@ pub fn EndpointRegistry.release_lease(mut reg: EndpointRegistry, move lease: End
                 return false
             }
             vals[idx].active_requests = heme.core.saturating_sub_u64(vals[idx].active_requests, 1u64)
+            vals[idx].last_used_tick = tick
             true
         }
         .None => false
@@ -417,8 +423,10 @@ pub fn EndpointRegistry.acquire_request(mut reg: EndpointRegistry, id: heme.core
 /// `acquire_request`, with the same caveat: after a re-registration it decrements the new endpoint.
 pub fn EndpointRegistry.release_request(mut reg: EndpointRegistry, id: heme.core.ComponentId) fails { ChemokineError } {
     let idx = find_endpoint_index(reg, id)?
+    let tick = reg.sample_tick
     let vals = reg.entries.values_view_mut()
     vals[idx].active_requests = heme.core.saturating_sub_u64(vals[idx].active_requests, 1u64)
+    vals[idx].last_used_tick = tick
 }
 
 /// Records an observed round-trip latency sample `rtt_ns` using pure overflow-free fixed-point
@@ -435,11 +443,12 @@ pub fn EndpointRegistry.record_rtt(
     let sample = if rtt_ns > MAX_SAFE_EWMA_RTT_NS { MAX_SAFE_EWMA_RTT_NS } else { rtt_ns }
     let alpha = reg.decay_bps_raw
     let complement = heme.core.BPS_SCALE - alpha
-    let stale = stale_half_lives(reg, reg.entries.values_view()[idx]) > 0u64
+    let stale = half_lives_since(reg, reg.entries.values_view()[idx].last_sample_tick) > 0u64
     reg.sample_tick = reg.sample_tick.wrapping_add(1u64)
     let tick = reg.sample_tick
     let vals = reg.entries.values_view_mut()
     vals[idx].last_sample_tick = tick
+    vals[idx].last_used_tick = tick
     if vals[idx].rtt_samples == 0u64 || stale {
         vals[idx].ewma_rtt_ns = sample
     } else {

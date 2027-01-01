@@ -414,3 +414,25 @@ test "RESIL-20: cost overruns are charged, and a tenant in overrun debt is refus
         gov.complete(move l)
     }
 }
+
+test "RESIL-16: a sustained 50 percent drop rate shrinks VegasLimiter even if the other half completes fast" {
+    // Contracting once per event is only safe if the fast completions of the same event cannot undo it.
+    let cfg = VegasConfig.new(1u64, 100u64, 1_000u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let lim = VegasLimiter.with_id(cfg, 2011u64)?
+    for _ in 0u64..40u64 {
+        let round = Vec.new_linear<ConcurrencyLease>()
+        while lim.available() > 0u64 {
+            expect_vegas_push(mut lim, mut round)
+        }
+        let n = 0u64
+        Vec.drain_with(move round) { move lease =>
+            if n % 2u64 == 0u64 {
+                expect_vegas_complete_ok(mut lim, move lease, 20u64 * MS)
+            } else {
+                lim.complete_dropped(move lease)
+            }
+            n = n + 1u64
+        }
+    }
+    assert lim.limit() <= 20u64 && lim.in_flight() == 0u64
+}

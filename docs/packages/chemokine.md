@@ -83,7 +83,7 @@ All public symbols below match live `blood map --docs packages/chemokine` output
 | `MAX_ADDRESS_BYTES` | `u64` | `256` | Maximum allowed byte length for an endpoint `address` string (printable non-whitespace ASCII `0x21..=0x7E`). |
 | `MAX_ZONE_BYTES` | `u64` | `64` | Maximum allowed byte length for an endpoint `zone` identifier (`[A-Za-z0-9._-]`, may be empty `""`). |
 | `DEFAULT_EWMA_DECAY_BPS` | `u64` | `2_000` | Default EWMA smoothing factor in basis points (`2_000` bps = `20.00%` weight on each new RTT sample). |
-| `STALE_HALF_LIFE_SAMPLES` | `u64` | `32` | RTT samples per registered endpoint after which the score of an endpoint that contributed none is halved. |
+| `STALE_HALF_LIFE_SAMPLES` | `u64` | `32` | RTT samples per registered endpoint after which the score of an endpoint that finished no request meanwhile is halved. |
 | `MAX_SAFE_EWMA_RTT_NS` | `u64` | `1_000_000_000_000` | Safe ceiling (`10^12` ns = 1,000 s) ensuring fixed-point EWMA updates and `load_score` never overflow `u64`. |
 
 ### 5.2 Error Taxonomy (`packages/chemokine/src/error.blood`)
@@ -159,8 +159,9 @@ flowchart LR
 
 P2C prefers the lower score, and a score only changes when the endpoint gets traffic. Without a correction, one slow cold-start call would remove an endpoint for good. The registry has no clock, so it measures age in samples:
 
-- Every `record_rtt` advances a registry-wide counter. For each `32 x reg.len()` samples without one of its own, the score of an endpoint with no request in flight is halved, until it wins a comparison.
-- The first sample after that replaces the old estimate. If the endpoint is fast again it is back in full rotation at once; if it is still slow it waits for the next round. A 40x slower endpoint among three gets well under 1% of sequential traffic this way.
+- Every `record_rtt` advances a registry-wide counter. For each `32 x reg.len()` samples in which an endpoint finished no request, its score is halved, until it wins a comparison. A request in flight suspends the ageing, and every finished one starts it over.
+- A failed request yields no sample but still counts as finished, so an endpoint that only fails does not look idle and attract traffic. Report it with `release_lease` or `release_request`. P2C does not penalize failures either: take a failing endpoint out with `eject` or `set_health`.
+- The first sample after that much time without one replaces the old estimate. If the endpoint is fast again it is back in full rotation at once; if it is still slow it waits for the next round. A 40x slower endpoint among three gets well under 1% of sequential traffic this way.
 - While such a trial request is in flight (`acquire_lease` or `acquire_request`), the full score applies again, so only one request at a time is risked. Callers that never report in-flight requests lose this protection.
 
 The same rule gives low-weight endpoints and endpoints that were never measured occasional traffic. It does not make P2C proportional to weights: at low concurrency the heaviest endpoint still takes nearly everything. Use smooth WRR if shares matter. Ageing needs samples: a registry on which nobody calls `record_rtt` never ages, and neither does one without traffic.

@@ -949,6 +949,10 @@ priv fn timed_publish_advance<E: std.Clone + std.Portable>(
                 if st.slots[i].last_seq > seq {
                     // Overtaken on a `DropOldest` topic; inserting it now would break the order.
                     fan.undelivered.push(id)
+                } else if (st.slots[i].channel.with { ch => ch.is_closed() }) {
+                    // The subscriber left; its waiters are dismissed, but the slot is not pruned yet.
+                    st.slots[i].room.leave(seq)
+                    fan.closed = fan.closed + 1u64
                 } else if !st.slots[i].room.is_first(seq) {
                     still_pending.push(id)
                 } else {

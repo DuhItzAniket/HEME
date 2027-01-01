@@ -167,6 +167,7 @@ The breaker is shared, so only evidence about the *downstream* may open it:
 | `.Ok` in time | success | the value |
 | `.Ok` that arrives while the expired attempt is being joined | failure (slow call) if the attempt had its full time, else success | the value; the body is not run again |
 | `.Err` with a caller-fault class, `.Cancelled`, or `.BudgetExceeded` | ignored | the error, no retry |
+| `.Err` of class `.Timeout` from an attempt that had less than 90% of `per_attempt_timeout_ns` (a body that honors the caller's deadline itself) | ignored | retried if time is left, else the error |
 | Any other `.Err` | failure | retried if its class is retryable, else the error |
 | Timeout of an attempt that had at least 90% of `per_attempt_timeout_ns` | failure | retried, else `Timeout` |
 | Timeout of an attempt cut shorter than that by the caller's deadline or by `total_timeout_ns` | ignored | retried if time is left, else `Timeout` |
