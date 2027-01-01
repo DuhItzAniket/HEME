@@ -23,6 +23,7 @@ pub const MAX_PATH_SEGMENTS: u64 = 64u64
 @derive(Eq, Show)
 pub struct SafePath {
     priv root: str
+    priv policy_root: str
     priv relative: str
     priv policy_relative: str
     priv full: str
@@ -54,6 +55,12 @@ pub fn SafePath.policy_relative(p: SafePath) -> view str from { p } {
     p.policy_relative
 }
 
+/// Returns the policy root: the root given to the `FsScope` constructor. `as_str()` is always
+/// `policy_root()` joined with `policy_relative()`.
+pub fn SafePath.policy_root(p: SafePath) -> view str from { p } {
+    p.policy_root
+}
+
 /// Returns the access mode (`ReadOnly` or `ReadWrite`) authorized by this witness.
 pub fn SafePath.mode(p: SafePath) -> AccessMode {
     p.mode
@@ -69,6 +76,8 @@ pub fn SafePath.max_file_bytes(p: SafePath) -> u64 {
 pub struct FsScope {
     priv root: str
     priv root_segments: u64
+    /// The constructor's root, which narrowing never changes.
+    priv policy_root: str
     /// Path from the constructor's root to `root`; `""` until the scope is narrowed.
     priv policy_prefix: str
     /// Uppercase Windows drive letter, or `0` for a scope that names no drive.
@@ -383,6 +392,7 @@ pub fn FsScope.new(root: str, mode: AccessMode, max_file_bytes: u64) -> FsScope 
     }
     let (canonical_root, root_segments) = canonicalize_root_path(root)?
     FsScope {
+        policy_root: canonical_root.clone(),
         root: canonical_root,
         root_segments,
         policy_prefix: "",
@@ -414,8 +424,10 @@ pub fn FsScope.on_drive(
     out.push_byte(drive)
     out.push_byte(':')
     out.push_str(base.root)
+    let drive_root = bytes_to_path_str(move out)?
     FsScope {
-        root: bytes_to_path_str(move out)?,
+        policy_root: drive_root.clone(),
+        root: drive_root,
         root_segments: base.root_segments,
         policy_prefix: "",
         drive,
@@ -501,6 +513,7 @@ pub fn FsScope.attenuate(
         return FsScope {
             root: parent.root.clone(),
             root_segments: parent.root_segments,
+            policy_root: parent.policy_root.clone(),
             policy_prefix: parent.policy_prefix.clone(),
             drive: parent.drive,
             mode,
@@ -519,6 +532,7 @@ pub fn FsScope.attenuate(
     FsScope {
         root: next_root,
         root_segments: total_segments,
+        policy_root: parent.policy_root.clone(),
         policy_prefix: policy_path(parent, norm_sub)?,
         drive: parent.drive,
         mode,
@@ -544,6 +558,7 @@ priv fn resolve_with_mode(scope: FsScope, rel_path: str, mode: AccessMode) -> Sa
     let policy_relative = policy_path(scope, norm_rel)?
     SafePath {
         root: scope.root.clone(),
+        policy_root: scope.policy_root.clone(),
         relative: norm_rel,
         policy_relative,
         full,
@@ -632,22 +647,25 @@ priv fn scope_contains(scope: FsScope, drive: u8, clean: str) -> bool {
     has_root_prefix(scope.root[2u64..scope.root.len()], clean, true)
 }
 
-/// Checks that the operating system resolved this path to exactly `resolved_root/relative`, with no
-/// symlink or junction anywhere below the root. `resolved_root` and `resolved_target` are the
-/// results of resolving `p.root()` and `p.as_str()`, for example with `std.sys.Fs.resolve`.
+/// Checks that the operating system resolved this path to exactly
+/// `resolved_policy_root/policy_relative`, with no symlink or junction anywhere below the policy
+/// root. `resolved_policy_root` and `resolved_target` are the results of resolving
+/// `p.policy_root()` and `p.as_str()`, for example with `std.sys.Fs.resolve`. Do not pass the
+/// resolved `p.root()`: after `subscope("link")` that is where the link points, and the link
+/// would go unnoticed.
 ///
 /// A link that stays inside the jail is rejected as well: `public/link -> ../secrets/key` would
-/// otherwise read a file that was authorized under a different policy resource. The root itself may
+/// otherwise read a file that was authorized under a different policy resource. The policy root may
 /// be reached through a link (such as `/tmp` on macOS), because both sides are resolved.
 /// Paths on a Windows drive are compared without ASCII case. Fails `CapError.PathTraversal`.
 pub fn SafePath.verify_resolved(
     p: SafePath,
-    resolved_root: str,
+    resolved_policy_root: str,
     resolved_target: str,
 ) fails { CapError } {
-    let (root_drive, root) = normalize_canonical_os_path(resolved_root)?
+    let (root_drive, root) = normalize_canonical_os_path(resolved_policy_root)?
     let (target_drive, target) = normalize_canonical_os_path(resolved_target)?
-    let expected = join_canonical_root_rel(root, p.relative)?
+    let expected = join_canonical_root_rel(root, p.policy_relative)?
     let drive_ok = root_drive == target_drive
         && (p.root.byte(0u64) == '/' || p.root.byte(0u64) == root_drive)
     if !drive_ok

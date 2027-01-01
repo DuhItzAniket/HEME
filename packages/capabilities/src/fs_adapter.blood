@@ -2,8 +2,9 @@
 ///
 /// `heme.capabilities` stays `caps: []`: these functions only say `needs { std.sys.Fs }`, so they
 /// can touch nothing unless the application root provides a filesystem (or a test provides
-/// `std.sys.MemFs`). They resolve the scope root and the target and require the target to be exactly
-/// where the lexical path says it is, so symlinks and junctions below the root are refused.
+/// `std.sys.MemFs`). They resolve the policy root (the root given to the `FsScope` constructor) and the
+/// target, and require the target to be exactly where the lexical path says it is. Symlinks and
+/// junctions below the policy root are refused, including a directory that `subscope` narrowed into.
 ///
 /// Limits, all from using only the portable `std.sys.Fs` service:
 /// - The check and the open are two steps. Someone who can swap directory entries inside the jail
@@ -14,14 +15,14 @@
 /// - Hard links are not links as far as path resolution is concerned.
 namespace heme.capabilities
 
-/// Resolves the scope root and `p` and requires that no component below the root is a link. Call it
+/// Resolves the policy root and `p` and requires that no component between them is a link. Call it
 /// immediately before opening or creating the file.
 ///
 /// The file does not have to exist: `std.sys.Fs.resolve` follows the links that do and keeps the
 /// rest of the path, so a dangling link, or a link in a parent directory of a new file, is refused
 /// as well. Fails `CapError.PathTraversal` on any redirection and passes `std.sys.IoError` through.
 pub fn SafePath.verify_on_disk(p: SafePath) needs { std.sys.Fs } fails { CapError, std.sys.IoError } {
-    let root = std.sys.Fs.resolve(p.root)?
+    let root = std.sys.Fs.resolve(p.policy_root)?
     let target = std.sys.Fs.resolve(p.full)?
     p.verify_resolved(root, target)?
 }

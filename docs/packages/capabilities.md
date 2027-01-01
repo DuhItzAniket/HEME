@@ -99,7 +99,8 @@ All public symbols below match live `blood map --docs packages/capabilities` out
   - `SafePath.root(p: SafePath) -> view str from { p }`
   - `SafePath.relative(p: SafePath) -> view str from { p }` *(below the root of the scope that minted it)*
   - `SafePath.policy_relative(p: SafePath) -> view str from { p }` *(below the constructor's root; use this for authorization, see section 6)*
-  - `SafePath.verify_resolved(p: SafePath, resolved_root: str, resolved_target: str) fails { CapError }`
+  - `SafePath.policy_root(p: SafePath) -> view str from { p }` *(the constructor's root)*
+  - `SafePath.verify_resolved(p: SafePath, resolved_policy_root: str, resolved_target: str) fails { CapError }`
   - `SafePath.mode(p: SafePath) -> AccessMode`
   - `SafePath.max_file_bytes(p: SafePath) -> u64`
 - **`pub struct FsScope`** (`@derive(Eq, Show)`):
@@ -232,7 +233,7 @@ pub fn read_tenant_report(
     // Narrow to a read-only tenant subdirectory with a tighter 64 KiB cap
     let tenant_scope = root_scope.attenuate(tenant_dir, .ReadOnly, 65_536u64)?
     let witness = tenant_scope.resolve_read(rel_file)?
-    // Resolves root and file on disk, refuses any link below the root, enforces the 64 KiB cap
+    // Resolves the constructor's root and the file on disk, refuses any link between them, enforces the 64 KiB cap
     witness.read_text_verified()?
 }
 ```
@@ -341,7 +342,7 @@ try {
 > `FsScope.resolve_read` and `FsScope.resolve_write` perform **lexical canonicalization and policy enforcement only**. They **cannot** prevent OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** if a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and the OS `open()` syscall.
 
 **Mandatory Defense-in-Depth Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, application roots):**
-1. Read with `SafePath.read_text_verified`, or call `SafePath.verify_on_disk` right before opening or creating a file. It resolves the scope root and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `root/relative`. Every symlink and junction below the root is refused, including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
+1. Read with `SafePath.read_text_verified`, or call `SafePath.verify_on_disk` right before opening or creating a file. It resolves the policy root (the root given to the `FsScope` constructor) and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `policy_root/policy_relative`. Every symlink and junction below the policy root is refused, including a directory that `subscope` or `attenuate` narrowed into, and including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved` with the resolved `SafePath.policy_root()`, not the resolved `root()`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
    - There is no option to allow links. The former `FsScope.allow_symlinks()` was always `false`, had no setter and changed nothing, so it was removed.
    - The check and the open are separate steps, so the race above remains. Closing it takes descriptor-by-descriptor traversal (`std.os.DirFd` + `O_NOFOLLOW`) on POSIX, which needs a package that is allowed to use the OS directly.
    - `std.sys.Fs.resolve` returns the spelling it was given, not the stored one. Different letter case and Windows 8.3 short names (`SECRET~1`) therefore pass this check. They still name files inside the jail; `heme.immune`'s file bridge handles them for policy. `std.os.physical_path` does return the stored case, but it needs `std.os.Libc` and so an `ffi` declaration, which HEME libraries do not allow.
@@ -360,7 +361,7 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors and `0` lint findings. All tests pass under `blood test packages/capabilities` and `blood test --engine native packages/capabilities`, and the pure tests (including `std.Tape` property/fuzz suites) passing under `blood test --engine vm packages/capabilities/src/capabilities_tests.blood`.
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors and `0` lint findings. All tests pass under `blood test packages/capabilities` and `blood test --engine native packages/capabilities`, and the pure tests (including `std.Tape` property/fuzz suites) pass under `blood test --engine vm packages/capabilities/src/capabilities_tests.blood`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha (`BLK-002`) and `heme.capabilities` is `0.1.0`; APIs may evolve before `1.0`.
 - **Wasm32 Freestanding:** Library code declares `caps: []`, zero FFI, and zero OS syscalls; `std.sync.Atomic` degrades cleanly on single-threaded Wasm targets.
 

@@ -125,6 +125,10 @@ test "FsScope.on_drive rejects the same directory on another drive and folds cas
             .Err(e) => e is .InvalidPath { .. }
         }
     }
+    // The two extra bytes of the drive count against MAX_PATH_BYTES.
+    let longest = "/${std.text.repeat("a", MAX_PATH_BYTES - 3u64)}"
+    assert FsScope.on_drive('C', longest, .ReadOnly, 1u64)?.root().len() == MAX_PATH_BYTES
+    assert (try FsScope.on_drive('C', "${longest}a", .ReadOnly, 1u64)).is_err()
     // A drive-less scope cannot tell drives apart. This is the documented limit, not a goal.
     assert FsScope.read_only("/srv/app", 1u64)?.contains_canonical("D:\\srv\\app\\x")
 }
@@ -144,8 +148,12 @@ test "SafePath.policy_relative keeps the constructor root through attenuate and 
     assert sp.relative() == "key.txt"
     assert sp.policy_relative() == "secrets/prod/key.txt"
     assert sp.as_str() == direct.as_str()
+    assert sp.policy_root() == "/srv/app" && direct.policy_root() == "/srv/app"
     // Narrowing only the mode or size does not move anything.
     assert prod.attenuate("", .ReadOnly, 1u64)?.resolve_read("k")?.policy_relative() == "secrets/prod/k"
+    assert prod.attenuate("", .ReadOnly, 1u64)?.resolve_read("k")?.policy_root() == "/srv/app"
+    let drive = FsScope.on_drive('C', "/srv/app", .ReadOnly, 64u64)?.subscope("a")?.subscope("b")?
+    assert drive.resolve_read("k")?.policy_root() == "C:/srv/app"
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +177,18 @@ test "SafePath.verify_resolved accepts only root plus relative and refuses links
     ]
     for i in 0u64..6u64 {
         assert match try sp.verify_resolved(bad[i].0, bad[i].1) {
+            .Ok(_) => false
+            .Err(e) => e is .PathTraversal { .. }
+        }
+    }
+    // After narrowing, the check still starts at the constructor's root, so a link at the narrowed
+    // directory itself (`link -> secrets`, or out of the jail) is refused.
+    let np = FsScope.read_only("/srv/app", 64u64)?.subscope("link")?.resolve_read("key")?
+    assert np.root() == "/srv/app/link" && np.policy_root() == "/srv/app"
+    np.verify_resolved("/srv/app", "/srv/app/link/key")?
+    let redirected: [str; 2] = ["/srv/app/secrets/key", "/etc/key"]
+    for i in 0u64..2u64 {
+        assert match try np.verify_resolved("/srv/app", redirected[i]) {
             .Ok(_) => false
             .Err(e) => e is .PathTraversal { .. }
         }
@@ -214,6 +234,21 @@ test "read_text_verified and verify_on_disk refuse links and oversized files ove
             }
             assert is_escape(got)
         }
+
+        // Narrowing into a linked directory must not hide the link behind the new root.
+        std.sys.Fs.symlink("/etc", "/srv/app/public/etc")?
+        let into: [(str, str); 2] = [("public/dir", "key"), ("public/etc", "passwd")]
+        for i in 0u64..2u64 {
+            let sp = ro.subscope(into[i].0)?.resolve_read(into[i].1)?
+            let got: Result<str, CapError> = try {
+                .Ok(sp.read_text_verified()?)
+            } catch {
+                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
+                _ => ?
+            }
+            assert is_escape(got)
+        }
+        assert ro.subscope("public")?.resolve_read("a.txt")?.read_text_verified()? == "hello"
 
         // The scope's byte ceiling applies to the file, not only to the witness.
         let tiny = ro.attenuate("", .ReadOnly, 4u64)?.resolve_read("public/a.txt")?
