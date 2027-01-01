@@ -71,6 +71,15 @@ test "a batch of at least len examines every handle, also in the middle of a pas
     let _ = pool.sweep_expired(5u64, 7u64)
     let rep = pool.sweep_expired(std.u64.MAX, 64u64)
     assert rep.scanned == 20u64 && rep.reclaimed == 20u64 && pool.is_empty()
+
+    // Expired handles at both ends: continuing from the middle would move the two at the top into
+    // holes it has already passed.
+    let mixed = ReclamationPool.new(test_sip_key(), 10u64)?
+    for i in 0u64..10u64 {
+        mixed.register("r-$i", if i < 2u64 || i >= 8u64 { 10u64 } else { 1_000u64 }, 0u64)?
+    }
+    let _ = mixed.sweep_expired(5u64, 4u64)
+    assert mixed.sweep_expired(20u64, 10u64).reclaimed == 4u64
 }
 
 test "prop: an expired handle is reclaimed within two passes under random churn" (seed: u64, mut t: std.Tape) {

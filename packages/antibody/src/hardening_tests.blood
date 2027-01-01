@@ -48,6 +48,17 @@ test "a Reusable policy accepts the same bearer token repeatedly and a SingleUse
     }
 }
 
+test "a malformed jti is refused in both replay modes" {
+    provide { crypto.Unaudited } {
+        let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
+        let tok = hs_token("alice", "not a jti", 2_000u64)?
+        for mode in [ReplayMode.SingleUse, ReplayMode.Reusable] {
+            let v = hs_verifier(base.with_replay_mode(mode), 8u64)?
+            assert outcome(mut v, tok, 1_500u64) == "AB_INVALID_CLAIMS"
+        }
+    }
+}
+
 test "revoke_jti stops a token in both modes until it expires and reports a full list" {
     provide { crypto.Unaudited } {
         let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
@@ -167,6 +178,10 @@ test "KeyRing refuses small-order and non-canonical Ed25519 keys in add_key and 
     }
     // y = p - 2 is the largest value that is neither.
     assert !rejected_by_ring(key_from_hex("ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+    // Agreeing with a refused value in the first and last byte only is not enough.
+    assert !rejected_by_ring(key_from_hex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fd05"))
+    assert !rejected_by_ring(key_from_hex("f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7e"))
+    assert !rejected_by_ring(key_from_hex("f0ffffffffffffffffffffffffffff00ffffffffffffffffffffffffffffff7f"))
     // One byte away from a small-order value is an ordinary key.
     assert !rejected_by_ring(key_from_hex("27e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
     assert !rejected_by_ring(key_from_hex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc15"))

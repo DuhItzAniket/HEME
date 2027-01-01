@@ -79,3 +79,10 @@ test "sibling guards share the policy but not buckets, and accept composite keys
     assert (try g.sibling(0u64)).is_err()
     assert (try g.sibling(MAX_COMPOSITE_KEY_BYTES + 1u64)).is_err()
 }
+
+test "a full table never evicts a client that was seen at this very instant" {
+    let g = BoundaryRateGuard.new(test_sip_key(), ratelimit.Config { rate: ratelimit.Rate.unlimited(), burst: 1u64 }, 1u64)?
+    g.enforce_client("a", 5u64)?
+    assert !admitted(mut g, "b", 5u64)? && g.contains_client("a")
+    assert admitted(mut g, "b", 6u64)? && !g.contains_client("a")
+}

@@ -210,3 +210,46 @@ test "SecurityStage order, stages_passed and the real evaluation order agree" {
     }
     assert status == 400u16
 }
+
+test "ingress and rate-limit violations strike the principal as well as the client" {
+    let cfg = GateConfig { escalate_on_rate_limit: true }
+    // Malformed headers from changing addresses.
+    let ingress = gate_with(3u64, 64u64, 100u64, cfg, no_seeds())?
+    for i in 0u64..3u64 {
+        let tr = ingress.evaluate(req("ip-$i", "mallory", .Some("acme"), true)?.with_header("X", "a\r\nb: c"), 10u64)
+        assert tr.verdict == .DeniedIngress
+    }
+    assert ingress.evaluate(req("ip-9", "mallory", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+
+    // Requests over the principal's limit from changing addresses.
+    let rate = gate_with(3u64, 64u64, 1u64, cfg, no_seeds())?
+    assert rate.evaluate(req("ip", "mallory", .Some("acme"), true)?, 10u64).verdict == .Allowed
+    for i in 0u64..3u64 {
+        let tr = rate.evaluate(req("ip-$i", "mallory", .Some("acme"), true)?, 10u64)
+        assert tr.verdict is .DeniedRateLimited { .. }
+    }
+    assert rate.evaluate(req("ip-9", "mallory", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+}
+
+test "a full principal table is reported when the client strike starts no ban" {
+    let gate = gate_with(9u64, 2u64, 100u64, GateConfig {}, no_seeds())?
+    for who in ["a", "b"] {
+        assert gate.evaluate(req("ip", who, .Some("acme"), false)?, 10u64).verdict == .DeniedAuthz
+    }
+    let tr = gate.evaluate(req("ip", "c", .Some("acme"), false)?, 10u64)
+    assert tr.verdict == .DeniedQuarantineFull { max: 2u64 } && !tr.escalated_to_quarantine
+}
+
+test "quarantine_status reports the later of two bans, and sweep_expired covers both rate tables" {
+    let gate = gate_with(1u64, 64u64, 100u64, GateConfig {}, no_seeds())?
+    // "x" is banned as a client key at t = 10 and as a subject at t = 20, each for 10_000 ns.
+    let _ = gate.evaluate(req("x", "other", .Some("acme"), false)?, 10u64)
+    let _ = gate.evaluate(req("ip", "x", .Some("acme"), false)?, 20u64)
+    assert match gate.quarantine_status("x", 30u64) {
+        .Quarantined { expires_at_ns, .. } => expires_at_ns == 10_020u64
+        .Clear { .. } => false
+    }
+    // Two clients and two principals have a rate bucket.
+    let (_, buckets) = gate.sweep_expired(3_600_000_000_000u64, 1u64)
+    assert buckets == 4u64
+}

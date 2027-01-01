@@ -165,8 +165,9 @@ priv fn reclaim_some(mut g: BoundaryRateGuard, now_ns: u64) {
     let budget = std.num.min(RECLAIM_SCAN_PER_CALL, n)
     // `SecureMap.remove` moves the last entry into the hole. Walking down from the top means that
     // entry was already examined in this pass or arrived after it began, so no step is repeated
-    // and the pass always ends. A table that fits in one call is always scanned from the top.
-    let left = if budget == n { 0u64 } else { std.num.min(g.reclaim_left, n) }
+    // and the pass always ends. This runs only when the table is full, so `n` is always
+    // `max_clients`, and a table that fits in one call is scanned from the top every time.
+    let left = std.num.min(g.reclaim_left, n)
     for _ in 0u64..budget {
         if left == 0u64 {
             left = g.clients.len()

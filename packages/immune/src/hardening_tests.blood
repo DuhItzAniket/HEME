@@ -60,6 +60,10 @@ test "a file Deny rule holds for every letter case, while Allow rules stay exact
     // An exact Deny folds too.
     let exact = allow_all_except("deny-env", ".env")?
     assert try_fs(exact, root, ".ENV", ".ENV", false)? == .Denied { rule_id: "deny-env" }
+    // ... and still means the whole name.
+    assert try_fs(exact, root, ".env.example", ".env.example", false)? == .Allowed { target: "/srv/app/.env.example" }
+    let prefix = ResourcePattern.parse("Tenant:*")?
+    assert prefix.matches_ignore_case("tENANT:x") && !prefix.matches_ignore_case("tenant:")
 
     // An Allow rule never grows: a differently cased path is not what the rule names.
     let narrow = PolicyEngine.with_defaults(test_sip_key())
@@ -141,8 +145,8 @@ test "every subject the engine accepts can be denied by name, and ambiguous ones
     let eng = PolicyEngine.with_defaults(test_sip_key())
     eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
     let long = std.text.repeat("a", 129u64)
-    let bad: [str; 6] = ["", "../other", "a*", "has space", "tab\tx", long]
-    for i in 0u64..6u64 {
+    let bad: [str; 7] = ["", "../other", "a*", "has space", "tab\tx", "del\u{7F}", long]
+    for i in 0u64..7u64 {
         assert match try SubjectMatcher.subject(bad[i]) {
             .Ok(_) => false
             .Err(e) => e is .InvalidPolicy { .. }
@@ -172,4 +176,22 @@ test "evaluate_verdict accepts 64 roles and refuses 65 before looking at any rul
     assert eng.evaluate_verdict(req).is_allowed()
     req.roles.push("one-too-many")
     assert eng.evaluate_verdict(req) == .InvalidRequest
+}
+
+test "file and host Deny rules written for a role or a subject hold like those for everyone" {
+    let root = heme.capabilities.FsScope.read_write("/srv/app", 4_096u64)?
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("payments.partner.com")
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+    // `request` is made by subject "mallory" with role "reader".
+    for by_role in [true, false] {
+        let eng = PolicyEngine.with_defaults(test_sip_key())
+        eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+        for pair in [("deny-file", "secrets/*"), ("deny-host", "Payments.partner.com")] {
+            let who = if by_role { SubjectMatcher.role("reader")? } else { SubjectMatcher.subject("mallory")? }
+            eng.add_rule(PolicyRule.new(pair.0, .Deny, move who, "*", pair.1, false)?)?
+        }
+        assert try_fs(eng, root, "Secrets/key", "Secrets/key", false)? == .Denied { rule_id: "deny-file" }
+        assert try_net(eng, net, "hooks:orders", "https://payments.partner.com/x", false)? == .Denied { rule_id: "deny-host" }
+    }
 }
