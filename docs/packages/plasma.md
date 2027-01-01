@@ -126,7 +126,7 @@ All public symbols below match live `blood map --docs packages/plasma` output on
     - `RequestContext.with_principal(ctx: RequestContext, move principal: PrincipalRef) -> RequestContext`
     - `RequestContext.detach_cancellation(ctx: RequestContext) -> RequestContext`
     - `RequestContext.is_cancel_detached(ctx: RequestContext) -> bool`
-    - `RequestContext.is_cancelled_with(ctx: RequestContext, token: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks }`
+    - `RequestContext.is_cancelled_with(ctx: RequestContext, scope_cancelled: bool) -> bool` — pass `token.is_cancelled()`
     - `RequestContext.with_tighter_deadline(ctx: RequestContext, candidate_ns: u64) -> RequestContext` (infallible monotonic clamp)
     - `RequestContext.with_narrowed_deadline(ctx: RequestContext, candidate_ns: u64) -> RequestContext fails { PlasmaError }` (strict monotonic; fails `DeadlineWidened` on attempt to extend)
     - `RequestContext.with_timeout(ctx: RequestContext, now_ns: u64, timeout_ns: u64) -> RequestContext`
@@ -161,7 +161,7 @@ All public symbols below match live `blood map --docs packages/plasma` output on
 - **Ambient Helpers:**
   - `current_remaining_ns(now_ns: u64) -> Option<u64> needs { Ctx }`
   - `current_is_expired(now_ns: u64) -> bool needs { Ctx }`
-  - `current_is_cancelled_with(token: std.tasks.CancelToken) -> bool needs { Ctx, std.tasks.Tasks }`
+  - `current_is_cancelled_with(scope_cancelled: bool) -> bool needs { Ctx }`
 
 ---
 
@@ -225,7 +225,7 @@ namespace example.audit
 pub fn flush_audit_record(tok: std.tasks.CancelToken) -> bool needs { heme.plasma.Ctx, std.tasks.Tasks } {
     provide { heme.plasma.Ctx.Detached } {
         // Even if `tok` was cancelled, detached audit retains correlation ID and runs to completion
-        !heme.plasma.current_is_cancelled_with(tok)
+        !heme.plasma.current_is_cancelled_with(tok.is_cancelled())
             && heme.plasma.Ctx.correlation_id().len() > 0u64
     }
 }

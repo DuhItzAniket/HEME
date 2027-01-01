@@ -540,7 +540,7 @@ test "ctx shareable propagation across std.tasks scope/fork and detached cancell
     provide { std.tasks.PoolTasks, Ctx.Scoped(move ctx) } {
         scope {
             let tok = std.tasks.scope_token()
-            assert !current_is_cancelled_with(tok)
+            assert !current_is_cancelled_with(tok.is_cancelled())
 
             let t1 = fork {
                 assert Ctx.correlation_id().as_str() == "task-corr-77"
@@ -562,9 +562,9 @@ test "ctx shareable propagation across std.tasks scope/fork and detached cancell
 
             // Cancel the scope token and verify normal vs Ctx.Detached behavior
             tok.cancel()
-            assert current_is_cancelled_with(tok)
+            assert current_is_cancelled_with(tok.is_cancelled())
             provide { Ctx.Detached } {
-                assert !current_is_cancelled_with(tok)
+                assert !current_is_cancelled_with(tok.is_cancelled())
                 assert Ctx.correlation_id().as_str() == "task-corr-77"
                 assert Ctx.span_context() == .Some(sc)
                 assert Ctx.baggage_get("lane") == .Some("fast")

@@ -80,7 +80,8 @@ pub fn current_is_expired(now_ns: u64) -> bool needs { Ctx } {
     }
 }
 
-/// Returns `true` iff the ambient context is NOT detached and `token` has been cancelled.
-pub fn current_is_cancelled_with(token: std.tasks.CancelToken) -> bool needs { Ctx, std.tasks.Tasks } {
-    if Ctx.is_cancel_detached() { false } else { token.is_cancelled() }
+/// Returns `true` iff the ambient context is NOT detached and the caller observed
+/// cancellation (pass `token.is_cancelled()`).
+pub fn current_is_cancelled_with(scope_cancelled: bool) -> bool needs { Ctx } {
+    scope_cancelled && !Ctx.is_cancel_detached()
 }

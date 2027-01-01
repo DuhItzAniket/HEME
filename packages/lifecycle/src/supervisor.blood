@@ -284,7 +284,7 @@ pub fn supervise_in_context<E>(
     let budget = RestartBudget.new(cfg)?
     let run_idx: u64 = 0
     loop {
-        if heme.plasma.current_is_cancelled_with(cancel) {
+        if heme.plasma.current_is_cancelled_with(cancel.is_cancelled()) {
             fail LifecycleError.Cancelled { worker: worker_name.clone() }
         }
         let before_ns = std.sys.Clock.now()
@@ -296,7 +296,7 @@ pub fn supervise_in_context<E>(
             .Err(_) => true
         }
         run_idx = heme.core.saturating_add_u64(run_idx, 1u64)
-        if heme.plasma.current_is_cancelled_with(cancel) {
+        if heme.plasma.current_is_cancelled_with(cancel.is_cancelled()) {
             fail LifecycleError.Cancelled { worker: worker_name.clone() }
         }
         let now_ns = std.sys.Clock.now()
