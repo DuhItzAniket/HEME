@@ -560,10 +560,10 @@ test "CORE-11: custom fields cannot shadow the identity and severity the event w
 
 test "CORE-11: C0, C1, line-separator, and bidirectional characters are escaped; other text is untouched" {
     let ev = StructuredEvent.new(.Info, "x", 7u64)?
-    ev.with_field("note", "a\u{85}b\u{202E}c\u{9B}31m\u{2028}\u{2029}\u{2066}\u{2069}\u{1}\u{7F}\u{80}")?
+    ev.with_field("note", "a\u{85}b\u{202E}c\u{9B}31m\u{2028}\u{2029}\u{2066}\u{2069}\u{1}\u{7F}\u{80}\u{9F}")?
     ev.with_field("keep", "\u{A0}é\u{2027}\u{202F}\u{2065}\u{206A}日🚀")?
     let line = ev.render_logfmt()
-    assert str_contains(line, "note=\"a\\u0085b\\u202ec\\u009b31m\\u2028\\u2029\\u2066\\u2069\\u0001\\u007f\\u0080\"")
+    assert str_contains(line, "note=\"a\\u0085b\\u202ec\\u009b31m\\u2028\\u2029\\u2066\\u2069\\u0001\\u007f\\u0080\\u009f\"")
     assert str_contains(line, "keep=\"\u{A0}é\u{2027}\u{202F}\u{2065}\u{206A}日🚀\"")
     // The identifiers taken from the context go through the same escaping.
     ev.tenant_id = .Some("t\u{202E}x")

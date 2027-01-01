@@ -1415,3 +1415,13 @@ test "CORE-01: credentials behind brackets, quotes, PGP armor, and raw URL punct
     ]
     assert first_misjudged(public, false, true) == ""
 }
+
+test "CORE-01: the scan for an unescaped URL password is long enough and bounded" {
+    let near = std.text.repeat("x", 200u64)
+    let far = std.text.repeat("x", 300u64)
+    assert value_has_credentials("amqp://u:p/$near@mq/$far")
+    assert !value_has_credentials("amqp://u:p/$far@mq")
+    // A digit after the first non-digit does not turn the password back into a port.
+    assert value_has_credentials("postgres://app:x1<y@db")
+    assert !value_has_credentials("kill sig=TERM") && !value_has_credentials("sig=abc")
+}

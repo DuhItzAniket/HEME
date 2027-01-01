@@ -941,3 +941,23 @@ test "property: any control-free text survives put_text, format, and parse" (see
         assert heme.core.value_has_credentials(text) && b.is_empty()
     }
 }
+
+test "CORE-04: header length, member count, and the separator count against the limits exactly" {
+    let pad = std.text.repeat(" ", MAX_BAGGAGE_HEADER_BYTES)
+    let long = parse_inbound_baggage("a=1,${pad}b=2", test_sip_key())
+    assert long.baggage.len() == 1u64 && long.dropped_over_limit == 1u64
+
+    let repeated = std.text.repeat("a=1,", MAX_BAGGAGE_HEADER_MEMBERS + 20u64)
+    let many = parse_inbound_baggage(repeated, test_sip_key())
+    assert many.baggage.len() == 1u64 && many.dropped_over_limit == 20u64
+
+    // `a=...,b=...` would be 8193 bytes with the comma and 8192 without it.
+    let b = Baggage.new(test_sip_key())
+    b.put("a", std.text.repeat("x", 4_094u64))?
+    b.put("b", std.text.repeat("y", 4_094u64))?
+    assert outbound_baggage_overflow(b) == 1u64
+    assert format_baggage_header(b).len() <= MAX_BAGGAGE_HEADER_BYTES
+
+    assert (try b.put_text("del", "a\u{7F}b")) is .Err(.InvalidValue)
+    assert parse_inbound_baggage("a=%7F", test_sip_key()).dropped_malformed == 1u64
+}

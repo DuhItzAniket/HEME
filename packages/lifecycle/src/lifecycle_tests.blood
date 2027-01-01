@@ -957,6 +957,22 @@ test "CORE-15: work that completes during cancellation is reported as completed"
         let tok4 = cs4.token()
         let permanent = try supervise_worker<SampleWorkerErr>("w", SupervisorConfig { policy: .Permanent }, tok4) { _ => cs4.cancel(); .Ok(()) }
         assert permanent is .Err(.Cancelled { .. })
+
+        // Without any restart left, the reason is still the cancellation, not the restart budget.
+        let spent = SupervisorConfig { policy: .Permanent, max_restarts: 0u64 }
+        let cs5 = std.tasks.CancelSource.new()
+        defer cs5.close()
+        let tok5 = cs5.token()
+        let last = try supervise_worker<SampleWorkerErr>("w", spent, tok5) { _ => cs5.cancel(); .Ok(()) }
+        assert last is .Err(.Cancelled { .. })
+        let cs6 = std.tasks.CancelSource.new()
+        defer cs6.close()
+        let tok6 = cs6.token()
+        let ctx6 = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("c15b")?, test_sip_key())
+        provide { heme.plasma.Ctx.Scoped(move ctx6) } {
+            let last_ctx = try supervise_in_context<SampleWorkerErr>("w", spent, tok6) { _ => cs6.cancel(); .Ok(()) }
+            assert last_ctx is .Err(.Cancelled { .. })
+        }
     }
 }
 

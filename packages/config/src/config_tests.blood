@@ -556,3 +556,22 @@ test "CORE-03: binding a secret environment variable to an innocent key keeps th
     assert store.require_secret("db.login")?.expose() == "hunter2"
     assert store.require_str("idp.url")? == "https://idp.test"
 }
+
+test "CORE-07: every layer, not only the first, keeps its own parents, children, and elements" {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("x", "parent"))
+    pairs.push(("x.y", "child"))
+    pairs.push(("z.y", "child"))
+    pairs.push(("z", "parent"))
+    pairs.push(("nodes.01", "not an index"))
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults([("x.old", "1"), ("z.old", "1")]))
+    layers.push(ConfigLayer.toml_text("t", "nodes = [\"a\", \"b\"]\npeers = [\"p\"]\n\"peers.label\" = \"l\"\n"))
+    layers.push(ConfigLayer.env_map(move pairs))
+    let s = ConfigStore.from_layers(test_sip_key(), layers)?
+    assert s.contains("x") && s.contains("x.y") && !s.contains("x.old")
+    assert s.contains("z") && s.contains("z.y") && !s.contains("z.old")
+    assert s.require_str("peers.0")? == "p" && s.require_str("peers.label")? == "l"
+    // `01` is a table key, so it replaces the array instead of adding to it.
+    assert s.array_len("nodes") == .None && !s.contains("nodes.0") && s.contains("nodes.01")
+}
