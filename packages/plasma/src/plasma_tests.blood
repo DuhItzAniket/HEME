@@ -937,5 +937,7 @@ test "property: any control-free text survives put_text, format, and parse" (see
     if stored {
         let back = parse_baggage_header(format_baggage_header(b), test_sip_key())?
         assert back.get_cloned("v") == .Some(text)
+    } else {
+        assert heme.core.value_has_credentials(text) && b.is_empty()
     }
 }
