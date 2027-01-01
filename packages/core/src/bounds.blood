@@ -167,6 +167,7 @@ pub fn TimeoutPolicy.narrow(a: TimeoutPolicy, b: TimeoutPolicy) -> TimeoutPolicy
 }
 
 /// Value-oriented bounded token quota with exact conservation (`spent + remaining == capacity`).
+/// Constructors require `capacity > 0`; only `narrow` on an exhausted budget yields capacity `0`.
 @derive(Copy, Eq, Show)
 pub struct TokenBudget {
     priv cap: u64
@@ -220,14 +221,18 @@ pub fn TokenBudget.refund(mut b: TokenBudget, amount: u64) {
     b.rem = if next > b.cap { b.cap } else { next }
 }
 
-/// Monotonically narrows a budget ceiling (`child_max` must be `> 0`), preserving `rem <= cap`.
+/// Derives a child budget of at most `child_max` tokens (`child_max` must be `> 0`).
+///
+/// The child starts full (`spent() == 0`) with `min(child_max, b.remaining())` as both its capacity
+/// and its balance, so no sequence of spends and refunds can lift it above what `b` could still
+/// afford. Narrowing an exhausted budget therefore returns a child of capacity `0` that can never
+/// spend. The child is an independent copy: spending from it does not debit `b`.
 pub fn TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError } {
     if child_max == 0u64 {
         fail CoreError.ZeroLimit
     }
-    let next_cap = if child_max < b.cap { child_max } else { b.cap }
-    let next_rem = if b.rem < next_cap { b.rem } else { next_cap }
-    TokenBudget { cap: next_cap, rem: next_rem }
+    let grant = if child_max < b.rem { child_max } else { b.rem }
+    TokenBudget { cap: grant, rem: grant }
 }
 
 /// Bounded counter guaranteeing `min_val <= value <= max_val` at all times.
