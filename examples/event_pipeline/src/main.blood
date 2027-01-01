@@ -1028,6 +1028,7 @@ priv fn wf_status_label(s: heme.workflow.WorkflowStatus) -> str {
         .Completed => "Completed"
         .Compensating => "Compensating"
         .Compensated => "Compensated"
+        .PartiallyCompensated => "PartiallyCompensated"
         .Failed => "Failed"
     }
 }

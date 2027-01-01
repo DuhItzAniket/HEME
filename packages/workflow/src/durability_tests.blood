@@ -1,0 +1,595 @@
+/// Regression tests for durability: compare-and-append commits, crash and resume at every journal
+/// boundary, steps in doubt, checkpointed rollback, rejected outputs, recorded values, and
+/// journals written by `heme.workflow` 0.1.0. Zero `sleep()`, zero host capabilities.
+namespace heme.workflow
+
+priv fn dur_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+    ])
+}
+
+priv fn dur_cfg() -> WorkflowConfig {
+    WorkflowConfig { max_steps: 16u64, max_output_bytes: 1_024u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum DurErr {
+    Flaky
+    Refused
+}
+
+impl heme.core.ClassifyError for DurErr {
+    fn error_class(e: DurErr) -> heme.core.ErrorClass {
+        match e {
+            .Flaky => .Transient
+            .Refused => .Forbidden
+        }
+    }
+}
+
+/// A store whose writes all fail.
+priv layer JournalWriter.Down: JournalWriter {
+    fn append(_commit: JournalCommit) -> u64 fails { WorkflowError } {
+        fail WorkflowError.JournalUnavailable { class: .Transient }
+    }
+}
+
+priv fn effect(mut log: Vec<str>, name: str) -> Result<str, DurErr> {
+    log.push(name.clone())
+    .Ok("out-$name")
+}
+
+priv fn count_of(log: Vec<str>, name: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..log.len() {
+        if log[i] == name {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Runs steps `a`, `b`, `c` durably, recording each effect in `log`, then completes.
+priv fn three_steps(
+    mut run: WorkflowRun,
+    mut log: Vec<str>,
+) -> Result<(), WorkflowError> needs { JournalWriter } {
+    for name in ["a", "b", "c"] {
+        let res = execute_step_durable(mut run, name, 10u64, StepOptions {}, |_at| effect(mut log, name))
+        match res {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+    }
+    try run.complete_durable(90u64)
+}
+
+// ---------------------------------------------------------------------------
+// ECO-06 / AI-03: writes go through the seam, compare-and-append
+// ---------------------------------------------------------------------------
+
+test "ECO-06/AI-03: a step result is stored before execute_step_durable returns" {
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.open_durable("wf-dur-1", dur_cfg(), dur_key(), 1u64)?
+        assert JournalStore.exists("wf-dur-1")
+        let out = execute_step_durable(mut run, "a", 10u64, StepOptions {}, |at| {
+            assert at == StepAttempt { seq: 1u64, attempt: 1u64, idempotency_key: "wf-dur-1/a" }
+            effect(mut log, "a")
+        })
+        assert out == .Ok("out-a")
+
+        // Nothing else was saved by hand, and the run is abandoned here as a crash would.
+        let resumed = WorkflowRun.open_durable("wf-dur-1", dur_cfg(), dur_key(), 2u64)?
+        assert resumed.completed_count() == 1u64
+        assert three_steps(mut resumed, mut log) == .Ok(())
+        assert log == ["a", "b", "c"].to_vec()
+        let stored = JournalStore.load_journal("wf-dur-1")?
+        assert stored == .Some(resumed.clone_journal())
+        assert resumed.status() == .Completed
+    }
+}
+
+test "ECO-06: a writer that lost the workflow fails with JournalConflict before its effect runs" {
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        let log: Vec<str> = Vec.new()
+        let first = WorkflowRun.open_durable("wf-race", dur_cfg(), dur_key(), 1u64)?
+        let second = WorkflowRun.open_durable("wf-race", dur_cfg(), dur_key(), 1u64)?
+        let _ = execute_step_durable(mut first, "a", 10u64, StepOptions {}, |_at| effect(mut log, "first"))
+
+        let lost = execute_step_durable(mut second, "a", 10u64, StepOptions {}, |_at| effect(mut log, "second"))
+        assert lost == .Err(.JournalConflict { expected_len: 1u64, actual_len: 3u64 })
+        assert log == ["first"].to_vec()
+
+        // A second start with the same id cannot overwrite the history either.
+        let restart = WorkflowRun.new("wf-race", dur_cfg(), dur_key(), 5u64)?
+        let refused = try restart.commit()
+        assert refused == .Err(.JournalConflict { expected_len: 0u64, actual_len: 3u64 })
+    }
+}
+
+test "ECO-06: with the store down no effect runs, and a later commit catches the store up" {
+    let log: Vec<str> = Vec.new()
+    let run = WorkflowRun.new("wf-down", dur_cfg(), dur_key(), 1u64)?
+    provide { JournalWriter.Down } {
+        let out = execute_step_durable(mut run, "a", 10u64, StepOptions {}, |_at| effect(mut log, "a"))
+        assert out == .Err(.JournalUnavailable { class: .Transient })
+    }
+    assert log.is_empty()
+    assert run.persisted_len() == 0u64
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        run.commit()?
+        assert run.persisted_len() == run.journal().len()
+        assert JournalStore.load_journal("wf-down")? == .Some(run.clone_journal())
+    }
+}
+
+test "AI-03: a step in doubt runs again with attempt 2 and the same idempotency key" {
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        let keys: Vec<str> = Vec.new()
+        let run = WorkflowRun.open_durable("wf-doubt", dur_cfg(), dur_key(), 1u64)?
+        // The effect happens, then the outcome cannot be stored: a crash in between looks the same.
+        let _ = try begin_attempt(mut run, "charge", .None)
+        run.commit()?
+        keys.push(step_idempotency_key("wf-doubt", "charge"))
+
+        let resumed = WorkflowRun.open_durable("wf-doubt", dur_cfg(), dur_key(), 2u64)?
+        assert resumed.in_doubt_step() == .Some("charge")
+        // Neither another step nor completion may pass over the doubtful one.
+        let log: Vec<str> = Vec.new()
+        let other = execute_step_durable(mut resumed, "ship", 10u64, StepOptions {}, |_at| effect(mut log, "ship"))
+        assert log.is_empty()
+        assert other == .Err(.NonDeterminismDetected { seq: 1u64 })
+        assert (try resumed.complete(11u64)) == .Err(.NonDeterminismDetected { seq: 1u64 })
+
+        let out = execute_step_durable(mut resumed, "charge", 10u64, StepOptions {}, |at| {
+            assert at.attempt == 2u64
+            keys.push(at.idempotency_key.clone())
+            Result<str, DurErr>.Ok("receipt")
+        })
+        assert out == .Ok("receipt")
+        assert keys[0u64] == keys[1u64]
+        assert resumed.in_doubt_step() == .None
+    }
+}
+
+test "every prefix of a durable journal resumes, and only unrecorded steps run again" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let full = WorkflowRun.new("wf-prefix", dur_cfg(), dur_key(), 1u64)?
+        assert three_steps(mut full, mut log) == .Ok(())
+        // Started, 3 x (StepStarted, StepCompleted), Finished.
+        let all = full.clone_journal()
+        assert all.len() == 8u64
+        for cut in 1u64..=8u64 {
+            let prefix = WorkflowJournal.from_events(all.events()[0u64..cut].to_vec())?
+            let rerun: Vec<str> = Vec.new()
+            let run = WorkflowRun.resume(move prefix, dur_cfg(), dur_key())?
+            assert three_steps(mut run, mut rerun) == .Ok(())
+            assert run.status() == .Completed
+            let recorded = (cut - 1u64) / 2u64
+            assert rerun.len() == 3u64 - (if recorded > 3u64 { 3u64 } else { recorded })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-11 / AI-33: saves must extend what is stored, and be loadable
+// ---------------------------------------------------------------------------
+
+test "AI-11: save_journal refuses a stale or unrelated journal instead of erasing history" {
+    let store = InMemoryJournalStore.new(dur_key(), 4u64)?
+    let run = WorkflowRun.new("order-7", dur_cfg(), dur_key(), 1u64)?
+    let _ = execute_step<DurErr>(mut run, "charge", 2u64) { Result<str, DurErr>.Ok("r-1") }
+    run.complete(3u64)?
+    run.checkpoint_to(mut store)?
+    // Saving the same journal again is harmless.
+    run.checkpoint_to(mut store)?
+
+    let restart = WorkflowRun.new("order-7", dur_cfg(), dur_key(), 1u64)?
+    assert (try restart.checkpoint_to(mut store)) == .Err(.JournalConflict { expected_len: 1u64, actual_len: 3u64 })
+
+    // Longer than the stored journal, but with a different history.
+    let fork = WorkflowRun.new("order-7", dur_cfg(), dur_key(), 9u64)?
+    for name in ["x", "y", "z"] {
+        let _ = execute_step<DurErr>(mut fork, name, 10u64) { Result<str, DurErr>.Ok("") }
+    }
+    assert (try fork.checkpoint_to(mut store)) == .Err(.JournalConflict { expected_len: 4u64, actual_len: 3u64 })
+    assert store.load_journal("order-7")? == .Some(run.clone_journal())
+
+    // `remove` stays the explicit reset.
+    assert store.remove("order-7")
+    restart.checkpoint_to(mut store)?
+}
+
+test "AI-33: save_journal refuses a journal that could never be resumed" {
+    let store = InMemoryJournalStore.new(dur_key(), 4u64)?
+    let bad = WorkflowJournal.new("wf-bad", 1u64)?
+    bad.append(.StepCompleted { seq: 7u64, step_name: "s", output: "" })?
+    assert (try store.save_journal(move bad)) == .Err(.JournalCorrupt { event_index: 1u64 })
+    assert store.workflow_count() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// AI-01: rollback progress survives a crash
+// ---------------------------------------------------------------------------
+
+test "AI-01: a crash between compensations never repeats one whose outcome was stored" {
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        let log: Vec<str> = Vec.new()
+        let refunds: Vec<str> = Vec.new()
+        let run = WorkflowRun.open_durable("wf-refund", dur_cfg(), dur_key(), 1u64)?
+        for name in ["pay0", "pay1", "pay2"] {
+            let _ = execute_step_durable(mut run, name, 10u64, StepOptions {}, |_at| effect(mut log, name))
+        }
+        // Rollback begins while the run is still Running; two refunds are issued, then a crash.
+        run.begin_compensation(20u64, .Cancelled)?
+        for _ in 0u64..2u64 {
+            run.commit()?
+            let step = run.next_compensation()
+            match step {
+                .Some(s) => {
+                    refunds.push(s.idempotency_key.clone())
+                    run.settle_compensation(s.seq, .Compensated)?
+                }
+                .None => assert false
+            }
+        }
+        run.commit()?
+
+        let resumed = WorkflowRun.open_durable("wf-refund", dur_cfg(), dur_key(), 2u64)?
+        assert resumed.status() == .Compensating
+        assert resumed.compensation_cause() == .Some(.Cancelled)
+        // The resumed run cannot move forward on refunded steps.
+        for name in ["pay0", "pay1", "pay2"] {
+            let _ = execute_step_durable(mut resumed, name, 30u64, StepOptions {}, |_at| effect(mut log, name))
+        }
+        let forward = execute_step_durable(mut resumed, "ship", 30u64, StepOptions {}, |_at| effect(mut log, "ship"))
+        assert forward == .Err(.WorkflowAlreadyTerminal { status: .Compensating })
+        assert log.len() == 3u64
+
+        let rep = compensate_durable(mut resumed, 40u64, .Internal, |s| {
+            refunds.push(s.idempotency_key.clone())
+            Result<CompensationOutcome, DurErr>.Ok(.Compensated)
+        })
+        assert rep == .Ok(CompensationReport {
+            compensated_now: 1u64,
+            skipped_already_compensated: 2u64,
+            failed: 0u64,
+            final_status: .Compensated,
+        })
+        assert refunds == ["wf-refund/pay2/undo", "wf-refund/pay1/undo", "wf-refund/pay0/undo"].to_vec()
+        assert JournalStore.load_journal("wf-refund")? == .Some(resumed.clone_journal())
+    }
+}
+
+test "AI-01: an unstored compensation is repeated under the same key, and only that one" {
+    provide { MemoryJournal(dur_key(), 4u64) } {
+        let log: Vec<str> = Vec.new()
+        let undone: Vec<str> = Vec.new()
+        let run = WorkflowRun.open_durable("wf-undo", dur_cfg(), dur_key(), 1u64)?
+        for name in ["a", "b"] {
+            let _ = execute_step_durable(mut run, name, 10u64, StepOptions {}, |_at| effect(mut log, name))
+        }
+        // `b` is undone and stored. `a` is undone, and the process dies before storing that.
+        let rep = compensate_durable(mut run, 20u64, .Cancelled, |s| {
+            undone.push(s.idempotency_key.clone())
+            if s.step_name == "a" {
+                Result<CompensationOutcome, DurErr>.Err(.Flaky)
+            } else {
+                Result<CompensationOutcome, DurErr>.Ok(.Compensated)
+            }
+        })
+        assert rep == .Err(.CompensationFailed { seq: 1u64, compensated: 1u64, failed_remaining: 1u64 })
+
+        let resumed = WorkflowRun.open_durable("wf-undo", dur_cfg(), dur_key(), 2u64)?
+        let _ = compensate_durable(mut resumed, 30u64, .Cancelled, |s| {
+            undone.push(s.idempotency_key.clone())
+            Result<CompensationOutcome, DurErr>.Ok(.Compensated)
+        })
+        assert resumed.status() == .Compensated
+        assert undone == ["wf-undo/b/undo", "wf-undo/a/undo", "wf-undo/a/undo"].to_vec()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-12: an effect whose output was too large is still undone
+// ---------------------------------------------------------------------------
+
+test "AI-12: a step with an oversized output fails but is committed, so rollback reaches it" {
+    let cfg = WorkflowConfig.new(4u64, 10u64, .None)?
+    let run = WorkflowRun.new("wf-big", cfg, dur_key(), 1u64)?
+    let _ = execute_step<DurErr>(mut run, "reserve", 2u64) { Result<str, DurErr>.Ok("r") }
+    let big = execute_step<DurErr>(mut run, "charge", 3u64) { Result<str, DurErr>.Ok("receipt-\u{20AC}99") }
+    assert big == .Err(.StepFailed { seq: 2u64, class: .BudgetExceeded })
+    assert run.status() == .Compensating
+
+    // The stored prefix is cut on a character boundary, and the failure replays the same way.
+    let resumed = WorkflowRun.resume(run.clone_journal(), cfg, dur_key())?
+    assert execute_step<DurErr>(mut resumed, "reserve", 4u64) { Result<str, DurErr>.Ok("no") } == .Ok("r")
+    let again = execute_step<DurErr>(mut resumed, "charge", 4u64) { Result<str, DurErr>.Ok("no") }
+    assert again == .Err(.StepFailed { seq: 2u64, class: .BudgetExceeded })
+    assert resumed.next_compensation() == .Some(CompensationStep {
+        seq: 2u64,
+        step_name: "charge",
+        output: "receipt-",
+        output_truncated: true,
+        forward_key: "wf-big/charge",
+        idempotency_key: "wf-big/charge/undo",
+    })
+
+    let undone: Vec<str> = Vec.new()
+    let rep = compensate_lifo<DurErr>(mut resumed, 5u64) { name, _out =>
+        undone.push(name.clone())
+        Result<(), DurErr>.Ok(())
+    }
+    assert undone == ["charge", "reserve"].to_vec()
+    assert rep is .Ok(_)
+    let snap = resumed.snapshot()?
+    assert snap.status == .Compensated && snap.compensated_steps == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// AI-14: replay compares inputs
+// ---------------------------------------------------------------------------
+
+test "AI-14: replaying a step with a different input is refused, not answered from the journal" {
+    provide { JournalWriter.Volatile } {
+        let run = WorkflowRun.new("wf-input", dur_cfg(), dur_key(), 1u64)?
+        let five = StepOptions { input_digest: .Some(step_input_digest("{\"usd\":5}")) }
+        let _ = execute_step_durable(mut run, "charge", 2u64, five, |_at| Result<str, DurErr>.Ok("charged 5"))
+
+        let same = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        let replayed = execute_step_durable(mut same, "charge", 3u64, five, |_at| Result<str, DurErr>.Ok("again"))
+        assert replayed == .Ok("charged 5")
+
+        let other = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        let lots = StepOptions { input_digest: .Some(step_input_digest("{\"usd\":999}")) }
+        let refused = execute_step_durable(mut other, "charge", 3u64, lots, |_at| Result<str, DurErr>.Ok("again"))
+        assert refused == .Err(.NonDeterminismDetected { seq: 1u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-16: steps that were not undone are recorded as such
+// ---------------------------------------------------------------------------
+
+test "AI-16: a rollback that leaves an effect standing ends PartiallyCompensated" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.new("wf-part", dur_cfg(), dur_key(), 1u64)?
+        for name in ["reserve", "email"] {
+            let _ = execute_step_durable(mut run, name, 10u64, StepOptions {}, |_at| effect(mut log, name))
+        }
+        let rep = compensate_durable(mut run, 20u64, .Cancelled, |s| {
+            Result<CompensationOutcome, DurErr>.Ok(if s.step_name == "email" { .NotCompensatable } else { .Compensated })
+        })
+        assert rep == .Ok(CompensationReport {
+            compensated_now: 1u64,
+            skipped_already_compensated: 0u64,
+            failed: 0u64,
+            final_status: .PartiallyCompensated,
+            not_compensatable: 1u64,
+        })
+        let snap = run.snapshot()?
+        assert snap.compensated_steps == 1u64 && snap.skipped_steps == 1u64
+        assert snap.status == .PartiallyCompensated && snap.status.is_terminal()
+
+        // A rollback that passes over a step in doubt cannot claim to be complete.
+        let doubt = WorkflowRun.new("wf-part-2", dur_cfg(), dur_key(), 1u64)?
+        let _ = try begin_attempt(mut doubt, "charge", .None)
+        let _ = compensate_durable(mut doubt, 20u64, .Timeout, |_s| {
+            Result<CompensationOutcome, DurErr>.Ok(.Compensated)
+        })
+        assert doubt.status() == .PartiallyCompensated
+        assert doubt.snapshot()?.in_doubt_step == .Some("charge")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-27: re-running a completed workflow returns its recorded results
+// ---------------------------------------------------------------------------
+
+test "AI-27: a completed workflow replays to the same results, once, without running anything" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.new("wf-again", dur_cfg(), dur_key(), 1u64)?
+        assert three_steps(mut run, mut log) == .Ok(())
+        let before = run.clone_journal()
+
+        let again = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        assert three_steps(mut again, mut log) == .Ok(())
+        assert log.len() == 3u64
+        assert again.clone_journal() == before
+        // Only the replayed call is forgiven, and no step can be added to a finished run.
+        assert (try again.complete(99u64)) == .Err(.WorkflowAlreadyTerminal { status: .Completed })
+        let extra = execute_step_durable(mut again, "d", 99u64, StepOptions {}, |_at| effect(mut log, "d"))
+        assert extra == .Err(.WorkflowAlreadyTerminal { status: .Completed })
+
+        // Replaying only part of a completed run does not count as completing it.
+        let partial = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        let _ = execute_step_durable(mut partial, "a", 1u64, StepOptions {}, |_at| effect(mut log, "a"))
+        assert (try partial.complete(99u64)) == .Err(.NonDeterminismDetected { seq: 2u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-28 (workflow half): retries and errors a workflow can continue from
+// ---------------------------------------------------------------------------
+
+test "AI-28: retryable step errors are retried within max_attempts, others are not" {
+    provide { JournalWriter.Volatile } {
+        let run = WorkflowRun.new("wf-retry", dur_cfg(), dur_key(), 1u64)?
+        let tries = 0u64
+        let out = execute_step_durable(mut run, "a", 2u64, StepOptions { max_attempts: 3u64 }, |at| {
+            tries = tries + 1u64
+            assert at.attempt == tries
+            if tries < 3u64 { Result<str, DurErr>.Err(.Flaky) } else { Result<str, DurErr>.Ok("ok") }
+        })
+        assert out == .Ok("ok") && tries == 3u64 && run.status() == .Running
+
+        let refusals = 0u64
+        let no = execute_step_durable(mut run, "b", 2u64, StepOptions { max_attempts: 3u64 }, |_at| {
+            refusals = refusals + 1u64
+            Result<str, DurErr>.Err(.Refused)
+        })
+        assert no == .Err(.StepFailed { seq: 2u64, class: .Forbidden })
+        assert refusals == 1u64 && run.status() == .Compensating
+        assert run.snapshot()? == run.journal().snapshot()?
+    }
+}
+
+test "AI-28: a recoverable error keeps the run going and replays as the same error" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.new("wf-recover", dur_cfg(), dur_key(), 1u64)?
+        let soft = StepOptions { recoverable: true }
+        let bad = execute_step_durable(mut run, "card-1", 2u64, soft, |_at| Result<str, DurErr>.Err(.Refused))
+        assert bad == .Err(.StepFailed { seq: 1u64, class: .Forbidden })
+        assert run.status() == .Running
+        assert execute_step_durable(mut run, "card-2", 2u64, soft, |_at| effect(mut log, "card-2")) == .Ok("out-card-2")
+        run.complete(3u64)?
+
+        let again = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        assert again.has_recorded_outcome("card-1") && !again.has_recorded_outcome("card-2")
+        let replayed = execute_step_durable(mut again, "card-1", 2u64, soft, |_at| effect(mut log, "card-1"))
+        assert replayed == bad
+        assert execute_step_durable(mut again, "card-2", 2u64, soft, |_at| effect(mut log, "x")) == .Ok("out-card-2")
+        again.complete(4u64)?
+        assert log == ["card-2"].to_vec()
+
+        // A failed card is not something to undo.
+        let snap = run.snapshot()?
+        assert snap.completed_steps == 1u64 && snap.failed_step == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-24: what replay does and does not check, and recording non-deterministic values
+// ---------------------------------------------------------------------------
+
+test "AI-24: record_value_durable replays the first run's value, so later branches agree" {
+    provide { JournalWriter.Volatile } {
+        let clock = 41u64
+        let run = WorkflowRun.new("wf-clock", dur_cfg(), dur_key(), 1u64)?
+        let first = record_value_durable(mut run, "started-at", || Result<str, DurErr>.Ok("$clock"))
+        assert first == .Ok("41")
+        let _ = execute_step_durable(mut run, "odd", 2u64, StepOptions {}, |_at| Result<str, DurErr>.Ok(""))
+
+        clock = 42u64
+        let again = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        let second = record_value_durable(mut again, "started-at", || Result<str, DurErr>.Ok("$clock"))
+        assert second == .Ok("41")
+
+        // A recorded value cannot be skipped over.
+        let skip = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        let res = execute_step_durable(mut skip, "odd", 2u64, StepOptions {}, |_at| Result<str, DurErr>.Ok(""))
+        assert res == .Err(.NonDeterminismDetected { seq: 1u64 })
+        // Values are not steps.
+        assert run.completed_count() == 1u64 && run.snapshot()?.recorded_values == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Journal format
+// ---------------------------------------------------------------------------
+
+test "journals written by heme.workflow 0.1.0 still load and resume" {
+    let old: [str; 6] = [
+        "{\"Started\":{\"workflow_id\":\"wf-old\",\"started_at_ns\":5}}",
+        "{\"StepCompleted\":{\"seq\":1,\"step_name\":\"a\",\"output\":\"x\"}}",
+        "{\"StepCompleted\":{\"seq\":2,\"step_name\":\"b\",\"output\":\"y\"}}",
+        "{\"StepFailed\":{\"seq\":3,\"step_name\":\"c\",\"error_code\":\"ERR_OUTPUT_TOO_LARGE\"}}",
+        "{\"CompensationFailed\":{\"seq\":2,\"step_name\":\"b\",\"error_code\":\"ERR_TIMEOUT\"}}",
+        "{\"CompensationCompleted\":{\"seq\":2,\"step_name\":\"b\"}}",
+    ]
+    let events: Vec<JournalEvent> = Vec.new()
+    for line in old {
+        events.push(std.json.decode<JournalEvent>(line)?)
+    }
+    let run = WorkflowRun.resume(WorkflowJournal.from_events(move events)?, dur_cfg(), dur_key())?
+    let undone: Vec<str> = Vec.new()
+    let rep = compensate_lifo<DurErr>(mut run, 9u64) { name, _out =>
+        undone.push(name.clone())
+        Result<(), DurErr>.Ok(())
+    }
+    assert rep is .Ok(_)
+    assert undone == ["a"].to_vec()
+    assert run.snapshot()?.status == .Compensated
+}
+
+priv fn rejected_at(move tail: Vec<JournalEvent>) -> Option<u64> {
+    let events: Vec<JournalEvent> = Vec.new()
+    events.push(.Started { workflow_id: "wf-f", started_at_ns: 1u64 })
+    for ev in move tail {
+        events.push(move ev)
+    }
+    match try fold_journal(events) {
+        .Ok(_) => .None
+        .Err(.JournalCorrupt { event_index }) => .Some(event_index)
+        .Err(_) => .Some(std.u64.MAX)
+    }
+}
+
+test "fold_journal enforces the order of intents, outcomes, values and rollback records" {
+    let begin = JournalEvent.StepStarted { seq: 1u64, step_name: "a", attempt: 1u64, input_digest: .None }
+    let again = JournalEvent.StepStarted { seq: 1u64, step_name: "a", attempt: 2u64, input_digest: .None }
+    let done_a = JournalEvent.StepCompleted { seq: 1u64, step_name: "a", output: "" }
+    let done_b = JournalEvent.StepCompleted { seq: 1u64, step_name: "b", output: "" }
+    let value = JournalEvent.ValueRecorded { name: "v", value: "" }
+    let rollback = JournalEvent.CompensationStarted { started_at_ns: 1u64, cause_code: "ERR_CANCELLED" }
+    let skipped = JournalEvent.CompensationSkipped { seq: 1u64, step_name: "a" }
+    let fin_part = JournalEvent.Finished { status: .PartiallyCompensated, finished_at_ns: 2u64 }
+    let fin_full = JournalEvent.Finished { status: .Compensated, finished_at_ns: 2u64 }
+    let fin_done = JournalEvent.Finished { status: .Completed, finished_at_ns: 2u64 }
+
+    assert rejected_at([begin.clone(), again.clone(), done_a.clone(), fin_done.clone()].to_vec()) == .None
+    assert rejected_at([again.clone()].to_vec()) == .Some(1u64)
+    assert rejected_at([begin.clone(), begin.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([begin.clone(), done_b.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([begin.clone(), value.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([begin.clone(), fin_done.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([rollback.clone(), value.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([rollback.clone(), rollback.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([done_a.clone(), rollback.clone(), skipped.clone(), fin_part.clone()].to_vec()) == .None
+    assert rejected_at([done_a.clone(), rollback.clone(), skipped.clone(), fin_full.clone()].to_vec()) == .Some(4u64)
+    assert rejected_at([done_a.clone(), rollback.clone(), fin_part.clone()].to_vec()) == .Some(3u64)
+}
+
+test "a journal keeps room to roll back every committed step" {
+    provide { JournalWriter.Volatile } {
+        let run = WorkflowRun.new("wf-full", dur_cfg(), dur_key(), 1u64)?
+        let _ = execute_step<DurErr>(mut run, "a", 2u64) { Result<str, DurErr>.Ok("") }
+        let refused = false
+        for _ in 0u64..MAX_JOURNAL_EVENTS {
+            match try run.append_value("v", "") {
+                .Ok(_) => ()
+                .Err(err) => {
+                    assert err == .JournalFull { max_events: MAX_JOURNAL_EVENTS }
+                    refused = true
+                    break
+                }
+            }
+        }
+        assert refused
+        let step = execute_step<DurErr>(mut run, "b", 2u64) { Result<str, DurErr>.Ok("") }
+        assert step == .Err(.JournalFull { max_events: MAX_JOURNAL_EVENTS })
+        let rep = compensate_lifo<DurErr>(mut run, 9u64) { _name, _out => Result<(), DurErr>.Ok(()) }
+        assert rep is .Ok(_)
+        assert run.snapshot()?.status == .Compensated
+    }
+}
+
+test "journal errors carry the class a caller should act on" {
+    let conflict = WorkflowError.JournalConflict { expected_len: 1u64, actual_len: 2u64 }
+    let down = WorkflowError.JournalUnavailable { class: .Transient }
+    let full = WorkflowError.JournalFull { max_events: 1u64 }
+    assert heme.core.ClassifyError.error_class(conflict) == .Conflict
+    assert heme.core.ClassifyError.error_class(down) == .Transient
+    assert heme.core.ClassifyError.error_class(full) == .BudgetExceeded
+    assert conflict.code() == "WF_JOURNAL_CONFLICT"
+    assert down.code() == "WF_JOURNAL_UNAVAILABLE"
+    assert full.code() == "WF_JOURNAL_FULL"
+}

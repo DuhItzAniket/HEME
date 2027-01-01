@@ -215,6 +215,9 @@ priv fn make_wf(key: std.crypto.SipKey, id: str) -> heme.workflow.WorkflowRun fa
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
         | heme.workflow.WorkflowError.AdmissionRejected => {
             fail AgentDemoError { scenario: "setup", detail: "workflow setup failed" }
@@ -415,6 +418,9 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
         | heme.workflow.WorkflowError.AdmissionRejected => {
             fail AgentDemoError { scenario: "replay", detail: "failed to resume journal" }

@@ -164,6 +164,9 @@ pub fn start_agent_workflow_aimd(
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
     }
 }
@@ -192,6 +195,9 @@ pub fn start_agent_workflow_quota(
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
     }
 }
@@ -228,6 +234,9 @@ priv fn make_step_name(call_id: str, tool_name: str) -> str fails { AgentError }
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
         | heme.workflow.WorkflowError.AdmissionRejected => false
     }
@@ -673,6 +682,9 @@ pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.Class
                     | heme.workflow.WorkflowError.StepFailed
                     | heme.workflow.WorkflowError.CompensationFailed
                     | heme.workflow.WorkflowError.JournalCorrupt
+                    | heme.workflow.WorkflowError.JournalConflict { .. }
+                    | heme.workflow.WorkflowError.JournalUnavailable { .. }
+                    | heme.workflow.WorkflowError.JournalFull { .. }
                     | heme.workflow.WorkflowError.AdmissionRejected => false
                 }
                 final_answer_opt = .Some(text)

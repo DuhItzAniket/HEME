@@ -107,7 +107,7 @@ priv fn check_zero_alloc_validators_and_errors(bad_long_id: str) -> bool {
         let tight = cfg.with_tighter_deadline(500u64)
         tight.deadline_ns == .Some(500u64)
     } catch {
-        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.JournalConflict { .. } | WorkflowError.JournalUnavailable { .. } | WorkflowError.JournalFull { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
     }
 
     let reject_ok = try {
@@ -115,7 +115,7 @@ priv fn check_zero_alloc_validators_and_errors(bad_long_id: str) -> bool {
         false
     } catch {
         WorkflowError.InvalidWorkflowId => true
-        WorkflowError.InvalidConfig | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
+        WorkflowError.InvalidConfig | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.JournalConflict { .. } | WorkflowError.JournalUnavailable { .. } | WorkflowError.JournalFull { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
     }
 
     let cls_ok = heme.core.ClassifyError.error_class(WorkflowError.DeadlineExceeded { deadline_ns: 10u64, now_ns: 20u64 }) == .Timeout
@@ -764,7 +764,7 @@ test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero 
         false
     } catch {
         WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.LimitReached { limit: 1u64, in_flight: 1u64 }
-        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.JournalConflict { .. } | WorkflowError.JournalUnavailable { .. } | WorkflowError.JournalFull { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
     }
     assert rejected_aimd
 
@@ -774,7 +774,7 @@ test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero 
         aimd.complete_ok(move lease, 1_000u64)?
         true
     } catch {
-        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => {
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.JournalConflict { .. } | WorkflowError.JournalUnavailable { .. } | WorkflowError.JournalFull { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => {
             aimd.cancel(move lease)
             false
         }
@@ -808,7 +808,7 @@ test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero 
         false
     } catch {
         WorkflowError.AdmissionRejected { cause } => cause == heme.t_reg.TregError.LimitReached { limit: 1u64, in_flight: 1u64 }
-        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
+        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.JournalCorrupt { .. } | WorkflowError.JournalConflict { .. } | WorkflowError.JournalUnavailable { .. } | WorkflowError.JournalFull { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } => false
     }
     assert over_q
     gov.complete(move tlease)
