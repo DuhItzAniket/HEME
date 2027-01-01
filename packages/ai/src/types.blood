@@ -92,6 +92,11 @@ priv fn check_tool_name_ai(name: str) fails { AiError } {
         | heme.agent.AgentError.ToolCapabilityDenied
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.DirectiveTooLarge { .. }
+        | heme.agent.AgentError.ReplayDiverged { .. }
+        | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.WorkflowStepLimit { .. }
+        | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
         | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => false

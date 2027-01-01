@@ -963,7 +963,8 @@ test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/repla
         mut wf_run,
         || {
             tick = tick + 1u64
-            if tick == 1u64 { 200u64 } else { 600u64 }
+            // Turn 0 reads the clock before and after the model call; the deadline passes after that.
+            if tick <= 2u64 { 200u64 } else { 600u64 }
         },
         |turn, _tr| {
             if turn == 0u64 {

@@ -1,0 +1,601 @@
+/// Regression tests for crash-resume, rollback and error feedback in the agent loop, driven the
+/// way a real provider behaves: a fresh `call_id` on every response. Zero `sleep()`.
+namespace heme.agent
+
+@derive(Copy, Eq, Show)
+priv enum FakeErr {
+    Down
+    Denied
+}
+
+impl heme.core.ClassifyError for FakeErr {
+    fn error_class(e: FakeErr) -> heme.core.ErrorClass {
+        match e {
+            .Down => .Transient
+            .Denied => .Forbidden
+        }
+    }
+}
+
+priv fn call(call_id: str, tool_name: str, args_json: str) -> Result<ModelDirective, FakeErr> {
+    .Ok(.InvokeTool {
+        call_id: call_id.clone(),
+        tool_name: tool_name.clone(),
+        args_json: args_json.clone(),
+        target_path: .None,
+        target_url: .None,
+        tokens_used: 10u64,
+    })
+}
+
+priv fn answer(text: str) -> Result<ModelDirective, FakeErr> {
+    .Ok(.FinalAnswer { text: text.clone(), tokens_used: 10u64 })
+}
+
+priv fn dagent_wf_cfg() -> heme.workflow.WorkflowConfig {
+    heme.workflow.WorkflowConfig { max_steps: 32u64, max_output_bytes: 64u64 }
+}
+
+priv fn new_run(id: str) -> heme.workflow.WorkflowRun fails { heme.workflow.WorkflowError } {
+    heme.workflow.WorkflowRun.new(id, dagent_wf_cfg(), agent_test_key(), 1u64)?
+}
+
+priv fn reopen(run: heme.workflow.WorkflowRun) -> heme.workflow.WorkflowRun fails { heme.workflow.WorkflowError } {
+    heme.workflow.WorkflowRun.resume(run.clone_journal(), dagent_wf_cfg(), agent_test_key())?
+}
+
+/// Registry with a rollback-capable tool, one without rollback, and one with a 64-byte name.
+priv fn dagent_tools() -> ToolRegistry fails { AgentError } {
+    let reg = ToolRegistry.with_defaults(agent_test_key())
+    let undoable = ToolCapabilities { compensatable: true }
+    reg.register(ToolSpec.new("reserve", "orders:write", "orders/stock", 64u64, undoable, 8u64)?)?
+    reg.register(ToolSpec.new("charge", "orders:write", "orders/pay", 64u64, undoable, 8u64)?)?
+    reg.register(ToolSpec.new("email", "orders:write", "orders/mail", 64u64, ToolCapabilities {}, 8u64)?)?
+    reg.register(ToolSpec.new(long_tool_name(), "orders:write", "orders/find", 64u64, undoable, 8u64)?)?
+    reg
+}
+
+priv fn long_tool_name() -> str {
+    std.text.repeat("t", MAX_TOOL_NAME_BYTES)
+}
+
+priv fn dagent_sandbox(deadline_ns: Option<u64>) -> AgentSandbox fails { heme.plasma.PlasmaError, heme.capabilities.CapError } {
+    build_standard_sandbox(agent_test_key(), "acme", "acme", deadline_ns, 8u64, 4_096u64)?
+}
+
+// ---------------------------------------------------------------------------
+// AI-02 / AI-14 / AI-19: identity comes from the turn, and decisions are journaled
+// ---------------------------------------------------------------------------
+
+test "AI-02: resuming with fresh provider call ids replays committed work and undoes nothing" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let execs: Vec<str> = Vec.new()
+    let undone = 0u64
+    let cfg = AgentConfig { compensate_on_fatal: false }
+
+    // Run 1: the reservation commits, then the provider goes away.
+    let run1 = new_run("wf-ai02")?
+    let res1 = run_agent_loop(
+        cfg, tools, policy, dagent_sandbox(.None)?, mut run1, 1u64,
+        |turn, _tr| if turn == 0u64 { call("toolu_1", "reserve", "{}") } else { Result<ModelDirective, FakeErr>.Err(.Down) },
+        |tool, _args| { execs.push(tool.clone()); Result<str, FakeErr>.Ok("r-1") },
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    assert res1 == .Err(.ModelFailed { class: .Transient })
+
+    // Run 2: default settings. A model that is asked again would answer with a new id.
+    let asked: Vec<u64> = Vec.new()
+    let run2 = reopen(run1)?
+    let res2 = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run2, 1u64,
+        |turn, tr| {
+            asked.push(turn)
+            assert tr[0u64] == .ToolObserved {
+                turn: 0u64,
+                call_id: "toolu_1",
+                tool_name: "reserve",
+                output: "r-1",
+                replayed: true,
+            }
+            if turn == 1u64 { call("toolu_2", "charge", "{}") } else { answer("done") }
+        },
+        |tool, _args| { execs.push(tool.clone()); Result<str, FakeErr>.Ok("c-1") },
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    let ok = match res2 {
+        .Ok(r) => r.final_answer == "done"
+            && r.tool_calls_replayed == 1u64
+            && r.tool_calls_executed == 1u64
+            && r.workflow_status == .Completed
+        .Err(_) => false
+    }
+    assert ok
+    assert asked == [1u64, 2u64].to_vec()
+    assert execs == ["reserve", "charge"].to_vec()
+    assert undone == 0u64
+}
+
+/// Two tool calls with one mistake in between. `salt` changes every call id.
+priv fn script(turn: u64, salt: u64) -> Result<ModelDirective, FakeErr> {
+    match turn {
+        0u64 => call("id-$salt-0", "reserve", "{\"n\":1}")
+        1u64 => call("id-$salt-1", "no_such_tool", "{}")
+        2u64 => call("id-$salt-2", "charge", "{\"n\":2}")
+        _ => answer("done")
+    }
+}
+
+test "AI-02: a run stopped after any journal event finishes with each recorded tool run once" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let full = new_run("wf-cut")?
+    let runs = 0u64
+    let first = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut full, 1u64,
+        |turn, _tr| script(turn, 0u64),
+        |_tool, _args| { runs = runs + 1u64; Result<str, FakeErr>.Ok("ok") },
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert runs == 2u64 && first is .Ok(_)
+    let events = full.journal().events()
+
+    for cut in 1u64..=events.len() {
+        let done_before = 0u64
+        for i in 0u64..cut {
+            if events[i] is .StepCompleted { .. } {
+                done_before = done_before + 1u64
+            }
+        }
+        let prefix = heme.workflow.WorkflowJournal.from_events(events[0u64..cut].to_vec())?
+        let run = heme.workflow.WorkflowRun.resume(move prefix, dagent_wf_cfg(), agent_test_key())?
+        let reruns = 0u64
+        let undone = 0u64
+        let res = run_agent_loop(
+            AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+            |turn, _tr| script(turn, cut),
+            |_tool, _args| { reruns = reruns + 1u64; Result<str, FakeErr>.Ok("ok") },
+            |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+        )
+        let ok = match res {
+            .Ok(r) => r.final_answer == "done" && r.tool_errors == 1u64 && r.workflow_status == .Completed
+            .Err(_) => false
+        }
+        assert ok
+        assert reruns == 2u64 - done_before
+        assert undone == 0u64
+    }
+}
+
+test "AI-02: a journal from before directives were recorded is refused, and nothing is undone" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let old = heme.workflow.WorkflowJournal.new("wf-old-agent", 1u64)?
+    old.append(.StepCompleted { seq: 1u64, step_name: "reserve:toolu_1", output: "r-1" })?
+    let run = heme.workflow.WorkflowRun.resume(move old, dagent_wf_cfg(), agent_test_key())?
+    let asked = 0u64
+    let execs = 0u64
+    let undone = 0u64
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |_turn, _tr| { asked = asked + 1u64; call("toolu_2", "reserve", "{}") },
+        |_tool, _args| { execs = execs + 1u64; Result<str, FakeErr>.Ok("") },
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    assert res == .Err(.ReplayDiverged { seq: 1u64 })
+    assert asked == 0u64 && execs == 0u64 && undone == 0u64
+    assert run.status() == .Running
+    assert !heme.core.ClassifyError.is_retryable(AgentError.ReplayDiverged { seq: 1u64 })
+}
+
+test "AI-14: on resume the journaled arguments are used, not what the model would say now" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    // The decision is journaled, and the process dies before the tool starts.
+    let run1 = new_run("wf-ai14")?
+    let _ = run_agent_loop(
+        AgentConfig { compensate_on_fatal: false }, tools, policy, dagent_sandbox(.None)?, mut run1, 1u64,
+        |turn, _tr| if turn == 0u64 { call("call_0", "charge", "{\"usd\":5}") } else { Result<ModelDirective, FakeErr>.Err(.Down) },
+        |_tool, _args| Result<str, FakeErr>.Ok("charged 5"),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    let cut = heme.workflow.WorkflowJournal.from_events(run1.journal().events()[0u64..2u64].to_vec())?
+    let run2 = heme.workflow.WorkflowRun.resume(move cut, dagent_wf_cfg(), agent_test_key())?
+    let seen: Vec<str> = Vec.new()
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run2, 1u64,
+        |turn, _tr| if turn == 0u64 { call("call_0", "charge", "{\"usd\":999}") } else { answer("ok") },
+        |_tool, args| { seen.push(args.clone()); Result<str, FakeErr>.Ok("charged") },
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res is .Ok(_)
+    assert seen == ["{\"usd\":5}"].to_vec()
+}
+
+test "AI-19: a 64-byte tool name works with a provider-length call id" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let run = new_run("wf-ai19")?
+    let undone: Vec<str> = Vec.new()
+    let res = run_agent_loop(
+        AgentConfig { max_turns: 3u64, max_tool_errors: 0u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 {
+            call("toolu_01A09q90qw90lq917835lq9x", long_tool_name(), "{}")
+        } else {
+            call("toolu_01B", "missing", "{}")
+        },
+        |_tool, _args| Result<str, FakeErr>.Ok("found"),
+        |step, _out| { undone.push(step.clone()); Result<(), FakeErr>.Ok(()) },
+    )
+    assert res == .Err(.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .NotFound })
+    assert undone == [std.text.concat(long_tool_name(), ":t0")].to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Durable loop: commits before effects, resumes rollback
+// ---------------------------------------------------------------------------
+
+test "run_agent_loop_durable gives tools a stable key and stores each step before the next" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    provide { heme.workflow.MemoryJournal(agent_test_key(), 4u64) } {
+        let keys: Vec<str> = Vec.new()
+        let sb = dagent_sandbox(.None)?
+        let run = heme.workflow.WorkflowRun.open_durable("wf-live", dagent_wf_cfg(), agent_test_key(), 1u64)?
+        let res = run_agent_loop_durable(
+            AgentConfig {}, tools, policy, sb, mut run, || 1u64,
+            |turn, _tr| if turn == 0u64 { call("a", "charge", "{}") } else { answer("paid") },
+            |inv| {
+                // By the time a tool runs, the decision and the attempt are both stored.
+                let stored = match try heme.workflow.JournalStore.load_journal("wf-live") {
+                    .Ok(.Some(j)) => j.len()
+                    _ => 0u64
+                }
+                assert stored == 3u64
+                assert inv.attempt == 1u64 && inv.tool_name == "charge" && inv.call_id == "a"
+                keys.push(inv.idempotency_key.clone())
+                Result<str, FakeErr>.Ok("ok")
+            },
+            |_step| Result<(), FakeErr>.Ok(()),
+        )
+        assert res is .Ok(_)
+        assert keys == ["wf-live/charge:t0"].to_vec()
+        assert heme.workflow.JournalStore.load_journal("wf-live")? == .Some(run.clone_journal())
+        assert run.status() == .Completed
+    }
+}
+
+test "a second agent on the same workflow stops before its tool runs, without rolling back" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    provide { heme.workflow.MemoryJournal(agent_test_key(), 4u64) } {
+        let late = heme.workflow.WorkflowRun.open_durable("wf-two", dagent_wf_cfg(), agent_test_key(), 1u64)?
+        let winner = heme.workflow.WorkflowRun.open_durable("wf-two", dagent_wf_cfg(), agent_test_key(), 1u64)?
+        let execs = 0u64
+        let undone = 0u64
+        for who in 0u64..2u64 {
+            let res = if who == 0u64 {
+                run_agent_loop_durable(
+                    AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut winner, || 1u64,
+                    |turn, _tr| if turn == 0u64 { call("w", "charge", "{}") } else { answer("paid") },
+                    |_inv| { execs = execs + 1u64; Result<str, FakeErr>.Ok("ok") },
+                    |_step| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+                )
+            } else {
+                run_agent_loop_durable(
+                    AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut late, || 1u64,
+                    |turn, _tr| if turn == 0u64 { call("l", "charge", "{}") } else { answer("paid") },
+                    |_inv| { execs = execs + 1u64; Result<str, FakeErr>.Ok("ok") },
+                    |_step| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+                )
+            }
+            if who == 1u64 {
+                assert res == .Err(.JournalFailed { class: .Conflict })
+            }
+        }
+        assert execs == 1u64 && undone == 0u64
+    }
+}
+
+test "a run stopped part-way through rollback resumes the rollback, not the model" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    provide { heme.workflow.MemoryJournal(agent_test_key(), 4u64) } {
+        let undone: Vec<str> = Vec.new()
+        let run = heme.workflow.WorkflowRun.open_durable("wf-back", dagent_wf_cfg(), agent_test_key(), 1u64)?
+        // Undoing `charge` is stored; undoing `reserve` fails with a retryable error.
+        let res1 = run_agent_loop_durable(
+            AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, || 1u64,
+            |turn, _tr| match turn {
+                0u64 => call("a", "reserve", "{}")
+                1u64 => call("b", "charge", "{}")
+                _ => Result<ModelDirective, FakeErr>.Err(.Denied)
+            },
+            |_inv| Result<str, FakeErr>.Ok("ok"),
+            |step| {
+                undone.push(step.step_name.clone())
+                if step.step_name == "reserve:t0" { Result<(), FakeErr>.Err(.Down) } else { Result<(), FakeErr>.Ok(()) }
+            },
+        )
+        assert res1 == .Err(.CompensationFailed { compensated_steps: 1u64, cause_class: .Forbidden })
+
+        let asked = 0u64
+        let again = heme.workflow.WorkflowRun.open_durable("wf-back", dagent_wf_cfg(), agent_test_key(), 2u64)?
+        let res2 = run_agent_loop_durable(
+            AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut again, || 1u64,
+            |_turn, _tr| { asked = asked + 1u64; answer("all good") },
+            |_inv| Result<str, FakeErr>.Ok("ok"),
+            |step| { undone.push(step.step_name.clone()); Result<(), FakeErr>.Ok(()) },
+        )
+        assert res2 == .Err(.CompensatedAfterFailure { compensated_steps: 2u64, cause_class: .Forbidden })
+        assert asked == 0u64
+        assert undone == ["charge:t1", "reserve:t0", "reserve:t0"].to_vec()
+        assert again.status() == .Compensated
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-13 / AI-15: deadline after the model call; Ok only when the workflow completed
+// ---------------------------------------------------------------------------
+
+test "AI-13: a tool requested before the deadline does not start after it" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let clock = std.sync.Atomic.new(1u64)
+    let execs = 0u64
+    let run = new_run("wf-ai13")?
+    let res = run_agent_loop_with_clock(
+        AgentConfig {}, tools, policy, dagent_sandbox(.Some(5_000u64))?, mut run,
+        || clock.load(.Acquire),
+        |_turn, _tr| { clock.store(99_000u64, .Release); call("slow", "charge", "{}") },
+        |_tool, _args| { execs = execs + 1u64; Result<str, FakeErr>.Ok("") },
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res == .Err(.DeadlineExceeded)
+    assert execs == 0u64
+
+    // Recorded work still replays after the deadline; only new work is refused.
+    let run1 = new_run("wf-ai13-replay")?
+    let _ = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run1, 1u64,
+        |turn, _tr| if turn == 0u64 { call("a", "charge", "{}") } else { answer("paid") },
+        |_tool, _args| Result<str, FakeErr>.Ok("ok"),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    let again = reopen(run1)?
+    let replayed = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.Some(5_000u64))?, mut again, 99_000u64,
+        |_turn, _tr| Result<ModelDirective, FakeErr>.Err(.Down),
+        |_tool, _args| Result<str, FakeErr>.Err(.Down),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    let same = match replayed {
+        .Ok(r) => r.final_answer == "paid" && r.tool_calls_replayed == 1u64
+        .Err(_) => false
+    }
+    assert same
+}
+
+test "AI-15: an answer the workflow cannot accept as its end is not reported as success" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    // History holds a reservation the recorded answer knows nothing about.
+    let j = heme.workflow.WorkflowJournal.new("wf-ai15", 1u64)?
+    let said = ModelDirective.FinalAnswer { text: "nothing was reserved", tokens_used: 1u64 }
+    j.append(.ValueRecorded { name: "model:t0", value: std.json.encode<ModelDirective>(said) })?
+    j.append(.StepCompleted { seq: 1u64, step_name: "reserve:t0", output: "r-1" })?
+    let run = heme.workflow.WorkflowRun.resume(move j, dagent_wf_cfg(), agent_test_key())?
+    let undone = 0u64
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |_turn, _tr| answer("unused"),
+        |_tool, _args| Result<str, FakeErr>.Ok(""),
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    assert res == .Err(.ReplayDiverged { seq: 1u64 })
+    assert undone == 0u64 && run.status() == .Running
+}
+
+// ---------------------------------------------------------------------------
+// AI-12 / AI-16 / AI-31: what rollback does and reports
+// ---------------------------------------------------------------------------
+
+test "AI-12: a tool whose output is too large keeps its budget charge and is rolled back" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let sb = dagent_sandbox(.None)?
+    let run = new_run("wf-ai12")?
+    let undone: Vec<str> = Vec.new()
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, sb, mut run, 1u64,
+        |_turn, _tr| call("a", "charge", "{}"),
+        |_tool, _args| Result<str, FakeErr>.Ok(std.text.repeat("x", 65u64)),
+        |step, out| {
+            assert out.len() == 64u64
+            undone.push(step.clone())
+            Result<(), FakeErr>.Ok(())
+        },
+    )
+    assert res == .Err(.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .BudgetExceeded })
+    assert undone == ["charge:t0"].to_vec()
+    assert sb.tool_budget.remaining_calls() == 7u64
+}
+
+test "AI-16: a tool with no rollback is journaled as skipped and the run ends PartiallyCompensated" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let run = new_run("wf-ai16")?
+    let undone = 0u64
+    let res = run_agent_loop(
+        AgentConfig { max_tool_errors: 0u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 { call("a", "email", "{}") } else { call("b", "missing", "{}") },
+        |_tool, _args| Result<str, FakeErr>.Ok("sent"),
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    assert res == .Err(.ToolNotRegistered)
+    assert undone == 0u64
+    assert run.status() == .PartiallyCompensated
+    let snap = run.snapshot()?
+    assert snap.skipped_steps == 1u64 && snap.compensated_steps == 0u64
+}
+
+test "AI-31: CompensationFailed counts only the steps that were undone" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let run = new_run("wf-ai31")?
+    let res = run_agent_loop(
+        AgentConfig { max_tool_errors: 0u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, _tr| match turn {
+            0u64 => call("a", "reserve", "{}")
+            1u64 => call("b", "charge", "{}")
+            _ => call("c", "missing", "{}")
+        },
+        |_tool, _args| Result<str, FakeErr>.Ok(""),
+        |step, _out| if step == "charge:t1" { Result<(), FakeErr>.Ok(()) } else { Result<(), FakeErr>.Err(.Denied) },
+    )
+    assert res == .Err(.CompensationFailed { compensated_steps: 1u64, cause_class: .NotFound })
+    assert run.status() == .Failed
+}
+
+// ---------------------------------------------------------------------------
+// AI-20 / AI-28: error classes survive, and the model sees its own mistakes
+// ---------------------------------------------------------------------------
+
+test "AI-20: a permanent tool or model error is not reported as retryable" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let strict = AgentConfig { max_tool_errors: 0u64 }
+    let run = new_run("wf-ai20")?
+    let res = run_agent_loop(
+        strict, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 { call("a", "reserve", "{}") } else { call("b", "charge", "{}") },
+        |tool, _args| if tool == "charge" { Result<str, FakeErr>.Err(.Denied) } else { Result<str, FakeErr>.Ok("") },
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res == .Err(.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Forbidden })
+
+    let run2 = new_run("wf-ai20-model")?
+    let calls = 0u64
+    let res2 = run_agent_loop(
+        AgentConfig { max_model_retries: 2u64 }, tools, policy, dagent_sandbox(.None)?, mut run2, 1u64,
+        |_turn, _tr| { calls = calls + 1u64; Result<ModelDirective, FakeErr>.Err(.Denied) },
+        |_tool, _args| Result<str, FakeErr>.Ok(""),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res2 == .Err(.ModelFailed { class: .Forbidden })
+    assert calls == 1u64
+}
+
+test "AI-28: the model is told about its mistakes and can correct them without losing work" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let run = new_run("wf-ai28")?
+    let undone = 0u64
+    let model_calls = 0u64
+    let res = run_agent_loop(
+        AgentConfig { max_model_retries: 1u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, tr| {
+            model_calls = model_calls + 1u64
+            match turn {
+                0u64 => call("a", "reserve", "{}")
+                1u64 => call("b", "chrage", "{}")
+                2u64 => {
+                    assert tr[1u64] == .ToolFailed {
+                        turn: 1u64, call_id: "b", tool_name: "chrage",
+                        reason: .UnknownTool, class: .NotFound, replayed: false,
+                    }
+                    call("c", "charge", "not json")
+                }
+                3u64 => {
+                    assert tr[2u64] is .ToolFailed { reason: .InvalidArguments, .. }
+                    call("d", "charge", "{\"card\":1}")
+                }
+                4u64 => {
+                    assert tr[3u64] is .ToolFailed { reason: .ExecutionFailed, class: .Forbidden, .. }
+                    // One provider hiccup, then the same turn goes on.
+                    if model_calls == 5u64 { Result<ModelDirective, FakeErr>.Err(.Down) } else { call("e", "charge", "{\"card\":2}") }
+                }
+                _ => answer("done")
+            }
+        },
+        |_tool, args| if args == "{\"card\":1}" { Result<str, FakeErr>.Err(.Denied) } else { Result<str, FakeErr>.Ok("ok") },
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    let ok = match res {
+        .Ok(r) => r.final_answer == "done" && r.tool_errors == 3u64 && r.tool_calls_executed == 2u64
+        .Err(_) => false
+    }
+    assert ok && undone == 0u64
+    assert run.snapshot()?.completed_steps == 2u64
+}
+
+test "AI-28: tool errors stay bounded, and denials end the run unless fed back" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let asked = 0u64
+    let run = new_run("wf-ai28-bound")?
+    let res = run_agent_loop(
+        AgentConfig { max_turns: 9u64, max_tool_errors: 2u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |_turn, _tr| { asked = asked + 1u64; call("a", "missing", "{}") },
+        |_tool, _args| Result<str, FakeErr>.Ok(""),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res == .Err(.ToolNotRegistered) && asked == 3u64
+
+    let other = build_standard_sandbox(agent_test_key(), "acme", "beta", .None, 4u64, 1_024u64)?
+    for feed_back in [false, true] {
+        let turns = 0u64
+        let drun = new_run("wf-ai28-deny")?
+        let dres = run_agent_loop(
+            AgentConfig { feed_back_denials: feed_back }, tools, policy, other, mut drun, 1u64,
+            |turn, _tr| { turns = turns + 1u64; if turn == 0u64 { call("a", "charge", "{}") } else { answer("sorry") } },
+            |_tool, _args| Result<str, FakeErr>.Ok(""),
+            |_step, _out| Result<(), FakeErr>.Ok(()),
+        )
+        if feed_back {
+            assert dres is .Ok(_) && turns == 2u64
+        } else {
+            assert dres == .Err(.ToolAuthDenied) && turns == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+test "SPEC-04: max_arg_bytes accepts arguments of exactly the limit and refuses one more byte" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    for extra in 0u64..2u64 {
+        let args = "{\"k\":\"${std.text.repeat("x", 56u64 + extra)}\"}"
+        assert args.len() == 64u64 + extra
+        let run = new_run("wf-args")?
+        let execs = 0u64
+        let res = run_agent_loop(
+            AgentConfig { max_tool_errors: 0u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+            |turn, _tr| if turn == 0u64 { call("a", "charge", args) } else { answer("ok") },
+            |_tool, _args| { execs = execs + 1u64; Result<str, FakeErr>.Ok("") },
+            |_step, _out| Result<(), FakeErr>.Ok(()),
+        )
+        if extra == 0u64 {
+            assert res is .Ok(_) && execs == 1u64
+        } else {
+            assert res == .Err(.ToolInputUnsafe) && execs == 0u64
+        }
+    }
+}
+
+test "a directive too large to journal is refused before anything acts on it" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let run = new_run("wf-huge")?
+    let res = run_agent_loop(
+        AgentConfig { token_budget_capacity: 1_000_000u64 }, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |_turn, _tr| answer(std.text.repeat("x", heme.workflow.MAX_RECORDED_VALUE_BYTES)),
+        |_tool, _args| Result<str, FakeErr>.Ok(""),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res is .Err(.DirectiveTooLarge { .. })
+    assert run.journal().len() == 1u64
+}
