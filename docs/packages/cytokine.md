@@ -316,7 +316,7 @@ pub fn wait_one_event(
 - **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
 - **Test Engines:**
   - `blood test packages/cytokine` (auto): pure `TopicConfig`/`EventEnvelope` `std.Tape` property tests route to the Blood **VM**, while `Channel`/`Mutex`/`PoolTasks` tests route to **native**.
-  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all 19 tests execute cleanly with `0` failures, including the mixed timed/plain publisher stress test in [`timed_publish_tests.blood`](../../packages/cytokine/src/timed_publish_tests.blood).
+  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all 23 tests execute cleanly with `0` failures, including the mixed timed/plain publisher stress test in [`timed_publish_tests.blood`](../../packages/cytokine/src/timed_publish_tests.blood).
 - **Operating Systems:** Pure Blood `std.sync` primitives—portable across Linux x86-64/ARM64, macOS ARM64, and Windows x86-64.
 
 ---

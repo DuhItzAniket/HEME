@@ -395,7 +395,9 @@ test "RESIL-05: draining the queue once wakes every publish that then has room, 
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for payload in 3u64..5u64 {
                 let t = fork {
-                    match try h.publish_timeout(payload, .None, payload, LONG_NS) {
+                    // No time limit: a missed wake-up hangs the test, where a limit would hide it
+                    // behind the final attempt.
+                    match try h.publish_timeout(payload, .None, payload, std.u64.MAX) {
                         .Ok(rep) => { let _ = delivered.fetch_add(rep.delivered, .AcqRel) }
                         .Err(_) => ()
                     }

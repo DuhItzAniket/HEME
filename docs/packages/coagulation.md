@@ -251,10 +251,10 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 ## 11. Compatibility
 
 - **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and full test pass (`0` failed, `0` skipped, `0` refused):
-  - `blood test packages/coagulation` (`19/19`)
-  - `blood test --engine native packages/coagulation` (`19/19`)
-  - `blood test --guard packages/coagulation` (`19/19`)
-  - `blood test --engine vm packages/coagulation` (`17/19`: all pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
+  - `blood test packages/coagulation` (`20/20`)
+  - `blood test --engine native packages/coagulation` (`20/20`)
+  - `blood test --guard packages/coagulation` (`20/20`)
+  - `blood test --engine vm packages/coagulation` (`18/20`: all pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.coagulation` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---

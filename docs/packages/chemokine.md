@@ -267,11 +267,11 @@ All validation and routing failures return typed `ChemokineError` values mapped 
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and **13/13** tests passing (0 skipped, 0 refused) across ALL four test engines:
-  - `blood test packages/chemokine` (`21/21`, incl. 3 `std.Tape` property tests, the closed-loop balancing simulations in [`closed_loop_tests.blood`](../../packages/chemokine/src/closed_loop_tests.blood), and `@budget(max_heap_allocs: 0)`)
-  - `blood test --engine vm packages/chemokine` (`21/21`)
-  - `blood test --engine native packages/chemokine` (`21/21`)
-  - `blood test --guard packages/chemokine` (`21/21`)
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and **23/23** tests passing (0 skipped, 0 refused) across ALL four test engines:
+  - `blood test packages/chemokine` (`23/23`, incl. 3 `std.Tape` property tests, the closed-loop balancing simulations in [`closed_loop_tests.blood`](../../packages/chemokine/src/closed_loop_tests.blood), and `@budget(max_heap_allocs: 0)`)
+  - `blood test --engine vm packages/chemokine` (`23/23`)
+  - `blood test --engine native packages/chemokine` (`23/23`)
+  - `blood test --guard packages/chemokine` (`23/23`)
 - **Workspace Security Gate:** Passes `python tools/verify_workspace.py --strict-security` with zero violations.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.chemokine` is `0.1.0`; signatures may evolve prior to `1.0`.
 
