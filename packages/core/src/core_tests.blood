@@ -1297,7 +1297,7 @@ priv fn first_misjudged(table: [str], want: bool, as_value: bool) -> str {
 }
 
 test "CORE-01/CORE-02/CORE-05: one table decides which keys are secret" {
-    let secret: [str; 74] = [
+    let secret: [str; 77] = [
         // Names every package already knew.
         "authorization", "Authorization_Bearer", "bearer", "jwt", "JWT_SIGNING_KEY", "X-JWT-Assertion",
         "password", "db_password_3", "passwd", "cookie", "Set-Cookie", "client_secret", "secret",
@@ -1312,16 +1312,17 @@ test "CORE-01/CORE-02/CORE-05: one table decides which keys are secret" {
         "PGP_KEY", "ssh_key", "tls.key", "account_key", "webhook_keys", "connection_string",
         "ConnectionString", "db.conn_str", "auth", "proxy.auth", "REDIS_AUTH", "pin", "user.pin", "pin_code",
         "password_pin", "otp", "mfa_otp", "keys.private", "auth.tokens", "api_tokens", "secrets.window",
+        "input.api_tokens", "max_api_tokens", "context.user_sessions",
     ]
     assert first_misjudged(secret, true, false) == ""
 
-    let public: [str; 56] = [
+    let public: [str; 57] = [
         "", "...", "region", "server.port", "database.host", "database.url", "route", "status",
         "max_tokens", "ai.max_tokens", "maxTokens", "MAX_TOKENS", "prompt_tokens", "total_tokens",
         "tokens_used", "tokens_per_minute", "token_budget", "token_count", "token_bucket", "tokenizer",
         "tokenizer_path", "Tokenization.mode",
         "session_ttl", "ai.session_ttl", "session.timeout", "session_timeout_ms", "max_sessions",
-        "active_sessions", "jwt_ttl", "cookie_max_age", "password_length", "secret_max_bytes",
+        "active_sessions", "max_concurrent_sessions", "jwt_ttl", "cookie_max_age", "password_length", "secret_max_bytes",
         "private_ttl", "cache.private_ttl", "private_network", "is_private", "allow_private",
         "bypass", "by_pass", "passthrough", "pass_through", "compass", "passenger", "first_passage",
         "pinned", "pin_version", "spinner", "opinion", "author", "authority", "auth.enabled", "require_auth",
