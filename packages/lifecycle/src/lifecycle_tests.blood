@@ -820,13 +820,23 @@ test "CORE-08: a drain requested before startup is remembered, so the service ne
 
 test "CORE-08: a request racing mark_starting and mark_ready always ends in Draining (PoolTasks)" {
     provide { std.tasks.PoolTasks } {
-        for _ in 0u64..200u64 {
+        for i in 0u64..200u64 {
             let c = DrainCoordinator.new()
             scope {
-                let t = fork { c.request_drain() }
-                let _ = try c.mark_starting()
-                let _ = try c.mark_ready()
-                let _ = t.join()
+                // Alternate which side is forked, so that either one gets to run first.
+                if i % 2u64 == 0u64 {
+                    let t = fork { c.request_drain() }
+                    let _ = try c.mark_starting()
+                    let _ = try c.mark_ready()
+                    let _ = t.join()
+                } else {
+                    let t = fork {
+                        let _ = try c.mark_starting()
+                        let _ = try c.mark_ready()
+                    }
+                    let _ = c.request_drain()
+                    let _ = t.join()
+                }
             }
             assert c.is_draining() && !c.is_ready()
         }

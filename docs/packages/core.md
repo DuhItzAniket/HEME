@@ -178,7 +178,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
   - `TokenBudget.try_spend(mut b: TokenBudget, cost: u64) -> bool`
   - `TokenBudget.spend(mut b: TokenBudget, cost: u64) fails { CoreError }`
   - `TokenBudget.refund(mut b: TokenBudget, amount: u64)`
-  - `TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError }`
+  - `TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError }` (the child starts full with `min(child_max, b.remaining())` tokens; that is also its capacity, `0` when `b` is exhausted)
 - **`pub struct BoundedCounter`** (`@derive(Copy, Eq, Show)`):
   - `BoundedCounter.new(min_val: u64, max_val: u64, initial: u64) -> BoundedCounter fails { CoreError }`
   - `BoundedCounter.value(c: BoundedCounter) -> u64`, `min_value`, `max_value`, `is_at_min`, `is_at_max`
@@ -194,6 +194,25 @@ All public symbols below match live `blood map --docs packages/core` output on `
 - **Free helpers:**
   - `ratio_bps_floor(numerator: u64, denominator: u64) -> u64 fails { CoreError }`
   - `secure_map_with_key<K: std.Eq + std.SipHash, V>(key: std.crypto.SipKey) -> std.SecureMap<K, V>`
+
+### 5.5 Secret Classification (`packages/core/src/secrets.blood`)
+
+- `is_sensitive_key(key: str) -> bool`: is this setting, field, or header *named* like a credential?
+- `value_has_credentials(value: str) -> bool`: does this value *contain* a credential, whatever its name is?
+
+This is the only secret list in HEME. `heme.config`, `heme.plasma`, `heme.observability`, and `heme.memory` call it, so a name added here is protected in all four. Both functions are allocation-free and ASCII case-insensitive.
+
+| Rule | Secret | Not secret |
+|---|---|---|
+| Long names match anywhere, with or without separators | `password`, `client_secret`, `X-Api-Key`, `accessKey`, `passphrase`, `jwt`, `hmac`, `connection_string` | |
+| Short names match whole words, split on separators and camelCase | `DB_PWD`, `smtp.pass`, `dsn`, `pgp_key`, `tls.key` | `bypass`, `pass_through`, `routing_key`, `tls.key_path` |
+| `auth`, `pin`, `otp`, and `private` match as the last word | `redis.auth`, `user.pin` | `auth.enabled`, `require_auth`, `pin_version`, `private_network` |
+| `token` and `session` match unless they are counted | `auth.token`, `sessionId`, `auth.tokens` | `max_tokens`, `tokens_used`, `active_sessions`, `tokenizer` |
+| A final quantity word makes the key public | | `session_ttl`, `token_budget`, `password_length` |
+
+`value_has_credentials` recognises URLs with userinfo (`redis://:pw@cache`), `name=value` pairs with a secret name (`host=db password=pw`, `?api_key=...`), and PEM private keys.
+
+Both are heuristics that reduce accidents. They cannot recognise a bare secret under an innocent name, and they keep ambiguous names such as `token_url` and `jwt_issuer` secret. Wrap real secrets in `std.Redacted<str>`.
 
 ---
 
@@ -218,7 +237,7 @@ flowchart LR
 ### Key Invariants
 
 - **Conservation (`TokenBudget`):** `b.spent() + b.remaining() == b.capacity()` and `b.remaining() <= b.capacity()` hold after every operation, including failed `spend()`/`try_spend()` calls (which leave `b` untouched) and `narrow()`.
-- **Monotonic Narrowing (`ByteLimit`, `TimeoutPolicy`, `TokenBudget`):** Child limits can only tighten or maintain ceilings; they can never widen a parent bound.
+- **Monotonic Narrowing (`ByteLimit`, `TimeoutPolicy`, `TokenBudget`):** Child limits can only tighten or maintain ceilings; they can never widen a parent bound. A `TokenBudget` child can never be refunded above what its parent had left when it was narrowed, but it is a copy: what the child spends is not debited from the parent.
 - **Health Homomorphism (`HealthStatus.combine`):** `combine` is commutative, associative, and idempotent with identity `.Healthy` and absorbing element `.Unhealthy`, satisfying `is_live(combine(a, b)) == (is_live(a) && is_live(b))` and `is_ready(combine(a, b)) == (is_ready(a) && is_ready(b))`.
 - **Overflow-Free Basis-Point Math:** `BasisPoints` enforces `denominator <= MAX_SAFE_RATE_DENOM` (`10^12`) and `numerator <= denominator`, keeping `numerator * 10_000` and `denominator * threshold` strictly `<= 10^16 << std.u64.MAX` with zero floating-point non-determinism.
 
