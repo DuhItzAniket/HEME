@@ -13,7 +13,7 @@
 `heme.chemokine` is Project HEME's pure, zero-capability service discovery registry and deterministic load-balancing library. In plain engineering terms, it manages backend service endpoints, tracks real-time latency and active-request pressure using overflow-free integer arithmetic, enforces health/outlier-ejection filtering and availability-zone affinity, and steers traffic via three zero-allocation load-balancing algorithms:
 
 1. **HashDoS-Safe, Cardinality-Bounded Endpoint Registry (`registry.blood`):** `EndpointConfig`, `Endpoint`, and `EndpointRegistry` backed by keyed `std.SecureMap` (SipHash-1-3) with a strict `max_endpoints` ceiling (`1..=4_096`), O(1) live state updates (`set_health`, `set_weight`, `eject`, `restore`, `acquire_request`, `release_request`, `record_rtt`), fixed-point `u64` EWMA RTT tracking (`heme.core.BasisPoints` smoothing factor), and automatic zone-preference failover (`zone_preferred_candidates`).
-2. **Power-of-Two-Choices + EWMA (`select_p2c_ewma` in `balancer.blood`):** Deterministic SplitMix64 sampling of two distinct routable endpoints, choosing the lower overflow-free integer load score `((min(active_requests + 1, 10^6)) * clamp(ewma_rtt_ns, 1, 10^12)) / weight` with automatic local-zone preference and cross-zone failover.
+2. **Power-of-Two-Choices + EWMA (`select_p2c_ewma` in `balancer.blood`):** Deterministic SplitMix64 sampling of two distinct routable endpoints, choosing the lower overflow-free integer load score `((min(active_requests + 1, 10^6)) * clamp(ewma_rtt_ns, 1, 10^12)) / weight` with automatic local-zone preference and cross-zone failover. The score of an idle endpoint ages, so a once-slow endpoint is tried again (see [Re-trying idle endpoints](#re-trying-idle-endpoints)).
 3. **Nginx-Style Smooth Weighted Round-Robin (`WrrCursor`, `select_weighted_round_robin`, `select_weighted_round_robin_in_zone` in `balancer.blood`):** Interleaves weighted traffic evenly without burst clumping (e.g., weights `(5, 1, 1)` produce the exact smooth cycle `A, A, B, A, C, A, A`), automatically skips unhealthy or ejected endpoints, and performs zero heap allocations once `WrrCursor.with_capacity` is sized.
 4. **Keyed Weighted Rendezvous / HRW Consistent Hashing (`select_rendezvous_hash`, `select_rendezvous_hash_in_zone` in `balancer.blood`):** Uses caller-supplied `std.crypto.SipKey` (SipHash-1-3, HashDoS-safe) combined with a 17-point linear-interpolated Q16 integer `-ln(U)` weighted score (zero floats, zero heap allocations) guaranteeing insertion-order independence and minimal disruption when endpoints are added, removed, or ejected.
 
@@ -83,6 +83,7 @@ All public symbols below match live `blood map --docs packages/chemokine` output
 | `MAX_ADDRESS_BYTES` | `u64` | `256` | Maximum allowed byte length for an endpoint `address` string (printable non-whitespace ASCII `0x21..=0x7E`). |
 | `MAX_ZONE_BYTES` | `u64` | `64` | Maximum allowed byte length for an endpoint `zone` identifier (`[A-Za-z0-9._-]`, may be empty `""`). |
 | `DEFAULT_EWMA_DECAY_BPS` | `u64` | `2_000` | Default EWMA smoothing factor in basis points (`2_000` bps = `20.00%` weight on each new RTT sample). |
+| `STALE_HALF_LIFE_SAMPLES` | `u64` | `32` | RTT samples per registered endpoint after which the score of an endpoint that contributed none is halved. |
 | `MAX_SAFE_EWMA_RTT_NS` | `u64` | `1_000_000_000_000` | Safe ceiling (`10^12` ns = 1,000 s) ensuring fixed-point EWMA updates and `load_score` never overflow `u64`. |
 
 ### 5.2 Error Taxonomy (`packages/chemokine/src/error.blood`)
@@ -101,7 +102,7 @@ All public symbols below match live `blood map --docs packages/chemokine` output
   - `EndpointConfig.with_initial_rtt(cfg: EndpointConfig, initial_rtt_ns: u64) -> EndpointConfig`
   - `EndpointConfig.with_health(cfg: EndpointConfig, health: heme.core.HealthStatus) -> EndpointConfig`
 - **`pub struct Endpoint`** (`@derive(Eq, Show)`):
-  - Fields: `pub id: heme.core.ComponentId`, `pub address: str`, `pub zone: str`, `pub weight: u64`, `pub health: heme.core.HealthStatus`, `pub ejected: bool`, `pub active_requests: u64`, `pub ewma_rtt_ns: u64`, `pub rtt_samples: u64`.
+  - Fields: `pub id: heme.core.ComponentId`, `pub address: str`, `pub zone: str`, `pub weight: u64`, `pub health: heme.core.HealthStatus`, `pub ejected: bool`, `pub active_requests: u64`, `pub ewma_rtt_ns: u64`, `pub rtt_samples: u64`, `pub generation: u64`.
   - `Endpoint.is_routable(ep: Endpoint) -> bool` — `!ep.ejected && ep.health.is_ready()` (`Healthy` or `Degraded`).
   - `Endpoint.load_score(ep: Endpoint) -> u64` — pure overflow-free `((min(active_requests + 1, 10^6)) * clamp(ewma_rtt_ns, 1, 10^12)) / weight`.
 - **`pub struct EndpointRegistry`** (keyed `std.SecureMap` + cardinality cap):
@@ -109,15 +110,17 @@ All public symbols below match live `blood map --docs packages/chemokine` output
   - `EndpointRegistry.with_defaults(key: std.crypto.SipKey) -> EndpointRegistry`
   - Accessors: `len`, `is_empty`, `max_endpoints`, `decay_bps`, `contains`, `get_view(reg, id) -> Option<view Endpoint> from { reg }`, `endpoints_view(reg) -> [Endpoint] from { reg }`, `healthy_count`, `zone_healthy_count`, `zone_preferred_candidates(reg, preferred_zone) -> Vec<heme.core.ComponentId>`.
   - Lifecycle & O(1) live updates: `register(mut reg, move cfg) fails { ChemokineError }`, `deregister(mut reg, id) -> Endpoint fails { ChemokineError }`, `set_health`, `set_weight`, `eject`, `restore`, `acquire_request`, `release_request`, `record_rtt`.
+  - In-flight accounting that survives re-registration: `acquire_lease(mut reg, id) -> EndpointLease fails { ChemokineError }`, `release_lease(mut reg, move lease) -> bool`, `complete_lease(mut reg, move lease, rtt_ns) -> bool`. They return `false`, and change nothing, if the lease's registration is gone. `acquire_request` / `release_request` / `record_rtt` know only the `id`: after `deregister` and `register` of the same `id`, a late release or sample hits the new endpoint.
+- **`pub linear struct EndpointLease`**: `id`, `generation`.
 
 ### 5.4 Load Balancers (`packages/chemokine/src/balancer.blood`)
 
-- **`pub struct WrrCursor`** (keyed by 128-bit SipHash-1-3 of `ComponentId` inside pre-allocated `Vec<WrrSlot>` so `SecureMap.remove` swap-delete and zone alternation never corrupt per-endpoint weights while preserving `0` heap allocations):
+- **`pub struct WrrCursor`** (one slot per registered endpoint, in registry order and tagged with the endpoint's registration generation, so swap-deletes and zone alternation never corrupt weights, and slots of deregistered endpoints are dropped on the next selection). Use one cursor per registry:
   - `WrrCursor.new() -> WrrCursor`
-  - `WrrCursor.with_key(sip_key: std.crypto.SipKey) -> WrrCursor`
+  - `WrrCursor.with_key(sip_key: std.crypto.SipKey, capacity: u64) -> WrrCursor` *(same as `with_capacity`; the cursor no longer hashes IDs)*
   - `WrrCursor.with_capacity(capacity: u64) -> WrrCursor`
   - `WrrCursor.reset(mut c: WrrCursor)`
-  - `WrrCursor.selections(c: WrrCursor) -> u64`
+  - `WrrCursor.selections(c: WrrCursor) -> u64`, `WrrCursor.tracked(c: WrrCursor) -> u64` *(slots held, at most `reg.len()` after a selection)*
 - **Selectors (all return `view Endpoint from { registry } fails { ChemokineError }` with zero heap allocations):**
   - `select_p2c_ewma(registry: EndpointRegistry, preferred_zone: str, seed: u64) -> view Endpoint from { registry } fails { ChemokineError }`
   - `select_weighted_round_robin(registry: EndpointRegistry, mut cursor: WrrCursor) -> view Endpoint from { registry } fails { ChemokineError }`
@@ -149,8 +152,18 @@ flowchart LR
 | Selector | Time Complexity | State Required | Best Used For |
 |---|---|---|---|
 | `select_p2c_ewma` | `O(N)` zero-alloc scan | Stateless (caller passes `seed: u64`) | General latency-sensitive RPCs with heterogeneous backend capacity and shifting load |
-| `select_weighted_round_robin` / `_in_zone` | `O(N)` zero-alloc (pre-sized cursor) | `WrrCursor` (`ComponentId`-keyed `Vec<WrrSlot>`) | Smooth, deterministic weighted distribution across tiers without burst clumping or swap-delete drift |
+| `select_weighted_round_robin` / `_in_zone` | `O(N)` zero-alloc (pre-sized cursor), plus one `O(N)` scan per endpoint added or removed since the last pick | `WrrCursor` (`Vec<WrrSlot>` aligned with the registry) | Smooth, deterministic weighted distribution across tiers without burst clumping or swap-delete drift |
 | `select_rendezvous_hash` / `_in_zone` | `O(N)` zero-alloc keyed SipHash-1-3 | Stateless (caller passes `SipKey` + `routing_key`) | Cache affinity, stateful sessions, shard routing with minimal disruption on topology changes |
+
+### Re-Trying Idle Endpoints
+
+P2C prefers the lower score, and a score only changes when the endpoint gets traffic. Without a correction, one slow cold-start call would remove an endpoint for good. The registry has no clock, so it measures age in samples:
+
+- Every `record_rtt` advances a registry-wide counter. For each `32 x reg.len()` samples without one of its own, the score of an endpoint with no request in flight is halved, until it wins a comparison.
+- The first sample after that replaces the old estimate. If the endpoint is fast again it is back in full rotation at once; if it is still slow it waits for the next round. A 40x slower endpoint among three gets well under 1% of sequential traffic this way.
+- While such a trial request is in flight (`acquire_lease` or `acquire_request`), the full score applies again, so only one request at a time is risked. Callers that never report in-flight requests lose this protection.
+
+The same rule gives low-weight endpoints and endpoints that were never measured occasional traffic. It does not make P2C proportional to weights: at low concurrency the heaviest endpoint still takes nearly everything. Use smooth WRR if shares matter. Ageing needs samples: a registry on which nobody calls `record_rtt` never ages, and neither does one without traffic.
 
 ---
 
@@ -254,10 +267,10 @@ All validation and routing failures return typed `ChemokineError` values mapped 
 ## 11. Compatibility
 
 - **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and **13/13** tests passing (0 skipped, 0 refused) across ALL four test engines:
-  - `blood test packages/chemokine` (`13/13`, incl. 3 `std.Tape` property tests + `@budget(max_heap_allocs: 0)`)
-  - `blood test --engine vm packages/chemokine` (`13/13`)
-  - `blood test --engine native packages/chemokine` (`13/13`)
-  - `blood test --guard packages/chemokine` (`13/13`)
+  - `blood test packages/chemokine` (`21/21`, incl. 3 `std.Tape` property tests, the closed-loop balancing simulations in [`closed_loop_tests.blood`](../../packages/chemokine/src/closed_loop_tests.blood), and `@budget(max_heap_allocs: 0)`)
+  - `blood test --engine vm packages/chemokine` (`21/21`)
+  - `blood test --engine native packages/chemokine` (`21/21`)
+  - `blood test --guard packages/chemokine` (`21/21`)
 - **Workspace Security Gate:** Passes `python tools/verify_workspace.py --strict-security` with zero violations.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.chemokine` is `0.1.0`; signatures may evolve prior to `1.0`.
 

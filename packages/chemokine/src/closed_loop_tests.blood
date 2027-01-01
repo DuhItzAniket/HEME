@@ -1,0 +1,239 @@
+/// Closed-loop simulations of `select_p2c_ewma` (the balancer's choices decide which latencies it
+/// gets to see), plus regression tests for endpoint churn. Time is a counter the simulation advances.
+namespace heme.chemokine
+
+priv const MS: u64 = 1_000_000u64
+
+priv fn ep_id(i: u64) -> heme.core.ComponentId fails { heme.core.CoreError } {
+    heme.core.ComponentId.parse(key_with_u64("ep-", i))?
+}
+
+priv fn sim_registry(weights: [u64]) -> EndpointRegistry fails { ChemokineError, heme.core.CoreError } {
+    let reg = EndpointRegistry.new(test_key_a(), 64u64, heme.core.BasisPoints.new(2_000u64)?)?
+    for i in 0u64..weights.len() {
+        reg.register(EndpointConfig.new(key_with_u64("ep-", i), "10.0.0.1:80", "z", weights[i])?)?
+    }
+    reg
+}
+
+/// `picks` strictly sequential requests; returns how many each endpoint served.
+priv fn run_sequential(
+    mut reg: EndpointRegistry,
+    latency_ns: [u64],
+    mut seed: u64,
+    picks: u64,
+) -> Vec<u64> fails { ChemokineError, heme.core.CoreError } {
+    let served: Vec<u64> = Vec.new()
+    for _ in 0u64..latency_ns.len() { served.push(0u64) }
+    for _ in 0u64..picks {
+        seed = seed + 1u64
+        let id = select_p2c_ewma(reg, "", seed)?.id.clone()
+        for i in 0u64..latency_ns.len() {
+            if id == ep_id(i)? {
+                served[i] = served[i] + 1u64
+                reg.record_rtt(id, latency_ns[i])?
+            }
+        }
+    }
+    served
+}
+
+test "RESIL-09: an endpoint with one slow cold-start sample gets its share back" {
+    // Two endpoints are the hard case: P2C always compares the same pair.
+    let two = sim_registry([1u64, 1u64])?
+    two.record_rtt(ep_id(0u64)?, 20u64 * MS)?
+    two.record_rtt(ep_id(1u64)?, 10u64 * MS)?
+    let seed = 0u64
+    let served = run_sequential(mut two, [10u64 * MS, 10u64 * MS], mut seed, 2_000u64)?
+    assert served[0u64] >= 800u64 && served[1u64] >= 800u64
+
+    // Three endpoints, one 40x slower on its first call.
+    let three = sim_registry([1u64, 1u64, 1u64])?
+    three.record_rtt(ep_id(2u64)?, 400u64 * MS)?
+    let _ = run_sequential(mut three, [10u64 * MS, 10u64 * MS, 10u64 * MS], mut seed, 2_000u64)?
+    let settled = run_sequential(mut three, [10u64 * MS, 10u64 * MS, 10u64 * MS], mut seed, 3_000u64)?
+    for i in 0u64..3u64 {
+        assert settled[i] >= 800u64
+    }
+}
+
+test "RESIL-09: a slow endpoint is re-tried rarely, and is used fully soon after it became fast" {
+    let reg = sim_registry([1u64, 1u64, 1u64])?
+    let seed = 0u64
+    let slow = run_sequential(mut reg, [10u64 * MS, 10u64 * MS, 400u64 * MS], mut seed, 20_000u64)?
+    // Probed all the time, with less than 1% of the traffic.
+    assert slow[2u64] >= 10u64 && slow[2u64] <= 200u64
+    let _ = run_sequential(mut reg, [10u64 * MS, 10u64 * MS, 10u64 * MS], mut seed, 1_000u64)?
+    let fast = run_sequential(mut reg, [10u64 * MS, 10u64 * MS, 10u64 * MS], mut seed, 3_000u64)?
+    assert fast[2u64] >= 800u64
+}
+
+test "RESIL-09: neither a low weight nor an unmeasured initial RTT starves an endpoint" {
+    let weighted = sim_registry([1u64, 2u64, 7u64])?
+    let seed = 0u64
+    let served = run_sequential(mut weighted, [10u64 * MS, 10u64 * MS, 10u64 * MS], mut seed, 20_000u64)?
+    assert served[0u64] >= 20u64 && served[1u64] > served[0u64] && served[2u64] > served[1u64]
+
+    // Peers answer in 1 us; the new endpoint still carries the 1 ms default estimate.
+    let fresh = sim_registry([1u64, 1u64])?
+    fresh.record_rtt(ep_id(0u64)?, 1_000u64)?
+    let both = run_sequential(mut fresh, [1_000u64, 1_000u64], mut seed, 4_000u64)?
+    assert both[1u64] >= 1_000u64
+}
+
+priv linear struct SimRequest {
+    lease: EndpointLease
+    sent_ms: u64
+    done_ms: u64
+}
+
+test "RESIL-09 closed loop: with concurrent requests a recovering slow endpoint is probed by one request at a time" {
+    let reg = sim_registry([1u64, 1u64, 1u64])?
+    let flying = Vec.new_linear<SimRequest>()
+    let peak_on_slow = 0u64
+    let slow_ticks = 0u64
+    let served_late = 0u64
+    let served_late_by_2 = 0u64
+    // One request per millisecond; endpoint 2 needs 500 ms until t = 10 s, then 10 ms like the others.
+    for now_ms in 1u64..20_000u64 {
+        let i = 0u64
+        while i < flying.len() {
+            if flying[i].done_ms <= now_ms {
+                try {
+                    let SimRequest { lease, sent_ms, done_ms } = flying.swap_remove(i)?
+                    if now_ms > 15_000u64 {
+                        served_late = served_late + 1u64
+                        if lease.id().as_str() == "ep-2" { served_late_by_2 = served_late_by_2 + 1u64 }
+                    }
+                    assert reg.complete_lease(move lease, (done_ms - sent_ms) * MS)
+                } catch {
+                    std.NotFound => assert false
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+        match try lease_next(mut reg, now_ms) {
+            .Ok(lease) => {
+                let slow = lease.id().as_str() == "ep-2" && now_ms < 10_000u64
+                flying.push_linear(SimRequest { lease: move lease, sent_ms: now_ms, done_ms: now_ms + if slow { 500u64 } else { 10u64 } })
+            }
+            .Err(_) => assert false
+        }
+        if now_ms > 1_000u64 && now_ms < 10_000u64 {
+            let active = match reg.entries.get_view_str("ep-2") { .Some(e) => e.active_requests, .None => 99u64 }
+            if active > peak_on_slow { peak_on_slow = active }
+            if active > 0u64 { slow_ticks = slow_ticks + 1u64 }
+        }
+    }
+    Vec.drain_with(move flying) { move r =>
+        let SimRequest { lease, .. } = move r
+        let _ = reg.release_lease(move lease)
+    }
+    assert peak_on_slow == 1u64 && slow_ticks > 0u64
+    assert served_late_by_2 * 4u64 >= served_late
+}
+
+priv fn lease_next(mut reg: EndpointRegistry, seed: u64) -> EndpointLease fails { ChemokineError } {
+    let id = select_p2c_ewma(reg, "", seed)?.id.clone()
+    reg.acquire_lease(id)?
+}
+
+test "SPEC-04: P2C compares the exact rational score, so weights decide between equal integer quotients" {
+    // 11/4 = 2 r 3 and 18/7 = 2 r 4 share the quotient 2. Comparing remainders without weights would
+    // prefer endpoint 0, but 2.57 < 2.75: endpoint 1 must win whichever way the pair is drawn.
+    let reg = sim_registry([4u64, 7u64])?
+    reg.record_rtt(ep_id(0u64)?, 11u64)?
+    reg.record_rtt(ep_id(1u64)?, 18u64)?
+    for s in 0u64..32u64 {
+        assert select_p2c_ewma(reg, "", s)?.id == ep_id(1u64)?
+    }
+    // 10/5 == 6/3: a true tie, where both orders of the pair keep their first draw.
+    let tie = sim_registry([5u64, 3u64])?
+    tie.record_rtt(ep_id(0u64)?, 10u64)?
+    tie.record_rtt(ep_id(1u64)?, 6u64)?
+    let first = 0u64
+    for s in 0u64..256u64 {
+        if select_p2c_ewma(tie, "", s)?.id == ep_id(0u64)? { first = first + 1u64 }
+    }
+    assert first >= 90u64 && first <= 166u64
+}
+
+test "RESIL-15: WrrCursor forgets deregistered endpoints and keeps the weights of the others" {
+    let reg = sim_registry([5u64, 1u64, 1u64])?
+    let cursor = WrrCursor.with_capacity(4u64)
+    for i in 100u64..600u64 {
+        reg.register(EndpointConfig.new(key_with_u64("ep-", i), "10.0.0.1:80", "z", 1u64)?)?
+        let _ = select_weighted_round_robin(reg, mut cursor)?
+        assert cursor.tracked() == 4u64
+        let _ = reg.deregister(ep_id(i)?)?
+    }
+    let _ = select_weighted_round_robin(reg, mut cursor)?
+    assert cursor.tracked() == 3u64
+
+    // Removing the first endpoint moves others to new positions; their weights must move along, so
+    // the remaining two still alternate strictly.
+    let _ = reg.deregister(ep_id(0u64)?)?
+    let _ = select_weighted_round_robin(reg, mut cursor)?
+    let last = select_weighted_round_robin(reg, mut cursor)?.id.clone()
+    for _ in 0u64..20u64 {
+        let next = select_weighted_round_robin(reg, mut cursor)?.id.clone()
+        assert next != last
+        last = next
+    }
+
+    // Picks restricted to one zone keep the slots of the other zone (CORE-10).
+    let zones = EndpointRegistry.with_defaults(test_key_a())
+    for (i, zone) in [(0u64, "east"), (1u64, "east"), (2u64, "west")] {
+        zones.register(EndpointConfig.new(key_with_u64("ep-", i), "10.0.0.1:80", zone, 1u64)?)?
+    }
+    let zc = WrrCursor.new()
+    for _ in 0u64..10u64 {
+        let _ = select_weighted_round_robin_in_zone(zones, "east", mut zc)?
+        assert zc.tracked() == 3u64
+    }
+    for i in 0u64..3u64 {
+        let _ = zones.deregister(ep_id(i)?)?
+    }
+    let empty = try select_weighted_round_robin(zones, mut zc)
+    assert empty is .Err(ChemokineError.NoHealthyEndpoints) && zc.tracked() == 0u64
+}
+
+test "RESIL-18: a lease of a deregistered endpoint does not touch the endpoint that took over its id" {
+    let reg = sim_registry([1u64])?
+    let id = ep_id(0u64)?
+    let old = Vec.new_linear<EndpointLease>()
+    for _ in 0u64..3u64 {
+        match try reg.acquire_lease(id) {
+            .Ok(l) => old.push_linear(move l)
+            .Err(_) => assert false
+        }
+    }
+    let replaced = (try reg.deregister(id)) is .Ok(_)
+    let orphan_ok = true
+    let round = 0u64
+    let now_active = 0u64
+    Vec.drain_with(move old) { move lease =>
+        // First lease: endpoint gone. Then the id comes back with two live requests of its own.
+        if round == 1u64 {
+            let _ = try reg.register(EndpointConfig { id: id.clone(), address: "10.0.0.2:80", zone: "z", weight: 1u64 })
+            let _ = try reg.acquire_request(id)
+            let _ = try reg.acquire_request(id)
+        }
+        let counted = if round == 2u64 { reg.complete_lease(move lease, 900u64 * MS) } else { reg.release_lease(move lease) }
+        if counted { orphan_ok = false }
+        round = round + 1u64
+        now_active = match reg.get_view(id) { .Some(e) => e.active_requests, .None => 0u64 }
+    }
+    assert replaced && orphan_ok && now_active == 2u64
+    let (samples, active) = match reg.get_view(id) { .Some(e) => (e.rtt_samples, e.active_requests), .None => (9u64, 9u64) }
+    assert samples == 0u64 && active == 2u64
+
+    // A lease of the current registration counts, and records its latency.
+    let own = reg.acquire_lease(id)?
+    assert reg.complete_lease(move own, 7u64 * MS)
+    match reg.get_view(id) {
+        .Some(e) => assert e.active_requests == 2u64 && e.ewma_rtt_ns == 7u64 * MS && e.rtt_samples == 1u64
+        .None => assert false
+    }
+}
