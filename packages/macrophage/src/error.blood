@@ -31,6 +31,10 @@ pub const DEFAULT_MAX_QUARANTINE_SUBJECTS: u64 = 4_096u64
 /// Maximum byte length of a resource ID or subject key (`1..=128` safe ASCII bytes).
 pub const MAX_KEY_BYTES: u64 = 128u64
 
+/// Ceiling for the key length of a table made with `QuarantineTable.sibling`, which callers use for
+/// composite keys such as tenant plus subject.
+pub const MAX_COMPOSITE_KEY_BYTES: u64 = 384u64
+
 /// Maximum byte length of a quarantine reason code (`1..=64` safe ASCII bytes).
 pub const MAX_REASON_BYTES: u64 = 64u64
 
@@ -133,8 +137,12 @@ pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
 
 /// Validates a non-empty printable ASCII key (`1..=MAX_KEY_BYTES`, no control chars or whitespace).
 pub fn validate_key(raw: str) fails { MacrophageError } {
+    validate_key_within(raw, MAX_KEY_BYTES)?
+}
+
+priv fn validate_key_within(raw: str, max_bytes: u64) fails { MacrophageError } {
     let n = raw.len()
-    if n == 0u64 || n > MAX_KEY_BYTES {
+    if n == 0u64 || n > max_bytes {
         fail MacrophageError.InvalidKey
     }
     for i in 0u64..n {
