@@ -128,7 +128,7 @@ test "baggage enforces key/value grammar, sensitive-key blocking, and Redacted i
         assert rejected
     }
 
-    // Overlong key (>64) and overlong value (>512) rejected
+    // Overlong key and overlong value rejected
     let kbuf = std.bytes.Bytes.with_capacity(MAX_BAGGAGE_KEY_BYTES + 1u64)
     for _ in 0u64..(MAX_BAGGAGE_KEY_BYTES + 1u64) { kbuf.push_byte('k') }
     let long_key = kbuf.into_str()?
@@ -261,20 +261,20 @@ test "baggage enforces entry count, byte limits, overwrite accounting, and remov
     b.put("k3", "zzzz")?
     assert b.len() == 2u64 && b.total_bytes() == 12u64
 
-    // Default 32-entry cap boundary
+    // Default entry cap boundary
     let full = Baggage.new(test_sip_key())
     for i in 0u64..MAX_BAGGAGE_ENTRIES {
         full.put("k$i", "v")?
     }
     assert full.len() == MAX_BAGGAGE_ENTRIES
-    let over32 = try {
-        full.put("k32", "v")?
+    let over_cap = try {
+        full.put("k$MAX_BAGGAGE_ENTRIES", "v")?
         false
     } catch {
         PlasmaError.BaggageEntryLimitExceeded { max } => max == MAX_BAGGAGE_ENTRIES
         _ => ?
     }
-    assert over32
+    assert over_cap
 }
 
 // ---------------------------------------------------------------------------
@@ -619,6 +619,8 @@ test "property: baggage preserves exact byte accounting, bounds, and secret reda
                 b.put_redacted(k, std.Redacted.new(move secret_val))?
                 true
             } catch {
+                // A secret longer than a tiny `max_b` is refused on its own length first.
+                PlasmaError.ValueTooLong { max, .. } => { assert max == max_b; false }
                 PlasmaError.BaggageEntryLimitExceeded { .. } | PlasmaError.BaggageByteLimitExceeded { .. } => false
                 _ => ?
             }
@@ -815,4 +817,125 @@ test "regression CORE-11/CORE-12/CORE-27/BB-12/BB-15: strict traceparent, W3C ba
         std.json.Bad { .. } => true
     }
     assert bad_p1 && bad_p2
+}
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+test "CORE-02: credential names and credential values never become plaintext baggage" {
+    let b = Baggage.new(test_sip_key())
+    let keys: [str; 12] = [
+        "passphrase", "access_key", "encryption_key", "hmac_key", "signing_key", "master_key",
+        "dsn", "auth_key", "pwd", "auth", "connection_string", "otp",
+    ]
+    for i in 0u64..12u64 {
+        assert (try b.put(keys[i], "AKIA123")) is .Err(.SensitiveKeyRejected)
+        assert (try b.put_text(keys[i], "AKIA123")) is .Err(.SensitiveKeyRejected)
+    }
+    assert (try b.put("upstream", "redis://:hunter2@cache:6379")) is .Err(.SensitiveKeyRejected)
+    assert b.is_empty() && format_baggage_header(b) == ""
+
+    // Ordinary AI settings are not credentials.
+    b.put("max_tokens", "4096")?
+    b.put("session_ttl", "30m")?
+    assert b.len() == 2u64
+}
+
+test "CORE-04: one unacceptable member no longer discards the rest of an inbound header" {
+    let r = parse_inbound_baggage(
+        " region=eu , sessionId=abc, tokenizer=bpe,bad key=1,novalue,,db=redis://:pw@h,nl=a%0Ab, tier=pro;ttl=30 ,",
+        test_sip_key(),
+    )
+    assert r.baggage.len() == 3u64
+    assert r.baggage.get_cloned("region") == .Some("eu")
+    assert r.baggage.get_cloned("tokenizer") == .Some("bpe")
+    assert r.baggage.get_cloned("tier") == .Some("pro")
+    assert r.dropped_sensitive == 2u64 && r.dropped_malformed == 3u64 && r.dropped_over_limit == 0u64
+    assert r.dropped() == 5u64
+    assert !r.baggage.contains("sessionId") && !r.baggage.contains("nl")
+
+    // Raw control and non-ASCII bytes spoil only their own member.
+    let raw = parse_inbound_baggage("a=1,b=x\r\nEvil: 1,c=é,d=4", test_sip_key())
+    assert raw.baggage.len() == 2u64 && raw.dropped_malformed == 2u64
+    assert parse_inbound_baggage("", test_sip_key()).dropped() == 0u64
+    assert parse_inbound_baggage(" \t ", test_sip_key()).baggage.is_empty()
+}
+
+test "CORE-04: W3C token keys, empty values, and percent-encoded UTF-8 are accepted and decoded" {
+    let b = parse_baggage_header(
+        "key1=,user*id=1,a!b~c=2,userName=Am%C3%A9lie,node=DF%2028,list=a%2Cb%3Bc,pct=100%25,odd=5%zz%4",
+        test_sip_key(),
+    )?
+    assert b.get_cloned("key1") == .Some("")
+    assert b.get_cloned("user*id") == .Some("1")
+    assert b.get_cloned("a!b~c") == .Some("2")
+    assert b.get_cloned("userName") == .Some("Amélie")
+    assert b.get_cloned("node") == .Some("DF 28")
+    assert b.get_cloned("list") == .Some("a,b;c")
+    assert b.get_cloned("pct") == .Some("100%")
+    assert b.get_cloned("odd") == .Some("5%zz%4")
+    assert parse_baggage_header("v=%FF%C3%A9", test_sip_key())?.get_cloned("v") == .Some("\u{FFFD}é")
+
+    // Decoded text is re-encoded, so it can neither split the header nor forge a `Show` entry.
+    let wire = format_baggage_header(b)
+    assert str_contains(wire, "userName=Am%C3%A9lie") && str_contains(wire, "list=a%2Cb%3Bc") && str_contains(wire, "pct=100%25")
+    assert !str_contains("$b", "a,b;c")
+    for i in 0u64..wire.len() {
+        assert wire.byte(i) > ' ' && wire.byte(i) < 0x7Fu8
+    }
+
+    // Encoded control characters are refused after decoding, not before.
+    assert (try parse_baggage_header("v=a%0D%0AX-Evil:1", test_sip_key())) is .Err(.InvalidValue)
+    assert (try parse_baggage_header("v=a%00b", test_sip_key())) is .Err(.InvalidValue)
+    assert (try parse_baggage_header("v=redis%3A%2F%2F:pw%40h", test_sip_key())) is .Err(.SensitiveKeyRejected)
+}
+
+test "CORE-04: 64 members and an 8192-byte header propagate; the excess is counted, not fatal" {
+    let hdr = ""
+    for i in 0u64..(MAX_BAGGAGE_ENTRIES + 6u64) {
+        if i > 0u64 { hdr.push(",") }
+        hdr.push("k$i=v")
+    }
+    let many = parse_inbound_baggage(hdr, test_sip_key())
+    assert many.baggage.len() == MAX_BAGGAGE_ENTRIES && many.baggage.len() == 64u64
+    assert many.dropped_over_limit == 6u64
+
+    // One value may fill the whole header.
+    let big = std.text.repeat("x", MAX_BAGGAGE_HEADER_BYTES - 2u64)
+    let one = parse_baggage_header("v=$big", test_sip_key())?
+    assert format_baggage_header(one) == "v=$big" && outbound_baggage_overflow(one) == 0u64
+    let late = parse_inbound_baggage("v=$big,w=1", test_sip_key())
+    assert late.baggage.len() == 1u64 && late.dropped_over_limit == 1u64
+
+    // Encoding growth is bounded: entries that no longer fit are left out and reported.
+    let wide = Baggage.new(test_sip_key())
+    wide.put_text("wide", std.text.repeat("é", 2_000u64))?
+    wide.put("small", "1")?
+    assert outbound_baggage_overflow(wide) == 1u64
+    assert format_baggage_header(wide) == "small=1"
+}
+
+test "property: any control-free text survives put_text, format, and parse" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let b = Baggage.new(test_sip_key())
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..tape.pick(40u64) {
+        match tape.pick(8u64) {
+            0u64 => buf.push_str("é")
+            1u64 => buf.push_str("%41")
+            2u64 => buf.push_str("🚀")
+            _ => buf.push_byte((tape.pick(95u64) + 32u64).to_u8())
+        }
+    }
+    let text = buf.into_str_lossy()
+    let stored = match try b.put_text("v", text) {
+        .Ok(_) => true
+        .Err(.SensitiveKeyRejected) => false
+        .Err(e) => fail e
+    }
+    if stored {
+        let back = parse_baggage_header(format_baggage_header(b), test_sip_key())?
+        assert back.get_cloned("v") == .Some(text)
+    }
 }
