@@ -105,7 +105,9 @@ The checksum is CRC-32 (IEEE, as in zlib) over all bodies so far, continued from
 2. Take an exclusive lock on the whole file and wait for it if necessary. The system releases it when the process dies.
 3. Read the file, check every line, and count the events. Fail `JournalConflict` if the count is not the one the commit expects.
 4. Cut off a torn last append, if there is one.
-5. Write the new lines in one call and flush them (`fsync`, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows). For a new file, flush its directory entry too.
+5. Write the new lines in one call and flush them (`fsync`, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows).
+
+For a workflow's first commit, the file's directory entry is flushed between steps 2 and 3, while the file is still empty. So a failed or interrupted first commit leaves no journal, and can be repeated.
 
 If the flush fails, the new lines are cut off again so that no later reader trusts them, and the commit fails with `JournalUnavailable`.
 
@@ -190,7 +192,7 @@ This package reports `heme.workflow.WorkflowError` and adds no error type of its
 |---|---|---|
 | `JournalConflict { expected_len, actual_len }` | The file does not hold the number of events the run expects, or the file is gone | Drop the run and open it again |
 | `JournalCorrupt { event_index }` | Damage, or a file that is not this workflow's | Keep the file. Restore it from a backup, or settle the workflow by hand |
-| `JournalUnavailable { class: Transient }` | An I/O error such as a full or failing disk | Retry `commit`, or reopen |
+| `JournalUnavailable { class: Transient }` | An I/O error such as a full or failing disk | Repeat the call that failed, or `commit`, or reopen |
 | `JournalUnavailable { class: Forbidden }` | No permission for the file or directory | Fix the permissions |
 | `JournalUnavailable { class: Internal }` | The path is not a regular file, or is a symbolic link | Look at the directory |
 | `JournalUnavailable { class: BudgetExceeded }`, `JournalFull` | The file is, or would be, over `MAX_JOURNAL_FILE_BYTES` | Split the work into smaller workflows, or keep outputs small and store large results elsewhere |
@@ -224,7 +226,7 @@ No benchmark has been run for this package, so there are no numbers here.
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `10/10` tests natively. The tests use `std.sys.MemFs` and the real file system, which need the native engine; `--engine vm` refuses them.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `12/12` tests natively. The tests use `std.sys.MemFs` and the real file system, which need the native engine; `--engine vm` refuses them.
 - **Format:** version 1. Files of another version are refused, not guessed at.
 - **WebAssembly:** not supported; there is no file system.
 

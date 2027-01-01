@@ -103,13 +103,13 @@ All public symbols below match live `blood map packages/memory` output on `blood
 - **`pub struct MemoryConfig`** (`@derive(Copy, Eq, Show)`): fields `max_tenants`, `max_entries_per_tenant`, `max_bytes_per_tenant`, `max_tokens_per_tenant`, `max_entry_bytes`, `eviction_policy`; constructors/validators `MemoryConfig.new(...)`, `MemoryConfig.validate(cfg)`.
 - **Validators:** `validate_tenant_id(tenant_id: str) fails { MemoryError }`, `validate_memory_key(key: str) fails { MemoryError }`, `is_sensitive_memory_key(key: str) -> bool`.
 
-**Keys that name a credential** are refused by the plaintext writes (`put`, `put_strict`, `put_from_ctx`, `put_in_ctx`) with `SensitiveKey`. The key is split into words at `.`, `_`, `:`, `-` and camel-case boundaries, and whole words are compared:
+**Keys that name a credential** are refused by the plaintext writes (`put`, `put_strict`, `put_from_ctx`, `put_in_ctx`) with `SensitiveKey`. The key is split into words at `.`, `_`, `:`, `-` and camel-case boundaries, and whole words are compared, ignoring a plural `s` and a number at the end. The last word also matches by its ending, so that `dbpassword` is caught:
 
 | Refused | Accepted |
 |---|---|
-| `password`, `db.password`, `github_token`, `token.v3`, `apiKey`, `access_token_old`, `jwt_secret`, `session_id` | `session_summary`, `token_usage`, `tokenizer_choice`, `password_reset_ticket_status`, `user.session.42.notes` |
+| `password`, `db.password1`, `dbpassword`, `github_token`, `token.v3`, `apiKey`, `api_keys`, `access_token_old`, `jwt_secret`, `session_id` | `session_summary`, `token_usage`, `max_tokens`, `tokenizer_choice`, `password_reset_ticket_status`, `user.session.42.notes` |
 
-Use `put_redacted` for a secret. If the value is not one, say so with `PutOptions.allowing_sensitive_key()`. The check reads the name only: it cannot tell that a secret is stored under an innocent key. `heme.plasma.is_sensitive_baggage_key`, which guards baggage and logs, is separate and stricter.
+Use `put_redacted` for a secret. If the value is not one, say so with `PutOptions.allowing_sensitive_key()`. The check reads the name only: it cannot tell that a secret is stored under an innocent key, and a name such as `password_old`, which does not end in the credential word, is accepted. `heme.plasma.is_sensitive_baggage_key`, which guards baggage and logs, is separate and stricter.
 
 ### 5.3 Values, Entries, Options & Stats (`packages/memory/src/entry.blood`)
 
@@ -274,7 +274,7 @@ Verified structural and allocation properties (enforced by tests in `packages/me
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard` (`20/20` on the default, `--engine vm` and `--engine native` lanes on Windows x86-64, including VM `std.Tape` property tests).
+- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard` (`21/21` on the default, `--engine vm` and `--engine native` lanes on Windows x86-64, including VM `std.Tape` property tests).
 - **Wasm32 Freestanding:** Fully compatible (`caps: []`, zero OS syscalls, zero FFI).
 - **SemVer Stability:** Pre-1.0 (`0.1.0`); public types and method signatures follow Project HEME workspace versioning.
 
@@ -294,7 +294,7 @@ See [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) for the full Doma
 ## 13. Troubleshooting
 
 - **`MemoryError.TenantLimitExceeded` during burst traffic:** Your store reached `MemoryConfig.max_tenants`. Confirm untrusted callers are rate-limited upstream (`heme.neutrophil.BoundaryRateGuard` / `heme.complement.SecurityGate`), or evict idle tenants via `MemoryStore.clear_tenant`.
-- **`MemoryError.SensitiveKey` on an ordinary key:** One of its words names a credential, or its last word is `token`, `password`, `pwd` or `cookie`. Rename it (`reset_token` to `reset_token_note`), or use `allowing_sensitive_key()`.
+- **`MemoryError.SensitiveKey` on an ordinary key:** One of its words names a credential, or its last word ends in one, such as `token`, `password`, `pwd` or `cookie`. Rename it (`reset_token` to `reset_token_note`), or use `allowing_sensitive_key()`.
 - **`MemoryError.InvalidTenant` on `put_from_ctx`:** The `heme.plasma.RequestContext` either has `principal == .None` or `principal.tenant == .None`. Populate an authenticated `PrincipalRef` with `.Some(tenant_id)` at ingress before calling context-bound memory APIs.
 - **`MemoryError.CrossTenantDenied` during agent execution:** The requested `expected_tenant` / `tenant_id` did not match `ctx.principal.tenant`. Investigate for prompt-injection attempts or misrouted tenant metadata.
 - **Expected entry missing from `ContextWindow`:** Check `window.skipped_expired` (TTL elapsed at `now_ns`), `window.skipped_redacted` (stored via `put_redacted` and intentionally withheld from prompts), and `window.skipped_budget` (entry `token_estimate` exceeded remaining `max_tokens`).

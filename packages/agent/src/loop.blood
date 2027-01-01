@@ -268,9 +268,10 @@ priv fn tool_step_name(tool_name: str, turn: u64) -> str {
     "$tool_name:t$turn"
 }
 
-/// Journal name for a call on `turn` that was refused before any handler ran.
+/// Journal name for a call on `turn` that was refused before any handler ran. Tool names start
+/// with a letter, so no tool's step can have this name.
 priv fn rejected_step_name(turn: u64) -> str {
-    "rejected:t$turn"
+    "_rejected:t$turn"
 }
 
 priv fn map_workflow_error(err: heme.workflow.WorkflowError) -> AgentError {
@@ -724,7 +725,7 @@ pub fn check_tool_preconditions(
 
 /// Asks the model for the directive of a turn that has not happened yet, and journals it.
 ///
-/// The clock is read into `now_ns` before the call and again after it, because the model may take
+/// The clock is read into `now_ns` before every call and again after the answer, because the model may take
 /// minutes and nothing it asked for may start late. A directive that arrives past the deadline is
 /// not recorded.
 priv fn ask_model<ME: heme.core.ClassifyError>(
@@ -737,12 +738,12 @@ priv fn ask_model<ME: heme.core.ClassifyError>(
     clock_now_ns: () -> u64,
     next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>,
 ) -> Result<ModelDirective, AgentError> needs { heme.workflow.JournalWriter } {
-    now_ns = clock_now_ns()
-    if is_past(deadline_ns, now_ns) {
-        return .Err(.DeadlineExceeded)
-    }
     let calls = 0u64
     while true {
+        now_ns = clock_now_ns()
+        if is_past(deadline_ns, now_ns) {
+            return .Err(.DeadlineExceeded)
+        }
         calls = calls + 1u64
         match next_directive(turn, transcript) {
             .Ok(directive) => {
@@ -803,7 +804,11 @@ priv fn run_tool_step<TE: heme.core.ClassifyError>(
 /// A fatal error rolls back committed `compensatable` tools (`compensate_on_fatal`), except when
 /// the run and its journal disagree (`ReplayDiverged`) or the journal cannot be written
 /// (`JournalFailed`): those are returned as they are, with nothing undone. A run resumed in the
-/// middle of a rollback continues the rollback.
+/// middle of a rollback continues the rollback. A tool still in doubt when the run is given up is
+/// not undone, and the workflow ends `PartiallyCompensated`.
+///
+/// Called again on the same `workflow_run`, the loop first replays what that run has recorded, as
+/// it would after a resume. One workflow therefore holds one agent loop.
 pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
     cfg: AgentConfig,
     tools: ToolRegistry,
@@ -840,6 +845,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
         .None
     }
     let turn_limit = if fatal_err is .Some(_) { 0u64 } else { cfg.max_turns }
+    let _ = workflow_run.rewind_to_value(directive_name(0u64))
 
     for turn in 0u64..turn_limit {
         let recorded = match try replay_directive(mut workflow_run, turn) {
@@ -1115,7 +1121,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
     }
     if !cfg.compensate_on_fatal
         || forbids_compensation(err_to_return)
-        || workflow_run.completed_count() == 0u64
+        || (workflow_run.completed_count() == 0u64 && workflow_run.in_doubt_step() is .None)
     {
         return .Err(err_to_return)
     }

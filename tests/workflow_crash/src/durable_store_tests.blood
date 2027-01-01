@@ -107,3 +107,13 @@ test "AI-01: compensate_durable stores each undo, so a second pass does only wha
         assert log == ["a", "b", "c", "wf-undo/c/undo", "wf-undo/b/undo", "wf-undo/a/undo"].to_vec()
     }
 }
+
+test "a full memory store refuses a new workflow but still serves the ones it holds" {
+    provide { heme.workflow.MemoryJournal(store_key(), 1u64) } {
+        let log: Vec<str> = Vec.new()
+        let run = open_wf("wf-held")?
+        assert (try open_wf("wf-extra")) is .Err(.AdmissionRejected { .. })
+        assert do_step(mut run, mut log, "a", "a") == .Ok("out-a")
+        assert heme.workflow.JournalStore.workflow_count() == 1u64
+    }
+}

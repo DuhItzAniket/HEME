@@ -138,18 +138,22 @@ All public symbols below match live `blood map --docs packages/workflow` output 
 
 - **`pub struct CompletedStep`** (`@derive(Eq, Show)`): `seq`, `step_name`, `output`, `compensated`, `output_truncated`.
 - **`pub struct WorkflowRun`**:
-  - Durable: `WorkflowRun.open_durable(workflow_id, cfg, key, now_ns)`, `commit`, `complete_durable`, `persisted_len`.
+  - Durable: `WorkflowRun.open_durable(workflow_id, cfg, key, now_ns)`, `commit`, `complete_durable`, `persisted_len`, `rewind_to_value`.
   - In memory: `new`, `from_request_ctx`, `start_in_ctx`, `resume`, `load_from_store`, `checkpoint_to`, `complete`, `mark_failed`.
   - Inspection: `workflow_id`, `config`, `status`, `is_replaying`, `has_recorded_outcome`, `in_doubt_step`, `needs_compensation`, `compensation_cause`, `completed_count`, `completed_steps`, `output_of`, `journal`, `clone_journal`, `snapshot`.
   - Recorded values: `replay_value(mut run, name) -> Option<str>`, `append_value(mut run, name, value)`.
 - **`execute_step_durable<E>(mut run, step_name: str, now_ns: u64, opts: StepOptions, op: (StepAttempt) -> Result<str, E>) -> Result<str, WorkflowError> needs { JournalWriter }`**
 - **`record_value_durable<E>(mut run, name: str, op: () -> Result<str, E>) -> Result<str, WorkflowError> needs { JournalWriter }`**
-- **`pub struct StepOptions`**: `input_digest: Option<str> = .None`, `max_attempts: u64 = 1`, `recoverable: bool = false`, `deadline_ns: Option<u64> = .None`.
+- **`pub struct StepOptions`**: `input_digest: Option<str> = .None` (at most 128 bytes, else `InvalidConfig`), `max_attempts: u64 = 1`, `recoverable: bool = false`, `deadline_ns: Option<u64> = .None`.
 - **`pub struct StepAttempt`**: `seq`, `attempt`, `idempotency_key`.
 - **Helpers:** `step_input_digest(input: str) -> str` (BLAKE3, hex), `step_idempotency_key(workflow_id, step_name) -> str`.
 - **In-memory `@inline` runners:** `execute_step<E>(mut run, step_name, now_ns, op: () -> Result<str, E>)`, `execute_step_with_ctx<E>(mut run, ctx, step_name, now_ns, op)`, `execute_step_in_ctx<E>(mut run, step_name, now_ns, op) needs { heme.plasma.Ctx }`. To use `StepOptions` in memory, call `execute_step_durable` under `provide { heme.workflow.JournalWriter.Volatile }`.
 
 **Errors inside a step.** A failed step normally ends forward progress: `StepFailed` is journaled, the run becomes `Compensating`, and replay returns the same error without running the step. Set `max_attempts` to try again while the error class is retryable (no delay is added between attempts), and `recoverable: true` to journal the final error and let the workflow carry on.
+
+An error from the callback is taken to mean that the step had no effect: rollback skips a failed step, and the workflow can still end `Compensated`. If `attempt > 1` and you cannot rule out that an earlier attempt took effect, look the effect up by its key before returning an error.
+
+**When the store fails.** If an outcome cannot be stored, the durable functions return the store's error instead of the outcome. Call the same function again on the same run, with the same name: it stores the outcome and returns it, without running the callback again. This holds for `execute_step_durable`, `record_value_durable`, `complete_durable` and `compensate_durable`. `rewind_to_value(name)` goes further back, to the first value recorded under `name`, so that a whole section of code can be run again on the same handle and be answered from the journal.
 
 **Re-running a finished workflow.** A run resumed from a `Completed` journal replays its steps, and the first `complete` after a full replay succeeds without writing anything. So a caller that lost the reply can simply run the workflow again. `Compensated`, `PartiallyCompensated` and `Failed` runs refuse every step with `WorkflowAlreadyTerminal`.
 
@@ -368,7 +372,7 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `33/33` tests in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, plus `4/4` in `tests/workflow_crash` and its 25 separate-process crash scenarios.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `40/40` tests in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, plus `5/5` in `tests/workflow_crash` and its 25 separate-process crash scenarios.
 - **Journals From 0.1.0:** load and resume unchanged. Code written against 0.1.0 needs the new `WorkflowError`, `WorkflowStatus` and `JournalEvent` variants in any exhaustive `match` or `catch`.
 - **WebAssembly:** Pure `caps: []`, zero FFI, zero `std.Unsafe`, zero OS syscalls — ready for freestanding `wasm32-unknown-unknown` builds.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.workflow` is `0.1.0`; APIs may evolve before `1.0`.
@@ -395,7 +399,7 @@ try {
 | `WorkflowError.JournalCorrupt { event_index }` from `fold_journal` or `WorkflowRun.resume` | The persisted journal violated event invariants at `event_index` (missing `Started`, out-of-order `seq`, duplicate step or compensation, or events after `Finished`). Inspect the stored journal before replaying. |
 | `WorkflowError.CompensationFailed { seq, compensated, failed_remaining }` | A compensator callback returned `.Err(...)` during `compensate_lifo`. Retryable errors (`class.is_retryable()`) keep the workflow in `.Compensating` (without `Finished(.Failed)`) so callers can retry `compensate_lifo`; non-retryable errors transition to `.Failed` with `Finished(.Failed)` for operator/DLQ reconciliation. |
 | `WorkflowError.JournalConflict { expected_len, actual_len }` | Another process has extended this workflow, or the id was already used. Drop the run and call `open_durable` again; it will replay what is stored. If `expected_len` is `0`, a workflow with this id already exists. |
-| `WorkflowError.JournalUnavailable { class }` | The store failed. The outcome of a failed write is unknown until the journal is loaded again. Retry `commit` on the same run, or reopen it; a step that had already run will run again under the same key. |
+| `WorkflowError.JournalUnavailable { class }` | The store failed. The outcome of a failed write is unknown until the journal is loaded again. Call the same function again on the same run, which does not repeat the effect. Or reopen the workflow: if the outcome was not stored, the step runs again under the same key. |
 | Workflow ends `PartiallyCompensated` | A compensator returned `NotCompensatable`, or a step was in doubt when rollback began. Look at `CompensationSkipped` events and `in_doubt_step` and reconcile those effects by hand. |
 | `WorkflowAlreadyTerminal { status: Compensating }` | The run was resumed in the middle of a rollback. Call `compensate_durable` again instead of running steps. |
 | `WorkflowError.DeadlineExceeded` on a step | `now_ns` reached or exceeded the workflow deadline (or a tighter `heme.plasma.RequestContext` / `Ctx` deadline). Increase the upstream deadline or shorten step durations; already-committed steps remain safely journaled. |

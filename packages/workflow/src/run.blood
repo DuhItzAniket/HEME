@@ -62,6 +62,9 @@ pub struct WorkflowRun {
     priv comp_cause_code: Option<str>
     /// Leading journal events known to be in the durable store.
     priv persisted_len: u64
+    /// The last durable call recorded an outcome that the store then refused, so its caller got an
+    /// error and may repeat the call to be told the outcome.
+    priv outcome_unreported: bool = false
     /// Resumed from a `Completed` journal and not yet completed again by replay.
     priv replaying_completed: bool
 }
@@ -319,7 +322,8 @@ pub fn WorkflowRun.open_durable(
 /// the store has accepted them. Does nothing when there is nothing new.
 ///
 /// On `JournalConflict` another writer has extended this workflow: drop the run and open it
-/// again. On `JournalUnavailable` the same call may be repeated.
+/// again. On `JournalUnavailable` the same call may be repeated, as may the durable call that
+/// reported it: a repeated step or value is answered from the journal, not run again.
 pub fn WorkflowRun.commit(
     mut run: WorkflowRun,
 ) needs { JournalWriter } fails { WorkflowError } {
@@ -455,12 +459,35 @@ pub fn WorkflowRun.complete(
 }
 
 /// `WorkflowRun.complete` followed by a commit, so `Completed` is stored before it is reported.
+/// If it cannot be stored, the same call may be repeated.
 pub fn WorkflowRun.complete_durable(
     mut run: WorkflowRun,
     finished_at_ns: u64,
 ) needs { JournalWriter } fails { WorkflowError } {
-    run.complete(finished_at_ns)?
+    if !(run.outcome_unreported && run.status == .Completed) {
+        run.complete(finished_at_ns)?
+    }
+    run.outcome_unreported = true
     run.commit()?
+    run.outcome_unreported = false
+}
+
+/// Moves the replay position back to the first value recorded as `name`, if this run is past it,
+/// so that the code which recorded it can run again on the same handle and be answered from the
+/// journal, as it would be after `resume`. Returns `false`, changing nothing, if there is no such
+/// value behind the current position or the run has ended.
+pub fn WorkflowRun.rewind_to_value(mut run: WorkflowRun, name: str) -> bool {
+    if run.status.is_terminal() {
+        return false
+    }
+    for i in 0u64..run.replay_cursor {
+        if run.history[i].kind == .Value && run.history[i].name == name {
+            run.replay_cursor = i
+            run.outcome_unreported = false
+            return true
+        }
+    }
+    false
 }
 
 /// Marks an active workflow as terminally `.Failed` without running compensations.
@@ -483,8 +510,12 @@ priv fn compensation_reserve(run: WorkflowRun) -> u64 {
     run.completed_steps.len() + 32u64
 }
 
+priv fn has_journal_room(run: WorkflowRun) -> bool {
+    run.journal.len() + compensation_reserve(run) < MAX_JOURNAL_EVENTS
+}
+
 priv fn require_journal_room(run: WorkflowRun) fails { WorkflowError } {
-    if run.journal.len() + compensation_reserve(run) >= MAX_JOURNAL_EVENTS {
+    if !has_journal_room(run) {
         fail WorkflowError.JournalFull { max_events: MAX_JOURNAL_EVENTS }
     }
 }
@@ -702,6 +733,36 @@ priv fn step_commit_recoverable_err(
     WorkflowError.StepFailed { seq, class }
 }
 
+/// Steps back over the last entry if a durable call named `name` recorded it but could not store
+/// it, so that repeating the call replays it. Any other call gives up that chance.
+priv fn step_back_if_unreported(mut run: WorkflowRun, name: str, is_value: bool) {
+    let n = run.history.len()
+    let repeats = run.outcome_unreported
+        && run.replay_cursor == n
+        && n > 0u64
+        && run.history[n - 1u64].name == name
+        && (run.history[n - 1u64].kind == .Value) == is_value
+    run.outcome_unreported = false
+    if repeats {
+        run.replay_cursor = n - 1u64
+    }
+}
+
+/// Commits a recorded outcome, then hands `outcome` to the caller. An outcome that could not be
+/// stored is not reported: the caller gets the store's error and may repeat the call.
+priv fn commit_outcome(
+    mut run: WorkflowRun,
+    move outcome: Result<str, WorkflowError>,
+) -> Result<str, WorkflowError> needs { JournalWriter } {
+    match try run.commit() {
+        .Ok(_) => outcome
+        .Err(err) => {
+            run.outcome_unreported = true
+            .Err(err)
+        }
+    }
+}
+
 /// Returns the recorded value named `name` at the current replay position, or `.None` once the
 /// run is past its history and the caller must obtain the value and `append_value` it.
 ///
@@ -761,8 +822,9 @@ pub fn record_value_durable<E: heme.core.ClassifyError>(
     name: str,
     op: () -> Result<str, E>,
 ) -> Result<str, WorkflowError> needs { JournalWriter } {
+    step_back_if_unreported(mut run, name, true)
     match try run.replay_value(name) {
-        .Ok(.Some(recorded)) => return .Ok(recorded)
+        .Ok(.Some(recorded)) => return commit_outcome(mut run, .Ok(recorded))
         .Ok(.None) => ()
         .Err(err) => return .Err(err)
     }
@@ -777,10 +839,7 @@ pub fn record_value_durable<E: heme.core.ClassifyError>(
         .Ok(_) => ()
         .Err(err) => return .Err(err)
     }
-    match try run.commit() {
-        .Ok(_) => .Ok(value)
-        .Err(err) => .Err(err)
-    }
+    commit_outcome(mut run, .Ok(value))
 }
 
 /// Stable digest of a step's input (BLAKE3, hex), for `StepOptions.input_digest`.
@@ -803,10 +862,12 @@ pub struct StepAttempt {
 @derive(Eq, Show)
 pub struct StepOptions {
     /// Digest of the step's input (`step_input_digest`). When set, replaying the step with a
-    /// different input fails `NonDeterminismDetected` instead of returning the old output.
+    /// different input fails `NonDeterminismDetected` instead of returning the old output. At most
+    /// `MAX_STEP_NAME_BYTES` long.
     pub input_digest: Option<str> = .None
     /// Attempts allowed in this call while the error class is retryable. No delay is added
-    /// between attempts; back off inside the callback if the dependency needs it.
+    /// between attempts; back off inside the callback if the dependency needs it. Fewer are made
+    /// if the journal is nearly full.
     pub max_attempts: u64 = 1u64
     /// Record the final error as `StepErrored` and let the workflow go on, instead of
     /// `StepFailed`, which starts rollback.
@@ -858,6 +919,12 @@ priv fn begin_attempt(
 /// Delivery is at least once, not exactly once. A crash after the effect but before its outcome
 /// is committed runs `op` again on resume, with `attempt > 1` and the same `idempotency_key`:
 /// pass that key to the dependency, or check whether the effect exists, to make repeats harmless.
+///
+/// Return an error from `op` only when no attempt has left an effect behind. The journal takes a
+/// failed step to have had none, so rollback does not reach it, also when `attempt > 1`.
+///
+/// If the outcome cannot be stored, the store's error is returned. Call this again with the same
+/// `step_name` to store the outcome and receive it; `op` does not run a second time.
 pub fn execute_step_durable<E: heme.core.ClassifyError>(
     mut run: WorkflowRun,
     step_name: str,
@@ -868,10 +935,17 @@ pub fn execute_step_durable<E: heme.core.ClassifyError>(
     if opts.max_attempts == 0u64 || opts.max_attempts > MAX_STEP_ATTEMPTS {
         return .Err(.InvalidConfig)
     }
+    // `fold_journal` refuses a longer digest, so accepting one would end in an unloadable journal.
+    if opts.input_digest is .Some(digest) && digest.len() > MAX_STEP_NAME_BYTES {
+        return .Err(.InvalidConfig)
+    }
+    step_back_if_unreported(mut run, step_name, false)
     match try step_gate_prepare(mut run, step_name, now_ns, opts.deadline_ns, opts.input_digest) {
-        .Ok(.Replayed(cached)) => return .Ok(cached)
-        .Ok(.ReplayedError(err)) => return .Err(err)
+        .Ok(.Replayed(cached)) => return commit_outcome(mut run, .Ok(cached))
+        .Ok(.ReplayedError(err)) => return commit_outcome(mut run, .Err(err))
         .Ok(.ExecuteLive) => ()
+        // A failure recorded earlier. It is stored too before it is reported again.
+        .Err(.StepFailed { seq, class }) => return commit_outcome(mut run, .Err(.StepFailed { seq, class }))
         .Err(err) => return .Err(err)
     }
     let attempts_used = 0u64
@@ -889,7 +963,7 @@ pub fn execute_step_durable<E: heme.core.ClassifyError>(
             .Ok(out) => try step_commit_ok(mut run, step_name, move out)
             .Err(domain_err) => {
                 let class = heme.core.ClassifyError.error_class(domain_err)
-                if class.is_retryable() && attempts_used < opts.max_attempts {
+                if class.is_retryable() && attempts_used < opts.max_attempts && has_journal_room(run) {
                     continue
                 }
                 if opts.recoverable {
@@ -899,10 +973,7 @@ pub fn execute_step_durable<E: heme.core.ClassifyError>(
                 }
             }
         }
-        match try run.commit() {
-            .Ok(_) => return outcome
-            .Err(err) => return .Err(err)
-        }
+        return commit_outcome(mut run, move outcome)
     }
     .Err(.InvalidConfig)
 }

@@ -424,15 +424,15 @@ priv fn key_words(key: str) -> Vec<str> {
     words
 }
 
-/// Words that name a credential wherever they appear.
-priv const SECRET_WORDS: [str; 23] = [
-    "secret", "secrets", "credential", "credentials", "passwd", "passphrase", "authorization",
+/// Words that name a credential wherever they appear. Plurals match too.
+priv const SECRET_WORDS: [str; 21] = [
+    "secret", "credential", "passwd", "passphrase", "authorization",
     "bearer", "jwt", "apikey", "accesskey", "secretkey", "privatekey", "signingkey",
     "encryptionkey", "accesstoken", "refreshtoken", "authtoken", "idtoken", "sessiontoken",
     "sessionid", "sessionkey", "clientsecret",
 ]
 
-/// Word pairs that name a credential wherever they appear next to each other.
+/// Word pairs that name a credential wherever they appear next to each other. Plurals match too.
 priv const SECRET_PAIRS: [(str, str); 14] = [
     ("api", "key"), ("access", "key"), ("private", "key"), ("signing", "key"),
     ("encryption", "key"), ("session", "key"), ("access", "token"), ("refresh", "token"),
@@ -441,16 +441,24 @@ priv const SECRET_PAIRS: [(str, str); 14] = [
 ]
 
 /// Words that name a credential only when they are what the key is about, which in a compound
-/// is its last word: `github_token` is a token, `token_usage` is a number.
-priv const SECRET_LAST_WORDS: [str; 6] = ["token", "password", "passwords", "pwd", "cookie", "cookies"]
+/// is its last word: `github_token` is a token, `token_usage` is a number. They also match at the
+/// end of a word written without separators, as in `dbpassword`. `tokens` is usually a count.
+priv const SECRET_ENDINGS: [str; 9] = [
+    "token", "password", "passwords", "pwd", "cookie", "cookies", "secret", "passwd", "apikey",
+]
 
-priv fn is_one_of(list: [str], word: str) -> bool {
-    for candidate in list {
-        if candidate == word {
-            return true
-        }
+/// `true` iff `word` is `name` or its plural.
+priv fn names(word: str, name: str) -> bool {
+    word == name || (word.len() == name.len() + 1u64 && word.starts_with(name) && word.ends_with("s"))
+}
+
+/// `word` without the digits at its end, unless it is all digits.
+priv fn without_number(word: str) -> view str from { word } {
+    let end = word.len()
+    while end > 0u64 && is_digit(word.byte(end - 1u64)) {
+        end = end - 1u64
     }
-    false
+    if end == 0u64 { word } else { word[0u64..end] }
 }
 
 /// `true` for a trailing version or index such as `2` or `v3`.
@@ -468,7 +476,7 @@ priv fn is_counter_word(word: str) -> bool {
 /// `MemoryError.SensitiveKey` unless `PutOptions.allow_sensitive_key` is set.
 ///
 /// Compares whole words, split at `.`, `_`, `:`, `-` and camel-case boundaries, so
-/// `github_token`, `apiKey` and `db.password` match while `token_usage`, `session_summary` and
+/// `github_token`, `apiKey`, `db.password1` and `dbpassword` match while `token_usage`, `session_summary` and
 /// `tokenizer_choice` do not. This reads names, not values: it is a guard against mistakes, and
 /// cannot tell that a value stored under an innocent key is a secret.
 pub fn is_sensitive_memory_key(key: str) -> bool {
@@ -478,18 +486,30 @@ pub fn is_sensitive_memory_key(key: str) -> bool {
     }
     let n = words.len()
     for i in 0u64..n {
-        if is_one_of(SECRET_WORDS, words[i]) {
-            return true
+        let word = without_number(words[i])
+        for name in SECRET_WORDS {
+            if names(word, name) {
+                return true
+            }
         }
         if i + 1u64 < n {
+            let next = without_number(words[i + 1u64])
             for pair in SECRET_PAIRS {
-                if words[i] == pair.0 && words[i + 1u64] == pair.1 {
+                if word == pair.0 && names(next, pair.1) {
                     return true
                 }
             }
         }
     }
-    n > 0u64 && is_one_of(SECRET_LAST_WORDS, words[n - 1u64])
+    if n > 0u64 {
+        let last = without_number(words[n - 1u64])
+        for ending in SECRET_ENDINGS {
+            if last.ends_with(ending) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Makes room for a new tenant by dropping one whose entries have all expired, if one turns up

@@ -37,6 +37,8 @@ On resume, recorded directives and outcomes are replayed. The model is not asked
 
 The other loops (`run_agent_loop`, `run_agent_loop_with_clock`, `run_agent_loop_witnessed`) are the same loop with the journal kept in memory. A crash loses whatever the caller has not saved.
 
+**On the same handle:** calling the loop again with the `WorkflowRun` it returned an error on does what a resume would: it replays what that run has recorded and continues. This is how to retry after `ModelFailed` or a `JournalFailed` whose class is retryable, if nothing was rolled back. The replay starts at the first `model:t0` in the run, so one workflow holds one agent loop. Steps of your own may come before it.
+
 Journals recorded by `heme.agent` 0.1.0 before directives were journaled cannot be resumed: the loop returns `ReplayDiverged` and neither runs nor undoes anything. Finish such runs with the old version, or settle them by hand.
 
 **Naming rationale ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) §2):** Plain technical name `heme.agent` — hematology and immunology contain no honest equivalent for LLM inference or autonomous tool loops, so HEME mandates plain technical names for Domain F AI packages.
@@ -166,12 +168,12 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 |---|---|
 | Unknown tool, missing `call_id`, unsafe or oversized arguments, tool handler error | Journaled and reported back as `TranscriptEntry.ToolFailed`; the run goes on. After `max_tool_errors` of these, the next ends the run with its own error. |
 | Authorization, path or URL denial | Ends the run. With `feed_back_denials: true` it is reported back like the above. |
-| Model callback error | Ends the run with `ModelFailed { class }`. With `max_model_retries > 0`, retryable classes are tried again at once. |
+| Model callback error | Ends the run with `ModelFailed { class }`. With `max_model_retries > 0`, retryable classes are tried again at once, until the deadline. |
 | Exhausted `ToolBudget`, tokens, turns, deadline, or a detected loop | Ends the run. |
 | Tool output over the workflow's `max_output_bytes` | Ends the run. The tool counts as done: its budget stays spent and rollback undoes it. |
 | `ReplayDiverged`, `JournalFailed`, `WorkflowNotRunnable` | Ends the run and **never** rolls back, whatever `compensate_on_fatal` says. The journal and the run disagree, so undoing could destroy valid work. |
 
-When a run ends with any other error and `compensate_on_fatal` is set, committed tools are rolled back. A run resumed in the middle of a rollback continues the rollback and does not call the model.
+When a run ends with any other error and `compensate_on_fatal` is set, committed tools are rolled back. A tool still in doubt at that point (the process died while it ran) is not undone: the workflow ends `PartiallyCompensated`, and `workflow_run.in_doubt_step()` names it. A run resumed in the middle of a rollback continues the rollback and does not call the model.
 
 ---
 
@@ -351,7 +353,7 @@ Per [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `26/26` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `34/34` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
 - **Since 0.1.0:** `ToolExecutionFailed` and `ModelFailed` carry a `class`, `AgentError` and `TranscriptEntry` have new variants, steps are named `<tool>:t<turn>` instead of `<tool>:<call_id>`, and tool mistakes are fed back to the model unless `max_tool_errors` is `0`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.agent` is `0.1.0`; signatures may evolve prior to `1.0`.
 

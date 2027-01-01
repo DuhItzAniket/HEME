@@ -157,11 +157,16 @@ priv fn record_compensation_failure(
 ) -> WorkflowError fails { WorkflowError } {
     let idx = require_next_to_settle(run, seq)?
     let step_name = run.completed_steps[idx].step_name.clone()
-    run.journal.append(.CompensationFailed {
-        seq,
-        step_name: step_name.clone(),
-        error_code: error_class_code(class),
-    })?
+    // A pass may be repeated any number of times. Once the journal is nearly full, its failures go
+    // unrecorded, so that there is still room to settle the steps that are left and finish.
+    let to_settle = idx + 1u64
+    if !class.is_retryable() || run.journal.len() + to_settle + 2u64 < MAX_JOURNAL_EVENTS {
+        run.journal.append(.CompensationFailed {
+            seq,
+            step_name: step_name.clone(),
+            error_code: error_class_code(class),
+        })?
+    }
     run.failed_comp_name = .Some(step_name)
     if !class.is_retryable() {
         run.journal.append(.Finished { status: .Failed, finished_at_ns: now_ns })?
@@ -272,12 +277,23 @@ priv fn finish_report(
 /// least once; pass `CompensationStep.idempotency_key` to the dependency, or make them safe to
 /// repeat. Two processes rolling the same run back at once can both undo the same step before
 /// one of them fails with `JournalConflict`.
+///
+/// After `JournalUnavailable` the same call may be repeated: it stores what this run has already
+/// undone and goes on from there.
 pub fn compensate_durable<E: heme.core.ClassifyError>(
     mut run: WorkflowRun,
     now_ns: u64,
     cause: heme.core.ErrorClass,
     compensator: (CompensationStep) -> Result<CompensationOutcome, E>,
 ) -> Result<CompensationReport, WorkflowError> needs { JournalWriter } {
+    if run.outcome_unreported && (run.status == .Compensated || run.status == .PartiallyCompensated) {
+        return commit_end(mut run, .Ok(CompensationReport {
+            compensated_now: 0u64,
+            skipped_already_compensated: run.completed_steps.len(),
+            failed: 0u64,
+            final_status: run.status,
+        }))
+    }
     match try run.begin_compensation(now_ns, cause) {
         .Ok(_) => ()
         .Err(err) => return .Err(err)
@@ -310,8 +326,20 @@ pub fn compensate_durable<E: heme.core.ClassifyError>(
         }
     }
     let report = finish_report(mut run, now_ns, compensated_now, not_compensatable)
+    commit_end(mut run, report)
+}
+
+/// Commits the end of a rollback, remembering it as unreported if the store refuses it.
+priv fn commit_end(
+    mut run: WorkflowRun,
+    report: Result<CompensationReport, WorkflowError>,
+) -> Result<CompensationReport, WorkflowError> needs { JournalWriter } {
+    run.outcome_unreported = true
     match try run.commit() {
-        .Ok(_) => report
+        .Ok(_) => {
+            run.outcome_unreported = false
+            report
+        }
         .Err(err) => .Err(err)
     }
 }

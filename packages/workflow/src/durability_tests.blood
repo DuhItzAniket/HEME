@@ -532,3 +532,224 @@ test "journal errors carry the class a caller should act on" {
     assert down.code() == "WF_JOURNAL_UNAVAILABLE"
     assert full.code() == "WF_JOURNAL_FULL"
 }
+
+// ---------------------------------------------------------------------------
+// Review findings: runs that reported success in memory but could not be resumed
+// ---------------------------------------------------------------------------
+
+/// Accepts every commit except those ending in an outcome or a value, which fail as a full disk
+/// would. Stateless, so it runs on every engine.
+priv layer OutcomesLost: JournalWriter {
+    fn append(commit: JournalCommit) -> u64 fails { WorkflowError } {
+        let evs = commit.events()
+        let last = evs.len() - 1u64
+        if evs[last] is .StepCompleted { .. } || evs[last] is .StepErrored { .. } || evs[last] is .ValueRecorded { .. } {
+            fail WorkflowError.JournalUnavailable { class: .Transient }
+        }
+        commit.expected_len() + evs.len()
+    }
+}
+
+/// Accepts every commit.
+priv layer Accepting: JournalWriter {
+    fn append(commit: JournalCommit) -> u64 fails { WorkflowError } {
+        commit.expected_len() + commit.events().len()
+    }
+}
+
+test "repeating a call whose outcome could not be stored stores it, without a second effect" {
+    let log: Vec<str> = Vec.new()
+    let run = WorkflowRun.new("wf-disk-full", dur_cfg(), dur_key(), 1u64)?
+    let lost = WorkflowError.JournalUnavailable { class: .Transient }
+    let soft = StepOptions { recoverable: true }
+
+    provide { OutcomesLost } {
+        assert record_value_durable(mut run, "now", || effect(mut log, "now")) == .Err(lost)
+    }
+    provide { Accepting } {
+        assert record_value_durable(mut run, "now", || effect(mut log, "now")) == .Ok("out-now")
+        assert run.persisted_len() == run.journal().len()
+    }
+    provide { OutcomesLost } {
+        assert execute_step_durable(mut run, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a")) == .Err(lost)
+        // Repeating while the store is still down reports that again.
+        assert execute_step_durable(mut run, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a")) == .Err(lost)
+    }
+    provide { Accepting } {
+        assert execute_step_durable(mut run, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a")) == .Ok("out-a")
+        assert run.persisted_len() == run.journal().len()
+    }
+    provide { OutcomesLost } {
+        assert execute_step_durable(mut run, "b", 2u64, soft, |_at| Result<str, DurErr>.Err(.Refused)) == .Err(lost)
+    }
+    provide { Accepting } {
+        assert execute_step_durable(mut run, "b", 2u64, soft, |_at| effect(mut log, "b"))
+            == .Err(.StepFailed { seq: 2u64, class: .Forbidden })
+        // A later value of the same name is a new one, and a later step of the same name an error.
+        assert record_value_durable(mut run, "now", || effect(mut log, "now")) == .Ok("out-now")
+        assert execute_step_durable(mut run, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a")) == .Err(.DuplicateStepName)
+        run.complete_durable(3u64)?
+    }
+    assert log == ["now", "a", "now"].to_vec()
+
+    // The journal tells the same story as the calls did.
+    provide { Accepting } {
+        let again = WorkflowRun.resume(run.clone_journal(), dur_cfg(), dur_key())?
+        assert record_value_durable(mut again, "now", || effect(mut log, "x")) == .Ok("out-now")
+        assert execute_step_durable(mut again, "a", 2u64, StepOptions {}, |_at| effect(mut log, "x")) == .Ok("out-a")
+        let _ = execute_step_durable(mut again, "b", 2u64, soft, |_at| effect(mut log, "x"))
+        assert record_value_durable(mut again, "now", || effect(mut log, "x")) == .Ok("out-now")
+        again.complete_durable(4u64)?
+        assert log.len() == 3u64
+    }
+}
+
+test "a call other than the one that failed to commit moves on and stores both" {
+    let log: Vec<str> = Vec.new()
+    let run = WorkflowRun.new("wf-move-on", dur_cfg(), dur_key(), 1u64)?
+    provide { OutcomesLost } {
+        let _ = record_value_durable(mut run, "now", || effect(mut log, "now"))
+    }
+    provide { Accepting } {
+        assert execute_step_durable(mut run, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a")) == .Ok("out-a")
+        assert run.persisted_len() == run.journal().len()
+        // That was the end of the offer to repeat: this is a second reading.
+        for _ in 0u64..2u64 {
+            assert record_value_durable(mut run, "now", || effect(mut log, "now")) == .Ok("out-now")
+        }
+        assert log == ["now", "a", "now", "now"].to_vec()
+    }
+    // A step is not a repeat of a value that happens to have its name.
+    provide { OutcomesLost } {
+        let _ = record_value_durable(mut run, "same", || effect(mut log, "value"))
+    }
+    provide { Accepting } {
+        assert execute_step_durable(mut run, "same", 2u64, StepOptions {}, |_at| effect(mut log, "step")) == .Ok("out-step")
+    }
+}
+
+/// Claims to hold one event fewer than it was given.
+priv layer Forgetful: JournalWriter {
+    fn append(commit: JournalCommit) -> u64 fails { WorkflowError } {
+        commit.expected_len() + commit.events().len() - 1u64
+    }
+}
+
+test "a store that does not confirm every event is not believed" {
+    let run = WorkflowRun.new("wf-forget", dur_cfg(), dur_key(), 1u64)?
+    provide { Forgetful } {
+        assert (try run.commit()) == .Err(.JournalConflict { expected_len: 1u64, actual_len: 0u64 })
+    }
+    assert run.persisted_len() == 0u64
+}
+
+test "an input digest too long for the journal is refused before the step starts" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.new("wf-digest", dur_cfg(), dur_key(), 1u64)?
+        let longest = StepOptions { input_digest: .Some(std.text.repeat("d", MAX_STEP_NAME_BYTES)) }
+        assert execute_step_durable(mut run, "a", 2u64, longest, |_at| effect(mut log, "a")) is .Ok(_)
+        let too_long = StepOptions { input_digest: .Some(std.text.repeat("d", MAX_STEP_NAME_BYTES + 1u64)) }
+        assert execute_step_durable(mut run, "b", 2u64, too_long, |_at| effect(mut log, "b")) == .Err(.InvalidConfig)
+        assert log == ["a"].to_vec()
+        // Whatever the run accepted, it can load again.
+        assert run.snapshot()?.completed_steps == 1u64
+    }
+}
+
+test "retries stop while the journal can still record the outcome and a rollback" {
+    provide { JournalWriter.Volatile } {
+        let run = WorkflowRun.new("wf-tight", dur_cfg(), dur_key(), 1u64)?
+        for i in 0u64..8u64 {
+            assert execute_step_durable(mut run, "a$i", 2u64, StepOptions {}, |_at| Result<str, DurErr>.Ok("")) is .Ok(_)
+        }
+        // One slot short of the point where no new step may start.
+        while run.journal().len() < MAX_JOURNAL_EVENTS - 41u64 {
+            run.append_value("v", "")?
+        }
+        let tries = 0u64
+        let many = StepOptions { max_attempts: MAX_STEP_ATTEMPTS }
+        let res = execute_step_durable(mut run, "b", 2u64, many, |_at| {
+            tries = tries + 1u64
+            Result<str, DurErr>.Err(.Flaky)
+        })
+        assert res == .Err(.StepFailed { seq: 9u64, class: .Transient })
+        assert tries == 1u64
+
+        // A compensator that keeps failing must not use up the room for its own success.
+        for _ in 0u64..100u64 {
+            let out = compensate_durable(mut run, 3u64, .Internal, |_step| Result<CompensationOutcome, DurErr>.Err(.Flaky))
+            assert out == .Err(.CompensationFailed { seq: 8u64, compensated: 0u64, failed_remaining: 8u64 })
+        }
+        let done = compensate_durable(mut run, 3u64, .Internal, |_step| Result<CompensationOutcome, DurErr>.Ok(.Compensated))
+        assert done is .Ok(_)
+        assert run.snapshot()?.status == .Compensated
+    }
+}
+
+/// Refuses only commits that end a workflow.
+priv layer EndsLost: JournalWriter {
+    fn append(commit: JournalCommit) -> u64 fails { WorkflowError } {
+        let evs = commit.events()
+        if evs[evs.len() - 1u64] is .Finished { .. } || evs[evs.len() - 1u64] is .StepFailed { .. } {
+            fail WorkflowError.JournalUnavailable { class: .Transient }
+        }
+        commit.expected_len() + evs.len()
+    }
+}
+
+test "the end of a workflow that could not be stored is stored by repeating the call" {
+    let lost = WorkflowError.JournalUnavailable { class: .Transient }
+    let log: Vec<str> = Vec.new()
+    let good = WorkflowRun.new("wf-end", dur_cfg(), dur_key(), 1u64)?
+    let bad = WorkflowRun.new("wf-undo", dur_cfg(), dur_key(), 1u64)?
+    provide { EndsLost } {
+        assert three_steps(mut good, mut log) == .Err(lost)
+        assert (try good.complete_durable(91u64)) == .Err(lost)
+        let _ = execute_step_durable(mut bad, "a", 2u64, StepOptions {}, |_at| effect(mut log, "a"))
+        assert execute_step_durable(mut bad, "b", 2u64, StepOptions {}, |_at| Result<str, DurErr>.Err(.Refused)) == .Err(lost)
+        // The failure is not stored yet, so it is not reported either.
+        assert execute_step_durable(mut bad, "b", 2u64, StepOptions {}, |_at| effect(mut log, "b")) == .Err(lost)
+        let undo = compensate_durable(mut bad, 3u64, .Internal, |_step| Result<CompensationOutcome, DurErr>.Ok(.Compensated))
+        assert undo == .Err(lost)
+    }
+    provide { Accepting } {
+        good.complete_durable(92u64)?
+        assert good.persisted_len() == good.journal().len() && good.snapshot()?.finished_at_ns == .Some(90u64)
+        // Once stored, the run is over like any other.
+        assert (try good.complete_durable(93u64)) == .Err(.WorkflowAlreadyTerminal { status: .Completed })
+
+        let calls = 0u64
+        let undo = compensate_durable(mut bad, 4u64, .Internal, |_step| {
+            calls = calls + 1u64
+            Result<CompensationOutcome, DurErr>.Ok(.Compensated)
+        })
+        assert undo == .Ok(CompensationReport {
+            compensated_now: 0u64, skipped_already_compensated: 1u64, failed: 0u64, final_status: .Compensated,
+        })
+        assert calls == 0u64 && bad.persisted_len() == bad.journal().len()
+        let after = compensate_durable(mut bad, 5u64, .Internal, |_step| Result<CompensationOutcome, DurErr>.Ok(.Compensated))
+        assert after == .Err(.WorkflowAlreadyTerminal { status: .Compensated })
+    }
+    assert log.len() == 4u64
+}
+
+test "rewind_to_value replays from a recorded value without touching what came before it" {
+    provide { JournalWriter.Volatile } {
+        let log: Vec<str> = Vec.new()
+        let run = WorkflowRun.new("wf-rewind", dur_cfg(), dur_key(), 1u64)?
+        assert !run.rewind_to_value("now")
+        let _ = execute_step_durable(mut run, "first", 2u64, StepOptions {}, |_at| effect(mut log, "first"))
+        for _ in 0u64..2u64 {
+            let _ = record_value_durable(mut run, "now", || effect(mut log, "now"))
+        }
+        assert !run.rewind_to_value("first") && !run.is_replaying()
+        assert run.rewind_to_value("now") && run.is_replaying()
+        for _ in 0u64..2u64 {
+            assert record_value_durable(mut run, "now", || effect(mut log, "x")) == .Ok("out-now")
+        }
+        assert !run.is_replaying() && log.len() == 3u64
+        run.complete(3u64)?
+        assert !run.rewind_to_value("now")
+    }
+}
