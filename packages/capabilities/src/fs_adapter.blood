@@ -14,51 +14,16 @@
 /// - Hard links are not links as far as path resolution is concerned.
 namespace heme.capabilities
 
-/// Splits `p` into the full path of its parent directory and the parent's path below the root.
-priv fn parent_paths(p: SafePath) -> (str, str) {
-    let rel = p.relative
-    let cut = 0u64
-    for i in 0u64..rel.len() {
-        if rel.byte(i) == '/' {
-            cut = i
-        }
-    }
-    if cut == 0u64 {
-        return (p.root.clone(), "")
-    }
-    let tail = rel.len() - cut
-    (p.full[0u64..(p.full.len() - tail)].clone(), rel[0u64..cut].clone())
-}
-
-/// Resolves the scope root and `p` and requires that no component below the root is a link.
+/// Resolves the scope root and `p` and requires that no component below the root is a link. Call it
+/// immediately before opening or creating the file.
 ///
-/// For a read-write path that does not exist yet, the parent directory is checked instead and the
-/// path itself must not be a dangling link, so creating the file cannot land outside the jail.
-/// Fails `CapError.PathTraversal` on any redirection and passes `std.sys.IoError` through.
+/// The file does not have to exist: `std.sys.Fs.resolve` follows the links that do and keeps the
+/// rest of the path, so a dangling link, or a link in a parent directory of a new file, is refused
+/// as well. Fails `CapError.PathTraversal` on any redirection and passes `std.sys.IoError` through.
 pub fn SafePath.verify_on_disk(p: SafePath) needs { std.sys.Fs } fails { CapError, std.sys.IoError } {
     let root = std.sys.Fs.resolve(p.root)?
-    let found: Option<str> = try {
-        .Some(std.sys.Fs.resolve(p.full)?)
-    } catch {
-        std.sys.IoError { kind, .. } if p.mode == .ReadWrite && kind is .NotFound => .None
-        _ => ?
-    }
-    match found {
-        .Some(target) => p.verify_resolved(root, target)?
-        .None => {
-            let dangling = try {
-                let _ = std.sys.Fs.read_link(p.full)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if dangling {
-                fail CapError.PathTraversal { attempted: p.full.clone() }
-            }
-            let (parent_full, parent_rel) = parent_paths(p)
-            verify_resolved_at(p, parent_rel, root, std.sys.Fs.resolve(parent_full)?)?
-        }
-    }
+    let target = std.sys.Fs.resolve(p.full)?
+    p.verify_resolved(root, target)?
 }
 
 /// Reads `p` as UTF-8 text after `verify_on_disk`, enforcing the scope's `max_file_bytes`.

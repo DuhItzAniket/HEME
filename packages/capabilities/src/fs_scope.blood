@@ -645,18 +645,9 @@ pub fn SafePath.verify_resolved(
     resolved_root: str,
     resolved_target: str,
 ) fails { CapError } {
-    verify_resolved_at(p, p.relative, resolved_root, resolved_target)?
-}
-
-priv fn verify_resolved_at(
-    p: SafePath,
-    rel: str,
-    resolved_root: str,
-    resolved_target: str,
-) fails { CapError } {
     let (root_drive, root) = normalize_canonical_os_path(resolved_root)?
     let (target_drive, target) = normalize_canonical_os_path(resolved_target)?
-    let expected = if rel.len() == 0u64 { root } else { join_canonical_root_rel(root, rel)? }
+    let expected = join_canonical_root_rel(root, p.relative)?
     let drive_ok = root_drive == target_drive
         && (p.root.byte(0u64) == '/' || p.root.byte(0u64) == root_drive)
     if !drive_ok

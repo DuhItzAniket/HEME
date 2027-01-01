@@ -226,7 +226,7 @@ test "read_text_verified and verify_on_disk refuse links and oversized files ove
         }
         assert too_big
 
-        // Creating a file: the parent is checked and a dangling link is refused.
+        // Creating a file: nothing exists yet, but links in its path still count, dangling or not.
         let rw = FsScope.read_write("/srv/app", 64u64)?
         rw.resolve_write("public/new.txt")?.verify_on_disk()?
         rw.resolve_write("new-at-root.txt")?.verify_on_disk()?
