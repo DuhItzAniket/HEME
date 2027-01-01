@@ -175,7 +175,7 @@ test "ADV-CAP-01: FsScope rejects POSIX traversal, absolute escapes, backslashes
     assert scope.root() == "/srv/app"
     assert scope.mode() == .ReadWrite
     assert scope.max_file_bytes() == 65536u64
-    assert !scope.allow_symlinks()
+    assert scope.drive_letter() is .None && scope.policy_prefix() == ""
 
     // Valid relative paths resolve cleanly inside root
     let p1 = scope.resolve_read("reports/2026/summary.json")?
