@@ -85,7 +85,7 @@ priv fn validate_rule_fields(rule: PolicyRule) fails { ImmuneError } {
     }
     match rule.matcher {
         .Role { name } => validate_identifier(name)?
-        .Subject { name } => validate_identifier(name)?
+        .Subject { name } => validate_subject(name)?
         .Any => ()
     }
     match rule.action {
@@ -216,7 +216,7 @@ priv fn tenant_matches(principal_tenant: Option<str>, target_tenant: Option<str>
     }
 }
 
-priv fn is_safe_principal_or_tenant(s: str) -> bool {
+priv fn is_safe_tenant(s: str) -> bool {
     let n = s.len()
     if n == 0u64 || n > heme.plasma.MAX_PRINCIPAL_FIELD_BYTES {
         return false
@@ -231,15 +231,15 @@ priv fn is_safe_principal_or_tenant(s: str) -> bool {
 }
 
 priv fn is_request_lexically_valid(req: AuthzRequest) -> bool {
-    if !is_safe_principal_or_tenant(req.principal.subject) || req.roles.len() > MAX_REQUEST_ROLES {
+    if !is_valid_subject(req.principal.subject) || req.roles.len() > MAX_REQUEST_ROLES {
         return false
     }
     match req.principal.tenant {
-        .Some(t) => if !is_safe_principal_or_tenant(t) { return false }
+        .Some(t) => if !is_safe_tenant(t) { return false }
         .None => ()
     }
     match req.target_tenant {
-        .Some(t) => if !is_safe_principal_or_tenant(t) { return false }
+        .Some(t) => if !is_safe_tenant(t) { return false }
         .None => ()
     }
     for i in 0u64..req.roles.len() {
@@ -273,12 +273,14 @@ priv fn is_request_lexically_valid(req: AuthzRequest) -> bool {
 }
 
 /// Evaluates a slice of candidate rule indices against `(req, same_tenant)`, updating
-/// `(allow_idx, deny_idx, saw_tenant_mismatch)` with zero heap allocations.
+/// `(allow_idx, deny_idx, saw_tenant_mismatch)` with zero heap allocations. `fold_deny` makes `Deny`
+/// resources ignore ASCII case; `Allow` resources always match exactly, so folding never widens.
 priv fn scan_rule_indices(
     engine: PolicyEngine,
     indices: Vec<u64>,
     req: AuthzRequest,
     same_tenant: bool,
+    fold_deny: bool,
     mut allow_idx: Option<u64>,
     mut deny_idx: Option<u64>,
     mut saw_tenant_mismatch: bool,
@@ -289,7 +291,12 @@ priv fn scan_rule_indices(
             continue
         }
         let rule = engine.rules[ridx]
-        if !rule.action.matches(req.action) || !rule.resource.matches(req.resource) {
+        let resource_ok = if fold_deny && rule.effect == .Deny {
+            rule.resource.matches_ignore_case(req.resource)
+        } else {
+            rule.resource.matches(req.resource)
+        }
+        if !resource_ok || !rule.action.matches(req.action) {
             continue
         }
         match rule.effect {
@@ -323,6 +330,10 @@ priv fn scan_rule_indices(
 /// 4. Matching `Allow` blocked solely by `require_same_tenant` -> `EvalVerdict.TenantMismatch`.
 /// 5. No matching rule -> `EvalVerdict.ImplicitDeny` (default deny).
 pub fn PolicyEngine.evaluate_verdict(engine: PolicyEngine, req: AuthzRequest) -> EvalVerdict {
+    evaluate_with_deny_case(engine, req, false)
+}
+
+priv fn evaluate_with_deny_case(engine: PolicyEngine, req: AuthzRequest, fold_deny: bool) -> EvalVerdict {
     if !is_request_lexically_valid(req) {
         return .InvalidRequest
     }
@@ -337,6 +348,7 @@ pub fn PolicyEngine.evaluate_verdict(engine: PolicyEngine, req: AuthzRequest) ->
         engine.wildcard_rules,
         req,
         same_tenant,
+        fold_deny,
         mut allow_idx,
         mut deny_idx,
         mut saw_tenant_mismatch,
@@ -349,6 +361,7 @@ pub fn PolicyEngine.evaluate_verdict(engine: PolicyEngine, req: AuthzRequest) ->
             indices,
             req,
             same_tenant,
+            fold_deny,
             mut allow_idx,
             mut deny_idx,
             mut saw_tenant_mismatch,
@@ -364,6 +377,7 @@ pub fn PolicyEngine.evaluate_verdict(engine: PolicyEngine, req: AuthzRequest) ->
                 indices,
                 req,
                 same_tenant,
+                fold_deny,
                 mut allow_idx,
                 mut deny_idx,
                 mut saw_tenant_mismatch,
@@ -428,6 +442,15 @@ pub fn PolicyEngine.authorize_with_correlation(
     req: AuthzRequest,
     move correlation_id: Option<heme.core.CorrelationId>,
 ) -> AuditRecord fails { ImmuneError } {
+    authorize_with_deny_case(engine, req, move correlation_id, false)?
+}
+
+priv fn authorize_with_deny_case(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    move correlation_id: Option<heme.core.CorrelationId>,
+    fold_deny: bool,
+) -> AuditRecord fails { ImmuneError } {
     if req.principal.subject.len() == 0u64 {
         fail ImmuneError.PrincipalMissing
     }
@@ -437,7 +460,7 @@ pub fn PolicyEngine.authorize_with_correlation(
     validate_action(req.action)?
     validate_resource(req.resource)?
 
-    match engine.evaluate_verdict(req) {
+    match evaluate_with_deny_case(engine, req, fold_deny) {
         .Allow { rule_index } => {
             let rid = match engine.rule_id_at(rule_index) {
                 .Some(s) => s.to_owned()
@@ -548,9 +571,33 @@ pub layer Authz.FromEngine(move engine: PolicyEngine): Authz {
 // Capability-attenuation bridges (`heme.immune` + `heme.capabilities`)
 // ---------------------------------------------------------------------------
 
+/// Authorizes `req` for the file named by `safe_path`.
+///
+/// `req.resource` must equal `safe_path.policy_relative()`: the path below the root the scope was
+/// constructed with. Because `attenuate` and `subscope` do not move that root, a narrowed scope
+/// still meets every `Deny` rule written for the full tree.
+///
+/// `Deny` resources match without ASCII case, because on NTFS and default APFS volumes
+/// `Secrets/key` and `secrets/key` are one file. `Allow` resources match exactly. The side effect
+/// on a case-sensitive filesystem is that a `Deny` also covers differently cased siblings.
+/// Names outside `[A-Za-z0-9/:._-]` (non-ASCII, and `~` as in the 8.3 alias `SECRET~1`) never
+/// reach a rule: `validate_resource` refuses them.
+priv fn authorize_safe_path(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    safe_path: heme.capabilities.SafePath,
+) -> AuditRecord fails { ImmuneError } {
+    if req.resource != safe_path.policy_relative() {
+        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal SafePath.policy_relative()" }
+    }
+    authorize_with_deny_case(engine, req, .None, true)?
+}
+
 /// Resolves `rel_path` through `fs_scope.resolve_read` FIRST, binds `req.resource` strictly to
-/// `safe_path.relative()` (preventing `/./` normalization differentials or resource/path mismatch),
-/// and then authorizes `req` fail-closed against `engine`.
+/// `safe_path.policy_relative()` (preventing `/./` normalization differentials or resource/path
+/// mismatch), and then authorizes `req` fail-closed against `engine`, matching `Deny` resources
+/// without ASCII case. This is a lexical check; open the result with `SafePath.read_text_verified`
+/// or after `SafePath.verify_on_disk`, so that a symlink cannot redirect it.
 pub fn authorize_fs_read(
     engine: PolicyEngine,
     req: AuthzRequest,
@@ -558,16 +605,12 @@ pub fn authorize_fs_read(
     rel_path: str,
 ) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
     let safe_path = fs_scope.resolve_read(rel_path)?
-    if req.resource != safe_path.relative() {
-        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal canonical SafePath.relative()" }
-    }
-    let audit = engine.authorize(req)?
+    let audit = authorize_safe_path(engine, req, safe_path)?
     (audit, safe_path)
 }
 
-/// Resolves `rel_path` through `fs_scope.resolve_write` FIRST, binds `req.resource` strictly to
-/// `safe_path.relative()` (preventing `/./` normalization differentials or resource/path mismatch),
-/// and then authorizes `req` fail-closed against `engine`.
+/// Write counterpart of `authorize_fs_read`, through `fs_scope.resolve_write`. Call
+/// `SafePath.verify_on_disk` on the result before writing.
 pub fn authorize_fs_write(
     engine: PolicyEngine,
     req: AuthzRequest,
@@ -575,15 +618,20 @@ pub fn authorize_fs_write(
     rel_path: str,
 ) -> (AuditRecord, heme.capabilities.SafePath) fails { ImmuneError, heme.capabilities.CapError } {
     let safe_path = fs_scope.resolve_write(rel_path)?
-    if req.resource != safe_path.relative() {
-        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal canonical SafePath.relative()" }
-    }
-    let audit = engine.authorize(req)?
+    let audit = authorize_safe_path(engine, req, safe_path)?
     (audit, safe_path)
 }
 
-/// Authorizes `req` against `engine` FIRST (fail-closed) and then validates `raw_url` against
-/// `net_scope.check_url` (blocking SSRF/private IPs/scheme downgrades) to mint a `SafeTarget`.
+/// Authorizes `req` against `engine` FIRST (fail-closed), validates `raw_url` against
+/// `net_scope.check_url` (blocking SSRF/private IPs/scheme downgrades) to mint a `SafeTarget`, and
+/// then refuses the target if an explicit `Deny` rule covers its host.
+///
+/// `req.resource` may be a logical name such as `hooks/orders`. It is not tied to the URL, so an
+/// `Allow` for it reaches any host inside `net_scope`. What is enforced for the real destination is
+/// every `Deny` that matches the same principal, roles and action with the bare canonical host
+/// (`SafeTarget.host()`: no scheme, port, path or brackets) as its resource, without ASCII case.
+/// Use `authorize_net_host` to require an `Allow` for the host as well.
+/// The returned `AuditRecord.target_host` names the host.
 pub fn authorize_net_url(
     engine: PolicyEngine,
     req: AuthzRequest,
@@ -592,6 +640,48 @@ pub fn authorize_net_url(
 ) -> (AuditRecord, heme.capabilities.SafeTarget) fails { ImmuneError, heme.capabilities.CapError } {
     let audit = engine.authorize(req)?
     let safe_target = net_scope.check_url(raw_url)?
+    let host = safe_target.host().to_owned()
+    let host_req = AuthzRequest {
+        principal: req.principal.clone(),
+        roles: req.roles.clone(),
+        action: req.action.clone(),
+        resource: host.clone(),
+        target_tenant: req.target_tenant.clone(),
+    }
+    match evaluate_with_deny_case(engine, host_req, true) {
+        .Deny { rule_index } => {
+            let rid = match engine.rule_id_at(rule_index) {
+                .Some(s) => s.to_owned()
+                .None => ""
+            }
+            fail ImmuneError.AccessDenied {
+                rule_id: rid,
+                reason: "explicit deny policy rule matched the target host",
+            }
+        }
+        // The host cannot be written as a policy resource, so no rule could have denied it.
+        .InvalidRequest => fail ImmuneError.ResourceInvalid {
+            reason: "target host is not a valid policy resource",
+        }
+        .Allow { .. } | .TenantMismatch | .ImplicitDeny => ()
+    }
+    audit.target_host = .Some(host)
+    (audit, safe_target)
+}
+
+/// Strict form of `authorize_net_url`: `req.resource` must equal the canonical host of `raw_url`,
+/// so the request needs an `Allow` rule for that host. Fails `ImmuneError.ResourceInvalid` on a
+/// mismatch.
+pub fn authorize_net_host(
+    engine: PolicyEngine,
+    req: AuthzRequest,
+    net_scope: heme.capabilities.NetScope,
+    raw_url: str,
+) -> (AuditRecord, heme.capabilities.SafeTarget) fails { ImmuneError, heme.capabilities.CapError } {
+    let (audit, safe_target) = authorize_net_url(engine, req, net_scope, raw_url)?
+    if req.resource != safe_target.host() {
+        fail ImmuneError.ResourceInvalid { reason: "req.resource must equal the target host" }
+    }
     (audit, safe_target)
 }
 
