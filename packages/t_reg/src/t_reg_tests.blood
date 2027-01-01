@@ -34,6 +34,22 @@ priv fn expect_vegas_complete_ok(mut lim: VegasLimiter, move lease: ConcurrencyL
     }
 }
 
+/// One admitted call completing with `rtt_ns`.
+priv fn aimd_call(mut lim: AimdLimiter, rtt_ns: u64) {
+    match lim.try_acquire() {
+        .Ok(lease) => expect_aimd_complete_ok(mut lim, move lease, rtt_ns)
+        .Err(_) => assert false
+    }
+}
+
+/// One admitted call completing with `rtt_ns`.
+priv fn vegas_call(mut lim: VegasLimiter, rtt_ns: u64) {
+    match lim.try_acquire() {
+        .Ok(lease) => expect_vegas_complete_ok(mut lim, move lease, rtt_ns)
+        .Err(_) => assert false
+    }
+}
+
 priv fn expect_aimd_push(mut lim: AimdLimiter, mut out: Vec<ConcurrencyLease>) {
     match lim.try_acquire() {
         .Ok(lease) => out.push_linear(move lease)
@@ -267,7 +283,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // Zero min_limit
     let r1 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(0u64, 1u64, 10u64, bp_half, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(0u64, 1u64, 10u64, bp_half, 100u64)?, 1000u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -277,7 +293,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // min_limit > initial_limit
     let r2 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(10u64, 5u64, 20u64, bp_half, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(10u64, 5u64, 20u64, bp_half, 100u64)?, 1001u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -287,7 +303,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // initial_limit > max_limit
     let r3 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(1u64, 25u64, 20u64, bp_half, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(1u64, 25u64, 20u64, bp_half, 100u64)?, 1002u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -297,7 +313,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // max_limit > MAX_CONCURRENCY_LIMIT
     let r4 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(1u64, 1u64, MAX_CONCURRENCY_LIMIT + 1u64, bp_half, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(1u64, 1u64, MAX_CONCURRENCY_LIMIT + 1u64, bp_half, 100u64)?, 1003u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -307,7 +323,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // backoff_bps == 0 or == 10_000 rejected
     let r5 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_zero, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(1u64, 5u64, 10u64, bp_zero, 100u64)?, 1004u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -316,7 +332,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
     assert r5
 
     let r6 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_full, 100u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(1u64, 5u64, 10u64, bp_full, 100u64)?, 1005u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -326,7 +342,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // rtt_threshold_ns == 0 rejected
     let r7 = try {
-        let _ = AimdLimiter.new(AimdConfig.new(1u64, 5u64, 10u64, bp_half, 0u64)?)?
+        let _ = AimdLimiter.with_id(AimdConfig.new(1u64, 5u64, 10u64, bp_half, 0u64)?, 1006u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -336,7 +352,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
 
     // increase_step == 0 or > max_limit, and min_utilization_bps > 10_000 rejected
     let r8 = try {
-        let _ = AimdLimiter.new(AimdConfig {
+        let _ = AimdLimiter.with_id(AimdConfig {
             min_limit: 1u64,
             initial_limit: 2u64,
             max_limit: 4u64,
@@ -344,7 +360,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
             rtt_threshold_ns: 100u64,
             increase_step: 0u64,
             min_utilization_bps: 0u64,
-        })?
+        }, 1007u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -353,7 +369,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
     assert r8
 
     let r9 = try {
-        let _ = AimdLimiter.new(AimdConfig {
+        let _ = AimdLimiter.with_id(AimdConfig {
             min_limit: 1u64,
             initial_limit: 2u64,
             max_limit: 4u64,
@@ -361,7 +377,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
             rtt_threshold_ns: 100u64,
             increase_step: 5u64,
             min_utilization_bps: 0u64,
-        })?
+        }, 1008u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -370,7 +386,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
     assert r9
 
     let r10 = try {
-        let _ = AimdLimiter.new(AimdConfig {
+        let _ = AimdLimiter.with_id(AimdConfig {
             min_limit: 1u64,
             initial_limit: 2u64,
             max_limit: 4u64,
@@ -378,7 +394,7 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
             rtt_threshold_ns: 100u64,
             increase_step: 1u64,
             min_utilization_bps: 10_001u64,
-        })?
+        }, 1009u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -387,17 +403,26 @@ test "aimd_limiter rejects invalid configurations fail-closed and accepts extrem
     assert r10
 
     // Valid tight bound (1..=1) and valid extreme ceiling (MAX_CONCURRENCY_LIMIT, u64.MAX threshold)
-    let tight = AimdLimiter.new(AimdConfig.new(1u64, 1u64, 1u64, bp_half, 1u64)?)?
+    let tight = AimdLimiter.with_id(AimdConfig.new(1u64, 1u64, 1u64, bp_half, 1u64)?, 1010u64)?
     assert tight.limit() == 1u64 && tight.in_flight() == 0u64
-    let wide = AimdLimiter.new(AimdConfig.new(1u64, MAX_CONCURRENCY_LIMIT, MAX_CONCURRENCY_LIMIT, bp_or_trap(9_999u64)?, std.u64.MAX)?)?
+    let wide = AimdLimiter.with_id(AimdConfig.new(1u64, MAX_CONCURRENCY_LIMIT, MAX_CONCURRENCY_LIMIT, bp_or_trap(9_999u64)?, std.u64.MAX)?, 1011u64)?
     assert wide.limit() == MAX_CONCURRENCY_LIMIT
     assert wide.config().rtt_threshold_ns == std.u64.MAX
 }
 
 test "aimd_limiter sustained RTT spike triggers multiplicative backoff and recovers additively" {
     let bp_80 = bp_or_trap(8_000u64)?
-    let cfg = AimdConfig.new(2u64, 10u64, 14u64, bp_80, 50_000_000u64)?
-    let lim = AimdLimiter.new(cfg)?
+    // `min_utilization_bps: 0` so the sequential recovery phase below can regrow the limit.
+    let cfg = AimdConfig {
+        min_limit: 2u64,
+        initial_limit: 10u64,
+        max_limit: 14u64,
+        backoff_bps: bp_80,
+        rtt_threshold_ns: 50_000_000u64,
+        increase_step: 1u64,
+        min_utilization_bps: 0u64,
+    }
+    let lim = AimdLimiter.with_id(cfg, 1012u64)?
 
     // Saturate all 10 initial slots; 11th rejects with LimitReached
     let held = Vec.new_linear<ConcurrencyLease>()
@@ -423,38 +448,60 @@ test "aimd_limiter sustained RTT spike triggers multiplicative backoff and recov
     assert saturated
     assert lim.stats().total_rejected == 1u64
 
-    // Sustained RTT spike (200ms > 50ms threshold) drives limit down multiplicatively:
-    // 10 -> 8 -> 6 -> 4 -> 3 -> 2 (clamped at min_limit = 2)
-    let spike_rtts: [u64; 6] = [
-        200_000_000u64,
-        200_000_000u64,
-        200_000_000u64,
-        200_000_000u64,
-        200_000_000u64,
-        std.u64.MAX,
-    ]
-    let expected_limits: [u64; 6] = [8u64, 6u64, 4u64, 3u64, 2u64, 2u64]
+    // One congestion event: all 10 leases were admitted together, so the first slow completion
+    // contracts 10 -> 8 and the next five (one drop included) only release their slots.
     for i in 0u64..6u64 {
         try {
             let lease = held.pop_linear()?
-            expect_aimd_complete_ok(mut lim, move lease, spike_rtts[i])
+            if i == 3u64 {
+                lim.complete_dropped(move lease)
+            } else {
+                expect_aimd_complete_ok(mut lim, move lease, if i == 5u64 { std.u64.MAX } else { 200_000_000u64 })
+            }
         } catch {
             std.NotFound => assert false
         }
-        assert lim.limit() == expected_limits[i]
+        assert lim.limit() == 8u64
     }
-    // While 4 leases are still in flight and limit is 2, available == 0 and new acquire fails
-    assert lim.in_flight() == 4u64 && lim.available() == 0u64
+    assert lim.in_flight() == 4u64 && lim.stats().total_backoffs == 1u64
+
+    // Sustained RTT spike (200ms > 50ms threshold): every lease admitted after a contraction that is
+    // still slow proves a new event, 8 -> 6 -> 4 (a 5th in-flight lease is what makes room for it).
+    for want in [6u64, 4u64] {
+        aimd_call(mut lim, 200_000_000u64)
+        assert lim.limit() == want
+    }
+    try {
+        let extra = held.pop_linear()?
+        lim.cancel(move extra)
+    } catch {
+        std.NotFound => assert false
+    }
+    for want in [3u64] {
+        aimd_call(mut lim, 200_000_000u64)
+        assert lim.limit() == want
+    }
+    try {
+        let extra = held.pop_linear()?
+        lim.cancel(move extra)
+    } catch {
+        std.NotFound => assert false
+    }
+    // 3 -> 2, then clamped at min_limit = 2.
+    aimd_call(mut lim, 200_000_000u64)
+    assert lim.limit() == 2u64
+    // While 2 leases are still in flight and limit is 2, available == 0 and new acquire fails
+    assert lim.in_flight() == 2u64 && lim.available() == 0u64
     let still_blocked = match lim.try_acquire() {
         .Ok(lease) => {
             lim.cancel(move lease)
             false
         }
-        .Err(err) => err == TregError.LimitReached { limit: 2u64, in_flight: 4u64 }
+        .Err(err) => err == TregError.LimitReached { limit: 2u64, in_flight: 2u64 }
     }
     assert still_blocked
 
-    // Drain remaining 4 held leases via cancel (does not alter limit)
+    // Drain remaining 2 held leases via cancel (does not alter limit)
     Vec.drain_with(move held) { move lease =>
         lim.cancel(move lease)
     }
@@ -476,9 +523,9 @@ test "aimd_limiter sustained RTT spike triggers multiplicative backoff and recov
 
     let st = lim.stats()
     assert st.peak_in_flight == 10u64
-    assert st.total_dropped == 1u64
+    assert st.total_dropped == 2u64
     assert st.total_cancelled == 4u64
-    assert st.total_backoffs == 7u64
+    assert st.total_backoffs == 6u64
     assert st.min_rtt_ns == 10_000_000u64
 }
 
@@ -492,7 +539,7 @@ test "aimd_limiter utilization gating, zero-RTT invalid sample conservation, and
         increase_step: 2u64,
         min_utilization_bps: 5_000u64,
     }
-    let lim = AimdLimiter.new(cfg)?
+    let lim = AimdLimiter.with_id(cfg, 1013u64)?
 
     // 1 in-flight out of limit 10 = 10% < 50% utilization -> limit stays 10
     let l1 = lim.acquire()?
@@ -560,7 +607,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
 
     // alpha == beta and alpha > beta rejected
     let r1 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 4u64, 4u64, 10u64, bp_drop, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 10u64, 50u64, 4u64, 4u64, 10u64, bp_drop, bp_decay)?, 1014u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -569,7 +616,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
     assert r1
 
     let r2 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 6u64, 4u64, 10u64, bp_drop, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 10u64, 50u64, 6u64, 4u64, 10u64, bp_drop, bp_decay)?, 1015u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -579,7 +626,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
 
     // probe_interval == 0 rejected
     let r3 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 0u64, bp_drop, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 0u64, bp_drop, bp_decay)?, 1016u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -589,7 +636,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
 
     // drop_backoff_bps == 0 or == 10_000 rejected
     let r4 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_zero, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_zero, bp_decay)?, 1017u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -598,7 +645,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
     assert r4
 
     let r5 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_full, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_full, bp_decay)?, 1018u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -608,7 +655,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
 
     // min_limit == 0, initial > max, decrease_step == 0 rejected
     let r6 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(0u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(0u64, 10u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?, 1019u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -617,7 +664,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
     assert r6
 
     let r7 = try {
-        let _ = VegasLimiter.new(VegasConfig.new(1u64, 60u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?)?
+        let _ = VegasLimiter.with_id(VegasConfig.new(1u64, 60u64, 50u64, 2u64, 6u64, 10u64, bp_drop, bp_decay)?, 1020u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -626,7 +673,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
     assert r7
 
     let r8 = try {
-        let _ = VegasLimiter.new(VegasConfig {
+        let _ = VegasLimiter.with_id(VegasConfig {
             min_limit: 1u64,
             initial_limit: 10u64,
             max_limit: 50u64,
@@ -637,7 +684,7 @@ test "vegas_limiter rejects invalid configurations fail-closed" {
             decrease_step: 0u64,
             drop_backoff_bps: bp_drop,
             probe_decay_bps: bp_decay,
-        })?
+        }, 1021u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -657,7 +704,7 @@ test "vegas_limiter queue-depth expansion, deadband hold, contraction, drop back
         bp_or_trap(7_500u64)?,
         bp_or_trap(5_000u64)?,
     )?
-    let lim = VegasLimiter.new(cfg)?
+    let lim = VegasLimiter.with_id(cfg, 1022u64)?
 
     // Establish min_rtt_ns = 10_000_000 (10ms) with 10 in-flight leases
     let held = Vec.new_linear<ConcurrencyLease>()
@@ -744,7 +791,7 @@ test "vegas_limiter queue-depth expansion, deadband hold, contraction, drop back
     assert lim.in_flight() == 0u64
 
     // Cross-limiter lease protection: an AIMD lease passed to Vegas.complete_ok fails InvalidSample
-    let aimd = AimdLimiter.new(AimdConfig.new(1u64, 4u64, 8u64, bp_or_trap(8_000u64)?, 1_000u64)?)?
+    let aimd = AimdLimiter.with_id(AimdConfig.new(1u64, 4u64, 8u64, bp_or_trap(8_000u64)?, 1_000u64)?, 1023u64)?
     let wrong_lease = aimd.acquire()?
     let cross_rejected = try {
         lim.complete_ok(move wrong_lease, 10_000_000u64)?
@@ -769,7 +816,7 @@ test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in
         bp_or_trap(7_500u64)?,
         bp_or_trap(5_000u64)?,
     )?
-    let lim = VegasLimiter.new(cfg_blend)?
+    let lim = VegasLimiter.with_id(cfg_blend, 1024u64)?
 
     // Window 1: sample 1 sets min_rtt = 10_000; samples 2..4 are 12_000 (gentle uncongested drift) -> no decay yet
     let a = lim.acquire()?
@@ -805,7 +852,7 @@ test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in
         bp_or_trap(7_500u64)?,
         bp_or_trap(10_000u64)?,
     )?
-    let lim_full = VegasLimiter.new(cfg_full)?
+    let lim_full = VegasLimiter.with_id(cfg_full, 1025u64)?
     let f1 = lim_full.acquire()?
     lim_full.complete_ok(move f1, 10_000u64)?
     let f2 = lim_full.acquire()?
@@ -828,7 +875,7 @@ test "vegas_limiter periodic probe decay prevents stale min_rtt baseline lock-in
         bp_or_trap(7_500u64)?,
         bp_or_trap(0u64)?,
     )?
-    let lim_none = VegasLimiter.new(cfg_none)?
+    let lim_none = VegasLimiter.with_id(cfg_none, 1026u64)?
     let n1 = lim_none.acquire()?
     lim_none.complete_ok(move n1, 10_000u64)?
     for _ in 0u64..5u64 {
@@ -846,7 +893,7 @@ test "quota_governor config validation, tenant ID validation, and TenantRegistry
     let key = test_sip_key()
 
     let bad_zero_t = try {
-        let _ = QuotaGovernor.new(key, 0u64, 10u64)?
+        let _ = QuotaGovernor.with_id(key, 0u64, 10u64, 1027u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -855,7 +902,7 @@ test "quota_governor config validation, tenant ID validation, and TenantRegistry
     assert bad_zero_t
 
     let bad_huge_t = try {
-        let _ = QuotaGovernor.new(key, MAX_TENANTS + 1u64, 10u64)?
+        let _ = QuotaGovernor.with_id(key, MAX_TENANTS + 1u64, 10u64, 1028u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -864,7 +911,7 @@ test "quota_governor config validation, tenant ID validation, and TenantRegistry
     assert bad_huge_t
 
     let bad_zero_g = try {
-        let _ = QuotaGovernor.new(key, 4u64, 0u64)?
+        let _ = QuotaGovernor.with_id(key, 4u64, 0u64, 1029u64)?
         false
     } catch {
         TregError.InvalidConfig => true
@@ -890,7 +937,7 @@ test "quota_governor config validation, tenant ID validation, and TenantRegistry
     }
     assert bad_pol_tok
 
-    let gov = QuotaGovernor.new(key, 3u64, 10u64)?
+    let gov = QuotaGovernor.with_id(key, 3u64, 10u64, 1030u64)?
     let pol = TenantPolicy.new(4u64, 100u64)?
 
     // Reject malformed tenant IDs (empty, CRLF, NUL, whitespace, overlong)
@@ -966,7 +1013,7 @@ test "quota_governor config validation, tenant ID validation, and TenantRegistry
 }
 
 test "quota_governor multi-tenant isolation, global cap, monotonic attenuation, and linear lease conservation" {
-    let gov = QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
+    let gov = QuotaGovernor.with_id(test_sip_key(), 8u64, 4u64, 1031u64)?
     let p_noisy = TenantPolicy.new(2u64, 50u64)?
     let p_good = TenantPolicy.new(3u64, 200u64)?
     gov.register_tenant("noisy", p_noisy)?
@@ -1043,6 +1090,8 @@ test "quota_governor multi-tenant isolation, global cap, monotonic attenuation, 
                 total_rejected_quota: 0u64,
                 total_completed: 0u64,
                 total_cancelled: 0u64,
+                total_overrun: 0u64,
+                overrun_debt: 0u64,
             }
         }
     }
@@ -1194,7 +1243,7 @@ test "quota_governor u64.MAX token budget, zero-cost admission, and TenantPolicy
     }
     assert bad_widen_att
 
-    let gov = QuotaGovernor.new(test_sip_key(), 4u64, 4u64)?
+    let gov = QuotaGovernor.with_id(test_sip_key(), 4u64, 4u64, 1032u64)?
     gov.register_tenant("heavy-tenant", pol)?
 
     // Zero-cost admission consumes concurrency slot without touching TokenBudget
@@ -1248,11 +1297,11 @@ test "quota_governor u64.MAX token budget, zero-cost admission, and TenantPolicy
 // ---------------------------------------------------------------------------
 
 test "zero-allocation hot paths on AimdLimiter, VegasLimiter, and QuotaGovernor (@budget max_heap_allocs: 0)" {
-    let aimd = AimdLimiter.new(AimdConfig.new(1u64, 8u64, 16u64, bp_or_trap(8_000u64)?, 50_000u64)?)?
-    let vegas = VegasLimiter.new(VegasConfig.new(1u64, 8u64, 16u64, 2u64, 6u64, 10u64, bp_or_trap(7_500u64)?, bp_or_trap(5_000u64)?)?)?
+    let aimd = AimdLimiter.with_id(AimdConfig.new(1u64, 8u64, 16u64, bp_or_trap(8_000u64)?, 50_000u64)?, 1033u64)?
+    let vegas = VegasLimiter.with_id(VegasConfig.new(1u64, 8u64, 16u64, 2u64, 6u64, 10u64, bp_or_trap(7_500u64)?, bp_or_trap(5_000u64)?)?, 1034u64)?
     assert check_zero_alloc_aimd_and_vegas(mut aimd, mut vegas)
 
-    let gov = QuotaGovernor.new(test_sip_key(), 8u64, 16u64)?
+    let gov = QuotaGovernor.with_id(test_sip_key(), 8u64, 16u64, 1035u64)?
     gov.register_tenant("tenant-a", TenantPolicy.new(8u64, 1_000u64)?)?
     // >23-byte invalid tenant ID proves rejection never clones onto the heap
     let bad_long = "abcdefghijklmnopqrstuvwxyz012345\r\nX-Injected: true"
@@ -1535,7 +1584,7 @@ test "CORE-05 & BB-08: VegasLimiter contracts to min_limit when limit <= beta an
         bp_or_trap(5_000u64)?,
         bp_or_trap(5_000u64)?,
     )?
-    let lim = VegasLimiter.new(cfg)?
+    let lim = VegasLimiter.with_id(cfg, 1036u64)?
 
     // Baseline 1ms sample
     let l0 = lim.acquire()?
@@ -1570,7 +1619,7 @@ test "CORE-24: VegasLimiter does NOT advance min_rtt_ns upward during sustained 
         bp_or_trap(7_500u64)?,
         bp_or_trap(5_000u64)?,
     )?
-    let lim = VegasLimiter.new(cfg)?
+    let lim = VegasLimiter.with_id(cfg, 1037u64)?
 
     let base = lim.acquire()?
     lim.complete_ok(move base, 1_000_000u64)?

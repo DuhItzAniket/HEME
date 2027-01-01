@@ -1,11 +1,29 @@
 /// RTT-gradient (`VegasLimiter`) adaptive concurrency limiter using pure checked `u64` math.
 ///
-/// Plain-English summary: tracks a rolling `min_rtt_ns` baseline with periodic probe decay,
-/// estimates instantaneous queueing depth as `floor(in_flight * (rtt_ns - min_rtt_ns) / rtt_ns)`
-/// without floating-point arithmetic or `u64` overflow, expands the concurrency ceiling when
-/// `queue_estimate <= alpha`, holds steady in `(alpha, beta)`, contracts when
-/// `queue_estimate >= beta`, and backs off multiplicatively on drops.
+/// Plain-English summary: tracks a `min_rtt_ns` no-load baseline, estimates instantaneous queueing
+/// depth as `floor(limit * (rtt_ns - min_rtt_ns) / rtt_ns)` without floating-point arithmetic or
+/// `u64` overflow, expands the concurrency ceiling when `queue_estimate <= alpha`, holds steady in
+/// `(alpha, beta)`, contracts when `queue_estimate >= beta`, and backs off multiplicatively on drops.
+///
+/// Baseline re-measurement: latency alone cannot tell a queue from a path that became slower. When
+/// the limit has been held down for `STUCK_WINDOWS_BEFORE_PROBE` whole sample windows, the limiter
+/// briefly halves its own concurrency, level by level, until the RTT stops falling. An RTT that does
+/// not react to less concurrency is not queueing, so it becomes the new baseline; an RTT that falls
+/// back to the old baseline confirms it. The baseline is therefore only ever raised from samples
+/// taken at deliberately low concurrency, never from samples taken under load.
 namespace heme.t_reg
+
+/// Consecutive windows in which the limit could not grow before the baseline is re-measured.
+priv const STUCK_WINDOWS_BEFORE_PROBE: u64 = 4u64
+
+/// Ceiling of the exponential pause between re-measurements that keep confirming the baseline.
+priv const MAX_STUCK_WINDOWS_BEFORE_PROBE: u64 = 64u64
+
+/// RTT samples taken at each concurrency level of a re-measurement (fewer if `probe_interval` is).
+priv const PROBE_SAMPLES_PER_LEVEL: u64 = 8u64
+
+/// Consecutive samples below half the baseline needed before such a sharp drop is believed.
+priv const LOW_RTT_CONFIRMATIONS: u64 = 3u64
 
 /// Validated configuration for `VegasLimiter`.
 @derive(Eq, Show)
@@ -20,7 +38,8 @@ pub struct VegasConfig {
     pub alpha: u64 = 2u64
     /// Upper queue-depth bound: `queue_estimate >= beta` contracts `limit` (`beta > alpha`).
     pub beta: u64 = 6u64
-    /// Number of valid RTT samples between periodic `min_rtt_ns` baseline probe-decay steps (`>= 1`).
+    /// Maximum number of valid RTT samples per observation window (`>= 1`); small limits use shorter
+    /// windows. A limit that could not grow for four whole windows triggers a baseline re-measurement.
     pub probe_interval: u64 = 100u64
     /// Additive increment applied when `queue_estimate <= alpha` (`1 <= increase_step <= max_limit`).
     pub increase_step: u64 = 1u64
@@ -28,9 +47,10 @@ pub struct VegasConfig {
     pub decrease_step: u64 = 1u64
     /// Multiplicative retention factor in basis points (`1..=9_999`) applied on `complete_dropped`.
     pub drop_backoff_bps: heme.core.BasisPoints
-    /// Upward baseline probe-decay factor in basis points (`0..=10_000`) blending `min_rtt_ns`
-    /// toward the current probe window's observed minimum RTT (`10_000` resets directly to the
-    /// window minimum; `5_000` blends halfway; `0` disables upward decay).
+    /// Upward baseline correction factor in basis points (`0..=10_000`) blending `min_rtt_ns`
+    /// toward the RTT measured at low concurrency (`10_000` adopts the measurement directly;
+    /// `5_000` blends halfway; `0` disables both the re-measurement and any upward correction, so a
+    /// path that becomes slower then needs an explicit `reset`).
     pub probe_decay_bps: heme.core.BasisPoints
 }
 
@@ -101,7 +121,20 @@ pub struct VegasLimiter {
     priv last_rtt_ns: u64
     priv window_min_rtt_ns: u64
     priv window_had_congestion: bool
+    priv window_could_grow: bool
+    priv window_peak_in_flight: u64
+    priv window_start_limit: u64
     priv samples_since_probe: u64
+    priv low_rtt_streak: u64
+    priv low_rtt_max_ns: u64
+    priv generation: u64
+    priv stuck_windows: u64
+    priv probe_after_windows: u64
+    priv probing: bool
+    priv probe_restore_limit: u64
+    priv probe_prev_min_ns: u64
+    priv probe_level_min_ns: u64
+    priv probe_level_samples: u64
     priv last_queue_estimate: u64
     priv total_admitted: u64
     priv total_rejected: u64
@@ -112,24 +145,14 @@ pub struct VegasLimiter {
     priv total_probe_decays: u64
 }
 
-priv fn default_vegas_id(cfg: VegasConfig) -> u64 {
-    let s = 0x5645_4741_0000_0002u64
-        ^ cfg.min_limit.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
-        ^ cfg.initial_limit.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
-        ^ cfg.max_limit.wrapping_mul(0x94d0_49bb_1331_11ebu64)
-        ^ cfg.alpha.wrapping_mul(0x517c_c1b7_2722_0a95u64)
-        ^ cfg.beta
-        ^ cfg.probe_interval
-    mix_limiter_id(s)
-}
-
-/// Constructs a `VegasLimiter` after validating `cfg`.
+/// Constructs a `VegasLimiter` after validating `cfg`. Every call mints a process-unique
+/// `limiter_id`, so limiters sharing one configuration still reject each other's leases.
 pub fn VegasLimiter.new(cfg: VegasConfig) -> VegasLimiter fails { TregError } {
-    VegasLimiter.with_id(cfg, default_vegas_id(cfg))?
+    VegasLimiter.with_id(cfg, fresh_limiter_id())?
 }
 
-/// Constructs a `VegasLimiter` with an explicit caller-assigned `limiter_id` so leases minted
-/// by distinct limiter instances can never be cross-returned.
+/// Constructs a `VegasLimiter` with an explicit caller-assigned `limiter_id` (for reproducible
+/// snapshots). The caller is responsible for choosing IDs that differ between instances.
 pub fn VegasLimiter.with_id(cfg: VegasConfig, limiter_id: u64) -> VegasLimiter fails { TregError } {
     VegasConfig.validate(cfg)?
     VegasLimiter {
@@ -143,7 +166,20 @@ pub fn VegasLimiter.with_id(cfg: VegasConfig, limiter_id: u64) -> VegasLimiter f
         last_rtt_ns: 0u64,
         window_min_rtt_ns: 0u64,
         window_had_congestion: false,
+        window_could_grow: false,
+        window_peak_in_flight: 0u64,
+        window_start_limit: cfg.initial_limit,
         samples_since_probe: 0u64,
+        low_rtt_streak: 0u64,
+        low_rtt_max_ns: 0u64,
+        generation: 0u64,
+        stuck_windows: 0u64,
+        probe_after_windows: STUCK_WINDOWS_BEFORE_PROBE,
+        probing: false,
+        probe_restore_limit: 0u64,
+        probe_prev_min_ns: 0u64,
+        probe_level_min_ns: 0u64,
+        probe_level_samples: 0u64,
         last_queue_estimate: 0u64,
         total_admitted: 0u64,
         total_rejected: 0u64,
@@ -188,8 +224,15 @@ pub fn VegasLimiter.last_queue_estimate(l: VegasLimiter) -> u64 {
     l.last_queue_estimate
 }
 
+/// Number of times the baseline was raised, either by blending in an uncongested window that ran at
+/// `min_limit` concurrency or by a completed re-measurement.
 pub fn VegasLimiter.total_probe_decays(l: VegasLimiter) -> u64 {
     l.total_probe_decays
+}
+
+/// Returns `true` while the limiter is holding its concurrency down to re-measure the baseline.
+pub fn VegasLimiter.is_probing(l: VegasLimiter) -> bool {
+    l.probing
 }
 
 /// Returns a snapshot of limiter metrics (zero heap allocations).
@@ -229,6 +272,7 @@ pub fn VegasLimiter.try_acquire(mut l: VegasLimiter) -> Result<ConcurrencyLease,
         epoch: l.epoch,
         in_flight_at_acquire: l.in_flight,
         limit_at_acquire: l.limit,
+        generation: l.generation,
     })
 }
 
@@ -240,6 +284,147 @@ pub fn VegasLimiter.acquire(mut l: VegasLimiter) -> ConcurrencyLease fails { Tre
     }
 }
 
+priv fn vegas_begin_window(mut l: VegasLimiter) {
+    l.samples_since_probe = 0u64
+    l.window_min_rtt_ns = 0u64
+    l.window_had_congestion = false
+    l.window_could_grow = false
+    l.window_peak_in_flight = 0u64
+    l.window_start_limit = l.limit
+}
+
+/// Raises the baseline toward `measured_ns` by `probe_decay_bps` (at least 1 ns, never past it).
+priv fn vegas_raise_baseline(mut l: VegasLimiter, measured_ns: u64) {
+    let decay_bps = l.cfg.probe_decay_bps.raw()
+    if decay_bps == 0u64 || measured_ns <= l.min_rtt_ns {
+        return
+    }
+    let raw_step = mul_div_floor_u64(measured_ns - l.min_rtt_ns, decay_bps, heme.core.BPS_SCALE)
+    let step = if raw_step == 0u64 { 1u64 } else { raw_step }
+    l.min_rtt_ns = l.min_rtt_ns + step
+    l.total_probe_decays = heme.core.saturating_add_u64(l.total_probe_decays, 1u64)
+}
+
+/// Enters the next re-measurement level at half of `from_limit` (never below `min_limit`).
+/// Advancing `generation` makes sure only leases admitted at this level are measured by it.
+priv fn vegas_enter_level(mut l: VegasLimiter, from_limit: u64, prev_min_ns: u64) {
+    let half = from_limit / 2u64
+    l.limit = if half < l.cfg.min_limit { l.cfg.min_limit } else { half }
+    l.probing = true
+    l.probe_restore_limit = from_limit
+    l.probe_prev_min_ns = prev_min_ns
+    l.probe_level_min_ns = 0u64
+    l.probe_level_samples = 0u64
+    l.generation = l.generation.wrapping_add(1u64)
+}
+
+priv fn vegas_finish_probe(mut l: VegasLimiter, resume_limit: u64) {
+    l.limit = resume_limit
+    l.probing = false
+    l.stuck_windows = 0u64
+    l.generation = l.generation.wrapping_add(1u64)
+    vegas_begin_window(mut l)
+}
+
+/// Settles a finished re-measurement: `measured_ns` is the RTT at which halving the concurrency no
+/// longer helped. A baseline that moved by more than an eighth is re-checked soon; one that was
+/// confirmed doubles the pause before the next re-measurement.
+priv fn vegas_settle_probe(mut l: VegasLimiter, measured_ns: u64, resume_limit: u64) {
+    let before = l.min_rtt_ns
+    vegas_raise_baseline(mut l, measured_ns)
+    if l.min_rtt_ns - before > before / 8u64 {
+        l.probe_after_windows = STUCK_WINDOWS_BEFORE_PROBE
+    } else {
+        let doubled = l.probe_after_windows * 2u64
+        l.probe_after_windows = if doubled > MAX_STUCK_WINDOWS_BEFORE_PROBE { MAX_STUCK_WINDOWS_BEFORE_PROBE } else { doubled }
+    }
+    vegas_finish_probe(mut l, resume_limit)
+}
+
+/// Feeds one sample of the current re-measurement level.
+priv fn vegas_probe_sample(mut l: VegasLimiter, rtt_ns: u64) {
+    if l.probe_level_min_ns == 0u64 || rtt_ns < l.probe_level_min_ns {
+        l.probe_level_min_ns = rtt_ns
+    }
+    l.probe_level_samples = l.probe_level_samples + 1u64
+    let needed = if l.cfg.probe_interval < PROBE_SAMPLES_PER_LEVEL { l.cfg.probe_interval } else { PROBE_SAMPLES_PER_LEVEL }
+    if l.probe_level_samples < needed {
+        return
+    }
+    let level_min = l.probe_level_min_ns
+    // RTT fell by at least 10% at half the concurrency: part of it was queueing, keep halving.
+    let still_falling = level_min <= l.probe_prev_min_ns - l.probe_prev_min_ns / 10u64
+    if still_falling && l.limit > l.cfg.min_limit {
+        vegas_enter_level(mut l, l.limit, level_min)
+    } else {
+        // Half the concurrency was no faster, so the previous level carried no queue: resume there.
+        let resume = if still_falling { l.limit } else { l.probe_restore_limit }
+        vegas_settle_probe(mut l, level_min, resume)
+    }
+}
+
+/// Lowers the baseline to `rtt_ns`, returning `false` if the sample is an unconfirmed outlier.
+/// A sample below half the baseline is usually a cached or fast-failed reply rather than a faster
+/// path, so it takes `LOW_RTT_CONFIRMATIONS` consecutive ones before the baseline follows.
+priv fn vegas_observe_min(mut l: VegasLimiter, rtt_ns: u64) -> bool {
+    if l.min_rtt_ns == 0u64 {
+        l.min_rtt_ns = rtt_ns
+        return true
+    }
+    if rtt_ns < l.min_rtt_ns / 2u64 {
+        if l.low_rtt_streak == 0u64 || rtt_ns > l.low_rtt_max_ns {
+            l.low_rtt_max_ns = rtt_ns
+        }
+        l.low_rtt_streak = l.low_rtt_streak + 1u64
+        if l.low_rtt_streak < LOW_RTT_CONFIRMATIONS {
+            return false
+        }
+        l.min_rtt_ns = l.low_rtt_max_ns
+        l.probe_after_windows = STUCK_WINDOWS_BEFORE_PROBE
+    } else if rtt_ns < l.min_rtt_ns {
+        l.min_rtt_ns = rtt_ns
+    }
+    l.low_rtt_streak = 0u64
+    true
+}
+
+/// Samples per observation window: four rounds of the current limit, within
+/// `[PROBE_SAMPLES_PER_LEVEL, probe_interval]`. Without the scaling, a limiter that collapsed to a
+/// limit of `1` would need hundreds of sequential round trips to notice.
+priv fn vegas_window_samples(l: VegasLimiter) -> u64 {
+    let rounds = l.limit * 4u64
+    let wanted = if rounds < PROBE_SAMPLES_PER_LEVEL { PROBE_SAMPLES_PER_LEVEL } else { rounds }
+    if wanted > l.cfg.probe_interval { l.cfg.probe_interval } else { wanted }
+}
+
+/// Closes an observation window: blends in a baseline observed at the concurrency floor, and starts
+/// a re-measurement once the limit has been held down for long enough.
+priv fn vegas_end_window(mut l: VegasLimiter) {
+    let window_min = l.window_min_rtt_ns
+    let at_floor = l.window_peak_in_flight <= l.cfg.min_limit
+    let congested = l.window_had_congestion
+    // Held down: even the fastest sample was above the baseline and the limit gained nothing, either
+    // because no sample allowed growth or because every step up was taken back again.
+    let held_down = l.limit <= l.window_start_limit && (congested || !l.window_could_grow)
+    let stuck = held_down && window_min > l.min_rtt_ns
+    vegas_begin_window(mut l)
+    if at_floor && !congested {
+        // The whole window already ran at the lowest concurrency this limiter can choose.
+        vegas_raise_baseline(mut l, window_min)
+        l.stuck_windows = 0u64
+        return
+    }
+    if !stuck {
+        l.stuck_windows = 0u64
+        l.probe_after_windows = STUCK_WINDOWS_BEFORE_PROBE
+        return
+    }
+    l.stuck_windows = l.stuck_windows + 1u64
+    if l.cfg.probe_decay_bps.raw() > 0u64 && l.stuck_windows >= l.probe_after_windows {
+        vegas_enter_level(mut l, l.limit, window_min)
+    }
+}
+
 /// Completes `lease` with observed latency `rtt_ns` (must be `>= 1`).
 ///
 /// Always consumes `lease` and releases its `in_flight` slot (even when `rtt_ns == 0`, which
@@ -247,14 +432,14 @@ pub fn VegasLimiter.acquire(mut l: VegasLimiter) -> ConcurrencyLease fails { Tre
 /// Estimates queueing depth from the active target window `floor(limit * (rtt_ns - min_rtt_ns) / rtt_ns)`
 /// (scaling effective `[alpha, beta]` when `limit <= beta` so latency contraction always reaches
 /// `min_limit`), gates expansion on utilization (`in_flight_sample * 2 >= limit`) and non-severe
-/// latency (`rtt_ns < 2 * min_rtt_ns`), and advances `min_rtt_ns` via probe decay only across
-/// congestion-free probe windows.
+/// latency (`rtt_ns < 2 * min_rtt_ns`). While a baseline re-measurement is running the limit is
+/// fixed by the re-measurement instead, and only leases admitted at its current level count.
 pub fn VegasLimiter.complete_ok(
     mut l: VegasLimiter,
     move lease: ConcurrencyLease,
     rtt_ns: u64,
 ) fails { TregError } {
-    let ConcurrencyLease { kind, limiter_id, epoch, in_flight_at_acquire, .. } = move lease
+    let ConcurrencyLease { kind, limiter_id, epoch, in_flight_at_acquire, generation, .. } = move lease
     if kind != LEASE_KIND_VEGAS || limiter_id != l.limiter_id {
         fail TregError.InvalidSample
     }
@@ -273,17 +458,29 @@ pub fn VegasLimiter.complete_ok(
 
     l.total_succeeded = heme.core.saturating_add_u64(l.total_succeeded, 1u64)
     l.last_rtt_ns = rtt_ns
-    if l.min_rtt_ns == 0u64 || rtt_ns < l.min_rtt_ns {
-        l.min_rtt_ns = rtt_ns
+    let trusted = vegas_observe_min(mut l, rtt_ns)
+
+    // Little's-Law target-window queue estimate: overflow-free even at `rtt_ns == std.u64.MAX`.
+    let delta_rtt = heme.core.saturating_sub_u64(rtt_ns, l.min_rtt_ns)
+    let queue_est = mul_div_floor_u64(l.limit, delta_rtt, rtt_ns)
+    l.last_queue_estimate = queue_est
+
+    if l.probing {
+        if trusted && generation == l.generation {
+            vegas_probe_sample(mut l, rtt_ns)
+        }
+        return
     }
+    if !trusted {
+        return
+    }
+
     if l.window_min_rtt_ns == 0u64 || rtt_ns < l.window_min_rtt_ns {
         l.window_min_rtt_ns = rtt_ns
     }
-
-    // Little's-Law target-window queue estimate: overflow-free even at `rtt_ns == std.u64.MAX`.
-    let delta_rtt = rtt_ns - l.min_rtt_ns
-    let queue_est = mul_div_floor_u64(l.limit, delta_rtt, rtt_ns)
-    l.last_queue_estimate = queue_est
+    if in_flight_sample > l.window_peak_in_flight {
+        l.window_peak_in_flight = in_flight_sample
+    }
 
     // Scale thresholds when `limit <= beta` so latency-driven contraction can always reach `min_limit`.
     let eff_beta = if l.limit <= l.cfg.beta {
@@ -308,41 +505,46 @@ pub fn VegasLimiter.complete_ok(
     } else if severe_latency {
         // Never expand concurrency during severe latency degradation (`rtt_ns >= 2 * min_rtt_ns`).
         l.window_had_congestion = true
-    } else if queue_est <= eff_alpha && utilized {
-        let next = heme.core.saturating_add_u64(l.limit, l.cfg.increase_step)
-        l.limit = if next > l.cfg.max_limit { l.cfg.max_limit } else { next }
+    } else if queue_est <= eff_alpha {
+        l.window_could_grow = true
+        if utilized {
+            let next = heme.core.saturating_add_u64(l.limit, l.cfg.increase_step)
+            l.limit = if next > l.cfg.max_limit { l.cfg.max_limit } else { next }
+        }
     }
 
-    // Periodic probe decay advances `min_rtt_ns` upward ONLY on congestion-free probe windows.
     l.samples_since_probe = heme.core.saturating_add_u64(l.samples_since_probe, 1u64)
-    if l.samples_since_probe >= l.cfg.probe_interval {
-        let decay_bps = l.cfg.probe_decay_bps.raw()
-        if !l.window_had_congestion && decay_bps > 0u64 && l.window_min_rtt_ns > l.min_rtt_ns {
-            let drift = l.window_min_rtt_ns - l.min_rtt_ns
-            let raw_step = mul_div_floor_u64(drift, decay_bps, heme.core.BPS_SCALE)
-            let step = if raw_step == 0u64 { 1u64 } else { raw_step }
-            let next_min = heme.core.saturating_add_u64(l.min_rtt_ns, step)
-            l.min_rtt_ns = if next_min > l.window_min_rtt_ns { l.window_min_rtt_ns } else { next_min }
-            l.total_probe_decays = heme.core.saturating_add_u64(l.total_probe_decays, 1u64)
-        }
-        l.samples_since_probe = 0u64
-        l.window_min_rtt_ns = 0u64
-        l.window_had_congestion = false
+    if l.samples_since_probe >= vegas_window_samples(l) {
+        vegas_end_window(mut l)
     }
 }
 
 /// Completes `lease` after a congestion drop or timeout, decrementing `in_flight` and triggering
 /// multiplicative contraction via `drop_backoff_bps` (clamped to `min_limit`).
+///
+/// Contracts at most once per congestion event: drops of leases admitted before the latest
+/// contraction only release their slot. A drop during a baseline re-measurement aborts it.
 pub fn VegasLimiter.complete_dropped(mut l: VegasLimiter, move lease: ConcurrencyLease) {
-    let ConcurrencyLease { kind, limiter_id, epoch, .. } = move lease
+    let ConcurrencyLease { kind, limiter_id, epoch, generation, .. } = move lease
     if kind != LEASE_KIND_VEGAS || limiter_id != l.limiter_id || epoch != l.epoch {
         return
     }
     l.in_flight = heme.core.saturating_sub_u64(l.in_flight, 1u64)
     l.total_dropped = heme.core.saturating_add_u64(l.total_dropped, 1u64)
-    l.limit = apply_backoff_u64(l.limit, l.cfg.min_limit, l.cfg.drop_backoff_bps)
-    l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
     l.window_had_congestion = true
+    if generation != l.generation {
+        return
+    }
+    let base = if l.probing { l.probe_restore_limit } else { l.limit }
+    let next = apply_backoff_u64(base, l.cfg.min_limit, l.cfg.drop_backoff_bps)
+    l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
+    if l.probing {
+        vegas_finish_probe(mut l, next)
+        l.window_had_congestion = true
+    } else {
+        l.limit = next
+        l.generation = l.generation.wrapping_add(1u64)
+    }
 }
 
 /// Cancels `lease` without altering `limit` or `min_rtt_ns`, decrementing `in_flight` cleanly.
@@ -361,10 +563,12 @@ pub fn VegasLimiter.reset(mut l: VegasLimiter) {
     l.limit = l.cfg.initial_limit
     l.in_flight = 0u64
     l.min_rtt_ns = 0u64
-    l.window_had_congestion = false
     l.last_rtt_ns = 0u64
-    l.window_min_rtt_ns = 0u64
-    l.samples_since_probe = 0u64
     l.last_queue_estimate = 0u64
+    l.low_rtt_streak = 0u64
+    l.probing = false
+    l.stuck_windows = 0u64
+    l.probe_after_windows = STUCK_WINDOWS_BEFORE_PROBE
+    vegas_begin_window(mut l)
     l.epoch = heme.core.saturating_add_u64(l.epoch, 1u64)
 }

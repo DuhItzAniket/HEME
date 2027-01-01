@@ -113,6 +113,10 @@ pub struct TenantStats {
     pub total_rejected_quota: u64
     pub total_completed: u64
     pub total_cancelled: u64
+    /// Cost units reported above the reservation by `complete_with_actual` since registration.
+    pub total_overrun: u64
+    /// Overrun the budget could not cover yet. While non-zero, every admission is refused.
+    pub overrun_debt: u64
 }
 
 /// Point-in-time snapshot of global `QuotaGovernor` capacity and rejection counters.
@@ -168,6 +172,10 @@ priv struct TenantEntry {
     pub total_rejected_quota: u64
     pub total_completed: u64
     pub total_cancelled: u64
+    /// Cost units reported above the reservation by `complete_with_actual` since registration.
+    pub total_overrun: u64
+    /// Overrun the budget could not cover yet. While non-zero, every admission is refused.
+    pub overrun_debt: u64
 }
 
 priv fn entry_to_stats(e: TenantEntry) -> TenantStats {
@@ -183,7 +191,32 @@ priv fn entry_to_stats(e: TenantEntry) -> TenantStats {
         total_rejected_quota: e.total_rejected_quota,
         total_completed: e.total_completed,
         total_cancelled: e.total_cancelled,
+        total_overrun: e.total_overrun,
+        overrun_debt: e.overrun_debt,
     }
+}
+
+/// Returns `amount` cost units to `e`, settling outstanding overrun debt before the budget.
+priv fn entry_credit(mut e: TenantEntry, amount: u64) {
+    let paid = if amount < e.overrun_debt { amount } else { e.overrun_debt }
+    e.overrun_debt = e.overrun_debt - paid
+    e.policy.budget.refund(amount - paid)
+}
+
+/// Charges `overrun` cost units that were not reserved: first from the remaining budget, then as
+/// debt. Debt is capped at one full budget capacity so a single absurd reading cannot lock a
+/// tenant out for longer than one complete refill; `total_overrun` keeps the uncapped figure.
+priv fn entry_charge_overrun(mut e: TenantEntry, overrun: u64) {
+    if overrun == 0u64 {
+        return
+    }
+    e.total_overrun = heme.core.saturating_add_u64(e.total_overrun, overrun)
+    let remaining = e.policy.budget.remaining()
+    let covered = if overrun < remaining { overrun } else { remaining }
+    let _ = e.policy.budget.try_spend(covered)
+    let debt = heme.core.saturating_add_u64(e.overrun_debt, overrun - covered)
+    let cap = e.policy.budget.capacity()
+    e.overrun_debt = if debt > cap { cap } else { debt }
 }
 
 @derive(Copy)
@@ -209,17 +242,13 @@ pub struct QuotaGovernor {
 
 /// Constructs a `QuotaGovernor` keyed with caller-supplied `key`, bounded to
 /// `1 <= max_tenants <= MAX_TENANTS` and `1 <= global_max_in_flight <= MAX_CONCURRENCY_LIMIT`.
+/// Every call mints a process-unique `limiter_id`.
 pub fn QuotaGovernor.new(
     key: std.crypto.SipKey,
     max_tenants: u64,
     global_max_in_flight: u64,
 ) -> QuotaGovernor fails { TregError } {
-    let default_id = mix_limiter_id(
-        std.SipHash.sip_hash("heme.t_reg.quota", key)
-            ^ max_tenants.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
-            ^ global_max_in_flight,
-    )
-    QuotaGovernor.with_id(key, max_tenants, global_max_in_flight, default_id)?
+    QuotaGovernor.with_id(key, max_tenants, global_max_in_flight, fresh_limiter_id())?
 }
 
 /// Constructs a `QuotaGovernor` with an explicit caller-assigned `limiter_id` so leases minted
@@ -325,6 +354,8 @@ pub fn QuotaGovernor.register_tenant(
         total_rejected_quota: 0u64,
         total_completed: 0u64,
         total_cancelled: 0u64,
+        total_overrun: 0u64,
+        overrun_debt: 0u64,
     }
     gov.tenants.insert(tenant_id.clone(), move entry)
 }
@@ -364,7 +395,8 @@ pub fn QuotaGovernor.attenuate_global_limit(
     gov.global_max_in_flight = new_global_max
 }
 
-/// Refills up to `tokens` cost units into `tenant_id`'s `TokenBudget` (clamped at capacity).
+/// Refills up to `tokens` cost units into `tenant_id`'s `TokenBudget` (clamped at capacity), after
+/// first settling any outstanding `overrun_debt`.
 pub fn QuotaGovernor.refill_tenant(
     mut gov: QuotaGovernor,
     tenant_id: str,
@@ -374,7 +406,7 @@ pub fn QuotaGovernor.refill_tenant(
     match gov.tenants.index_of_str_opt(tenant_id) {
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
-            vals[idx].policy.budget.refund(tokens)
+            entry_credit(mut vals[idx], tokens)
         }
         .None => fail TregError.UnknownTenant
     }
@@ -431,6 +463,10 @@ priv fn release_orphan_epoch(mut gov: QuotaGovernor, epoch: u64) {
 /// 1. Tenant existence & identifier validation (`InvalidTenantId` / `UnknownTenant`).
 /// 2. Global concurrency ceiling (`LimitReached`).
 /// 3. Per-tenant concurrency ceiling (`LimitReached`) and `TokenBudget` (`QuotaExceeded`).
+///
+/// A tenant with outstanding `overrun_debt` is refused with `QuotaExceeded` whatever `cost` it
+/// declares, so declaring `cost == 0` cannot bypass the budget. A tenant that only uses the
+/// concurrency gate (`cost == 0` with `complete`) never builds up debt and is unaffected.
 pub fn QuotaGovernor.try_admit(
     mut gov: QuotaGovernor,
     tenant_id: str,
@@ -465,7 +501,7 @@ pub fn QuotaGovernor.try_admit(
             in_flight: vals[idx].in_flight,
         })
     }
-    if !vals[idx].policy.budget.try_spend(cost) {
+    if vals[idx].overrun_debt > 0u64 || !vals[idx].policy.budget.try_spend(cost) {
         vals[idx].total_rejected_quota = heme.core.saturating_add_u64(vals[idx].total_rejected_quota, 1u64)
         return .Err(TregError.QuotaExceeded {
             requested: cost,
@@ -526,8 +562,16 @@ pub fn QuotaGovernor.complete(mut gov: QuotaGovernor, move lease: TenantLease) {
     }
 }
 
-/// Consumes `lease`, clamps `actual_cost` to `reserved_cost`, refunds any unused cost units
-/// (`reserved_cost - used`) back to the tenant's `TokenBudget`, and releases the concurrency slot.
+/// Consumes `lease`, settles the tenant's `TokenBudget` to `actual_cost`, releases the concurrency
+/// slot, and returns the part of the reservation that was used (`min(actual_cost, reserved_cost)`).
+///
+/// - `actual_cost < reserved_cost`: the unused reservation is refunded.
+/// - `actual_cost > reserved_cost`: the overrun is charged to the remaining budget, and whatever the
+///   budget cannot cover becomes `overrun_debt`, which blocks further admissions until refills (or
+///   refunds from other leases) have paid it. See `TenantStats.total_overrun`.
+///
+/// Work already in flight is never interrupted, so a tenant can overshoot its budget by what its
+/// concurrently admitted calls cost. Overrun of a tenant removed in the meantime is not charged.
 pub fn QuotaGovernor.complete_with_actual(
     mut gov: QuotaGovernor,
     move lease: TenantLease,
@@ -543,7 +587,8 @@ pub fn QuotaGovernor.complete_with_actual(
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
             if vals[idx].epoch == epoch {
-                vals[idx].policy.budget.refund(unused)
+                entry_credit(mut vals[idx], unused)
+                entry_charge_overrun(mut vals[idx], actual_cost - used)
                 vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
                 vals[idx].total_completed = heme.core.saturating_add_u64(vals[idx].total_completed, 1u64)
                 gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
@@ -571,7 +616,7 @@ pub fn QuotaGovernor.cancel(mut gov: QuotaGovernor, move lease: TenantLease) {
         .Some(idx) => {
             let vals = gov.tenants.values_view_mut()
             if vals[idx].epoch == epoch {
-                vals[idx].policy.budget.refund(reserved_cost)
+                entry_credit(mut vals[idx], reserved_cost)
                 vals[idx].in_flight = heme.core.saturating_sub_u64(vals[idx].in_flight, 1u64)
                 vals[idx].total_cancelled = heme.core.saturating_add_u64(vals[idx].total_cancelled, 1u64)
                 gov.global_in_flight = heme.core.saturating_sub_u64(gov.global_in_flight, 1u64)
