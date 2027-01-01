@@ -1,11 +1,12 @@
 /// Deterministic event-sourced durable workflow and LIFO compensating saga engine for
 /// Project HEME (`namespace heme.workflow`).
 ///
-/// Plain-English summary: executes multi-step durable workflows backed by an append-only
-/// `WorkflowJournal` and `service JournalStore`, replaying committed step outputs without
-/// re-executing side effects after crashes, detecting mutated step order (`NonDeterminismDetected`),
-/// rolling back completed steps in strict reverse (LIFO) order with idempotent crash recovery,
-/// enforcing `heme.plasma` deadlines, and integrating `heme.t_reg` admission control.
+/// Plain-English summary: executes multi-step workflows over an append-only `WorkflowJournal`.
+/// The `*_durable` functions commit every state change through `service JournalWriter` before
+/// returning, so a restarted process replays stored outcomes, continues an interrupted rollback in
+/// reverse (LIFO) order, and repeats at most the one effect whose outcome was not yet stored, under
+/// a stable idempotency key. Also detects changed step order (`NonDeterminismDetected`), enforces
+/// `heme.plasma` deadlines, and integrates `heme.t_reg` admission control.
 /// Plain technical name per `NAMING_RATIONALE.md` §2.
 namespace heme.workflow
 
