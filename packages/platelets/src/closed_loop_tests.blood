@@ -468,3 +468,47 @@ test "closed loop: an outage opens the breaker, load on the dead downstream stay
         }
     }
 }
+
+test "RESIL-06: a detached call still waits for its bulkhead permit inside a cancelled scope" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-permit")?, sim_sip_key()).detach_cancellation()
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            scope {
+                std.tasks.scope_token().cancel()
+                let out = execute_resilient_in_ctx(
+                    PipelineConfig { bulkhead_wait_ns: 5u64 * MS },
+                    unlim,
+                    cb,
+                    bh,
+                    schedule.recurs(0u64),
+                    budget,
+                    7u64,
+                ) {
+                    Result<u64, DownstreamError>.Ok(1u64)
+                }?
+                assert out == .Ok(1u64)
+            }
+        }
+    }
+}
+
+test "RESIL-14: a caller that leaves gets Cancelled, whatever permanent error the interrupted attempt reports" {
+    provide { std.tasks.PoolTasks } {
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let out = scope {
+            let client = std.tasks.scope_token()
+            try execute_hedged(HedgeConfig { delay_ns: 60_000u64 * MS }, budget) { _ =>
+                client.cancel()
+                let _ = outlasts_limit()
+                Result<u64, DownstreamError>.Err(.Forbidden)
+            }
+        }
+        assert out == .Err(PlateletError.Cancelled) && budget.available() == 100u64
+    }
+}

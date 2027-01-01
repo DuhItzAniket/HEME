@@ -312,3 +312,25 @@ test "SPEC-04: pressure equal to deescalate_bps recovers, one basis point more d
         assert (coord.stage() == .Recovering) == recovers
     }
 }
+
+test "RESIL-03: saturation keeps Degraded in place but never replaces a canary ramp by full Normal traffic" {
+    let busy = CascadeSignal.from_metrics(0u64, 0u64, 9_000u64, 9u64)?
+    let calm = CascadeSignal.from_metrics(0u64, 0u64, 8_999u64, 9u64)?
+    let coord = CascadeCoordinator.with_defaults(0u64)
+    let _ = coord.evaluate(busy, 1u64)
+    assert coord.stage() == .Degraded
+    // Still full after the dwell time: starting to recover would only flap.
+    assert coord.evaluate(busy, 1u64 + 2u64 * DEFAULT_MIN_DWELL_NS) == .None && coord.stage() == .Degraded
+    let _ = coord.evaluate(calm, 1u64 + 2u64 * DEFAULT_MIN_DWELL_NS)
+    assert coord.stage() == .Recovering
+
+    // Recovering from Shedding with a full limiter: Degraded would admit all Normal traffic at once.
+    let ramp = CascadeCoordinator.with_defaults(0u64)
+    let _ = ramp.evaluate(CascadeSignal.from_metrics(4_000u64, 0u64, 0u64, 0u64)?, 1u64)
+    let _ = ramp.evaluate(busy, 1u64 + DEFAULT_MIN_DWELL_NS)
+    assert ramp.stage() == .Recovering && ramp.recovery_canary_bps() == DEFAULT_RECOVERY_STEP_BPS
+    let _ = ramp.evaluate(busy, 2u64 + DEFAULT_MIN_DWELL_NS)
+    assert ramp.stage() == .Recovering && ramp.admit(.Normal, 9_999u64) is .Err(_)
+    let _ = ramp.evaluate(busy, 1u64 + 2u64 * DEFAULT_MIN_DWELL_NS)
+    assert ramp.recovery_canary_bps() == 2u64 * DEFAULT_RECOVERY_STEP_BPS
+}

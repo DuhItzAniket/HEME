@@ -840,3 +840,41 @@ test "RESIL-02: BreakerStats reports effective state and only current failure ev
     assert cb.stats().effective_state(399u64) == .Open && cb.stats().effective_state(400u64) == .HalfOpen
     assert cb.stats().state == .Open && cb.state(400u64) == .HalfOpen
 }
+
+test "RESIL-12: a foreign ticket neither closes a probing breaker nor frees its probe slot" {
+    let cfg = BreakerConfig { half_open_max_probes: 1u64, half_open_successes_to_close: 1u64, open_duration_ns: 100u64 }
+    let a = CircuitBreaker.with_id(cfg, 1u64)?
+    let b = CircuitBreaker.with_id(cfg, 2u64)?
+    for use_success in [true, false] {
+        // Both breakers reach HalfOpen with the same epoch and one probe in flight.
+        let _ = a.reset(0u64)
+        let _ = b.reset(0u64)
+        let _ = a.force_open(0u64)
+        let _ = b.force_open(0u64)
+        let (foreign, _) = a.allow(200u64)?
+        let own = try b.allow(200u64)
+        let same_epoch = foreign.epoch() == b.epoch()
+        if use_success {
+            let _ = b.record_success(move foreign, 201u64)
+        } else {
+            b.record_ignored(move foreign)
+        }
+        let seen = b.stats()
+        match move own {
+            .Ok((ticket, _)) => b.cancel(move ticket)
+            .Err(_) => assert false
+        }
+        assert same_epoch && seen.state == .HalfOpen && seen.half_open_in_flight == 1u64
+        assert b.stats().half_open_in_flight == 0u64
+    }
+}
+
+test "RESIL-02: the recent failure rate never counts failures the window has already forgotten" {
+    let cb = CircuitBreaker.with_id(BreakerConfig { window_size: 10u64, min_calls: 4u64 }, 78u64)?
+    for i in 0u64..4u64 { breaker_call(mut cb, true, i)? }
+    for i in 4u64..7u64 { breaker_call(mut cb, false, i)? }
+    assert cb.stats().recent_failure_rate_bps(7u64) == .Some(4_285u64)
+    for i in 7u64..17u64 { breaker_call(mut cb, true, i)? }
+    assert cb.stats().window_failures == 0u64
+    assert cb.stats().recent_failure_rate_bps(17u64) == .Some(0u64)
+}
