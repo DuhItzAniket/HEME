@@ -326,7 +326,7 @@ test "e2e_chaos scenario 2: cascading outage triggers ejection, coagulation shed
         assert coag.stage() == .Shedding
 
         // Feed real open CircuitBreaker + AimdLimiter snapshot -> escalates to Isolated!
-        let sig_iso = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 0u64)?
+        let sig_iso = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 0u64, std.sys.Clock.now())?
         assert sig_iso.pressure_bps() == 10_000u64
         let _ = coag.evaluate_now(sig_iso)
         assert coag.stage() == .Isolated
@@ -379,7 +379,7 @@ test "e2e_chaos scenario 2: cascading outage triggers ejection, coagulation shed
         assert reg.healthy_count() == 2u64
 
         // Before min_dwell_ns (1s) elapses, healthy probes MUST NOT exit Isolated (hysteresis!)
-        let healthy_sig = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 2u64)?
+        let healthy_sig = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 2u64, std.sys.Clock.now())?
         assert healthy_sig.pressure_bps() == 0u64
         let _ = coag.evaluate_now(healthy_sig)
         assert coag.stage() == .Isolated

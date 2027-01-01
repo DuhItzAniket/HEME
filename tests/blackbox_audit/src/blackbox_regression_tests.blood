@@ -368,7 +368,8 @@ test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live
         half_open_successes_to_close: 1u64,
     })?
     let cascade = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
-    let _ = cascade.force_isolate(1_000u64, .None)
+    // A fault, not force_isolate: an operator's isolation no longer ends by itself (RESIL-19).
+    let _ = cascade.evaluate(heme.coagulation.CascadeSignal.from_metrics(10_000u64, 0u64, 0u64, 0u64)?, 1_000u64)
     let ok_sig = heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 4u64)?
     let _ = cascade.evaluate(ok_sig, 10_000_000_000u64)
     assert cascade.stage() == .Recovering
@@ -423,7 +424,9 @@ test "CORE-05/BB-08/CORE-24/CORE-D3: t_reg Vegas full contraction, probe decay b
     veg.complete_ok(move base_l, 1_000_000u64)?
     assert veg.min_rtt_ns() == 1_000_000u64
 
-    for _ in 0u64..50u64 {
+    // Four windows of 4 samples: a spike this long is congestion. If it stays, the limiter checks at
+    // its concurrency floor whether the path itself became slower (RESIL-04, heme.t_reg tests).
+    for _ in 0u64..16u64 {
         let l = veg.acquire()?
         veg.complete_ok(move l, 10_000_000_000u64)?
     }

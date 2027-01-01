@@ -67,6 +67,29 @@ pub struct BreakerStats {
     pub half_open_successes: u64
     pub open_until_ns: u64
     pub total_rejected: u64
+    /// Failure rate in basis points of the samples recorded since the last idle gap longer than
+    /// `open_duration_ns`, or `.None` with fewer than `min_calls` of them.
+    pub recent_failure_bps: Option<u16>
+    /// When the last recorded sample is older than `open_duration_ns` (`0` without any sample).
+    pub samples_stale_at_ns: u64
+}
+
+/// Returns the state at `now_ns`, as `CircuitBreaker.state` would: `state` itself stays `.Open` after
+/// the cool-down until a request reaches `CircuitBreaker.allow`.
+pub fn BreakerStats.effective_state(s: BreakerStats, now_ns: u64) -> BreakerState {
+    if s.state == .Open && heme.core.is_expired(now_ns, s.open_until_ns) { .HalfOpen } else { s.state }
+}
+
+/// Returns the recent failure rate in basis points, or `.None` if there is no current evidence:
+/// fewer than `min_calls` recent samples, or none for as long as the breaker's own cool-down.
+///
+/// The breaker trips on the whole window, but the window never ages. A consumer that reduces traffic
+/// because of the failure rate (load shedding) would otherwise freeze the very number it waits for.
+pub fn BreakerStats.recent_failure_rate_bps(s: BreakerStats, now_ns: u64) -> Option<u64> {
+    match s.recent_failure_bps {
+        .Some(bps) => if heme.core.is_expired(now_ns, s.samples_stale_at_ns) { .None } else { .Some(bps.to_u64()) }
+        .None => .None
+    }
 }
 
 /// Linear probe token returned by `CircuitBreaker.allow` (`INV-PLT-04`).
@@ -104,6 +127,9 @@ pub struct CircuitBreaker {
     priv ring_pos: u64
     priv window_total: u64
     priv window_failures: u64
+    priv recent_total: u64
+    priv recent_failures: u64
+    priv samples_stale_at_ns: u64
     priv open_until_ns: u64
     priv epoch: u64
     priv half_open_in_flight: u64
@@ -145,6 +171,9 @@ pub fn CircuitBreaker.with_id(cfg: BreakerConfig, breaker_id: u64) -> CircuitBre
         ring_pos: 0u64,
         window_total: 0u64,
         window_failures: 0u64,
+        recent_total: 0u64,
+        recent_failures: 0u64,
+        samples_stale_at_ns: 0u64,
         open_until_ns: 0u64,
         epoch: 1u64,
         half_open_in_flight: 0u64,
@@ -184,6 +213,10 @@ pub fn CircuitBreaker.state(cb: CircuitBreaker, now_ns: u64) -> BreakerState {
 
 /// Returns a copyable snapshot of current breaker counters.
 pub fn CircuitBreaker.stats(cb: CircuitBreaker) -> BreakerStats {
+    // Once the run since the last idle gap fills the ring, the window holds nothing older.
+    let all_recent = cb.recent_total >= cb.window_total
+    let total = if all_recent { cb.window_total } else { cb.recent_total }
+    let failures = if all_recent { cb.window_failures } else { cb.recent_failures }
     BreakerStats {
         state: cb.state,
         window_total: cb.window_total,
@@ -192,10 +225,35 @@ pub fn CircuitBreaker.stats(cb: CircuitBreaker) -> BreakerStats {
         half_open_successes: cb.half_open_successes,
         open_until_ns: cb.open_until_ns,
         total_rejected: cb.total_rejected,
+        recent_failure_bps: if total == 0u64 || total < cb.cfg.min_calls {
+            .None
+        } else {
+            .Some((failures * heme.core.BPS_SCALE / total).to_u16())
+        },
+        samples_stale_at_ns: cb.samples_stale_at_ns,
     }
 }
 
-priv fn ring_push_sample(mut cb: CircuitBreaker, failed: u8) {
+/// Empties the sample window.
+priv fn clear_samples(mut cb: CircuitBreaker) {
+    cb.ring_pos = 0u64
+    cb.window_total = 0u64
+    cb.window_failures = 0u64
+    cb.recent_total = 0u64
+    cb.recent_failures = 0u64
+    cb.samples_stale_at_ns = 0u64
+}
+
+priv fn ring_push_sample(mut cb: CircuitBreaker, failed: u8, now_ns: u64) {
+    if heme.core.is_expired(now_ns, cb.samples_stale_at_ns) {
+        cb.recent_total = 0u64
+        cb.recent_failures = 0u64
+    }
+    cb.recent_total = heme.core.saturating_add_u64(cb.recent_total, 1u64)
+    if failed != 0u8 {
+        cb.recent_failures = heme.core.saturating_add_u64(cb.recent_failures, 1u64)
+    }
+    cb.samples_stale_at_ns = heme.core.deadline_at(now_ns, cb.cfg.open_duration_ns)
     let idx = cb.ring_pos
     if cb.window_total < cb.cfg.window_size {
         cb.ring[idx] = failed
@@ -286,9 +344,7 @@ pub fn CircuitBreaker.record_success(
         cb.half_open_successes = heme.core.saturating_add_u64(cb.half_open_successes, 1u64)
         if cb.half_open_successes >= cb.cfg.half_open_successes_to_close {
             cb.state = .Closed
-            cb.ring_pos = 0u64
-            cb.window_total = 0u64
-            cb.window_failures = 0u64
+            clear_samples(mut cb)
             cb.open_until_ns = 0u64
             cb.half_open_in_flight = 0u64
             cb.half_open_successes = 0u64
@@ -306,7 +362,7 @@ pub fn CircuitBreaker.record_success(
     if cb.state != .Closed {
         return .None
     }
-    ring_push_sample(mut cb, 0u8)
+    ring_push_sample(mut cb, 0u8, now_ns)
     .None
 }
 
@@ -343,7 +399,7 @@ pub fn CircuitBreaker.record_failure(
     if cb.state != .Closed {
         return .None
     }
-    ring_push_sample(mut cb, 1u8)
+    ring_push_sample(mut cb, 1u8, now_ns)
     if should_trip_closed(cb) {
         cb.state = .Open
         cb.open_until_ns = heme.core.deadline_at(now_ns, cb.cfg.open_duration_ns)
@@ -402,9 +458,7 @@ pub fn CircuitBreaker.force_open(mut cb: CircuitBreaker, now_ns: u64) -> Option<
 pub fn CircuitBreaker.reset(mut cb: CircuitBreaker, now_ns: u64) -> Option<BreakerTransition> {
     let prev = cb.state
     cb.state = .Closed
-    cb.ring_pos = 0u64
-    cb.window_total = 0u64
-    cb.window_failures = 0u64
+    clear_samples(mut cb)
     cb.open_until_ns = 0u64
     cb.half_open_in_flight = 0u64
     cb.half_open_successes = 0u64

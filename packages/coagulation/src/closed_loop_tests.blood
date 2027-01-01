@@ -1,0 +1,314 @@
+/// Closed-loop simulations of a gateway that puts `CascadeCoordinator` in front of a real
+/// `AimdLimiter` and a real `CircuitBreaker`, plus regression tests for containment rules that only
+/// matter once the signal depends on the traffic it controls. Time is a counter the simulation
+/// advances itself, so every test is deterministic and runs on the VM and natively.
+namespace heme.coagulation
+
+priv const MS: u64 = 1_000_000u64
+priv const TICK_MS: u64 = 10u64
+
+/// A downstream that fails `fail_permille` of its calls between `from_ms` and `until_ms`.
+@derive(Copy)
+priv struct Outage {
+    from_ms: u64
+    until_ms: u64
+    fail_permille: u64
+}
+
+@derive(Copy)
+priv struct Traffic {
+    /// Requests arriving per 10 ms tick; each healthy call takes 50 ms.
+    per_tick: u64
+    only_normal: bool
+}
+
+@derive(Copy, Show)
+priv struct SimResult {
+    final_stage: ContainmentStage
+    worst_stage: ContainmentStage
+    /// First time after the outage at which the stage was `Normal` again (`0`: never).
+    normal_again_ms: u64
+    /// Share of requests served during the last 5 s, in percent.
+    tail_served_percent: u64
+}
+
+priv linear struct SimCall {
+    lease: heme.t_reg.ConcurrencyLease
+    ticket: heme.platelets.BreakerTicket
+    sent_ms: u64
+    fails: bool
+}
+
+/// Runs the gateway for `total_ms`: admit by cascade, then limiter, then breaker, as a request would.
+/// The coordinator is evaluated every 50 ms; an external health check probes the downstream every
+/// 500 ms, independent of the gated traffic.
+priv fn simulate(
+    coord_cfg: CascadeConfig,
+    lim_cfg: heme.t_reg.AimdConfig,
+    outage: Outage,
+    traffic: Traffic,
+    total_ms: u64,
+) -> SimResult fails { CoagulationError, heme.platelets.PlateletError, heme.t_reg.TregError } {
+    let coord = CascadeCoordinator.new(coord_cfg, 0u64)?
+    let cb = heme.platelets.CircuitBreaker.with_id(heme.platelets.BreakerConfig { open_duration_ns: 2_000u64 * MS }, 1u64)?
+    let lim = heme.t_reg.AimdLimiter.with_id(lim_cfg, 1u64)?
+    let calls = Vec.new_linear<SimCall>()
+    let res = SimResult { final_stage: .Normal, worst_stage: .Normal, normal_again_ms: 0u64, tail_served_percent: 0u64 }
+    let n = 0u64
+    let healthy_probes = 0u64
+    let tail_sent = 0u64
+    let tail_ok = 0u64
+
+    for tick in 1u64..total_ms / TICK_MS {
+        let now_ms = tick * TICK_MS
+        let now_ns = now_ms * MS
+        let down = now_ms >= outage.from_ms && now_ms < outage.until_ms
+        let in_tail = now_ms + 5_000u64 >= total_ms
+
+        let i = 0u64
+        while i < calls.len() {
+            if now_ms - calls[i].sent_ms >= 50u64 {
+                try {
+                    let SimCall { lease, ticket, sent_ms, fails: failed } = calls.swap_remove(i)?
+                    if failed {
+                        let _ = cb.record_failure(move ticket, now_ns)
+                        lim.cancel(move lease)
+                    } else {
+                        let _ = cb.record_success(move ticket, now_ns)
+                        let _ = try lim.complete_ok(move lease, (now_ms - sent_ms) * MS)
+                        if in_tail { tail_ok = tail_ok + 1u64 }
+                    }
+                } catch {
+                    std.NotFound => assert false
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+
+        for _ in 0u64..traffic.per_tick {
+            n = n + 1u64
+            let tier: PriorityTier = if traffic.only_normal {
+                .Normal
+            } else {
+                match n % 4u64 { 0u64 => .Critical, 1u64 => .High, 2u64 => .Normal, _ => .BestEffort }
+            }
+            if in_tail { tail_sent = tail_sent + 1u64 }
+            if coord.admit(tier, n * 7_919u64 % 10_000u64) is .Ok(_) {
+                match lim.try_acquire() {
+                    .Ok(lease) => {
+                        match try cb.allow(now_ns) {
+                            .Ok((ticket, _)) => calls.push_linear(SimCall {
+                                lease: move lease,
+                                ticket: move ticket,
+                                sent_ms: now_ms,
+                                fails: down && n * 337u64 % 1_000u64 < outage.fail_permille,
+                            })
+                            .Err(_) => lim.cancel(move lease)
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+        }
+
+        if now_ms % 500u64 == 0u64 {
+            healthy_probes = if down { 0u64 } else { healthy_probes + 1u64 }
+        }
+        if now_ms % 50u64 == 0u64 {
+            match try CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), healthy_probes, now_ns) {
+                .Ok(sig) => { let _ = coord.evaluate(sig, now_ns) }
+                .Err(_) => assert false
+            }
+        }
+        if coord.stage().severity_rank() > res.worst_stage.severity_rank() {
+            res.worst_stage = coord.stage()
+        }
+        if now_ms >= outage.until_ms && res.normal_again_ms == 0u64 && coord.stage() == .Normal {
+            res.normal_again_ms = now_ms
+        }
+    }
+    Vec.drain_with(move calls) { move c =>
+        let SimCall { lease, ticket, .. } = move c
+        lim.cancel(move lease)
+        cb.cancel(move ticket)
+    }
+    res.final_stage = coord.stage()
+    res.tail_served_percent = tail_ok * 100u64 / tail_sent
+    res
+}
+
+priv fn sim_limiter() -> heme.t_reg.AimdConfig fails { heme.t_reg.TregError, heme.core.CoreError } {
+    heme.t_reg.AimdConfig.new(4u64, 24u64, 24u64, heme.core.BasisPoints.new(9_000u64)?, 200u64 * MS)?
+}
+
+test "RESIL-02: a total outage isolates, and the loop returns to Normal by itself once the downstream is back" {
+    for only_normal in [false, true] {
+        let outage = Outage { from_ms: 5_000u64, until_ms: 25_000u64, fail_permille: 1_000u64 }
+        let res = simulate(CascadeConfig {}, sim_limiter()?, outage, Traffic { per_tick: 2u64, only_normal }, 70_000u64)?
+        assert res.worst_stage == .Isolated
+        // 1.5 s of healthy probes and up to 5 s dwell, then four canary steps of 5 s each.
+        assert res.normal_again_ms >= 40_000u64 && res.normal_again_ms <= 50_000u64
+        assert res.final_stage == .Normal && res.tail_served_percent >= 98u64
+    }
+}
+
+test "RESIL-02: shedding on a partial failure ends too, although it starves the breaker of new samples" {
+    // 45% failures: below the breaker's 50% threshold, above shedding_bps. All traffic is Normal, so
+    // shedding stops every call and the breaker's window would keep showing 45% for good.
+    let outage = Outage { from_ms: 5_000u64, until_ms: 15_000u64, fail_permille: 450u64 }
+    let res = simulate(CascadeConfig {}, sim_limiter()?, outage, Traffic { per_tick: 2u64, only_normal: true }, 60_000u64)?
+    assert res.worst_stage.severity_rank() >= ContainmentStage.Shedding.severity_rank()
+    assert res.normal_again_ms != 0u64 && res.normal_again_ms <= 45_000u64
+    assert res.final_stage == .Normal && res.tail_served_percent >= 98u64
+}
+
+test "RESIL-03: healthy traffic that keeps the limiter at 83 percent or even 100 percent is never shed beyond BestEffort" {
+    let quiet = Outage { from_ms: 0u64, until_ms: 0u64, fail_permille: 0u64 }
+    let busy = simulate(CascadeConfig {}, sim_limiter()?, quiet, Traffic { per_tick: 4u64, only_normal: false }, 20_000u64)?
+    assert busy.worst_stage == .Normal && busy.tail_served_percent >= 98u64
+
+    // 30 calls in flight wanted, 24 allowed: BestEffort makes room, everything else keeps flowing.
+    let full = simulate(CascadeConfig {}, sim_limiter()?, quiet, Traffic { per_tick: 6u64, only_normal: false }, 20_000u64)?
+    assert full.worst_stage == .Degraded
+
+    // One request in flight at limit 1 is 100% utilization, and still no reason to isolate.
+    let one = heme.t_reg.AimdLimiter.with_id(heme.t_reg.AimdConfig.new(1u64, 1u64, 1u64, heme.core.BasisPoints.new(9_000u64)?, MS)?, 9u64)?
+    let cb = heme.platelets.CircuitBreaker.with_id(heme.platelets.BreakerConfig {}, 9u64)?
+    let coord = CascadeCoordinator.with_defaults(0u64)
+    let sig = CascadeSignal.from_breaker_and_limiter(cb.stats(), acquire_n_and_snapshot(mut one, 1u64), 0u64, 1u64)?
+    assert sig.concurrency_utilization_bps.raw() == 10_000u64 && sig.pressure_bps() == 0u64
+    let _ = coord.evaluate(sig, 1u64)
+    assert coord.stage() == .Degraded
+    assert coord.admit(.Critical, 9_999u64) is .Ok(.Admit) && coord.admit(.Normal, 9_999u64) is .Ok(.Admit)
+}
+
+test "RESIL-02: the breaker bridge ignores windows without current evidence" {
+    let cb = heme.platelets.CircuitBreaker.with_id(heme.platelets.BreakerConfig {
+        window_size: 10u64,
+        min_calls: 4u64,
+        open_duration_ns: 1_000u64,
+    }, 3u64)?
+    let lim = heme.t_reg.AimdLimiter.with_id(sim_limiter()?, 3u64)?
+
+    // One failed call is a 100% failure rate of one sample: no reason to isolate anybody.
+    let (t1, _) = cb.allow(1u64)?
+    let _ = cb.record_failure(move t1, 1u64)
+    assert CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64, 2u64)?.pressure_bps() == 0u64
+
+    // Four failed calls trip the breaker: full pressure until the cool-down ends at 1_004, then none,
+    // although nothing has called `allow` since and the stored state is still Open.
+    for t in 2u64..5u64 {
+        let (tk, _) = cb.allow(t)?
+        let _ = cb.record_failure(move tk, t)
+    }
+    assert cb.stats().state == .Open
+    assert CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64, 1_003u64)?.pressure_bps() == 10_000u64
+    assert CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64, 1_004u64)?.pressure_bps() == 0u64
+    assert cb.stats().state == .Open
+
+    // Probing: HalfOpen carries no pressure, a failed probe isolates again.
+    let (probe, _) = cb.allow(1_004u64)?
+    assert cb.stats().state == .HalfOpen
+    let half_open = cb.stats()
+    let _ = cb.record_failure(move probe, 1_005u64)
+    assert CascadeSignal.from_breaker_and_limiter(half_open, lim.stats(), 0u64, 1_005u64)?.pressure_bps() == 0u64
+    assert CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64, 1_005u64)?.pressure_bps() == 10_000u64
+}
+
+/// Admission of every tier at a spread of canary slots, as a bit set.
+priv fn admission_bits(coord: CascadeCoordinator) -> u64 {
+    let tiers: [PriorityTier; 4] = [.BestEffort, .Normal, .High, .Critical]
+    let slots: [u64; 6] = [0u64, 2_499u64, 2_500u64, 5_000u64, 7_500u64, 9_999u64]
+    let bits = 0u64
+    for t in 0u64..4u64 {
+        for s in 0u64..6u64 {
+            bits = bits << 1u64
+            if coord.admit(tiers[t], slots[s]) is .Ok(_) { bits = bits | 1u64 }
+        }
+    }
+    bits
+}
+
+test "RESIL-08: a fault that returns during the canary ramp never admits more Normal traffic" {
+    let coord = CascadeCoordinator.with_defaults(0u64)
+    let healthy = CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    let _ = coord.evaluate(CascadeSignal.from_metrics(4_000u64, 0u64, 0u64, 0u64)?, 1u64)
+    assert coord.stage() == .Shedding
+    let _ = coord.evaluate(healthy, 1u64 + DEFAULT_MIN_DWELL_NS)
+    assert coord.stage() == .Recovering && coord.recovery_canary_bps() == 2_500u64
+    assert coord.admit(.Normal, 2_500u64) is .Err(_)
+
+    // 3_900 bps is only the Degraded band, which would admit 100% of Normal.
+    let relapse = coord.evaluate(CascadeSignal.from_metrics(3_900u64, 0u64, 0u64, 0u64)?, 2u64 + DEFAULT_MIN_DWELL_NS)
+    assert relapse is .Some(_) && coord.stage() == .Shedding
+    assert coord.admit(.Normal, 0u64) is .Err(_)
+
+    // Recovering from Degraded already admits all Normal traffic, so Degraded stays the right answer.
+    let mild = CascadeCoordinator.with_defaults(0u64)
+    let _ = mild.evaluate(CascadeSignal.from_metrics(1_500u64, 0u64, 0u64, 0u64)?, 1u64)
+    let _ = mild.evaluate(healthy, 1u64 + DEFAULT_MIN_DWELL_NS)
+    assert mild.stage() == .Recovering
+    let _ = mild.evaluate(CascadeSignal.from_metrics(1_500u64, 0u64, 0u64, 0u64)?, 2u64 + DEFAULT_MIN_DWELL_NS)
+    assert mild.stage() == .Degraded
+}
+
+test "property (std.Tape): a signal at or above degraded_bps never admits anything new" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cfg = CascadeConfig {
+        min_dwell_ns: 10u64,
+        healthy_probes_to_recover: 1u64,
+        recovery_step_bps: 1u64 + tape.pick(6_000u64),
+        allow_critical_when_isolated: tape.pick(2u64) == 1u64,
+    }
+    let coord = CascadeCoordinator.new(cfg, 0u64)?
+    let now = 0u64
+    for _ in 0u64..40u64 {
+        now = now + tape.pick(20u64)
+        let fault = tape.pick(3u64) * tape.pick(5_001u64)
+        let clamped = if fault > 10_000u64 { 10_000u64 } else { fault }
+        let util = tape.pick(10_001u64)
+        let before = admission_bits(coord)
+        let _ = coord.evaluate(CascadeSignal.from_metrics(clamped, 0u64, util, 1u64)?, now)
+        let after = admission_bits(coord)
+        if clamped >= cfg.degraded_bps {
+            assert after & before == after
+        }
+    }
+}
+
+test "RESIL-19: force_isolate holds until an operator ends it, gradually or at once" {
+    let coord = CascadeCoordinator.with_defaults(0u64)
+    let healthy = CascadeSignal.from_metrics(0u64, 0u64, 0u64, 100u64)?
+    let _ = coord.force_isolate(1u64, .None)
+    assert coord.is_manually_held()
+    for i in 1u64..50u64 {
+        assert coord.evaluate(healthy, i * DEFAULT_MIN_DWELL_NS) == .None
+        assert coord.stage() == .Isolated && coord.admit(.Critical, 0u64) is .Err(_)
+    }
+
+    // Gradual: the dwell time starts over, then the normal canary ramp runs.
+    let released_at = 50u64 * DEFAULT_MIN_DWELL_NS
+    assert coord.release_manual_hold(released_at) && !coord.release_manual_hold(released_at)
+    assert coord.evaluate(healthy, released_at + DEFAULT_MIN_DWELL_NS - 1u64) == .None
+    let _ = coord.evaluate(healthy, released_at + DEFAULT_MIN_DWELL_NS)
+    assert coord.stage() == .Recovering && coord.recovery_canary_bps() == DEFAULT_RECOVERY_STEP_BPS
+
+    // At once: reset() also ends the hold.
+    let _ = coord.force_isolate(released_at + 2u64 * DEFAULT_MIN_DWELL_NS, .None)
+    assert coord.reset(released_at + 2u64 * DEFAULT_MIN_DWELL_NS, .None) is .Some(_)
+    assert coord.stage() == .Normal && !coord.is_manually_held()
+    let _ = coord.evaluate(CascadeSignal.from_metrics(8_000u64, 0u64, 0u64, 0u64)?, released_at + 3u64 * DEFAULT_MIN_DWELL_NS)
+    let _ = coord.evaluate(healthy, released_at + 4u64 * DEFAULT_MIN_DWELL_NS)
+    assert coord.stage() == .Recovering
+}
+
+test "SPEC-04: pressure equal to deescalate_bps recovers, one basis point more does not" {
+    for (pressure, recovers) in [(750u64, true), (751u64, false)] {
+        let coord = CascadeCoordinator.with_defaults(0u64)
+        let _ = coord.evaluate(CascadeSignal.from_metrics(4_000u64, 0u64, 0u64, 0u64)?, 0u64)
+        assert coord.stage() == .Shedding
+        let _ = coord.evaluate(CascadeSignal.from_metrics(pressure, 0u64, 0u64, 3u64)?, DEFAULT_MIN_DWELL_NS)
+        assert (coord.stage() == .Recovering) == recovers
+    }
+}
