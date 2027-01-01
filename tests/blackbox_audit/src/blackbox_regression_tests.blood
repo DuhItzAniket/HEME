@@ -828,13 +828,13 @@ test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/repla
     let zero_opts = heme.memory.PutOptions.working()?.with_tokens(0u64)
     let floor_rejected = match try store.put("tenant-a", "k1", "hello world payload", move zero_opts, 100u64) {
         .Ok(_) => false
-        .Err(heme.memory.MemoryError.InvalidConfig) => true
+        .Err(heme.memory.MemoryError.TokenEstimateTooLow { .. }) => true
         .Err(_) => false
     }
     let sec_opts = heme.memory.PutOptions.working()?
     let secret_rejected = match try store.put("tenant-a", "jwt_secret", "demo-val", move sec_opts, 100u64) {
         .Ok(_) => false
-        .Err(heme.memory.MemoryError.InvalidKey) => true
+        .Err(heme.memory.MemoryError.SensitiveKey) => true
         .Err(_) => false
     }
     assert floor_rejected && secret_rejected

@@ -290,6 +290,9 @@ priv fn build_bench_memory_store() -> Option<heme.memory.MemoryStore> {
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }
@@ -308,6 +311,9 @@ priv fn step_memory_get_view(store: heme.memory.MemoryStore, now_ns: u64) -> u64
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }
@@ -326,6 +332,9 @@ priv fn step_memory_assemble_window(store: heme.memory.MemoryStore, max_tokens: 
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }

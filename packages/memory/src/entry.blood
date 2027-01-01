@@ -80,7 +80,7 @@ pub fn importance_bps(bps: u64) -> heme.core.BasisPoints fails { MemoryError } {
 @derive(Show)
 pub struct PutOptions {
     pub kind: MemoryKind = .Working
-    /// Explicit token budget estimate; `.None` auto-computes `estimate_tokens_bytes(value_bytes)`.
+    /// Exact token count from a tokenizer; `.None` estimates one token per four bytes of key and value.
     pub token_estimate: Option<u64> = .None
     /// Relative importance score (`0..=10_000` bps) used by `LowestImportance` eviction and context assembly.
     pub importance_bps: heme.core.BasisPoints
@@ -88,6 +88,8 @@ pub struct PutOptions {
     pub expires_at_ns: Option<u64> = .None
     /// Optional validated correlation identifier for trace attribution.
     pub correlation_id: Option<heme.core.CorrelationId> = .None
+    /// Accept a plaintext value although the key names a credential.
+    pub allow_sensitive_key: bool = false
 }
 
 /// Constructs `PutOptions` with validated `importance` in basis points (`0..=10_000`).
@@ -107,7 +109,15 @@ pub fn PutOptions.working() -> PutOptions fails { MemoryError } {
     PutOptions.new(.Working, DEFAULT_IMPORTANCE_BPS)?
 }
 
-/// Constructs `PutOptions` with an explicit token count estimate.
+/// States that the value is not a secret although its key reads like a credential's name.
+pub fn PutOptions.allowing_sensitive_key(move opts: PutOptions) -> PutOptions {
+    let next = opts
+    next.allow_sensitive_key = true
+    next
+}
+
+/// Constructs `PutOptions` with an exact token count, such as one from the model's tokenizer.
+/// `put` refuses zero, and fewer than one token per `MAX_BYTES_PER_TOKEN` bytes of value.
 pub fn PutOptions.with_tokens(move opts: PutOptions, tokens: u64) -> PutOptions {
     let next = opts
     next.token_estimate = .Some(tokens)
