@@ -1,0 +1,310 @@
+/// Crash test for durable workflows, using real processes and a real disk.
+///
+/// Run without arguments, the program starts copies of itself as workers. A worker runs a
+/// five-step saga over `heme.workflow_fs.FileJournal`, appends one line per effect to
+/// `effects.log`, and kills its own process (`SIGKILL`, or `TerminateProcess` on Windows) at the
+/// point it was told to. The program then starts the worker again and checks the log:
+///
+/// - killed at a step boundary, every effect is in the log exactly once;
+/// - killed between an effect and its commit, that one effect is there twice under the same
+///   idempotency key, with `attempt` 1 and 2, and every other effect once.
+///
+/// ```text
+/// blood build --dev heme.workflow_crash.main -o target/workflow_crash && target/workflow_crash
+/// ```
+///
+/// Exits `0` if every scenario holds, `1` otherwise.
+namespace heme.workflow_crash
+
+priv const STEPS: [str; 5] = ["reserve", "charge", "pack", "ship", "notify"]
+priv const WORKFLOW_ID: str = "Order:2026-01"
+priv const SIGKILL: i32 = 9i32
+
+@derive(Eq, Show)
+priv struct CheckFailed {
+    pub scenario: str
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum EffectErr {
+    /// The step refuses permanently, which starts the rollback.
+    Refused
+    /// The effect log could not be written.
+    LogFailed
+}
+
+impl heme.core.ClassifyError for EffectErr {
+    fn error_class(e: EffectErr) -> heme.core.ErrorClass {
+        match e {
+            .Refused => .InvalidInput
+            .LogFailed => .Internal
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker: one process running the saga
+// ---------------------------------------------------------------------------
+
+/// Kills this process, with no cleanup of any kind, if `point` is where it was told to stop.
+priv fn crash_point(crash_at: str, point: str) needs { std.sys.Process } {
+    if crash_at == point {
+        let _ = std.sys.Process.kill(std.sys.Process.pid().to_u64(), SIGKILL) ?? ()
+    }
+}
+
+/// The saga's only side effect: one durable line in `effects.log`.
+priv fn log_effect(
+    dir: str,
+    key: str,
+    attempt: u64,
+) -> Result<(), EffectErr> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(std.path.join(dir, "effects.log"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$key $attempt\n")?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(.LogFailed)
+    }
+}
+
+/// Runs the saga to its end, or until `crash_at`. With `refuse_last`, the fifth step fails for
+/// good and the four before it are rolled back.
+priv fn run_saga(
+    dir: str,
+    crash_at: str,
+    refuse_last: bool,
+) -> heme.workflow.WorkflowStatus
+    needs { heme.workflow.JournalStore, heme.workflow.JournalWriter, std.sys.Fs, std.sys.Process }
+    fails { heme.workflow.WorkflowError } {
+    let key = std.crypto.SipKey.from_bytes([7u8; 16])
+    let cfg = heme.workflow.WorkflowConfig.new(8u64, 1_024u64, .None)?
+    let run = heme.workflow.WorkflowRun.open_durable(WORKFLOW_ID, cfg, key, 1u64)?
+
+    for name in STEPS {
+        let res = heme.workflow.execute_step_durable(
+            mut run, name, 1u64, heme.workflow.StepOptions {},
+            |at| {
+                crash_point(crash_at, "before-effect:$name")
+                if refuse_last && name == "notify" {
+                    Result<str, EffectErr>.Err(.Refused)
+                } else {
+                    match log_effect(dir, at.idempotency_key, at.attempt) {
+                        .Ok(_) => {
+                            crash_point(crash_at, "after-effect:$name")
+                            Result<str, EffectErr>.Ok("receipt-$name")
+                        }
+                        .Err(err) => Result<str, EffectErr>.Err(err)
+                    }
+                }
+            },
+        )
+        crash_point(crash_at, "after-commit:$name")
+        match res {
+            .Ok(_) => ()
+            .Err(.StepFailed { .. }) | .Err(.WorkflowAlreadyTerminal { status: .Compensating }) => break
+            .Err(err) => fail err
+        }
+    }
+
+    if run.needs_compensation() {
+        let report = heme.workflow.compensate_durable(mut run, 2u64, .InvalidInput, |step| {
+            let name = step.step_name.clone()
+            crash_point(crash_at, "before-undo:$name")
+            match log_effect(dir, step.idempotency_key, 1u64) {
+                .Ok(_) => {
+                    crash_point(crash_at, "after-undo:$name")
+                    Result<heme.workflow.CompensationOutcome, EffectErr>.Ok(.Compensated)
+                }
+                .Err(err) => Result<heme.workflow.CompensationOutcome, EffectErr>.Err(err)
+            }
+        })
+        match report {
+            .Ok(r) => r.final_status
+            .Err(err) => fail err
+        }
+    } else {
+        run.complete_durable(3u64)?
+        crash_point(crash_at, "after-complete")
+        run.status()
+    }
+}
+
+priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = args[1u64]
+    provide { heme.workflow_fs.FileJournal(std.path.join(dir, "journals")) } {
+        match try run_saga(dir, args[2u64], args[3u64] == "refuse") {
+            .Ok(.Completed) | .Ok(.Compensated) => 0u8
+            .Ok(_) => 3u8
+            .Err(err) => {
+                std.sys.Stdio.eprintln("worker: ${err.code()}")
+                2u8
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver: starts workers, lets them die, checks what they left behind
+// ---------------------------------------------------------------------------
+
+priv fn start_worker(
+    exe: str,
+    dir: str,
+    crash_at: str,
+    refuse_last: bool,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args.push("worker")
+    cmd.args.push(dir.clone())
+    cmd.args.push(crash_at.clone())
+    cmd.args.push(if refuse_last { "refuse" } else { "accept" })
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn count_lines(lines: Vec<str>, wanted: str) -> u64 {
+    let n = 0u64
+    for line in lines {
+        if line == wanted {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Runs a saga through workers killed at each of `crashes` in turn, then to its end, and checks
+/// that `effects.log` holds exactly `expected`, in any order.
+priv fn check_scenario(
+    exe: str,
+    dir: str,
+    crashes: Vec<str>,
+    refuse_last: bool,
+    expected: Vec<str>,
+) needs { std.sys.Fs, std.sys.Process } fails { CheckFailed, std.sys.IoError, std.Malformed } {
+    let scenario = std.text.join(crashes, " + ")
+    std.sys.Fs.make_dir_all(dir)?
+    for crash_at in crashes {
+        let out = start_worker(exe, dir, crash_at, refuse_last)?
+        if !(out.status is .Signal { number: 9u8 }) {
+            fail CheckFailed { scenario, detail: "the worker was not killed: ${out.stderr}" }
+        }
+    }
+    // Twice: the second run finds the workflow finished and must change nothing.
+    for _ in 0u64..2u64 {
+        let out = start_worker(exe, dir, "", refuse_last)?
+        let finished = out.status is .Code { code: 0u8 }
+        // A finished rollback is reported as already terminal; a finished saga replays.
+        let already = refuse_last && out.status is .Code { code: 2u8 } && out.stderr.contains("WF_ALREADY_TERMINAL")
+        if !finished && !already {
+            fail CheckFailed { scenario, detail: "the restarted worker failed: ${out.stderr}" }
+        }
+    }
+    let log = std.sys.Fs.read_text(std.path.join(dir, "effects.log"))?.lines()
+    for want in expected {
+        if count_lines(log, want) != count_lines(expected, want) {
+            fail CheckFailed { scenario, detail: "effect `$want` seen ${count_lines(log, want)} times" }
+        }
+    }
+    if log.len() != expected.len() {
+        fail CheckFailed { scenario, detail: "${log.len()} effects, expected ${expected.len()}" }
+    }
+}
+
+priv fn effect_line(step: str, attempt: u64) -> str {
+    "$WORKFLOW_ID/$step $attempt"
+}
+
+priv fn undo_line(step: str) -> str {
+    "$WORKFLOW_ID/$step/undo 1"
+}
+
+priv fn all_effects(count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..count {
+        out.push(effect_line(STEPS[i], 1u64))
+    }
+    out
+}
+
+priv fn run_driver(
+    exe: str,
+    base: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { CheckFailed, std.sys.IoError, std.Malformed } {
+    let n = 0u64
+
+    // One workflow, killed after every one of its five commits.
+    let boundaries: Vec<str> = Vec.new()
+    for step in STEPS {
+        boundaries.push("after-commit:$step")
+    }
+    check_scenario(exe, std.path.join(base, "every-boundary"), boundaries, false, all_effects(5u64))?
+    n = n + 1u64
+
+    for step in STEPS {
+        // At a boundary: the effect is stored, and never repeated.
+        check_scenario(exe, std.path.join(base, "after-commit-$step"), ["after-commit:$step"].to_vec(), false, all_effects(5u64))?
+        // Started, but no effect yet: the step runs again and its one effect is attempt 2.
+        let retried = all_effects(5u64)
+        for i in 0u64..5u64 {
+            if STEPS[i] == step { retried[i] = effect_line(step, 2u64) }
+        }
+        check_scenario(exe, std.path.join(base, "before-effect-$step"), ["before-effect:$step"].to_vec(), false, retried)?
+        // In the window between effect and commit: repeated, under the same key.
+        let repeated = all_effects(5u64)
+        repeated.push(effect_line(step, 2u64))
+        check_scenario(exe, std.path.join(base, "after-effect-$step"), ["after-effect:$step"].to_vec(), false, repeated)?
+        n = n + 3u64
+    }
+
+    check_scenario(exe, std.path.join(base, "after-complete"), ["after-complete"].to_vec(), false, all_effects(5u64))?
+    n = n + 1u64
+
+    // Rollback of the first four steps, killed before and after each undo.
+    let undone = all_effects(4u64)
+    for i in 0u64..4u64 {
+        undone.push(undo_line(STEPS[i]))
+    }
+    let stops: Vec<str> = Vec.new()
+    stops.push("after-commit:notify")
+    for i in 0u64..4u64 {
+        let step = STEPS[3u64 - i]
+        stops.push("before-undo:$step")
+        let twice = undone.clone()
+        twice.push(undo_line(step))
+        check_scenario(exe, std.path.join(base, "after-undo-$step"), ["after-undo:$step"].to_vec(), true, twice)?
+        n = n + 1u64
+    }
+    check_scenario(exe, std.path.join(base, "every-undo"), stops, true, undone)?
+    n + 1u64
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 4u64 && args[0u64] == "worker" {
+            return worker(args)
+        }
+        let result: Result<u64, str> = try {
+            let tmp = std.r#test.TempDir.with_prefix("heme-workflow-crash")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            .Ok(run_driver(std.sys.Process.self_path()?, tmp.path())?)
+        } catch {
+            CheckFailed { scenario, detail } => .Err("[$scenario] $detail")
+            std.sys.IoError { kind, path } => .Err("${std.sys.IoKind.message(kind)}: $path")
+            std.Malformed { .. } => .Err("effects.log is not text")
+        }
+        match result {
+            .Ok(n) => {
+                std.sys.Stdio.eprintln("workflow_crash: $n scenarios passed")
+                0u8
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("workflow_crash: FAILED $why")
+                1u8
+            }
+        }
+    }
+}

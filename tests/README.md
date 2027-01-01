@@ -41,6 +41,16 @@ Cross-ecosystem black-box security and correctness regression suite spanning all
 - **Memory, Antibody, MCP & Agent (`SEC-09`–`SEC-14`, `SEC-22`–`SEC-24`, `BB-11`):** Byte-floor token validation + zombie-partition cleanup + sensitive-key plaintext rejection, non-resurrecting revoked `kid`s + seconds-scale `ReplayCache` auto-sweep, fail-closed `McpGuard.dispatch_tool` on `requires_tenant_quota` + duplicate-key JSON rejection, and `run_agent_loop_with_clock` live deadline + `CompensatedAfterFailure.cause_class`.
 - **Wave 7 — Config, Vascular, AI & Test:** `heme.config` secret-key plaintext denial + `<REDACTED>` summary + multi-issue `ConfigValidationReport`, `heme.vascular` full 15/15 `SecurityVectors.ssrf_urls()` blocking + 503 failover + `DrainCoordinator` refusal, `heme.ai` `heme.memory` secret exclusion + bidi/NUL guard + structured JSON duplicate-key/bomb defense + multi-provider failover, and `heme.test` cross-package `SecurityVectors` (`hostile_headers`, `sql_injections`, `json_bombs`) + `FaultScript`/`LatencyScript`/`TestClock` driving `AimdLimiter`.
 
+### Separate-process crash test: `tests/workflow_crash` (`heme.workflow_crash`)
+
+A program, not a `blood test` suite: it starts copies of itself as workers that run a five-step saga over `heme.workflow_fs.FileJournal`, and each worker kills its own process (`SIGKILL` / `TerminateProcess`) at a chosen point. The workflow is then restarted and the log of effects checked. 22 scenarios cover a kill after every commit, before and after every effect, after completion, and before and after every compensation.
+
+```bash
+blood build --dev heme.workflow_crash.main -o target/workflow_crash && target/workflow_crash
+```
+
+It exits `0` only if every effect at a step boundary was recorded exactly once, and every effect repeated from the window before its commit carried the same idempotency key.
+
 #### Running the Integration, E2E Chaos & Black-Box Audit Suites
 
 ```bash

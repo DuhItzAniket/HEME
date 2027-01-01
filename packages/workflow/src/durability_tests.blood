@@ -548,13 +548,13 @@ test "fold_journal enforces the order of intents, outcomes, values and rollback 
     assert rejected_at([begin.clone(), again.clone(), done_a.clone(), fin_done.clone()].to_vec()) == .None
     assert rejected_at([again.clone()].to_vec()) == .Some(1u64)
     assert rejected_at([begin.clone(), begin.clone()].to_vec()) == .Some(2u64)
-    assert rejected_at([begin.clone(), done_b.clone()].to_vec()) == .Some(2u64)
+    assert rejected_at([begin.clone(), done_b].to_vec()) == .Some(2u64)
     assert rejected_at([begin.clone(), value.clone()].to_vec()) == .Some(2u64)
     assert rejected_at([begin.clone(), fin_done.clone()].to_vec()) == .Some(2u64)
     assert rejected_at([rollback.clone(), value.clone()].to_vec()) == .Some(2u64)
     assert rejected_at([rollback.clone(), rollback.clone()].to_vec()) == .Some(2u64)
     assert rejected_at([done_a.clone(), rollback.clone(), skipped.clone(), fin_part.clone()].to_vec()) == .None
-    assert rejected_at([done_a.clone(), rollback.clone(), skipped.clone(), fin_full.clone()].to_vec()) == .Some(4u64)
+    assert rejected_at([done_a.clone(), rollback.clone(), skipped, fin_full].to_vec()) == .Some(4u64)
     assert rejected_at([done_a.clone(), rollback.clone(), fin_part.clone()].to_vec()) == .Some(3u64)
 }
 

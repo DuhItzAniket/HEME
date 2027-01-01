@@ -1,0 +1,170 @@
+/// File-backed journal store for `heme.workflow` (`namespace heme.workflow_fs`).
+///
+/// Plain-English summary: keeps each workflow's history in its own append-only text file, one
+/// checksummed line per event, and flushes every append to stable storage before reporting
+/// success, so `heme.workflow`'s durable runners survive a process or machine crash. An append
+/// cut short by a crash is dropped on the next read; damage anywhere else is refused.
+/// Plain technical name per `NAMING_RATIONALE.md` §2.
+///
+/// This file holds the on-disk format and file naming, which are pure.
+namespace heme.workflow_fs
+
+/// On-disk format written by this version, and the only one it reads.
+pub const FORMAT_VERSION: u64 = 1u64
+
+/// Largest journal file this package reads or writes (`256 MiB`).
+pub const MAX_JOURNAL_FILE_BYTES: u64 = 268_435_456u64
+
+priv const FILE_PREFIX: str = "wf-"
+priv const FILE_SUFFIX: str = ".journal"
+
+/// Bytes before a line's body: eight hex digits and a space.
+priv const LINE_HEAD_BYTES: u64 = 9u64
+
+priv fn hex_digit(v: u32) -> u8 {
+    "0123456789abcdef".byte((v & 15u32).to_u64())
+}
+
+/// File name used for `workflow_id`, safe on Windows, macOS and Linux.
+///
+/// Distinct ids always get distinct names, even on file systems that ignore case: letters are
+/// lowercased, and the positions of any capitals follow a `~` as a hex bitmap. `:` becomes `=`.
+/// The `wf-` prefix keeps reserved device names such as `con` out of reach.
+pub fn journal_file_name(workflow_id: str) -> str fails { heme.workflow.WorkflowError } {
+    heme.workflow.validate_workflow_id(workflow_id)?
+    let name = std.bytes.Bytes.new()
+    let capitals = std.bytes.Bytes.new()
+    name.push_str(FILE_PREFIX)
+    let nibble = 0u32
+    let any_capital = false
+    for i in 0u64..workflow_id.len() {
+        let b = workflow_id.byte(i)
+        let is_capital = b >= 'A' && b <= 'Z'
+        name.push_byte(if is_capital { b + 32u8 } else if b == ':' { '=' } else { b })
+        nibble = (nibble << 1u32) | (if is_capital { 1u32 } else { 0u32 })
+        any_capital = any_capital || is_capital
+        if i % 4u64 == 3u64 || i + 1u64 == workflow_id.len() {
+            capitals.push_byte(hex_digit(nibble))
+            nibble = 0u32
+        }
+    }
+    if any_capital {
+        name.push_byte('~')
+        name.push_bytes(capitals.view_of())
+    }
+    name.push_str(FILE_SUFFIX)
+    name.into_str_lossy()
+}
+
+priv fn is_journal_file_name(name: str) -> bool {
+    name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX)
+}
+
+priv fn header_body(workflow_id: str) -> str {
+    "heme.workflow_fs/$FORMAT_VERSION $workflow_id"
+}
+
+/// Appends one line holding `body` to `out` and returns the checksum the next line continues from.
+///
+/// Each checksum covers every body before it, so a line that was removed, repeated or moved is
+/// detected as well as one that was altered.
+priv fn push_line(mut out: std.bytes.Bytes, prev_crc: u32, body: str) -> u32 {
+    let crc = std.hash.crc32_from(prev_crc, body)
+    push_crc(mut out, crc)
+    out.push_byte(' ')
+    out.push_str(body)
+    out.push_byte('\n')
+    crc
+}
+
+priv fn push_crc(mut out: std.bytes.Bytes, crc: u32) {
+    for i in 0u32..8u32 {
+        out.push_byte(hex_digit(crc >> (28u32 - i * 4u32)))
+    }
+}
+
+/// Checksum of a line (without its newline) if it is intact and follows `prev_crc`.
+priv fn check_line(line: [u8], prev_crc: u32) -> Option<u32> {
+    if line.len() < LINE_HEAD_BYTES || line[8u64] != ' ' {
+        return .None
+    }
+    let crc = std.hash.crc32_from(prev_crc, line[LINE_HEAD_BYTES..line.len()])
+    let want = std.bytes.Bytes.with_capacity(8u64)
+    push_crc(mut want, crc)
+    for i in 0u64..8u64 {
+        if line[i] != want.byte(i) {
+            return .None
+        }
+    }
+    .Some(crc)
+}
+
+/// Where a journal file's intact content ends, and what a new line must continue from.
+priv struct ScannedFile {
+    /// Events stored, not counting the header line.
+    pub event_count: u64
+    /// Bytes up to and including the last intact line. Anything after them is a torn append.
+    pub intact_bytes: u64
+    pub last_crc: u32
+    /// Decoded events, when asked for.
+    pub events: Vec<heme.workflow.JournalEvent>
+}
+
+priv fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    for i in from..data.len() {
+        if data[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads a journal file, failing `JournalCorrupt` on any damage other than a torn last append.
+///
+/// An append is one write that ends in a newline, so after a crash an incomplete one leaves
+/// unterminated bytes at the end of the file (part of a line, or zeros). Those were never
+/// acknowledged and are ignored. A terminated line with a wrong checksum is damage to data that
+/// may have been acknowledged, and so is a last line whose newline alone was altered.
+priv fn scan_file(
+    data: [u8],
+    workflow_id: str,
+    decode: bool,
+) -> ScannedFile fails { heme.workflow.WorkflowError } {
+    let events: Vec<heme.workflow.JournalEvent> = Vec.new()
+    let header = header_body(workflow_id)
+    let lines = 0u64
+    let start = 0u64
+    let crc = 0u32
+    while find_newline(data, start) is .Some(end) {
+        // Line 0 is the header, so line `n` holds event `n - 1`.
+        let event_index = if lines == 0u64 { 0u64 } else { lines - 1u64 }
+        let corrupt = heme.workflow.WorkflowError.JournalCorrupt { event_index }
+        match check_line(data[start..end], crc) {
+            .Some(c) => { crc = c }
+            .None => fail corrupt
+        }
+        let body = data[(start + LINE_HEAD_BYTES)..end]
+        if lines == 0u64 {
+            if body != std.bytes.of_str(header).view_of() {
+                fail corrupt
+            }
+        } else if decode {
+            let text = try { std.text.from_utf8_slice(body)? } catch { std.Malformed { .. } => fail corrupt }
+            events.push(
+                try { std.json.decode<heme.workflow.JournalEvent>(text)? } catch { std.json.Bad { .. } => fail corrupt },
+            )
+        }
+        lines = lines + 1u64
+        start = end + 1u64
+    }
+    let event_count = if lines == 0u64 { 0u64 } else { lines - 1u64 }
+    if start < data.len() && check_line(data[start..(data.len() - 1u64)], crc) is .Some(_) {
+        fail heme.workflow.WorkflowError.JournalCorrupt { event_index: event_count }
+    }
+    ScannedFile {
+        event_count,
+        intact_bytes: start,
+        last_crc: crc,
+        events,
+    }
+}

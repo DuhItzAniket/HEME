@@ -1,0 +1,16 @@
+/// File-backed journal store for `heme.workflow` (`namespace heme.workflow_fs`): one append-only,
+/// checksummed file per workflow, flushed to stable storage before a commit is acknowledged, with
+/// torn-tail recovery and refusal of damaged history.
+/// Minimal capabilities (`caps: [.Fs]`), zero FFI, zero `std.Unsafe`, zero external dependencies.
+Package {
+    name: "heme.workflow_fs"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "heme.core" }
+        Dep { name: "heme.workflow" }
+    ]
+    test_deps: []
+}

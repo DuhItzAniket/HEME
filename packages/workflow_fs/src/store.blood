@@ -1,0 +1,255 @@
+/// Reading and appending journal files through `std.sys.Fs`, and the `FileJournal` layer that
+/// answers `heme.workflow.JournalStore` and `heme.workflow.JournalWriter` from a directory.
+namespace heme.workflow_fs
+
+/// Journals hold step outputs, so they are readable by their owner only (POSIX mode bits; on
+/// Windows the directory's access list applies).
+priv const FILE_MODE: u32 = 384u32
+priv const DIR_MODE: u32 = 448u32
+
+priv fn journal_path(dir: str, workflow_id: str) -> str fails { heme.workflow.WorkflowError } {
+    std.path.join(dir, journal_file_name(workflow_id)?)
+}
+
+/// Maps an I/O failure to `JournalUnavailable`, keeping whether trying again could help.
+priv fn unavailable(kind: std.sys.IoKind) -> heme.workflow.WorkflowError {
+    let class = match kind {
+        .Denied | .NotPermitted => heme.core.ErrorClass.Forbidden
+        .TimedOut | .WouldBlock | .Other { .. } => heme.core.ErrorClass.Transient
+        _ => heme.core.ErrorClass.Internal
+    }
+    heme.workflow.WorkflowError.JournalUnavailable { class }
+}
+
+/// Reads all of the file open as `fd`, refusing anything that is not a regular file.
+priv fn read_open_file(
+    fd: std.os.Fd,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { heme.workflow.WorkflowError, std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File {
+        fail heme.workflow.WorkflowError.JournalUnavailable { class: .Internal }
+    }
+    let size = stat.len
+    if size > MAX_JOURNAL_FILE_BYTES {
+        fail heme.workflow.WorkflowError.JournalUnavailable { class: .BudgetExceeded }
+    }
+    let data = std.bytes.Bytes.with_capacity(size)
+    while data.len() < size {
+        let at = data.len()
+        if std.sys.Fs.read_at(fd, at, size - at, mut data)? == 0u64 {
+            break
+        }
+    }
+    data
+}
+
+/// Reads and checks the stored file, or `.None` if there is none or nothing in it was ever
+/// acknowledged.
+priv fn scan_stored(
+    dir: str,
+    workflow_id: str,
+    decode: bool,
+) -> Option<(ScannedFile, u64)> needs { std.sys.Fs } fails { heme.workflow.WorkflowError } {
+    let path = journal_path(dir, workflow_id)?
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let data = read_open_file(fd)?
+        let scanned = scan_file(data.view_of(), workflow_id, decode)?
+        if scanned.event_count == 0u64 { .None } else { .Some((scanned, data.len())) }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail unavailable(kind)
+        _ => ?
+    }
+}
+
+/// Loads the journal stored for `workflow_id` under `dir`, or `.None` if there is none.
+///
+/// A torn last append is ignored. Any other damage fails `JournalCorrupt`, naming the first
+/// event that cannot be trusted; nothing on disk is changed.
+pub fn load_journal_file(
+    dir: str,
+    workflow_id: str,
+) -> Option<heme.workflow.WorkflowJournal> needs { std.sys.Fs } fails { heme.workflow.WorkflowError } {
+    match scan_stored(dir, workflow_id, true)? {
+        .Some(found) => {
+            let (scanned, _) = found
+            .Some(heme.workflow.WorkflowJournal.from_events(scanned.events)?)
+        }
+        .None => .None
+    }
+}
+
+/// What `inspect_journal_file` found.
+@derive(Copy, Eq, Show)
+pub struct JournalFileReport {
+    pub events: u64
+    pub file_bytes: u64
+    /// Trailing bytes of an append that never finished. The next append removes them.
+    pub torn_bytes: u64
+}
+
+/// Checks a stored journal's checksums without loading it, for operators. Changes nothing.
+pub fn inspect_journal_file(
+    dir: str,
+    workflow_id: str,
+) -> Option<JournalFileReport> needs { std.sys.Fs } fails { heme.workflow.WorkflowError } {
+    match scan_stored(dir, workflow_id, false)? {
+        .Some(found) => {
+            let (scanned, file_bytes) = found
+            .Some(JournalFileReport {
+                events: scanned.event_count,
+                file_bytes,
+                torn_bytes: file_bytes - scanned.intact_bytes,
+            })
+        }
+        .None => .None
+    }
+}
+
+/// Creates `dir` if it is missing, and makes its own directory entry durable.
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? {
+        return
+    }
+    let above = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
+    let parent = if above.is_empty() { "." } else { above }
+    std.sys.Fs.make_dir_all(parent)?
+    try {
+        std.sys.Fs.create_dir_mode(dir, DIR_MODE)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => return
+        _ => ?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+}
+
+/// Appends `commit` to its journal file and returns the new event count once the events are on
+/// stable storage.
+///
+/// Under an exclusive lock on the file: check every stored line, compare the event count with
+/// `commit.expected_len()`, remove a torn last append, write all lines in one call, and flush.
+/// Fails `JournalConflict` on a length mismatch and `JournalCorrupt` on damage, writing nothing.
+pub fn append_journal_file(
+    dir: str,
+    commit: heme.workflow.JournalCommit,
+) -> u64 needs { std.sys.Fs } fails { heme.workflow.WorkflowError } {
+    let path = journal_path(dir, commit.workflow_id().to_owned())?
+    let creating = commit.expected_len() == 0u64
+    try {
+        if creating {
+            ensure_dir(dir)?
+        }
+        // Only a first commit may bring the file into being.
+        let how: std.sys.OpenHow = if creating { .ReadWriteCreateNoFollow } else { .ReadWriteNoFollow }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, FILE_MODE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        append_locked(fd, commit)?
+        if creating {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        }
+        commit.expected_len() + commit.events().len()
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } if !creating => {
+            fail heme.workflow.WorkflowError.JournalConflict {
+                expected_len: commit.expected_len(),
+                actual_len: 0u64,
+            }
+        }
+        std.sys.IoError { kind, .. } => fail unavailable(kind)
+        _ => ?
+    }
+}
+
+priv fn append_locked(
+    fd: std.os.Fd,
+    commit: heme.workflow.JournalCommit,
+) needs { std.sys.Fs } fails { heme.workflow.WorkflowError, std.sys.IoError } {
+    let data = read_open_file(fd)?
+    let workflow_id = commit.workflow_id().to_owned()
+    let held = scan_file(data.view_of(), workflow_id, false)?
+    if held.event_count != commit.expected_len() {
+        fail heme.workflow.WorkflowError.JournalConflict {
+            expected_len: commit.expected_len(),
+            actual_len: held.event_count,
+        }
+    }
+
+    // A first commit may find a file whose header survived but whose first event did not.
+    let keep = if held.event_count == 0u64 { 0u64 } else { held.intact_bytes }
+    let crc = if keep == 0u64 { 0u32 } else { held.last_crc }
+    let batch = std.bytes.Bytes.new()
+    if keep == 0u64 {
+        crc = push_line(mut batch, crc, header_body(workflow_id))
+    }
+    let events = commit.events()
+    for i in 0u64..events.len() {
+        crc = push_line(mut batch, crc, std.json.encode<heme.workflow.JournalEvent>(events[i]))
+    }
+    if keep + batch.len() > MAX_JOURNAL_FILE_BYTES {
+        fail heme.workflow.WorkflowError.JournalFull { max_events: held.event_count }
+    }
+
+    if data.len() > keep {
+        std.sys.Fs.truncate(fd, keep)?
+    }
+    try {
+        let _ = std.sys.Fs.write_at(fd, keep, batch.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        err => {
+            // The lines may sit in the page cache without being durable. Take them back, so no
+            // later reader acts on an event this call reports as not stored.
+            match try std.sys.Fs.truncate(fd, keep) {
+                .Ok(_) | .Err(_) => fail err
+            }
+        }
+    }
+}
+
+/// `heme.workflow.JournalStore` and `JournalWriter` backed by the files under `dir`, which is
+/// created on the first commit. Use a directory that holds nothing else, on a local disk.
+///
+/// `exists` and `workflow_count` cannot report failures: on an I/O error they answer `false` and
+/// `0`. `load_journal` reports them, and a mistaken fresh start is stopped by `JournalConflict`.
+pub layer FileJournal(
+    move dir: str,
+): heme.workflow.JournalStore, heme.workflow.JournalWriter needs { std.sys.Fs } {
+    fn load_journal(
+        workflow_id: str,
+    ) -> Option<heme.workflow.WorkflowJournal> fails { heme.workflow.WorkflowError } {
+        load_journal_file(dir, workflow_id)?
+    }
+
+    fn exists(workflow_id: str) -> bool {
+        match try scan_stored(dir, workflow_id, false) {
+            .Ok(found) => found is .Some(_)
+            .Err(.JournalCorrupt { .. }) => true
+            .Err(_) => false
+        }
+    }
+
+    fn workflow_count() -> u64 {
+        count_journal_files(dir)
+    }
+
+    fn append(commit: heme.workflow.JournalCommit) -> u64 fails { heme.workflow.WorkflowError } {
+        append_journal_file(dir, commit)?
+    }
+}
+
+priv fn count_journal_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(found) => found
+        .Err(_) => return 0u64
+    }
+    let n = 0u64
+    for entry in entries {
+        if entry.kind is .File && is_journal_file_name(entry.name) {
+            n = n + 1u64
+        }
+    }
+    n
+}
