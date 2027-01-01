@@ -10,7 +10,7 @@
 
 **Plain-English Engineering Summary:** `heme.macrophage` is Project HEME's pure, zero-capability (`caps: []`), HashDoS-safe resource reclamation and subject quarantine package. It delivers two deterministic state machines backed by keyed `std.SecureMap` tables (`SipHash-1-3`):
 
-1. **`ReclamationPool`** — Tracks active and quarantined resource handles with overflow-free saturating TTL expiry (`register`, `touch`, `quarantine`, `quarantine_with_ttl`, `release`) and reclaims expired entries in bounded round-robin batches (`sweep_expired(now_ns, max_batch) -> SweepReport`), avoiding stop-the-world GC pauses while guaranteeing exact conservation (`total_registered == active + quarantined + total_reclaimed`).
+1. **`ReclamationPool`** — Tracks active and quarantined resource handles with overflow-free saturating TTL expiry (`register`, `touch`, `quarantine`, `quarantine_with_ttl`, `release`) and reclaims expired entries in bounded batches (`sweep_expired(now_ns, max_batch) -> SweepReport`), avoiding stop-the-world GC pauses while guaranteeing exact conservation (`total_registered == active + quarantined + total_reclaimed`).
 2. **`QuarantineTable`** — Tracks offending clients or subjects with configurable strike thresholds, saturating exponential quarantine duration backoff, administrative `release`, deterministic `sweep_expired(now_ns)`, and strictly zero-allocation hot-path checks (`is_quarantined`, `status_of` verified by `@budget(max_heap_allocs: 0)`).
 
 **Biological Rationale & Metaphor Guardrail ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) `#06`):** In vertebrate immunity, macrophages perform phagocytic clearance of dead cells, expired debris, and quarantined targets. `heme.macrophage` maps that cleanup role onto explicit bounded TTL reclamation and strike-escalating subject isolation; every limit, timestamp, and batch sweep size is deterministic integer arithmetic with zero implicit background threads or non-deterministic pauses.
@@ -21,7 +21,7 @@
 
 Long-running services, worker pools, and multi-tenant API gateways repeatedly hit three operational failure modes around resource cleanup and attacker containment:
 
-- **Stop-the-world expiry sweeps:** Scanning tens of thousands of tracked sessions or leases in one pass stalls tail latency. `ReclamationPool.sweep_expired(now_ns, max_batch)` caps work to `<= max_batch` entries per call while advancing a swap-safe round-robin cursor across consecutive passes.
+- **Stop-the-world expiry sweeps:** Scanning tens of thousands of tracked sessions or leases in one pass stalls tail latency. `ReclamationPool.sweep_expired(now_ns, max_batch)` caps work to `<= max_batch` entries per call and continues where the previous call stopped.
 - **Unbounded tracking maps (HashDoS / OOM):** Storing untrusted client keys or handle IDs in an unseeded, unbounded map lets attackers exhaust memory or trigger hash-collision CPU spikes. Both `ReclamationPool` and `QuarantineTable` use keyed `std.SecureMap` (`heme.core.secure_map_with_key`) and enforce hard compile-time ceilings (`MAX_TRACKED_RESOURCES = 16_384`, `MAX_QUARANTINE_SUBJECTS = 16_384`).
 - **Timestamp wraparound & ad-hoc bans:** Naive `now_ns + ttl_ns` or `base * 2^strikes` overflows `u64` under large timestamps or sustained attack loops. `heme.macrophage` uses explicit `saturating_add_u64` and `saturating_mul_u64` everywhere and rejects invalid keys/TTLs fail-closed.
 
@@ -79,6 +79,7 @@ All public symbols below match live `blood check` / `blood map packages/macropha
 | `MAX_QUARANTINE_SUBJECTS` | `u64` | `16_384` | Hard upper bound on `QuarantineTable` capacity. |
 | `DEFAULT_MAX_QUARANTINE_SUBJECTS` | `u64` | `4_096` | Default capacity for `QuarantineTable.with_defaults`. |
 | `MAX_KEY_BYTES` | `u64` | `128` | Max byte length for resource IDs and subject keys. |
+| `MAX_COMPOSITE_KEY_BYTES` | `u64` | `384` | Ceiling for the key length of a table made with `QuarantineTable.sibling`. |
 | `MAX_REASON_BYTES` | `u64` | `64` | Max byte length for quarantine reason codes. |
 | `DEFAULT_STRIKE_THRESHOLD` | `u64` | `3` | Default violations before initial quarantine. |
 | `DEFAULT_BASE_QUARANTINE_NS` | `u64` | `30_000_000_000` | Default initial quarantine duration (`30 s`). |
@@ -120,11 +121,13 @@ All public symbols below match live `blood check` / `blood map packages/macropha
 - **`pub struct QuarantineTable`**:
   - `QuarantineTable.new(sip_key, cfg) -> QuarantineTable fails { MacrophageError }`
   - `QuarantineTable.with_defaults(sip_key) -> QuarantineTable`
+  - `QuarantineTable.sibling(table, seed_prefix, max_key_bytes) -> QuarantineTable fails { MacrophageError }`: same limits and SipHash key for a second kind of key; existing records are copied under `seed_prefix + key`
+  - `keys_view(table) -> [str] from { table }`
   - `config`, `len`, `is_empty`, `total_violations`, `total_quarantines`, `active_quarantined_count(table, now_ns)`
   - `is_quarantined(table, subject, now_ns) -> bool` (zero heap allocations)
   - `status_of(table, subject, now_ns) -> QuarantineStatus` (zero heap allocations)
   - `get_view(table, subject) -> Option<view QuarantineRecord> from { table }`
-  - `record_violation(mut table, subject, reason_code, now_ns) -> QuarantineStatus fails { MacrophageError }`
+  - `record_violation(mut table, subject, reason_code, now_ns) -> QuarantineStatus fails { MacrophageError }`. Returns what `status_of` would return afterwards. A subject serving a `quarantine_immediately` ban is reported as `Quarantined` even below the strike threshold; `quarantine_count` rises only when this call started or extended a ban.
   - `quarantine_immediately(mut table, subject, reason_code, duration_ns, now_ns) -> QuarantineStatus fails { MacrophageError }`
   - `release(mut table, subject) -> bool`
   - `sweep_expired(mut table, now_ns) -> u64`
@@ -146,7 +149,10 @@ flowchart TD
     Sweep --> Rec
 ```
 
-- **Swap-Safe Round-Robin Sweeping:** Because `std.SecureMap.remove` swaps the tail entry into the vacated slot, `sweep_expired` advances `sweep_cursor = (start + to_scan) % remaining` when `reclaimed == 0` and holds `sweep_cursor = start % remaining` when `reclaimed > 0`. This guarantees every newly swapped-in tail entry is scanned on the next batch without skipping, while strictly decreasing `remaining` on every removal pass.
+- **Sweep Coverage:** `std.SecureMap.remove` moves the last entry into the vacated slot and new entries go to the end. `sweep_expired` therefore walks each pass from the last entry down to the first. Whatever lands in a hole was either examined already in this pass or arrived after it began, so nothing needs a second look, and arrivals cannot keep a pass from ending:
+  - `max_batch >= len()` examines every handle.
+  - A pool whose handles are expired when a pass begins drains in `ceil(len / max_batch)` sweeps.
+  - Under any mix of arrivals and releases, an expired handle is reclaimed at the latest in the pass after the current one, within `2 * ceil(max_resources / max_batch)` sweeps.
 - **Exact Conservation:** Every handle enters `Active` (`total_registered += 1, active += 1`), optionally transitions to `Quarantined` (`active -= 1, quarantined += 1`), and exits to `Reclaimed` (`total_reclaimed += 1`), preserving `total_registered == active + quarantined + total_reclaimed` across all operations.
 
 ---
@@ -205,7 +211,7 @@ pub fn check_attacker(
   - `QuarantineTable.is_quarantined(subject, now_ns)`: O(1) keyed `SecureMap.get_view_str`, **0 heap allocations**.
   - `QuarantineTable.status_of(subject, now_ns)`: O(1) keyed `SecureMap.get_view_str`, **0 heap allocations**.
   - `ReclamationPool.stats()`, `state_of`, and `touch` (in-place `values_view_mut`): O(1), **0 heap allocations**.
-- **Bounded Sweeps:** `ReclamationPool.sweep_expired(now_ns, max_batch)` scans strictly `<= max_batch` entries per call.
+- **Bounded Sweeps:** (see section 6 for how many sweeps are needed) `ReclamationPool.sweep_expired(now_ns, max_batch)` scans strictly `<= max_batch` entries per call.
 - **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
   - `bench_macrophage_quarantine_check` (`QuarantineTable.is_quarantined`): **5.72 ns** median (`5.87 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
   - `bench_macrophage_sweep_batch` (`ReclamationPool.sweep_expired` bounded batch): **16.93 ns** median (`17.73 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
@@ -214,6 +220,8 @@ pub fn check_attacker(
 
 ## 10. Limitations
 
+- **Expired Handles Linger Until Swept:** `register` does not sweep. A pool full of expired handles fails `PoolFull` until `sweep_expired` has run, so call it regularly with a batch large enough for the arrival rate: on average `max_batch` must exceed the number of handles registered between sweeps, or the pool fills up even though each handle is eventually reclaimed.
+- **`QuarantineTable` Scans Everything at Capacity:** An unseen subject that meets a full table triggers a full `sweep_expired` (at most `16_384` records) before failing `QuarantineTableFull`.
 - **Single-Node In-Memory State:** `ReclamationPool` and `QuarantineTable` maintain deterministic in-memory tables; distributed cross-node quarantine synchronization requires an external replication/gossip layer at the application root.
 - **Explicit Clock Parameter:** Because `heme.macrophage` is strictly `caps: []`, callers supply monotonic `now_ns: u64` timestamps explicitly (making tests 100% deterministic with zero wall-clock `sleep()`).
 - **Non-Atomic Mutation:** Concurrent multi-task callers should wrap `ReclamationPool` or `QuarantineTable` in `std.sync.Shared.new_mutex` (or shard by tenant/worker).
