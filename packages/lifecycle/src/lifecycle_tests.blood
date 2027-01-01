@@ -1005,3 +1005,24 @@ test "CORE-09: watch_shutdown_watcher_within ends under a virtual clock that onl
         assert std.sys.Signals.Test.open_count() == 0u64 && !cancel_src.is_cancelled()
     }
 }
+
+priv layer BrokenWait(): std.sys.Signals needs { std.sys.Signals } {
+    fn wait(_w: std.sys.SignalWatcher, _timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "broken")
+    }
+    ..
+}
+
+test "CORE-09: a failing wait closes the watcher, reports the error, and requests no shutdown" {
+    let shared = std.sync.Shared.new<DrainCoordinator>(DrainCoordinator.new())
+    defer shared.release()
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    provide { std.sys.Signals.Test, BrokenWait(), std.sys.Clock.Test } {
+        assert (try watch_shutdown_signals(shared, cancel_src, .None)) is .Err(_)
+        let watcher = open_shutdown_watcher()?
+        assert (try watch_shutdown_watcher_within(move watcher, shared, cancel_src, 1_000u64)) is .Err(_)
+        assert std.sys.Signals.Test.open_count() == 0u64
+        assert !cancel_src.is_cancelled() && !shared.with { d => d.is_drain_requested() }
+    }
+}

@@ -205,9 +205,9 @@ This is the only secret list in HEME. `heme.config`, `heme.plasma`, `heme.observ
 | Rule | Secret | Not secret |
 |---|---|---|
 | Long names match anywhere, with or without separators | `password`, `client_secret`, `X-Api-Key`, `accessKey`, `passphrase`, `jwt`, `hmac`, `connection_string` | |
-| Short names match whole words, split on separators and camelCase | `DB_PWD`, `smtp.pass`, `dsn`, `pgp_key`, `tls.key` | `bypass`, `pass_through`, `routing_key`, `tls.key_path` |
-| `auth`, `pin`, `otp`, and `private` match as the last word | `redis.auth`, `user.pin` | `auth.enabled`, `require_auth`, `pin_version`, `private_network` |
-| `token` and `session` match unless a counting word is next to the plural | `auth.token`, `sessionId`, `auth.tokens`, `max_api_tokens` | `max_tokens`, `tokens_used`, `active_sessions`, `tokenizer` |
+| Short names match whole words, split on separators and camelCase | `DB_PWD`, `DB_PW`, `smtp.pass`, `dsn`, `psk`, `pgp_key`, `tls.key` | `bypass`, `pass_through`, `routing_key`, `tls.key_path` |
+| `auth`, `pin`, `otp`, and `private` match as the last word | `redis.auth`, `redis.auth.0`, `user.pin` | `auth.enabled`, `require_auth`, `pin_version`, `private_network` |
+| `token` and `session` match unless a counting word is next to the plural | `auth.token`, `sessionId`, `auth.tokens`, `max_api_tokens` | `max_tokens`, `max_new_tokens`, `tokens_used`, `active_sessions`, `tokenizer` |
 | A final quantity word makes the key public | | `session_ttl`, `token_budget`, `password_length` |
 
 `value_has_credentials` recognises URLs with userinfo (`redis://:pw@cache`), `name=value` pairs with a secret name (`host=db password=pw`, `?api_key=...`, `user[password]=...`), the `sig` parameter of pre-signed URLs, and PEM or PGP private key blocks. It does not parse JSON (`{"password": "x"}`) or header text (`Authorization: Bearer x`).

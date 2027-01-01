@@ -265,9 +265,9 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/lifecycle`: `ok: check`
   - `blood lint packages/lifecycle`: `ok: 0 lint findings`
-  - `blood test packages/lifecycle`: `26/26 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
-  - `blood test --engine native packages/lifecycle`: `26/26 passed`
-  - `blood test --guard packages/lifecycle`: `26/26 passed` (`guard=on`)
+  - `blood test packages/lifecycle`: `27/27 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
+  - `blood test --engine native packages/lifecycle`: `27/27 passed`
+  - `blood test --guard packages/lifecycle`: `27/27 passed` (`guard=on`)
 - **Zero Wall-Clock Sleeps in Tests:** All timeout, backoff, and signal tests use virtual `std.sys.Clock.Test`, `std.sys.Signals.Test`, and `std.sync.WaitFlag`.
 
 ---
