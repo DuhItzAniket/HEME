@@ -873,7 +873,7 @@ test "CORE-09: an early wakeup does not uninstall the shutdown watcher" {
 
         wakes.with { n => n.store(3u64, std.sync.Ordering.SeqCst) }
         let watcher = open_shutdown_watcher()?
-        assert watch_shutdown_watcher_within(move watcher, shared, cancel_src, 1_000u64)? == .Some(std.sys.Signal.Term)
+        assert watch_shutdown_watcher_within(move watcher, shared, cancel_src, 1_000_000_000u64)? == .Some(std.sys.Signal.Term)
     }
 }
 
@@ -973,5 +973,19 @@ test "CORE-16: single-worker supervisors refuse the OneForAll group strategy" {
             let scoped = try supervise_in_context<SampleWorkerErr>("w", cfg, tok) { _ => assert false; .Ok(()) }
             assert scoped is .Err(.InvalidConfig { .. })
         }
+    }
+}
+
+test "CORE-09: watch_shutdown_watcher_within ends under a virtual clock that only sleeping advances" {
+    let shared = std.sync.Shared.new<DrainCoordinator>(DrainCoordinator.new())
+    defer shared.release()
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    provide { std.sys.Signals.Test, std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        let watcher = open_shutdown_watcher()?
+        assert watch_shutdown_watcher_within(move watcher, shared, cancel_src, 30_000_000_001u64)? is .None
+        assert heme.core.elapsed_ns(start, std.sys.Clock.now()) == 30_000_000_001u64
+        assert std.sys.Signals.Test.open_count() == 0u64 && !cancel_src.is_cancelled()
     }
 }

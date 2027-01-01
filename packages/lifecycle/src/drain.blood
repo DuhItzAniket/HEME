@@ -393,8 +393,14 @@ pub fn watch_shutdown_watcher(
     close_and_bridge(move watcher, coord, cancel_src, move received)?
 }
 
+priv const STALLED_CLOCK_PAUSE_NS: u64 = 10_000_000
+
 /// Like `watch_shutdown_watcher` with a timeout, but waits again after an early wakeup until
 /// `timeout_ns` has really elapsed on `std.sys.Clock`.
+///
+/// When a wait returns early without the clock having moved, this sleeps up to 10 ms on that clock
+/// before trying again. Real waits always take time, so in practice only `Signals.Test` over
+/// `Clock.Test` gets there, and the sleep is what moves its virtual time to the deadline.
 pub fn watch_shutdown_watcher_within(
     move watcher: std.sys.SignalWatcher,
     coord: std.sync.Shared<DrainCoordinator>,
@@ -404,10 +410,15 @@ pub fn watch_shutdown_watcher_within(
     let deadline = heme.core.deadline_at(std.sys.Clock.now(), timeout_ns)
     let received: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
         loop {
-            let rem = heme.core.remaining_ns(std.sys.Clock.now(), deadline)
+            let before = std.sys.Clock.now()
+            let rem = heme.core.remaining_ns(before, deadline)
             let sig = std.sys.Signals.wait(watcher, .Some(rem))?
             if sig is .Some(_) || rem == 0u64 {
                 break sig
+            }
+            if std.sys.Clock.now() == before {
+                let pause = if rem < STALLED_CLOCK_PAUSE_NS { rem } else { STALLED_CLOCK_PAUSE_NS }
+                std.sys.Clock.sleep(std.time.nanos(pause))
             }
         }
     }

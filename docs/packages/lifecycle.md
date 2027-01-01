@@ -253,7 +253,7 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 - **Component Cap (`MAX_COMPONENTS = 256`):** `LifecycleGraph.build` uses an `O(V^2 + E)` deterministic Kahn selection pass bounded at 256 components and 64 direct dependencies per component to guarantee bounded startup cost and zero hash-order nondeterminism.
 - **`mark_stopped` does not check in-flight work:** A process must be able to stop after its drain timed out, so `mark_stopped()` succeeds with live guards, and `is_drained()` then stays `false`. Check the result of `wait_drained` before tearing down dependencies that requests still use.
 - **Misrouted guards strand their owner:** Passing a guard to the wrong coordinator's `finish_work` spends it, so the issuing coordinator never drains and runs into its timeout. This is a caller bug the type system cannot catch; `misrouted_guards()` exposes it and `try_finish_work` avoids it.
-- **Early wakeups:** With `timeout_ns: .None`, the signal bridge waits again when the OS wakes it without a signal (`EINTR`). With `.Some(t)` it may return before `t`; use `watch_shutdown_watcher_within` when the full time matters. Over `std.sys.Signals.Test`, whose `wait` never blocks, inject a signal first or pass a timeout: a wait without either loops forever.
+- **Early wakeups:** With `timeout_ns: .None`, the signal bridge waits again when the OS wakes it without a signal (`EINTR`). With `.Some(t)` it may return before `t`; use `watch_shutdown_watcher_within` when the full time matters. Over `std.sys.Signals.Test`, whose `wait` never blocks, inject a signal first or pass a timeout: a wait without either loops forever. Over `Signals.Test` with `Clock.Test`, `watch_shutdown_watcher_within` sleeps in virtual steps of up to 10 ms until its time is up; over a hand-written clock whose `sleep` does not advance `now`, it never returns.
 - **No group supervisor:** `supervise_worker` and `supervise_in_context` run one worker and fail `InvalidConfig` for `strategy: .OneForAll`. `group_restart_targets` only computes which children to restart; restarting them is up to you.
 - **Cancellation and completed work:** A worker that returns `.Ok(())` while the token is cancelled counts as completed under `Transient` and `Temporary`. `Permanent`, which would restart it, reports `Cancelled`.
 - **Wasm32:** Because `heme.lifecycle` depends on OS clocks, signals, and multi-threaded `std.sync.WaitFlag`/`std.tasks`, it targets native hosts (Linux, macOS, Windows); pure `caps: []` packages remain Wasm32-compatible.
@@ -265,9 +265,9 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/lifecycle`: `ok: check`
   - `blood lint packages/lifecycle`: `ok: 0 lint findings`
-  - `blood test packages/lifecycle`: `25/25 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
-  - `blood test --engine native packages/lifecycle`: `25/25 passed`
-  - `blood test --guard packages/lifecycle`: `25/25 passed` (`guard=on`)
+  - `blood test packages/lifecycle`: `26/26 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
+  - `blood test --engine native packages/lifecycle`: `26/26 passed`
+  - `blood test --guard packages/lifecycle`: `26/26 passed` (`guard=on`)
 - **Zero Wall-Clock Sleeps in Tests:** All timeout, backoff, and signal tests use virtual `std.sys.Clock.Test`, `std.sys.Signals.Test`, and `std.sync.WaitFlag`.
 
 ---

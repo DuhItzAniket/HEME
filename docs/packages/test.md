@@ -209,7 +209,7 @@ blood test --engine native packages/test
 blood test --guard packages/test
 ```
 
-Suite coverage (`packages/test/src/test_tests.blood`, **9 tests** across all 4 engines):
+Suite coverage (`packages/test/src/test_tests.blood`, **10 tests** across all 4 engines):
 - `TestError` `ClassifyError` mapping & `InjectedFault` class preservation.
 - `DeterministicRng` cross-instance determinism (`0`, `u64.MAX`, `from_label`), bounds validation, `BasisPoints` probabilities, `fork`, and `deterministic_sip_key`.
 - `TestClock` monotonicity, `ClockBackwards` rejection, `u64.MAX` saturation, and deadline expiry.

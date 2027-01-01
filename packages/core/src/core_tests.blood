@@ -1379,3 +1379,39 @@ test "property: appending a secret word to any key prefix makes it secret, and c
     assert is_sensitive_key("${prefix}.pwd")
     assert value_has_credentials("$prefix redis://:pw@h")
 }
+
+test "CORE-01: short password names, array elements, and generation limits classify correctly" {
+    let secret: [str; 14] = [
+        "DB_PW", "pw", "dbPw", "DBPASS", "userpass", "smtppass", "wifi.psk", "db_pswd",
+        "redis.auth.0", "mfa.otp.1", "user.pin.0", "keys.private.0", "REDIS_AUTH_2", "auth.0.1",
+    ]
+    assert first_misjudged(secret, true, false) == ""
+    let public: [str; 9] = [
+        "max_new_tokens", "thinking_tokens", "ai.maxNewTokens", "multipass", "subpass", "auth.0.realm",
+        "pin.0.label", "psktest", "pwm_rate",
+    ]
+    assert first_misjudged(public, false, false) == ""
+}
+
+test "CORE-01: credentials behind brackets, quotes, PGP armor, and raw URL punctuation are found" {
+    let pem = "PRIVATE KEY"
+    let secret: [str; 11] = [
+        "-----BEGIN PGP $pem BLOCK-----\nlQ",
+        "user[password]=hunter2",
+        "a=1&user%5Bpassword%5D=hunter2",
+        "\"password\"=\"hunter2\"",
+        "'pwd' = 'hunter2'",
+        "https://acct.blob.x.test/c?sv=2024&sig=abc%3D",
+        "postgres://app:x<y@db/prod",
+        "postgres://app:x'y@db/prod",
+        "postgres://app:'@db/prod",
+        "postgres://app:a\"b>c`d@db",
+        "url=\"redis://:p>w@cache\"",
+    ]
+    assert first_misjudged(secret, true, true) == ""
+    let public: [str; 8] = [
+        "user[name]=ann", "a[max_tokens]=5", "\"http://h:80\" ops@x.test", "<http://h:80>,ops@x.test",
+        "{\"u\":\"http://h:80\",\"m\":\"ops@x.test\"}", "\"http://h\",\"ops@x.test\"", "design=blue", "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+    ]
+    assert first_misjudged(public, false, true) == ""
+}

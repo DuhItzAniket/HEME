@@ -158,7 +158,7 @@ Without a binding, `.env` names are stored verbatim (`APP_SERVER_PORT`), and a n
 
 `ConfigStore.is_secret_key(key)` decides, in this order:
 
-1. `secret_keys`: always secret, together with everything below the key.
+1. `secret_keys`: always secret, together with everything below the key. A key that `env_bindings` connects to a credential-named variable (`("DB_PASSWORD", "db.login")`) counts as listed here unless `public_keys` lists it, whichever layer supplies the value.
 2. `public_keys`: never secret (exact keys only). Listing a key in both fails `InvalidConfig`.
 3. `heme.core.is_sensitive_key`: names such as `password`, `api_key`, `auth.token`, `DB_PWD`, `SMTP_PASS`, `PGP_KEY`, `connection_string`. Counts and durations such as `max_tokens`, `token_budget`, `session_ttl`, and `private_ttl` are ordinary settings.
 

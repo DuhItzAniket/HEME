@@ -328,7 +328,9 @@ pub fn HemeMetrics.record_security_denial(m: HemeMetrics, stage: str) fails { Ob
     let series = if label_ok && (stage == SECURITY_STAGE_OTHER || has_stage_series(m, stage)?) {
         stage
     } else if label_ok {
-        let named = m.security_denials_by_stage.len() - (if has_stage_series(m, SECURITY_STAGE_OTHER)? { 1u64 } else { 0u64 })
+        // Saturating: another thread may create the reserved series between the two reads.
+        let reserved = if has_stage_series(m, SECURITY_STAGE_OTHER)? { 1u64 } else { 0u64 }
+        let named = heme.core.saturating_sub_u64(m.security_denials_by_stage.len(), reserved)
         if named + 1u64 < MAX_SECURITY_STAGES { stage } else { SECURITY_STAGE_OTHER }
     } else {
         SECURITY_STAGE_OTHER

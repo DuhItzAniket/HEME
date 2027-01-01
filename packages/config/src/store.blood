@@ -84,7 +84,9 @@ pub struct ConfigOptions {
     /// Prefix of every environment variable named in `env_bindings`.
     pub env_prefix: str = ""
     /// `(variable, config_key)` pairs: `env_prefix + variable` in a `.env` layer is stored as
-    /// `config_key` instead of under its own name.
+    /// `config_key` instead of under its own name. When the variable is named like a credential
+    /// (`DB_PASSWORD`), `config_key` is treated as listed in `secret_keys`, whatever layer supplies
+    /// it, unless `public_keys` lists it.
     pub env_bindings: Vec<(str, str)> = []
 }
 
@@ -574,6 +576,19 @@ priv fn validate_options(options: ConfigOptions) fails { ConfigError } {
     }
 }
 
+/// `secret_keys` plus every key bound to a credential-named variable: storing `DB_PASSWORD` as
+/// `db.login` must not lose the only hint that the value is a secret.
+priv fn secret_keys_with_bindings(options: ConfigOptions) -> Vec<str> {
+    let keys = options.secret_keys.clone()
+    for i in 0u64..options.env_bindings.len() {
+        if heme.core.is_sensitive_key(options.env_bindings[i].0)
+            && !list_contains(options.public_keys, options.env_bindings[i].1) {
+            keys.push(options.env_bindings[i].1.clone())
+        }
+    }
+    keys
+}
+
 /// Constructs a `ConfigStore` from pure in-memory `layers` in precedence order (later layers win),
 /// enforcing `max_keys` (`1..=MAX_CONFIG_KEYS`) and accumulating all layer syntax/key issues.
 pub fn ConfigStore.from_layers_with_limit(
@@ -604,7 +619,7 @@ pub fn ConfigStore.from_layers_with_options(
         arrays: Vec.new<ArrayShape>(),
         layer: 0u64,
         max_keys: options.max_keys,
-        secret_keys: options.secret_keys.clone(),
+        secret_keys: secret_keys_with_bindings(options),
         public_keys: options.public_keys.clone(),
     }
     let issues = ConfigValidationReport.new()

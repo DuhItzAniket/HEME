@@ -210,7 +210,7 @@ This is the only secret list in HEME. `heme.config`, `heme.plasma`, `heme.observ
 | `token` and `session` match unless a counting word is next to the plural | `auth.token`, `sessionId`, `auth.tokens`, `max_api_tokens` | `max_tokens`, `tokens_used`, `active_sessions`, `tokenizer` |
 | A final quantity word makes the key public | | `session_ttl`, `token_budget`, `password_length` |
 
-`value_has_credentials` recognises URLs with userinfo (`redis://:pw@cache`), `name=value` pairs with a secret name (`host=db password=pw`, `?api_key=...`), and PEM private keys.
+`value_has_credentials` recognises URLs with userinfo (`redis://:pw@cache`), `name=value` pairs with a secret name (`host=db password=pw`, `?api_key=...`, `user[password]=...`), the `sig` parameter of pre-signed URLs, and PEM or PGP private key blocks. It does not parse JSON (`{"password": "x"}`) or header text (`Authorization: Bearer x`).
 
 Both are heuristics that reduce accidents. They cannot recognise a bare secret under an innocent name, and they keep ambiguous names such as `token_url` and `jwt_issuer` secret. Wrap real secrets in `std.Redacted<str>`.
 

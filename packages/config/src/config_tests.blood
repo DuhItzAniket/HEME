@@ -542,3 +542,17 @@ test "SPEC-04: durations are accepted up to exactly MAX_DURATION_NS in every uni
         assert parse_duration_ns(over[i]) == .None
     }
 }
+
+test "CORE-03: binding a secret environment variable to an innocent key keeps the value secret" {
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.dotenv_text(".env", "APP_DB_PASSWORD=hunter2\nAPP_TOKEN_URL=https://idp.test\n"))
+    let store = ConfigStore.from_layers_with_options(test_sip_key(), layers, ConfigOptions {
+        env_prefix: "APP_",
+        env_bindings: [("DB_PASSWORD", "db.login"), ("TOKEN_URL", "idp.url")],
+        public_keys: ["idp.url"],
+    })?
+    assert !str_contains(store.render_redacted_summary(), "hunter2")
+    assert (try store.get_str("db.login")) is .Err(.SecretKeyPlaintextDenied { .. })
+    assert store.require_secret("db.login")?.expose() == "hunter2"
+    assert store.require_str("idp.url")? == "https://idp.test"
+}
