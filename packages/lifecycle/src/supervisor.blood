@@ -18,7 +18,8 @@ pub enum RestartPolicy {
     Temporary
 }
 
-/// OTP-style group restart strategy when a supervised child exits.
+/// OTP-style group restart strategy, used by the planning helper `group_restart_targets`.
+/// `heme.lifecycle` has no runner that supervises a group: see `SupervisorConfig.strategy`.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum RestartStrategy {
     /// Restart only the exited child.
@@ -31,6 +32,9 @@ pub enum RestartStrategy {
 @derive(Copy, Eq, Show)
 pub struct SupervisorConfig {
     pub policy: RestartPolicy = .Transient
+    /// Must be `.OneForOne` for `supervise_worker` and `supervise_in_context`, which run a single
+    /// worker and refuse `.OneForAll`. Callers that run their own group pass it to
+    /// `group_restart_targets`.
     pub strategy: RestartStrategy = .OneForOne
     pub max_restarts: u64 = 5
     pub window_ns: u64 = 60_000_000_000
@@ -193,8 +197,8 @@ pub fn RestartBudget.on_exit(
     .RestartAfter { delay_ns, attempt: b.consecutive }
 }
 
-/// Evaluates a group supervision action under `RestartStrategy` (`OneForOne` vs `OneForAll`):
-/// returns the indices of children that must restart (`[failed_idx]` for `OneForOne`,
+/// Plans a group supervision action under `RestartStrategy` (`OneForOne` vs `OneForAll`) without
+/// performing it; restarting the children is the caller's job. Returns the indices of children that must restart (`[failed_idx]` for `OneForOne`,
 /// `[0..child_count]` for `OneForAll`), or empty if the exit stops cleanly.
 pub fn group_restart_targets(
     strategy: RestartStrategy,
@@ -224,11 +228,21 @@ pub fn group_restart_targets(
     }
 }
 
+priv fn refuse_group_strategy(cfg: SupervisorConfig) fails { LifecycleError } {
+    if cfg.strategy == .OneForAll {
+        fail LifecycleError.InvalidConfig { reason: "OneForAll needs a group; this runner supervises one worker" }
+    }
+}
+
 /// Supervises an inline `u64 -> Result<(), E>` worker callback (receiving 0-indexed attempt
 /// count) under bounded restart intensity, capped backoff, and cooperative cancellation.
 /// Returns the total number of restarts performed upon clean exit; fails
 /// `LifecycleError.Cancelled` on cancellation or `LifecycleError.RestartIntensityExceeded`
 /// on budget exhaustion.
+///
+/// Cancellation only prevents further runs. A worker that returns `.Ok(())` while the token is
+/// cancelled has completed, so under `Transient` and `Temporary` the call still succeeds; a worker
+/// that fails, or that `Permanent` would restart, is reported as `Cancelled`.
 ///
 /// Compatible with virtual `std.sys.Clock.Test` (zero wall-clock sleeps in deterministic tests).
 @inline
@@ -238,6 +252,7 @@ pub fn supervise_worker<E>(
     cancel: std.tasks.CancelToken,
     body: u64 -> Result<(), E>,
 ) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { LifecycleError } {
+    refuse_group_strategy(cfg)?
     let budget = RestartBudget.new(cfg)?
     let run_idx: u64 = 0
     loop {
@@ -249,7 +264,7 @@ pub fn supervise_worker<E>(
             .Err(_) => true
         }
         run_idx = heme.core.saturating_add_u64(run_idx, 1u64)
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() && (failed || cfg.policy == .Permanent) {
             fail LifecycleError.Cancelled { worker: worker_name.clone() }
         }
         let now_ns = std.sys.Clock.now()
@@ -281,6 +296,7 @@ pub fn supervise_in_context<E>(
     cancel: std.tasks.CancelToken,
     body: u64 -> Result<(), E>,
 ) -> u64 needs { heme.plasma.Ctx, std.tasks.Tasks, std.sys.Clock } fails { LifecycleError } {
+    refuse_group_strategy(cfg)?
     let budget = RestartBudget.new(cfg)?
     let run_idx: u64 = 0
     loop {
@@ -296,7 +312,7 @@ pub fn supervise_in_context<E>(
             .Err(_) => true
         }
         run_idx = heme.core.saturating_add_u64(run_idx, 1u64)
-        if heme.plasma.current_is_cancelled_with(cancel) {
+        if heme.plasma.current_is_cancelled_with(cancel) && (failed || cfg.policy == .Permanent) {
             fail LifecycleError.Cancelled { worker: worker_name.clone() }
         }
         let now_ns = std.sys.Clock.now()

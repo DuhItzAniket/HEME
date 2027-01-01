@@ -8,8 +8,9 @@
 namespace heme.lifecycle
 
 /// Linear, non-leakable token tracking one active in-flight unit of work during service operation.
-/// The compiler statically requires every `DrainGuard` to be consumed by `DrainCoordinator.finish_work`,
-/// preventing hung graceful drains caused by early `?` returns or forgotten decrements.
+/// The compiler statically requires every `DrainGuard` to be consumed, which prevents hung graceful
+/// drains caused by early `?` returns or forgotten decrements. It cannot check *which* coordinator
+/// consumes it: see `DrainCoordinator.try_finish_work`.
 pub linear struct DrainGuard {
     priv coord_id: u64
     priv active: bool
@@ -22,6 +23,8 @@ pub struct DrainCoordinator {
     priv phase: std.sync.Atomic<u8>
     priv in_flight: std.sync.Atomic<u64>
     priv drained_flag: std.sync.WaitFlag
+    priv drain_requested: std.sync.Atomic<bool>
+    priv misrouted: std.sync.Atomic<u64>
 }
 
 /// Constructs a new `DrainCoordinator` in `LifecyclePhase.Created` with `0` in-flight work.
@@ -31,6 +34,8 @@ pub fn DrainCoordinator.new() -> DrainCoordinator {
         phase: std.sync.Atomic.new<u8>(LifecyclePhase.Created.to_u8()),
         in_flight: std.sync.Atomic.new<u64>(0u64),
         drained_flag: std.sync.WaitFlag.new(),
+        drain_requested: std.sync.Atomic.new<bool>(false),
+        misrouted: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
@@ -85,8 +90,18 @@ priv fn transition_phase(c: DrainCoordinator, target: LifecyclePhase) fails { Li
 }
 
 /// Transitions `Created -> Starting`.
+///
+/// If `request_drain` was called while still `Created` (a SIGTERM during early startup), the
+/// coordinator continues straight to `Draining`, and the later `mark_ready` fails
+/// `LifecycleError.InvalidTransition { from: Draining, to: Ready }`, exactly as when the signal
+/// arrives during `Starting`.
 pub fn DrainCoordinator.mark_starting(c: DrainCoordinator) fails { LifecycleError } {
     transition_phase(c, .Starting)?
+    // `request_drain` sets the flag before it reads the phase, and this reads the flag after writing
+    // the phase (all `SeqCst`), so a concurrent request is seen by at least one side.
+    if c.drain_requested.load(std.sync.Ordering.SeqCst) {
+        let _ = c.request_drain()
+    }
 }
 
 /// Transitions `Starting -> Ready`, permitting `enter_work` to issue `DrainGuard`s.
@@ -106,10 +121,13 @@ pub fn DrainCoordinator.begin_drain(c: DrainCoordinator) fails { LifecycleError 
 /// Idempotent drain trigger for signal handlers and shutdown hooks: transitions
 /// `Starting | Ready -> Draining` and returns `true`, or returns `false` without error
 /// if the coordinator is already draining, stopped, failed, or still `Created`.
+/// The request is sticky: one made while `Created` takes effect as soon as `mark_starting` runs, so
+/// the service never becomes `Ready`.
 pub fn DrainCoordinator.request_drain(c: DrainCoordinator) -> bool {
+    c.drain_requested.store(true, std.sync.Ordering.SeqCst)
     let draining_u8 = LifecyclePhase.Draining.to_u8()
     loop {
-        let cur_u8 = c.phase.load(std.sync.Ordering.Acquire)
+        let cur_u8 = c.phase.load(std.sync.Ordering.SeqCst)
         let cur = LifecyclePhase.from_u8(cur_u8) ?? .Failed
         if !LifecyclePhase.can_transition(cur, .Draining) {
             break false
@@ -129,7 +147,17 @@ pub fn DrainCoordinator.request_drain(c: DrainCoordinator) -> bool {
     }
 }
 
-/// Transitions `Draining -> Stopped`.
+/// Returns `true` once `request_drain` has been called, in any phase. Long startup work can poll
+/// this to give up early instead of initializing a service that will only drain.
+pub fn DrainCoordinator.is_drain_requested(c: DrainCoordinator) -> bool {
+    c.drain_requested.load(std.sync.Ordering.Acquire)
+}
+
+/// Transitions `Draining -> Stopped`, whether or not work is still in flight.
+///
+/// It does not check `in_flight()`, because a process must be able to stop after its drain timed
+/// out. Call it once `wait_drained` returned `true` (or `wait_drained_clock` succeeded), or after
+/// deciding to abandon the remaining work; `is_drained()` stays `false` until every guard is back.
 pub fn DrainCoordinator.mark_stopped(c: DrainCoordinator) fails { LifecycleError } {
     transition_phase(c, .Stopped)?
     c.drained_flag.notify_all()
@@ -163,17 +191,41 @@ pub fn DrainCoordinator.enter_work(c: DrainCoordinator) -> Option<DrainGuard> {
 
 /// Consumes a `DrainGuard`, decrementing in-flight count and waking drain waiters
 /// immediately when the count reaches `0` during `Draining`.
-/// Guards originating from a different `DrainCoordinator` are ignored safely without
-/// underflowing `in_flight`.
+///
+/// Passing a guard that another coordinator issued is a bug in the caller. It never changes this
+/// coordinator's count, but the guard is spent, so its owner can no longer drain and its
+/// `wait_drained` runs to the timeout. Such calls are counted in `misrouted_guards`; code that
+/// handles several coordinators should use `try_finish_work`, which hands the guard back.
 pub fn DrainCoordinator.finish_work(c: DrainCoordinator, move guard: DrainGuard) {
-    let DrainGuard { coord_id, active: _ } = move guard
-    if coord_id != c.coord_id {
-        return
+    match c.try_finish_work(move guard) {
+        .Ok(_) => ()
+        .Err(stray) => {
+            let DrainGuard { coord_id: _, active: _ } = move stray
+            let _ = c.misrouted.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
     }
+}
+
+/// Number of guards from other coordinators that were passed to this one's `finish_work`. Anything
+/// above `0` means some other coordinator can never finish draining.
+pub fn DrainCoordinator.misrouted_guards(c: DrainCoordinator) -> u64 {
+    c.misrouted.load(std.sync.Ordering.Relaxed)
+}
+
+/// Like `finish_work`, but returns a guard issued by another coordinator as `.Err(guard)`, so the
+/// caller can still finish it where it belongs.
+pub fn DrainCoordinator.try_finish_work(
+    c: DrainCoordinator,
+    move guard: DrainGuard,
+) -> Result<(), DrainGuard> {
+    if guard.coord_id != c.coord_id {
+        return .Err(move guard)
+    }
+    let DrainGuard { coord_id: _, active: _ } = move guard
     loop {
         let cur = c.in_flight.load(std.sync.Ordering.Acquire)
         if cur == 0u64 {
-            return
+            return .Ok(())
         }
         let (_, swapped) = c.in_flight.compare_exchange(
             cur,
@@ -185,7 +237,7 @@ pub fn DrainCoordinator.finish_work(c: DrainCoordinator, move guard: DrainGuard)
             if cur == 1u64 && c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Draining.to_u8() {
                 c.drained_flag.notify_all()
             }
-            return
+            return .Ok(())
         }
     }
 }
@@ -287,41 +339,84 @@ pub fn open_shutdown_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals 
     std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
 }
 
+/// Closes `watcher` and, when a signal arrived, bridges it into `DrainCoordinator.request_drain` +
+/// `CancelSource.cancel` before reporting any `close()` error.
+priv fn close_and_bridge(
+    move watcher: std.sys.SignalWatcher,
+    coord: std.sync.Shared<DrainCoordinator>,
+    cancel_src: std.tasks.CancelSource,
+    move received: Result<Option<std.sys.Signal>, std.sys.IoError>,
+) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { std.sys.IoError } {
+    let close_res: Result<(), std.sys.IoError> = try watcher.close()
+    let sig = match move received {
+        .Ok(sig) => sig
+        .Err(err) => fail err
+    }
+    if sig is .Some(_) {
+        coord.with { c =>
+            let _ = c.request_drain()
+        }
+        cancel_src.cancel()
+    }
+    match close_res {
+        .Ok(_) => sig
+        .Err(err) => fail err
+    }
+}
+
 /// Waits on an already-open `std.sys.SignalWatcher`, consumes and closes it on every exit
 /// path, and bridges any received signal into `DrainCoordinator.request_drain` +
 /// `CancelSource.cancel` immediately upon signal receipt (before propagating any `close()` error).
+///
+/// With `timeout_ns == .None` this returns only after a signal or an error. An early wakeup of the
+/// underlying wait (`EINTR` on Linux) waits again instead of closing the watcher, which would
+/// restore the default action and let the next SIGTERM kill the process undrained. Tests over
+/// `std.sys.Signals.Test`, whose `wait` never blocks, must inject a signal first or pass a timeout:
+/// otherwise this loops forever.
+///
+/// With `.Some(t)` the wait happens once, so an early wakeup can end it before `t`. Use
+/// `watch_shutdown_watcher_within` when the full time matters.
 pub fn watch_shutdown_watcher(
     move watcher: std.sys.SignalWatcher,
     coord: std.sync.Shared<DrainCoordinator>,
     cancel_src: std.tasks.CancelSource,
     timeout_ns: Option<u64>,
 ) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { std.sys.IoError } {
-    let wait_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(watcher, timeout_ns)
-    let close_res: Result<(), std.sys.IoError> = try watcher.close()
-    let received = match wait_res {
-        .Ok(sig) => sig
-        .Err(err) => fail err
-    }
-    match received {
-        .Some(sig) => {
-            coord.with { c =>
-                let _ = c.request_drain()
-            }
-            cancel_src.cancel()
-            match close_res {
-                .Ok(_) => .Some(sig)
-                .Err(err) => fail err
+    let received: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+        loop {
+            let sig = std.sys.Signals.wait(watcher, timeout_ns)?
+            if sig is .Some(_) || timeout_ns is .Some(_) {
+                break sig
             }
         }
-        .None => match close_res {
-            .Ok(_) => .None
-            .Err(err) => fail err
+    }
+    close_and_bridge(move watcher, coord, cancel_src, move received)?
+}
+
+/// Like `watch_shutdown_watcher` with a timeout, but waits again after an early wakeup until
+/// `timeout_ns` has really elapsed on `std.sys.Clock`.
+pub fn watch_shutdown_watcher_within(
+    move watcher: std.sys.SignalWatcher,
+    coord: std.sync.Shared<DrainCoordinator>,
+    cancel_src: std.tasks.CancelSource,
+    timeout_ns: u64,
+) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = heme.core.deadline_at(std.sys.Clock.now(), timeout_ns)
+    let received: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+        loop {
+            let rem = heme.core.remaining_ns(std.sys.Clock.now(), deadline)
+            let sig = std.sys.Signals.wait(watcher, .Some(rem))?
+            if sig is .Some(_) || rem == 0u64 {
+                break sig
+            }
         }
     }
+    close_and_bridge(move watcher, coord, cancel_src, move received)?
 }
 
 /// Convenience wrapper opening a `SIGINT`/`SIGTERM` watcher and bridging the first received
-/// signal to `DrainCoordinator.request_drain` and `CancelSource.cancel`.
+/// signal to `DrainCoordinator.request_drain` and `CancelSource.cancel`. `timeout_ns` behaves as in
+/// `watch_shutdown_watcher`.
 pub fn watch_shutdown_signals(
     coord: std.sync.Shared<DrainCoordinator>,
     cancel_src: std.tasks.CancelSource,

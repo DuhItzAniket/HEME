@@ -786,3 +786,182 @@ test "regression CORE-19/CORE-20/CORE-21: cross-coordinator guard safety, termin
     // After window_ns elapses cleanly (t = 2_000), consecutive resets back to 0 -> delay_ns = 10!
     assert b.on_exit(true, 2_000u64) == .RestartAfter { delay_ns: 10u64, attempt: 1u64 }
 }
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+test "CORE-08: a drain requested before startup is remembered, so the service never becomes Ready" {
+    let c = DrainCoordinator.new()
+    let shared = std.sync.Shared.new<DrainCoordinator>(move c)
+    defer shared.release()
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    provide { std.sys.Signals.Test } {
+        let watcher = open_shutdown_watcher()?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        assert watch_shutdown_watcher(move watcher, shared, cancel_src, .None)? == .Some(std.sys.Signal.Term)
+    }
+    shared.with { d =>
+        assert d.phase() == .Created && d.is_drain_requested()
+        assert (try d.mark_starting()) is .Ok(_)
+        assert d.phase() == .Draining && !d.is_ready() && d.is_drained()
+        assert (try d.mark_ready()) is .Err(.InvalidTransition { from: .Draining, to: .Ready })
+        assert enter_refused(d)
+        assert (try d.mark_stopped()) is .Ok(_)
+    }
+
+    // Without a request, startup is unchanged.
+    let calm = DrainCoordinator.new()
+    calm.mark_starting()?
+    calm.mark_ready()?
+    assert calm.is_ready() && !calm.is_drain_requested()
+}
+
+test "CORE-08: a request racing mark_starting and mark_ready always ends in Draining (PoolTasks)" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0u64..200u64 {
+            let c = DrainCoordinator.new()
+            scope {
+                let t = fork { c.request_drain() }
+                let _ = try c.mark_starting()
+                let _ = try c.mark_ready()
+                let _ = t.join()
+            }
+            assert c.is_draining() && !c.is_ready()
+        }
+    }
+}
+
+// Answers the first `spurious` waits with `.None`, as Linux does on `EINTR`, then raises SIGTERM.
+priv layer EarlyWakes(left: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let pending = left.with { n => n.load(std.sync.Ordering.SeqCst) }
+        if pending > 0u64 {
+            let _ = left.with { n => n.fetch_sub(1u64, std.sync.Ordering.SeqCst) }
+            return .None
+        }
+        std.sys.Signals.TestControl.inject(std.sys.Signal.Term)
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    ..
+}
+
+test "CORE-09: an early wakeup does not uninstall the shutdown watcher" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    let shared = std.sync.Shared.new<DrainCoordinator>(move c)
+    defer shared.release()
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    let wakes = std.sync.Shared.new(std.sync.Atomic.new<u64>(3u64))
+    defer wakes.release()
+    provide { std.sys.Signals.Test, EarlyWakes(wakes), std.sys.Clock.Test } {
+        assert watch_shutdown_signals(shared, cancel_src, .None)? == .Some(std.sys.Signal.Term)
+        assert shared.with { d => d.is_draining() } && cancel_src.is_cancelled()
+
+        wakes.with { n => n.store(3u64, std.sync.Ordering.SeqCst) }
+        let watcher = open_shutdown_watcher()?
+        assert watch_shutdown_watcher_within(move watcher, shared, cancel_src, 1_000u64)? == .Some(std.sys.Signal.Term)
+    }
+}
+
+test "CORE-09: watch_shutdown_watcher_within gives up once its time has elapsed" {
+    let shared = std.sync.Shared.new<DrainCoordinator>(DrainCoordinator.new())
+    defer shared.release()
+    let cancel_src = std.tasks.CancelSource.new()
+    defer cancel_src.close()
+    provide { std.sys.Signals.Test, std.sys.Clock.Test } {
+        let watcher = open_shutdown_watcher()?
+        assert watch_shutdown_watcher_within(move watcher, shared, cancel_src, 0u64)? is .None
+        assert std.sys.Signals.Test.open_count() == 0u64
+        assert !cancel_src.is_cancelled() && !shared.with { d => d.is_drain_requested() }
+    }
+}
+
+test "CORE-12: mark_stopped may abandon unfinished work, and is_drained says so" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    {
+        let .Some(guard) = c.enter_work() else { assert false; return }
+        defer c.finish_work(move guard)
+        c.begin_drain()?
+        c.mark_stopped()?
+        assert c.is_stopped() && c.in_flight() == 1u64 && !c.is_drained()
+    }
+    assert c.is_drained()
+}
+
+test "CORE-13: a guard for another coordinator is handed back, or counted when finish_work spends it" {
+    let a = DrainCoordinator.new()
+    let b = DrainCoordinator.new()
+    a.mark_starting()?
+    a.mark_ready()?
+    b.mark_starting()?
+    b.mark_ready()?
+    let .Some(g1) = a.enter_work() else { assert false; return }
+    match b.try_finish_work(move g1) {
+        .Ok(_) => assert false
+        .Err(stray) => match a.try_finish_work(move stray) {
+            .Ok(_) => ()
+            .Err(again) => { a.finish_work(move again); assert false }
+        }
+    }
+    assert a.in_flight() == 0u64 && b.misrouted_guards() == 0u64
+
+    let .Some(g2) = a.enter_work() else { assert false; return }
+    b.finish_work(move g2)
+    assert b.misrouted_guards() == 1u64 && a.misrouted_guards() == 0u64
+    assert a.in_flight() == 1u64 && b.in_flight() == 0u64
+}
+
+test "CORE-15: work that completes during cancellation is reported as completed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let policies: [RestartPolicy; 2] = [.Transient, .Temporary]
+        for i in 0u64..2u64 {
+            let cfg = SupervisorConfig { policy: policies[i] }
+            let cs = std.tasks.CancelSource.new()
+            defer cs.close()
+            let tok = cs.token()
+            assert supervise_worker<SampleWorkerErr>("w", cfg, tok) { _ => cs.cancel(); .Ok(()) }? == 0u64
+
+            let cs2 = std.tasks.CancelSource.new()
+            defer cs2.close()
+            let tok2 = cs2.token()
+            let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("c15")?, test_sip_key())
+            provide { heme.plasma.Ctx.Scoped(move ctx) } {
+                assert supervise_in_context<SampleWorkerErr>("w", cfg, tok2) { _ => cs2.cancel(); .Ok(()) }? == 0u64
+            }
+        }
+
+        // A failing run, and a clean exit that `Permanent` would restart, are still cancelled.
+        let cs3 = std.tasks.CancelSource.new()
+        defer cs3.close()
+        let tok3 = cs3.token()
+        let failed = try supervise_worker<SampleWorkerErr>("w", SupervisorConfig {}, tok3) { _ => cs3.cancel(); .Err(SampleWorkerErr.Boom) }
+        assert failed is .Err(.Cancelled { .. })
+        let cs4 = std.tasks.CancelSource.new()
+        defer cs4.close()
+        let tok4 = cs4.token()
+        let permanent = try supervise_worker<SampleWorkerErr>("w", SupervisorConfig { policy: .Permanent }, tok4) { _ => cs4.cancel(); .Ok(()) }
+        assert permanent is .Err(.Cancelled { .. })
+    }
+}
+
+test "CORE-16: single-worker supervisors refuse the OneForAll group strategy" {
+    let cfg = SupervisorConfig { strategy: .OneForAll }
+    let cs = std.tasks.CancelSource.new()
+    defer cs.close()
+    let tok = cs.token()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let plain = try supervise_worker<SampleWorkerErr>("w", cfg, tok) { _ => assert false; .Ok(()) }
+        assert plain is .Err(.InvalidConfig { .. })
+        let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("c16")?, test_sip_key())
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            let scoped = try supervise_in_context<SampleWorkerErr>("w", cfg, tok) { _ => assert false; .Ok(()) }
+            assert scoped is .Err(.InvalidConfig { .. })
+        }
+    }
+}
