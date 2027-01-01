@@ -303,10 +303,10 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/plasma`: `ok: check`
   - `blood lint packages/plasma`: `ok: 0 lint findings`
-  - `blood test packages/plasma`: `15/15 passed`
-  - `blood test --engine native packages/plasma`: `15/15 passed`
-  - `blood test --guard packages/plasma`: `15/15 passed`
-  - `blood test --engine vm packages/plasma`: `12/12` pure/property tests pass (`shareable service` stateful layers and `PoolTasks` OS threads execute on native/guard via auto-routed `blood test`).
+  - `blood test packages/plasma`: `21/21 passed`
+  - `blood test --engine native packages/plasma`: `21/21 passed`
+  - `blood test --guard packages/plasma`: `21/21 passed`
+  - `blood test --engine vm packages/plasma`: `18/21` pure/property tests pass, 3 are refused (`shareable service` stateful layers and `PoolTasks` OS threads execute on native/guard via auto-routed `blood test`).
 - **Wasm32 Freestanding:** Library code declares `caps: []`, `allow_ffi: false`, and zero OS syscalls.
 
 ---

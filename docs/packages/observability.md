@@ -190,13 +190,13 @@ Verified allocation & concurrency properties:
 - **No network/OTLP push transport inside `heme.observability`:** To keep `caps: []`, `heme.observability` renders Prometheus `0.0.4`, OpenMetrics `1.0.0`, and logfmt strings cleanly without opening network sockets. Application roots needing OTLP push or HTTP `/metrics` endpoints wire `pkg/otel` or `pkg/http` at the application root.
 - **Events are logged only when you emit them:** `heme.observability` provides `StructuredEvent.emit`, but other HEME packages do not log their own breaker, retry, or shedding transitions through `std.Log`. Emit those events from your callbacks.
 - **Redaction is a heuristic:** A bare secret under an innocent key (`note = "hunter2"`) is printed. Use `with_redacted` for anything you know is secret.
-- **Native test routing for `HemeMetrics`:** Pure `StructuredEvent` and validation tests run directly on Blood's VM (`4/7` under `--engine vm`), while `HemeMetrics` tests execute natively (auto, `--engine native`, `--guard`: `7/7`) because official `pkg/metrics` uses `std.sync.Shared`/`Mutex`/`Atomic` internally.
+- **Native test routing for `HemeMetrics`:** Pure `StructuredEvent` and validation tests run directly on Blood's VM (`9/17` under `--engine vm`), while `HemeMetrics` tests execute natively (auto, `--engine native`, `--guard`: `17/17`) because official `pkg/metrics` uses `std.sync.Shared`/`Mutex`/`Atomic` internally.
 
 ---
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`blood check`: `ok`, `blood lint`: `0 lint findings`, `blood test` auto / `--engine native` / `--guard`: **7/7 passed**; `--engine vm`: **4/7** pure `StructuredEvent`/validation tests pass on VM, 3 `pkg/metrics` atomic tests require native execution).
+- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`blood check`: `ok`, `blood lint`: `0 lint findings`, `blood test` auto / `--engine native` / `--guard`: **17/17 passed**; `--engine vm`: **9/17** pure `StructuredEvent`/validation tests pass on VM, 8 tests that use `pkg/metrics` atomics or a stateful `std.Log` layer require native execution).
 - **Wasm32 Freestanding:** Pure Blood (`caps: []`, zero FFI, zero OS syscalls).
 
 ---
@@ -213,4 +213,4 @@ Verified allocation & concurrency properties:
 
 - **`ObsError.InvalidMetricName` at startup:** Prometheus prefixes must match `[a-zA-Z_:][a-zA-Z0-9_:]*` (no hyphens `-` and cannot start with a digit). Use `"heme_edge"` instead of `"heme-edge"`.
 - **`HemeMetrics` resource leak warning:** Always pair `let m = HemeMetrics.new(cfg)?` with `defer m.close()` so all 9 metric handles and the underlying `metrics.Registry` release cleanly.
-- **Forced `--engine vm` refuses `HemeMetrics` tests:** Official `pkg/metrics` uses `std.sync.Atomic` / `std.sync.Mutex` (`host effects require native execution`). Run `blood test packages/observability` (auto) or `blood test --engine native` / `--guard` for full 7/7 execution.
+- **Forced `--engine vm` refuses `HemeMetrics` tests:** Official `pkg/metrics` uses `std.sync.Atomic` / `std.sync.Mutex` (`host effects require native execution`). Run `blood test packages/observability` (auto) or `blood test --engine native` / `--guard` for full 17/17 execution.
