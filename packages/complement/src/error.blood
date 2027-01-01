@@ -6,8 +6,9 @@
 /// Plain-English engineering summary: provides `SecurityGate`, a deterministic zero-capability
 /// (`caps: []`) security pipeline that enforces five strict fail-closed stages in order:
 /// 1. `QuarantineCheck` — rejects already-quarantined subjects in O(1) with zero downstream work.
-/// 2. `IngressSanitize` — validates RFC 9110 headers and zero-alloc JSON complexity (`neutrophil`).
-/// 3. `RateLimit` — enforces HashDoS-safe per-client token-bucket limits (`neutrophil`).
+/// 2. `RateLimit` — enforces HashDoS-safe token-bucket limits per client and per principal
+///    (`neutrophil`). It runs before sanitizing, so a flood is refused in O(1).
+/// 3. `IngressSanitize` — validates RFC 9110 headers and zero-alloc JSON complexity (`neutrophil`).
 /// 4. `Authorization` — enforces default-deny, explicit-deny-wins, tenant-isolated RBAC (`immune`).
 /// 5. `QuarantineEscalation` — records strikes on repeat violations into `QuarantineTable`
 ///    (`macrophage`), automatically isolating persistent attackers while emitting secret-free
@@ -32,12 +33,13 @@ pub const MAX_HEADER_VALUE_BYTES: u64 = 8_192u64
 /// Default maximum header value length (`4 KiB`).
 pub const DEFAULT_MAX_HEADER_VALUE_BYTES: u64 = 4_096u64
 
-/// Ordered stages of the `SecurityGate` fail-closed security cascade.
+/// Stages of the `SecurityGate` fail-closed security cascade, declared (and compared by `Ord`) in
+/// the order they run.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum SecurityStage {
     QuarantineCheck
-    IngressSanitize
     RateLimit
+    IngressSanitize
     Authorization
     QuarantineEscalation
 }

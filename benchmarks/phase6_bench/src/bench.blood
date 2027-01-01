@@ -825,6 +825,7 @@ priv fn build_bench_replay_cache() -> Option<heme.antibody.ReplayCache> {
         | heme.antibody.AntibodyError.TokenNotYetValid
         | heme.antibody.AntibodyError.InvalidClaims
         | heme.antibody.AntibodyError.TokenReplayed
+        | heme.antibody.AntibodyError.TokenRevoked
         | heme.antibody.AntibodyError.ReplayCacheFull { .. }
         | heme.antibody.AntibodyError.UnauditedCryptoRejected
         | heme.antibody.AntibodyError.CryptoBackendFailed => .None

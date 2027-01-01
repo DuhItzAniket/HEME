@@ -132,7 +132,7 @@ test "subjects from Auth0, Google, e-mail and SPIFFE providers verify, and unsaf
 // Ed25519 public key validation
 // ---------------------------------------------------------------------------
 
-priv fn rejected_by_ring(key: [u8; 32]) -> bool fails { AntibodyError } {
+priv fn rejected_by_ring(key: [u8; 32]) -> bool {
     let ring = KeyRing.with_defaults(test_sip_key())
     let refused = match try ring.add_key("k", jwt.VerifyingKey.ed25519_from_array(key)) {
         .Ok(_) => false
@@ -152,24 +152,24 @@ test "KeyRing refuses small-order and non-canonical Ed25519 keys in add_key and 
     ]
     for i in 0u64..5u64 {
         let key = key_from_hex(small[i])
-        assert rejected_by_ring(key)?
+        assert rejected_by_ring(key)
         key[31u64] = key[31u64] | 0x80u8
-        assert rejected_by_ring(key)?
+        assert rejected_by_ring(key)
     }
 
     // y = p .. 2^255 - 1, the 19 non-canonical values, with both sign bits.
     for low in 0xEDu64..0x100u64 {
         let key = key_from_hex("00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
         key[0u64] = low.to_u8()
-        assert rejected_by_ring(key)?
+        assert rejected_by_ring(key)
         key[31u64] = 0xFFu8
-        assert rejected_by_ring(key)?
+        assert rejected_by_ring(key)
     }
     // y = p - 2 is the largest value that is neither.
-    assert !rejected_by_ring(key_from_hex("ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))?
+    assert !rejected_by_ring(key_from_hex("ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
     // One byte away from a small-order value is an ordinary key.
-    assert !rejected_by_ring(key_from_hex("27e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))?
-    assert !rejected_by_ring(key_from_hex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc15"))?
+    assert !rejected_by_ring(key_from_hex("27e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
+    assert !rejected_by_ring(key_from_hex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc15"))
 
     provide { crypto.Unaudited } {
         let seed = ed25519_seed_a()
