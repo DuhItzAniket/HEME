@@ -9,7 +9,7 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: []
 }

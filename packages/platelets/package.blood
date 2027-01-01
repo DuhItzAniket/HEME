@@ -11,8 +11,8 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]

@@ -19,8 +19,8 @@ Package {
     caps: []
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
     ]
     test_deps: []
 }

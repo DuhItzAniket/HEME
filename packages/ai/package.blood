@@ -8,15 +8,15 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
-        Dep { name: "heme.platelets", source: .Path { path: "../platelets" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "heme.chemokine", source: .Path { path: "../chemokine" } }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
-        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
-        Dep { name: "heme.memory", source: .Path { path: "../memory" } }
-        Dep { name: "heme.agent", source: .Path { path: "../agent" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.capabilities" }
+        Dep { name: "heme.platelets", caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.chemokine" }
+        Dep { name: "heme.t_reg" }
+        Dep { name: "heme.neutrophil" }
+        Dep { name: "heme.memory" }
+        Dep { name: "heme.agent" }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]

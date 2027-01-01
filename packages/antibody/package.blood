@@ -19,9 +19,9 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.immune", source: .Path { path: "../immune" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.immune" }
         Dep { name: "jwt", source: .Blood, caps: [] }
         Dep { name: "crypto", source: .Blood, caps: [] }
     ]

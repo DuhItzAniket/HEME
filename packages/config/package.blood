@@ -8,7 +8,7 @@ Package {
     caps: [.Env, .Fs]
     test_caps: [.Env, .Fs]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "toml", source: .Blood, caps: [] }
     ]
