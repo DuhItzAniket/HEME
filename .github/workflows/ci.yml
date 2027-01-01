@@ -183,6 +183,29 @@ jobs:
             exit 1
           fi
 
+  consumers:
+    name: Install every library from another project
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Install and type-check each library outside this repository
+        run: python3 tools/check_consumers.py --check-docs
+
+      - name: Generated documentation site is up to date
+        run: python3 tools/build_docs_site.py --check
+
   windows:
     name: Windows x86_64 (Blood v0.0.28)
     runs-on: windows-latest
