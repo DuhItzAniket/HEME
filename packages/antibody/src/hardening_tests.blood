@@ -1,0 +1,241 @@
+/// Regression tests for the independent audit: replay modes and revocation, unstated provenance,
+/// subject formats, the sealed `VerifiedIdentity`, and weak Ed25519 keys.
+namespace heme.antibody
+
+priv fn hs_verifier(policy: TokenPolicy, max_jti: u64) -> TokenVerifier fails { AntibodyError, jwt.Error } {
+    let ring = KeyRing.with_defaults(test_sip_key())
+    ring.add_key("k1", jwt.VerifyingKey.hs256(hs256_secret_a())?)?
+    TokenVerifier.new(policy.clone(), move ring, ReplayCache.new(test_sip_key(), max_jti)?)?
+}
+
+priv fn hs_token(sub: str, jti: str, exp: u64) -> str needs { crypto.Crypto } fails { jwt.Error } {
+    sign_raw_hs256(
+        "k1",
+        "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"$sub\",\"exp\":$exp,\"jti\":\"$jti\"}",
+        hs256_secret_a(),
+    )?
+}
+
+priv fn outcome(mut v: TokenVerifier, token: str, now: u64) -> str needs { crypto.Crypto } {
+    match try v.verify(token, now) {
+        .Ok(_) => "ok"
+        .Err(e) => e.code()
+    }
+}
+
+test "a Reusable policy accepts the same bearer token repeatedly and a SingleUse one does not" {
+    provide { crypto.Unaudited } {
+        let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
+        assert base.replay == .SingleUse
+        let tok = hs_token("alice", "a1", 2_000u64)?
+
+        let once = hs_verifier(base, 8u64)?
+        assert outcome(mut once, tok, 1_500u64) == "ok"
+        assert outcome(mut once, tok, 1_501u64) == "AB_TOKEN_REPLAYED"
+        // Making the claim optional does not change the mode.
+        let optional = hs_verifier(base.with_require_jti(false), 8u64)?
+        assert outcome(mut optional, tok, 1_500u64) == "ok"
+        assert outcome(mut optional, tok, 1_501u64) == "AB_TOKEN_REPLAYED"
+
+        let many = hs_verifier(base.with_replay_mode(.Reusable), 1u64)?
+        for i in 0u64..5u64 {
+            assert outcome(mut many, tok, 1_500u64 + i) == "ok"
+        }
+        // Accepted tokens take no cache slot, and expiry still ends them.
+        assert many.replay_cache().is_empty()
+        assert outcome(mut many, hs_token("bob", "b1", 2_000u64)?, 1_500u64) == "ok"
+        assert outcome(mut many, tok, 2_010u64) == "AB_TOKEN_EXPIRED"
+    }
+}
+
+test "revoke_jti stops a token in both modes until it expires and reports a full list" {
+    provide { crypto.Unaudited } {
+        let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?
+        let tok = hs_token("alice", "a1", 2_000u64)?
+
+        let many = hs_verifier(base.with_replay_mode(.Reusable), 1u64)?
+        assert outcome(mut many, tok, 1_500u64) == "ok"
+        many.revoke_jti("a1", 2_000u64, 1_501u64)?
+        assert outcome(mut many, tok, 1_502u64) == "AB_TOKEN_REVOKED"
+        // Inside the 10 s clock skew the token would still verify, so the entry must still hold.
+        assert outcome(mut many, tok, 2_009u64) == "AB_TOKEN_REVOKED"
+        // Another token is unaffected, and a second revocation that finds no slot says so.
+        let other = hs_token("alice", "a2", 2_000u64)?
+        assert outcome(mut many, other, 1_502u64) == "ok"
+        assert match try many.revoke_jti("a2", 2_000u64, 1_503u64) {
+            .Ok(_) => false
+            .Err(e) => e == .ReplayCacheFull { max_entries: 1u64 }
+        }
+        // An entry for an already expired token is not stored; expired entries make room.
+        many.revoke_jti("old", 100u64, 2_500u64)?
+        many.revoke_jti("a3", 3_000u64, 2_500u64)?
+        assert many.replay_cache().is_replayed("a3", 2_500u64) && many.replay_cache().len() == 1u64
+        assert match try many.revoke_jti("bad jti", 3_000u64, 2_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidClaims
+        }
+
+        // In SingleUse mode a token can be revoked before its first use. A shorter date given later
+        // does not shorten an entry.
+        let once = hs_verifier(base, 4u64)?
+        once.revoke_jti("a1", 2_000u64, 1_000u64)?
+        once.revoke_jti("a1", 1_100u64, 1_000u64)?
+        assert outcome(mut once, tok, 1_500u64) == "AB_TOKEN_REPLAYED"
+    }
+    assert AntibodyError.code(.TokenRevoked) == "AB_TOKEN_REVOKED"
+    assert heme.core.ClassifyError.error_class(AntibodyError.TokenRevoked) == .Unauthorized
+}
+
+test "a policy with unstated crypto provenance cannot verify anything" {
+    provide { crypto.Unaudited } {
+        let policy = TokenPolicy.new(jwt.AlgorithmSet.only(.HS256), "https://auth.heme.local", "heme-api")?
+        assert policy.enforce_audited_crypto && policy.provenance == .UnauditedTestOnly
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("k1", jwt.VerifyingKey.hs256(hs256_secret_a())?)?
+        let cache = ReplayCache.with_defaults(test_sip_key())
+        let tok = hs_token("alice", "a1", 2_000u64)?
+        assert match try verify_token(policy, ring, mut cache, tok, 1_500u64) {
+            .Ok(_) => false
+            .Err(e) => e == .UnauditedCryptoRejected
+        }
+        // An opt-out of the gate has to be written out.
+        let _ = verify_token(policy.for_testing_unaudited(), ring, mut cache, tok, 1_500u64)?
+    }
+}
+
+test "subjects from Auth0, Google, e-mail and SPIFFE providers verify, and unsafe ones do not" {
+    provide { crypto.Unaudited } {
+        let v = hs_verifier(make_test_policy(jwt.AlgorithmSet.only(.HS256))?, 32u64)?
+        let good: [str; 5] = [
+            "auth0|5f7c8ec7c33c6c004bbafe82", "alice@example.com", "spiffe://td/ns/x",
+            "google-oauth2|1142", "9b2f1c9e-7a55-4c1d-9a55-0d8c3a1f2b3c",
+        ]
+        for i in 0u64..5u64 {
+            let id = v.verify(hs_token(good[i], "g$i", 2_000u64)?, 1_500u64)?
+            assert id.principal().subject == good[i]
+        }
+        let bad: [str; 4] = ["../other", "a b", "every*", "caf\u{E9}"]
+        for i in 0u64..4u64 {
+            assert outcome(mut v, hs_token(bad[i], "b$i", 2_000u64)?, 1_500u64) == "AB_INVALID_CLAIMS"
+        }
+        // The tenant stays a strict identifier.
+        let odd_tenant = sign_raw_hs256(
+            "k1",
+            "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"a\",\"tenant\":\"x@y\",\"exp\":2000,\"jti\":\"t1\"}",
+            hs256_secret_a(),
+        )?
+        assert outcome(mut v, odd_tenant, 1_500u64) == "AB_INVALID_CLAIMS"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 public key validation
+// ---------------------------------------------------------------------------
+
+priv fn rejected_by_ring(key: [u8; 32]) -> bool fails { AntibodyError } {
+    let ring = KeyRing.with_defaults(test_sip_key())
+    let refused = match try ring.add_key("k", jwt.VerifyingKey.ed25519_from_array(key)) {
+        .Ok(_) => false
+        .Err(e) => e == .InvalidConfig
+    }
+    refused && ring.is_empty()
+}
+
+test "KeyRing refuses small-order and non-canonical Ed25519 keys in add_key and rotate_key" {
+    // The five small-order y values, least significant byte first.
+    let small: [str; 5] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    ]
+    for i in 0u64..5u64 {
+        let key = key_from_hex(small[i])
+        assert rejected_by_ring(key)?
+        key[31u64] = key[31u64] | 0x80u8
+        assert rejected_by_ring(key)?
+    }
+
+    // y = p .. 2^255 - 1, the 19 non-canonical values, with both sign bits.
+    for low in 0xEDu64..0x100u64 {
+        let key = key_from_hex("00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        key[0u64] = low.to_u8()
+        assert rejected_by_ring(key)?
+        key[31u64] = 0xFFu8
+        assert rejected_by_ring(key)?
+    }
+    // y = p - 2 is the largest value that is neither.
+    assert !rejected_by_ring(key_from_hex("ebffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))?
+    // One byte away from a small-order value is an ordinary key.
+    assert !rejected_by_ring(key_from_hex("27e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))?
+    assert !rejected_by_ring(key_from_hex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc15"))?
+
+    provide { crypto.Unaudited } {
+        let seed = ed25519_seed_a()
+        let ring = KeyRing.with_defaults(test_sip_key())
+        ring.add_key("ed", jwt.SigningKey.ed25519_from_array(seed).verifying_key()?)?
+        let weak = jwt.VerifyingKey.ed25519_from_array(key_from_hex(small[1u64]))
+        assert match try ring.rotate_key("ed", move weak) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidConfig
+        }
+        // The refused rotation left the good key working.
+        let v = TokenVerifier.new(
+            make_test_policy(jwt.AlgorithmSet.only(.EdDSA))?,
+            move ring,
+            ReplayCache.with_defaults(test_sip_key()),
+        )?
+        let payload = "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"alice\",\"exp\":2000,\"jti\":\"r1\"}"
+        assert outcome(mut v, sign_raw_eddsa("ed", payload, seed)?, 1_500u64) == "ok"
+    }
+}
+
+priv fn nibble(b: u8) -> u8 {
+    if b >= 'a' { b - 'a' + 10u8 } else { b - '0' }
+}
+
+priv fn key_from_hex(hex: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = nibble(hex.byte(2u64 * i)) * 16u8 + nibble(hex.byte(2u64 * i + 1u64))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// VerifiedIdentity from another namespace: readable, not constructible
+// ---------------------------------------------------------------------------
+
+namespace heme.antibody.outside_view_tests
+
+/// All a consumer can do is read. A struct literal here does not compile, because every field is
+/// `priv` to `heme.antibody`.
+priv fn describe(id: heme.antibody.VerifiedIdentity) -> str {
+    let jti = match id.jti() { .Some(j) => j.to_owned(), .None => "-" }
+    let iat = id.issued_at_secs() ?? 0u64
+    "${id.principal().subject} ${id.roles().len()} ${id.issuer()} ${id.audience()} ${id.kid()} $jti ${id.expires_at_secs()} $iat"
+}
+
+test "VerifiedIdentity is readable through accessors outside its namespace" {
+    provide { crypto.Unaudited } {
+        let secret: [u8; 32] = [7u8; 32]
+        let key = std.crypto.SipKey.from_bytes([1u8; 16])
+        let ring = heme.antibody.KeyRing.with_defaults(key)
+        ring.add_key("k", jwt.VerifyingKey.hs256(secret)?)?
+        let policy = heme.antibody.TokenPolicy.new(jwt.AlgorithmSet.only(.HS256), "iss", "aud")?
+        let v = heme.antibody.TokenVerifier.new(
+            policy.for_testing_unaudited(),
+            move ring,
+            heme.antibody.ReplayCache.with_defaults(key),
+        )?
+        let token = jwt.sign_raw_payload(
+            jwt.Header.with_kid(.HS256, "k"),
+            "{\"iss\":\"iss\",\"aud\":\"aud\",\"sub\":\"alice\",\"exp\":2000,\"iat\":1000,\"jti\":\"j\",\"roles\":[\"reader\"]}",
+            jwt.SigningKey.hs256(secret)?,
+        )?
+        let id = v.verify(token, 1_500u64)?
+        assert describe(id) == "alice 1 iss aud k j 2000 1000"
+        assert id.algorithm() == .HS256
+    }
+}
