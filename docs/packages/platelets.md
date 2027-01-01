@@ -329,7 +329,7 @@ Every resilience rejection fails closed via `fails { heme.platelets.PlateletErro
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings, **26/26** tests passing under `blood test packages/platelets`, **26/26** under `blood test --engine native packages/platelets`, **26/26** under `blood test --guard packages/platelets`, and **10/10** pure/model-check/property tests passing under `blood test --engine vm packages/platelets/src/breaker_tests.blood`.
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings, **27/27** tests passing under `blood test packages/platelets`, **27/27** under `blood test --engine native packages/platelets`, **27/27** under `blood test --guard packages/platelets`, and **11/11** pure/model-check/property tests passing under `blood test --engine vm packages/platelets/src/breaker_tests.blood`.
 - **External Dependencies:** Locked with 64-hex BLAKE3 digests in root [`package.lock`](../../package.lock) (`ratelimit`, `schedule`, `verify` at `refs/tags/v0.0.28`, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`, zero root `grants` required).
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha (`BLK-002`) and `heme.platelets` is `0.1.0`; signatures may evolve prior to `1.0`.
 
