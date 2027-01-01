@@ -113,14 +113,11 @@ test "BB-01/CORE-18/CORE-28/BB-09/BB-15: observability UTF-8 logfmt, quoting, de
         std.Show.show(i, mut s)
         m.record_security_denial(s)?
     }
-    let stage_capped = match try m.record_security_denial("stage-overflow") {
-        .Ok(_) => false
-        .Err(heme.observability.ObsError.StageLimitExceeded { max }) => {
-            max == heme.observability.MAX_SECURITY_STAGES
-        }
-        .Err(_) => false
-    }
-    assert stage_capped
+    // The excess is counted under the reserved `other` series: no new series, no lost denial.
+    m.record_security_denial("stage-overflow")?
+    assert m.snapshot().security_denials_total == heme.observability.MAX_SECURITY_STAGES + 1u64
+    let prom = m.render_prometheus()
+    assert !std.text.contains(prom, "stage-overflow") && std.text.contains(prom, "stage=\"other\"} 2")
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1061,41 @@ test "Wave7-config: secret-key plaintext denial, redacted summary, precedence & 
         .Err(_) => false
     }
     assert report_failed
+}
+
+test "CORE-02: plasma, observability, memory, and config share one secret-key table" {
+    let key = audit_sip_key()
+    let canary = "LEAK_CANARY_7731"
+    let secret = heme.test.SecurityVectors.sensitive_keys()
+    let public = heme.test.SecurityVectors.public_keys()
+
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0u64..secret.len() { pairs.push((secret[i].clone(), canary.clone())) }
+    for i in 0u64..public.len() { pairs.push((public[i].clone(), "plain")) }
+    let layers: Vec<heme.config.ConfigLayer> = Vec.new<heme.config.ConfigLayer>()
+    layers.push(heme.config.ConfigLayer.defaults(move pairs))
+    let store = heme.config.ConfigStore.from_layers(key, layers)?
+    assert !std.text.contains(store.render_redacted_summary(), canary)
+
+    let baggage = heme.plasma.Baggage.new(key)
+    let event = heme.observability.StructuredEvent.new(.Info, "audit", 1u64)?
+    for i in 0u64..secret.len() {
+        assert (try store.get_str(secret[i])) is .Err(.SecretKeyPlaintextDenied { .. })
+        assert (try baggage.put(secret[i], canary)) is .Err(.SensitiveKeyRejected)
+        assert heme.memory.is_sensitive_memory_key(secret[i])
+        event.with_field(secret[i], canary)?
+    }
+    assert baggage.is_empty() && event.redacted_count() == secret.len()
+    assert !std.text.contains(event.render_logfmt(), canary)
+
+    let readable = heme.observability.StructuredEvent.new(.Info, "audit", 1u64)?
+    for i in 0u64..public.len() {
+        assert store.require_str(public[i])? == "plain"
+        baggage.put(public[i], "plain")?
+        assert !heme.memory.is_sensitive_memory_key(public[i])
+        readable.with_field(public[i], "plain")?
+    }
+    assert readable.redacted_count() == 0u64
 }
 
 // ---------------------------------------------------------------------------
