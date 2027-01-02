@@ -42,6 +42,16 @@ priv fn make_scoped_client(
     cfg: VascularConfig,
     breaker_capacity: u64,
 ) -> VascularClient fails { VascularError } {
+    make_preloaded_client(move net_scope, cfg, breaker_capacity, [])?
+}
+
+/// `make_scoped_client` whose registry already holds endpoints `a`, `b`, ... at the `preset` addresses.
+priv fn make_preloaded_client(
+    move net_scope: heme.capabilities.NetScope,
+    cfg: VascularConfig,
+    breaker_capacity: u64,
+    preset: Vec<str>,
+) -> VascularClient fails { VascularError } {
     let key = test_sip_key()
     let decay = try {
         heme.core.BasisPoints.new(2_500u64)?
@@ -52,6 +62,14 @@ priv fn make_scoped_client(
         heme.chemokine.EndpointRegistry.new(key, 16u64, decay)?
     } catch {
         _ => fail VascularError.InvalidConfig { reason: "failed building EndpointRegistry" }
+    }
+    let ids = ["a", "b"]
+    for i in 0u64..preset.len() {
+        try {
+            endpoints.register(heme.chemokine.EndpointConfig.new(ids[i], preset[i], "z1", 100u64)?)?
+        } catch {
+            _ => fail VascularError.InvalidConfig { reason: "failed registering preset endpoint" }
+        }
     }
     let bcfg = heme.platelets.BreakerConfig {
         window_size: 8u64,

@@ -592,3 +592,353 @@ test "an oversized response body is reported as such and not fetched again" {
         assert http.ClientStubCtrl.requests().len() == 1u64
     }
 }
+
+test "an error status with an oversized body still fails over and counts on the breaker" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let page = Vec.filled<u8>(70_000u64, 0x61u8)
+        for status in [500u16, 503u16, 504u16] {
+            http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://a.orders.example/${status}" }, status, page.clone())
+            http.ClientStubCtrl.on_get("/${status}", 200u16, "from-b")
+            let client_owner = two_endpoint_client(VascularConfig {
+                max_attempts: 2u64,
+                preferred_zone: "z1",
+                max_response_bytes: 65_536u64,
+            })?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            for _ in 0u64..2u64 {
+                let resp = client.execute_http(OutboundRequest.get("/${status}"), .None, .None, .None)?
+                assert resp.endpoint_id == "b" && resp.attempts == 2u64
+            }
+            assert breaker_state(client, "a") == .Some(.Open)
+        }
+    }
+}
+
+priv fn preloaded_client(addresses: Vec<str>, breaker_capacity: u64) -> VascularClient fails { VascularError } {
+    let net_scope = try {
+        heme.capabilities.NetScope.https_only(two_hosts())?
+    } catch {
+        _ => fail VascularError.InvalidConfig { reason: "failed building test NetScope" }
+    }
+    make_preloaded_client(move net_scope, test_config(1u64), breaker_capacity, addresses)?
+}
+
+test "endpoints registered before the client exists get well-formed request URLs" {
+    provide { std.sys.Clock.Test } {
+        let bases: [(str, str); 4] = [
+            ("https://a.orders.example/", "https://a.orders.example/orders?limit=5"),
+            ("https://a.orders.example/v2/", "https://a.orders.example/v2/orders?limit=5"),
+            ("https://a.orders.example/v2/?t=9", "https://a.orders.example/v2/orders?t=9&limit=5"),
+            ("https://a.orders.example/v2?t=9#frag", "https://a.orders.example/v2/orders?t=9&limit=5"),
+        ]
+        for i in 0u64..4u64 {
+            let client_owner = preloaded_client([bases[i].0.clone()], 16u64)?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            let resp = client.execute_with_transport(
+                OutboundRequest.get("/orders").with_query("limit=5"), .None, .None, .None,
+                |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 200u16 }),
+            )?
+            assert resp.canonical_url == bases[i].1
+        }
+    }
+}
+
+test "a malformed redirect is the endpoint's fault, not the caller's" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(redirect_to(302u16, "/bad", "ftp://a.orders.example/x")?)
+        .with_route(redirect_to(302u16, "/down", "http://b.orders.example/x")?)
+    provide { std.sys.Clock.Test, http.Client.Stub(move stub) } {
+        let client_owner = one_endpoint_client(redirect_config(3u64), "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        let bad = outcome(client, OutboundRequest.get("/bad"))
+        assert bad is .Err(.TransportFailed { class: .Internal, .. })
+        // Leaving https for an allowed host is refused before NetScope is even asked.
+        let down = outcome(client, OutboundRequest.get("/down"))
+        assert down is .Err(.TransportFailed { class: .Forbidden, .. })
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "a configured timeout above 30 s applies to slow response headers too" {
+    let hreq = build_http_client_request(.Get, "https://a.orders.example/v1", [], [], 120_000u64 * MS, 1_024u64)?
+    assert hreq.timeout.total_ms == 120_000u64 && hreq.timeout.headers_ms == 120_000u64
+    assert hreq.timeout.idle_ms == 120_000u64 && hreq.timeout.connect_ms == 10_000u64
+    let quick = build_http_client_request(.Get, "https://a.orders.example/v1", [], [], 200u64 * MS, 1_024u64)?
+    assert quick.timeout.connect_ms == 200u64
+}
+
+test "concurrent calls with mixed results give back every lease while an endpoint comes and goes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let client_owner = two_endpoint_client(test_config(3u64))?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        std.tasks.par_for([0u64, 1u64, 2u64, 3u64, 4u64, 5u64], |worker| {
+            for i in 0u64..100u64 {
+                if i % 10u64 == worker {
+                    let _ = client.deregister_endpoint("b")
+                    let _ = try client.register_endpoint("b", "https://b.orders.example", "z2", 100u64)
+                }
+                let _ = try client.execute_with_transport(
+                    OutboundRequest.get("/v1"), .None, .None, .None,
+                    |_ep, _url, _hs, _b, _t| match (worker * 31u64 + i) % 7u64 {
+                        0u64 => .Ok(TransportOutput { status: 503u16 })
+                        1u64 => .Err(TransportError.timeout("t"))
+                        2u64 => .Err(TransportError.invalid_input("x"))
+                        3u64 => .Ok(TransportOutput { status: 404u16 })
+                        4u64 => .Err(TransportError.endpoint_fault(.Forbidden, "cert"))
+                        _ => .Ok(TransportOutput { status: 200u16 })
+                    },
+                )
+            }
+        })
+        let st = client.stats()
+        assert st.total_requests == 600u64 && st.total_succeeded + st.total_failed == 600u64
+        assert st.in_flight == 0u64 && active_requests(client) == 0u64
+    }
+}
+
+/// Adds an endpoint behind the back of `register_endpoint`, as `with_state` allows.
+priv fn add_unchecked(client: VascularHandle, id: str, address: str, zone: str) fails { heme.chemokine.ChemokineError } {
+    let cfg = heme.chemokine.EndpointConfig.new(id, address, zone, 100u64)?
+    let added = client.with_state { mut st => try st.endpoints.register(cfg.clone()) }
+    assert added is .Ok(_)
+}
+
+/// Makes `n` requests to endpoint `id` look in flight.
+priv fn occupy(client: VascularHandle, id: str, n: u64) fails { heme.core.CoreError } {
+    let cid = heme.core.ComponentId.parse(id)?
+    client.with_state { mut st =>
+        for _ in 0u64..n {
+            let _ = try st.endpoints.acquire_request(cid)
+        }
+    }
+}
+
+priv fn current_limit(client: VascularHandle) -> u64 {
+    client.with_state { mut st => st.limiter.limit() }
+}
+
+/// One call whose transport answers `status` after `took_ms`.
+priv fn call_with_status(client: VascularHandle, status: u16, took_ms: i64) -> Result<OutboundResponse, VascularError>
+    needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    try client.execute_with_transport(
+        OutboundRequest.get("/v1"), .None, .None, .None,
+        |_ep, _url, _hs, _b, _t| {
+            advance_ms(took_ms)
+            .Ok(TransportOutput { status })
+        },
+    )
+}
+
+test "a client is not built around a forbidden endpoint or too few breakers" {
+    match try preloaded_client(["https://evil.attacker.example"], 16u64) {
+        .Err(err) => assert err is .SsrfBlocked { .. }
+        .Ok(client) => {
+            let _ = client.close()
+            assert false
+        }
+    }
+    match try preloaded_client(["https://a.orders.example", "https://b.orders.example"], 1u64) {
+        .Err(err) => assert err is .InvalidConfig { .. }
+        .Ok(client) => {
+            let _ = client.close()
+            assert false
+        }
+    }
+    let ok = preloaded_client(["https://a.orders.example"], 1u64)?
+    defer { let _ = ok.close() }
+    let h = ok.handle()
+    assert (try h.register_endpoint("b", "https://b.orders.example", "z1", 100u64)) is .Err(.InvalidConfig { .. })
+}
+
+test "a breaker that already exists for an endpoint is counted once" {
+    provide { std.sys.Clock.Test } {
+        let client_owner = make_client(two_hosts(), test_config(1u64), 1u64)?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        client.with_state { mut st =>
+            match try st.breakers.allow("a", 0u64) {
+                .Ok((ticket, _)) => st.breakers.record_ignored("a", move ticket)
+                .Err(_) => assert false
+            }
+        }
+        client.register_endpoint("a", "https://a.orders.example", "z1", 100u64)?
+        // An endpoint added without the capacity check is a configuration error, not an open circuit.
+        assert client.deregister_endpoint("a")
+        client.register_endpoint("a", "https://a.orders.example", "us-east", 100u64)?
+        assert call_with_status(client, 200u16, 1i64) is .Ok(_)
+        add_unchecked(client, "b", "https://b.orders.example", "us-east")?
+        occupy(client, "a", 4u64)?
+        assert call_with_status(client, 200u16, 1i64) is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "deregistering an endpoint drops its open breaker" {
+    provide { std.sys.Clock.Test } {
+        let client_owner = one_endpoint_client(test_config(1u64), "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        for _ in 0u64..2u64 {
+            assert call_with_status(client, 503u16, 1i64) is .Err(.UpstreamFailed { .. })
+        }
+        assert breaker_state(client, "a") == .Some(.Open)
+        assert client.deregister_endpoint("a") && breaker_state(client, "a") is .None
+        client.register_endpoint("a", "https://a.orders.example", "z1", 100u64)?
+        assert call_with_status(client, 200u16, 1i64) is .Ok(_)
+    }
+}
+
+test "timeouts are latency samples, overload shrinks the limit, and a refused request does neither" {
+    provide { std.sys.Clock.Test } {
+        let cfg = VascularConfig { max_attempts: 2u64, preferred_zone: "z1", default_timeout_ns: 1_000u64 * MS }
+        let client_owner = two_endpoint_client(cfg)?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        assert current_limit(client) == 4u64
+        // `a` is down, then `b` refuses the request: the caller's fault, so the limit stays.
+        let refused = try client.execute_with_transport(
+            OutboundRequest.get("/v1"), .None, .None, .None,
+            |ep, _url, _hs, _b, _t| if ep == "a" {
+                .Ok(TransportOutput { status: 503u16 })
+            } else {
+                .Err(TransportError.invalid_input("bad"))
+            },
+        )
+        assert refused is .Err(.AllAttemptsExhausted { last_class: .InvalidInput, .. })
+        assert current_limit(client) == 4u64
+        let timed_out = try client.execute_with_transport(
+            OutboundRequest.get("/v1"), .None, .None, .None,
+            |_ep, _url, _hs, _b, timeout_ns| {
+                advance_ms((timeout_ns / MS).to_i64())
+                .Err(TransportError.timeout("slow"))
+            },
+        )
+        assert timed_out is .Err(.DeadlineExceeded)
+        assert current_limit(client) == 2u64
+        let samples = client.with_state { mut st =>
+            let n = 0u64
+            for ep in st.endpoints.endpoints_view() {
+                n = n + ep.rtt_samples
+            }
+            n
+        }
+        assert samples == 1u64
+    }
+}
+
+test "a standby that got over 90% of the time is blamed for timing out" {
+    provide { std.sys.Clock.Test } {
+        let cfg = VascularConfig { max_attempts: 2u64, preferred_zone: "z1", default_timeout_ns: 1_000u64 * MS }
+        let client_owner = two_endpoint_client(cfg)?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        for _ in 0u64..2u64 {
+            client.with_state { mut st => let _ = st.breakers.reset("a", 0u64) }
+            let _ = try client.execute_with_transport(
+                OutboundRequest.get("/v1"), .None, .None, .None,
+                |ep, _url, _hs, _b, timeout_ns| if ep == "a" {
+                    advance_ms(50i64)
+                    .Err(TransportError.unavailable("reset"))
+                } else {
+                    advance_ms((timeout_ns / MS).to_i64())
+                    .Err(TransportError.timeout("slow"))
+                },
+            )
+        }
+        assert breaker_state(client, "b") == .Some(.Open)
+    }
+}
+
+test "failover reports a blocked standby instead of the first failure" {
+    provide { std.sys.Clock.Test } {
+        let cfg = VascularConfig { max_attempts: 2u64, preferred_zone: "z1" }
+        let client_owner = one_endpoint_client(cfg, "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        add_unchecked(client, "evil", "https://evil.attacker.example", "z2")?
+        assert call_with_status(client, 503u16, 1i64) is .Err(.SsrfBlocked { .. })
+        assert client.stats().total_ssrf_blocked == 1u64 && client.stats().in_flight == 0u64
+    }
+}
+
+test "a followed redirect is sent to exactly the URL that NetScope checked" {
+    let stub = http.ClientStubConfig.empty()
+        .with_route(redirect_to(302u16, "/v1", "https://A.Orders.Example:443/x/%2e%2e/y#part")?)
+        .with_default_reply(.Ok { status: 200u16 })
+    provide { std.sys.Clock.Test, http.Client.Stub(move stub) } {
+        let client_owner = one_endpoint_client(redirect_config(1u64), "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        let resp = client.execute_http(OutboundRequest.get("/v1"), .None, .None, .None)?
+        assert resp.canonical_url == "https://a.orders.example/y"
+        assert http.ClientStubCtrl.requests()[1u64].url == "https://a.orders.example/y"
+    }
+}
+
+test "failover prefers the zone, then the least loaded endpoint" {
+    provide { std.sys.Clock.Test } {
+        // `b` is registered first and busier than `c`.
+        for (c_zone, b_busy, c_busy) in [("z1", 0u64, 2u64), ("z2", 2u64, 0u64)] {
+            let cfg = VascularConfig { max_attempts: 2u64, preferred_zone: "z1" }
+            let client_owner = two_endpoint_client(cfg)?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            client.register_endpoint("c", "https://b.orders.example", c_zone, 100u64)?
+            occupy(client, "b", b_busy)?
+            occupy(client, "c", c_busy)?
+            let resp = client.execute_with_transport(
+                OutboundRequest.get("/v1"), .None, .None, .None,
+                |ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: if ep == "a" { 503u16 } else { 200u16 } }),
+            )?
+            assert resp.endpoint_id == "c"
+        }
+    }
+}
+
+test "a call refused everywhere names saturation first and a busy half-open breaker as open" {
+    provide { std.sys.Clock.Test } {
+        let cfg = VascularConfig { max_attempts: 1u64, preferred_zone: "z1", max_in_flight_per_endpoint: 2u64 }
+        let client_owner = two_endpoint_client(cfg)?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        for _ in 0u64..2u64 {
+            // Unlike a 503, a bad certificate leaves the adaptive limit alone.
+            let _ = try client.execute_with_transport(
+                OutboundRequest.get("/v1"), .None, .None, .None,
+                |_ep, _url, _hs, _b, _t| .Err(TransportError.endpoint_fault(.Forbidden, "cert")),
+            )
+        }
+        assert breaker_state(client, "a") == .Some(.Open)
+        occupy(client, "b", 2u64)?
+        assert call_with_status(client, 200u16, 1i64) is .Err(.EndpointSaturated { .. })
+
+        assert client.deregister_endpoint("b")
+        advance_ms(10_000i64)
+        let second: Option<VascularError> = .None
+        let probe = client.execute_with_transport(
+            OutboundRequest.get("/probe"), .None, .None, .None,
+            |_ep, _url, _hs, _b, _t| {
+                if call_with_status(client, 200u16, 1i64) is .Err(err) {
+                    second = .Some(err.clone())
+                }
+                .Ok(TransportOutput { status: 200u16 })
+            },
+        )?
+        assert probe.is_ok() && second == .Some(.CircuitOpen { endpoint: "a" })
+        assert breaker_state(client, "a") == .Some(.Closed)
+    }
+}
+
+test "limits outside their documented range are refused" {
+    for cfg in [
+        VascularConfig { max_redirects: 11u64 },
+        VascularConfig { max_in_flight_per_endpoint: 0u64 },
+        VascularConfig { default_timeout_ns: 5u64, attempt_timeout_ns: 6u64 },
+    ] {
+        assert (try cfg.validate()) is .Err(.InvalidConfig { .. })
+    }
+    VascularConfig { max_redirects: 10u64, default_timeout_ns: 5u64, attempt_timeout_ns: 5u64 }.validate()?
+}

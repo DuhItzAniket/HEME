@@ -79,9 +79,9 @@ Dep { name: "heme.vascular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sched
 | `preferred_zone` | `""` | Zone to prefer while it has a usable endpoint |
 | `max_in_flight_per_endpoint` | `16` | An endpoint at this many requests is skipped; if all usable ones are full, the call fails `EndpointSaturated` |
 | `default_timeout_ns` | 10 s | **Total** time for one call: all attempts and redirect hops. A `RequestContext` deadline can only shorten it |
-| `attempt_timeout_ns` | `0` | Most time **one attempt** may take; `0` lets it use all that is left |
+| `attempt_timeout_ns` | `0` | Most time **one attempt** may take; `0` lets it use all that is left. Connecting is always limited to 10 s |
 | `propagate_baggage` | `true` | Send plaintext baggage |
-| `max_response_bytes` | `pkg/http` default | Larger bodies fail with `ErrorClass.BudgetExceeded` |
+| `max_response_bytes` | `pkg/http` default | Larger bodies fail with `ErrorClass.BudgetExceeded`, except error pages with a retryable status (see section 11) |
 | `max_redirects` | `0` | Redirect hops `execute_http` may follow per attempt |
 
 Set `attempt_timeout_ns` whenever there is more than one endpoint. With `0`, an endpoint that accepts the connection and never answers uses up the whole deadline, and nothing is left for failover.
@@ -135,8 +135,8 @@ What an attempt's result does:
 | Timeout of a full-length attempt | failure | measured time | yes |
 | Timeout of an attempt cut short | ignored | unchanged | yes, if time is left |
 | Connection failure | failure | unchanged | yes |
-| Rejected certificate, TLS handshake failure, malformed response | failure | unchanged | yes, but the error class is not retryable |
-| Response too large, private address, cancelled, invalid request | ignored | unchanged | no |
+| Rejected certificate, TLS handshake failure, malformed response or redirect | failure | unchanged | yes, but the error class is not retryable |
+| Response too large (status not 5xx/408/425/429), private address, cancelled, invalid request | ignored | unchanged | no |
 
 "Next endpoint" applies to idempotent methods and to requests with `with_retry_non_idempotent(true)`. One call holds one adaptive-concurrency lease for all of its attempts; its final result decides whether the limit grows, shrinks, or stays.
 
@@ -207,6 +207,8 @@ Every 3xx is returned to the caller by default. With `max_redirects > 0`, `execu
 - Each target passes `NetScope` again. A forbidden one fails the call with `TransportFailed { class: Forbidden }` and counts in `total_ssrf_blocked`. An `https` to `http` downgrade is refused.
 - A hop to another origin (scheme, host, or port) carries **none** of the request's headers: no credentials, no custom keys, no trace or baggage. A redirect that would resend a body to another origin is not followed; the 3xx is returned.
 - After `max_redirects` hops, the last 3xx is returned.
+- All hops are one attempt of the endpoint that redirected: a target that fails counts on that endpoint's breaker, and its time on that endpoint's latency.
+- A target on the same origin may lie outside the endpoint's base path, and it still gets the request's headers.
 - `OutboundResponse.canonical_url` is the URL that answered.
 
 **Do not stack `http.Client.Redirects` under this client.** It follows redirects without asking the `NetScope`, and nothing in the response reveals that, so `heme.vascular` cannot detect or prevent it.
@@ -220,7 +222,8 @@ Every 3xx is returned to the caller by default. With `max_redirects > 0`, `execu
 - `Draining`, `NoHealthyEndpoints`, `CircuitOpen` -> `Transient`. `DeadlineExceeded` -> `Timeout`.
 - A call that made one attempt fails `UpstreamFailed` (with the status) or `TransportFailed`; after several attempts it fails `AllAttemptsExhausted`. All three keep the class of the last failure.
 - Rejected certificates are `Forbidden` and TLS handshake failures `Internal`: neither tells the caller to retry. A TLS connection that closes abruptly is `Transient`.
-- A body over `max_response_bytes` is `BudgetExceeded`, with the limit in the message.
+- A body over `max_response_bytes` is `BudgetExceeded`, with the limit in the message. If the status is 5xx, 408, 425, or 429, the status decides instead: the error has that status's class, counts on the breaker, and the next endpoint is tried.
+- A redirect with an unusable `Location` is `Internal`, a fault of the endpoint and not of the caller.
 
 ---
 

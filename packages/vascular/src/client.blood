@@ -48,6 +48,7 @@ pub struct VascularConfig {
     /// deadline can only shorten it.
     pub default_timeout_ns: u64 = DEFAULT_TIMEOUT_NS
     /// Most time one attempt may take, or `0` to let it use everything that is left of the total.
+    /// `execute_http` also gives up on connecting after 10 s.
     /// With `0`, an endpoint that never answers leaves no time to fail over. If set, only attempts that
     /// got (at least 90% of) this time count as timeouts on the circuit breaker.
     pub attempt_timeout_ns: u64 = 0u64
@@ -670,14 +671,15 @@ priv fn ms_round_up(ns: u64) -> u64 {
     if ms == 0u64 { 1u64 } else { ms }
 }
 
-/// Per-phase HTTP timeouts for `timeout_ns`, which is capped at `MAX_TIMEOUT_NS`.
+/// HTTP timeouts for `timeout_ns`, which is capped at `MAX_TIMEOUT_NS`. Only connecting has a limit of
+/// its own; an upstream may use all of the remaining time before its first byte.
 priv fn http_timeout(timeout_ns: u64) -> http.ClientTimeout {
     let total_ms = ms_round_up(if timeout_ns < MAX_TIMEOUT_NS { timeout_ns } else { MAX_TIMEOUT_NS })
     http.ClientTimeout {
         connect_ms: if total_ms < 10_000u64 { total_ms } else { 10_000u64 },
-        headers_ms: if total_ms < 30_000u64 { total_ms } else { 30_000u64 },
+        headers_ms: total_ms,
         total_ms,
-        idle_ms: if total_ms < 30_000u64 { total_ms } else { 30_000u64 },
+        idle_ms: total_ms,
     }
 }
 
@@ -956,15 +958,23 @@ priv fn select_candidate_endpoint(
 }
 
 /// Joins an endpoint's base URL (`scheme://host[:port][/prefix][?query]`) with a validated request
-/// path and query.
+/// path and query. Endpoints can enter the registry without `register_endpoint`, so a trailing `/` or
+/// a fragment in `base` is dropped here too.
 priv fn join_request_url(base: str, req: OutboundRequest) -> str {
-    let n = base.len()
+    let n = 0u64
+    while n < base.len() && base.byte(n) != '#' {
+        n = n + 1u64
+    }
     let q_at = 0u64
     while q_at < n && base.byte(q_at) != '?' {
         q_at = q_at + 1u64
     }
+    let path_end = q_at
+    while path_end > 0u64 && base.byte(path_end - 1u64) == '/' {
+        path_end = path_end - 1u64
+    }
     let out = std.bytes.Bytes.new()
-    out.push_str(base[0u64..q_at])
+    out.push_str(base[0u64..path_end])
     out.push_str(req.path)
     let has_query = q_at < n
     if has_query {
@@ -1152,9 +1162,11 @@ priv fn attempt_budget(cfg: VascularConfig, now_ns: u64, deadline_ns: u64) -> u6
 /// Otherwise a healthy standby would be blamed for the time a slow primary used up, and a caller in a
 /// hurry could open a breaker for everyone.
 priv fn judge_error(err: TransportError, budget_ns: u64, full_budget_ns: u64) -> AttemptVerdict {
-    if err.class == .Timeout {
+    if err.endpoint_fault {
+        .Failed
+    } else if err.class == .Timeout {
         if budget_ns >= full_budget_ns - full_budget_ns / 10u64 { .TimedOut } else { .Unjudged }
-    } else if err.class.is_retryable() || err.endpoint_fault {
+    } else if err.class.is_retryable() {
         .Failed
     } else {
         .Unjudged
@@ -1443,13 +1455,18 @@ priv fn map_http_client_error(err: http.ClientError) -> TransportError {
             .InvalidUrl { detail } => TransportError.invalid_input(detail)
             .InvalidHeader { .. } => TransportError.invalid_input("invalid HTTP header")
             .Tls { kind: tls_kind, detail } => map_tls_error(tls_kind, detail)
-            .BadRedirect { detail } => TransportError.invalid_input(detail)
-            .TooManyRedirects { .. } => TransportError.invalid_input("too many redirects")
+            .BadRedirect { detail } => TransportError.endpoint_fault(.Internal, "unusable redirect: $detail")
+            .TooManyRedirects { .. } => TransportError.endpoint_fault(.Internal, "too many redirects")
         }
         .Response { status, kind, .. } => match kind {
-            .BodyTooLarge { seen, max } => TransportError {
-                class: .BudgetExceeded,
-                message: "response body exceeds max_response_bytes (seen=$seen, max=$max, status=$status)",
+            .BodyTooLarge { seen, max } => {
+                let message = "response body exceeds max_response_bytes (seen=$seen, max=$max, status=$status)"
+                // A long error page does not change what its status says about the endpoint.
+                if is_transient_http_status(status) {
+                    TransportError.endpoint_fault(classify_http_status(status), message)
+                } else {
+                    TransportError { class: .BudgetExceeded, message }
+                }
             }
             .Status => TransportError {
                 class: classify_http_status(status),

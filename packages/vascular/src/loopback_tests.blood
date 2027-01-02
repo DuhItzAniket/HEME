@@ -206,3 +206,73 @@ test "the HTTP layer, not the NetScope, refuses private addresses at connect tim
         }
     }
 }
+
+/// Accepts two connections on `listener` and answers them only once both have arrived.
+priv fn answer_two_together(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move second)
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(first, mut rx, 4_096u64)?
+    let _ = std.sys.Net.recv_upto(second, mut rx, 4_096u64)?
+    let reply = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+    std.sys.Net.send(first, reply)?
+    std.sys.Net.send(second, reply)?
+}
+
+test "two tasks sharing one client and one reactor overlap on real sockets" {
+    provide { LoopbackSys } {
+        provide { http.Client.Reactor(local_reactor()) } {
+            let listener = http.listen(0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let owner = loopback_client(port, test_config(1u64))?
+            defer { let _ = owner.close() }
+            let client = owner.handle()
+            client.register_endpoint("x", "http://127.0.0.1:${port}", "z1", 100u64)?
+            let both_ok = scope {
+                // Serialized calls would leave the server waiting for the second connection.
+                let server = fork { answer_two_together(listener)? }
+                let a = fork { outcome(client, OutboundRequest.get("/a")) is .Ok(_) }
+                let b = fork { outcome(client, OutboundRequest.get("/b")) is .Ok(_) }
+                let a_ok = std.tasks.Task.join_ok(move a)
+                let b_ok = std.tasks.Task.join_ok(move b)
+                std.tasks.Task.join(move server) is .Ok(_) && a_ok && b_ok
+            }
+            assert both_ok
+        }
+    }
+}
+
+test "cancelling the task of a call in flight gives back every lease and blames nobody" {
+    provide { LoopbackSys } {
+        provide { http.Client.Reactor(local_reactor()) } {
+            let listener = http.listen(0u16)?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let owner = loopback_client(port, VascularConfig { max_attempts: 3u64 })?
+            defer { let _ = owner.close() }
+            let client = owner.handle()
+            client.register_endpoint("x", "http://127.0.0.1:${port}/x", "z1", 100u64)?
+            client.register_endpoint("y", "http://127.0.0.1:${port}/y", "z1", 100u64)?
+            for _ in 0u64..3u64 {
+                let cancelled = scope {
+                    let call = fork { outcome(client, OutboundRequest.get("/v1")) is .Err(.TransportFailed { class: .Cancelled, .. }) }
+                    let conn = try std.sys.Net.accept(listener)
+                    std.tasks.scope_token().cancel()
+                    let saw_cancel = std.tasks.Task.join_ok(move call)
+                    match move conn {
+                        .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                        .Err(err) => fail err
+                    }
+                    saw_cancel
+                }
+                assert cancelled
+            }
+            assert client.stats().in_flight == 0u64 && active_requests(client) == 0u64
+            assert client.stats().total_failovers == 0u64
+            assert breaker_state(client, "x") != .Some(.Open) && breaker_state(client, "y") != .Some(.Open)
+        }
+    }
+}
