@@ -681,3 +681,39 @@ test "callers with tiny deadlines cannot open a healthy provider's breaker for e
         assert router.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Open)
     }
 }
+
+test "SPEC-04: a budget that covers exactly the prompt admits the call, one token less does not" {
+    let req = make_simple_req(std.text.repeat("word ", 100u64))?
+    let prompt = ChatRequest.estimated_prompt_tokens(req)
+    let exact = build_two_provider_router(prompt, "us-east")?
+    let c = Completion.new(req, .None)?
+    let a = exact.begin(mut c, 1_000u64)?
+    let held = a.reserved_tokens()
+    exact.abandon(move a, 0u64)
+    assert held == prompt
+
+    let short = build_two_provider_router(prompt - 1u64, "us-east")?
+    let c2 = Completion.new(req, .None)?
+    assert rt_begin_error(mut short, mut c2, 1_000u64)
+        == .Some(.TokenBudgetExceeded { requested: prompt, remaining: prompt - 1u64 })
+}
+
+test "SPEC-04: an unusable answer is no sample for the breaker, neither success nor failure" {
+    let router = build_two_provider_router(1_000_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    for i in 0u64..6u64 {
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64 + i)?
+        assert rt_attempt_id(a) == "primary-us"
+        // Longer than `ChatResponse.validate` allows.
+        let bad = make_ok_resp("m", "ok", 1u64, 1u64, 1_000u64)
+        bad.content = std.text.repeat("x", MAX_RESPONSE_BYTES + 1u64)
+        assert (try router.finish(mut c, move a, AttemptOutcome.completed(move bad), 2_000u64 + i)) is .Err(_)
+    }
+    let samples = match router.breakers.stats("primary-us") {
+        .Some(s) => s.window_total
+        .None => std.u64.MAX
+    }
+    assert samples == 0u64
+    assert router.breaker_state("primary-us", 3_000u64) == .Some(.Closed)
+}

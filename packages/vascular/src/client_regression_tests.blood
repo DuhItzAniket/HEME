@@ -505,6 +505,28 @@ test "an upstream that says it is overloaded with 529 is reported as overloaded"
     }
 }
 
+test "SPEC-04: exactly 408, 425, 429 and every 5xx fail over, and the next answer is used" {
+    for status in 400u16..600u16 {
+        provide { std.sys.Clock.Test } {
+            let cfg = VascularConfig { max_attempts: 2u64 }
+            let client_owner = two_endpoint_client(cfg)?
+            defer { let _ = client_owner.close() }
+            let sent = 0u64
+            let res = try client_owner.handle().execute_with_transport(
+                OutboundRequest.get("/v1"), .None, .None, .None,
+                |_ep, _url, _hs, _b, _t| {
+                    sent = sent + 1u64
+                    .Ok(TransportOutput { status: if sent == 1u64 { status } else { 200u16 } })
+                },
+            )
+            let transient = status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16
+            assert sent == if transient { 2u64 } else { 1u64 }
+            let got = match res { .Ok(r) => r.status, .Err(_) => 0u16 }
+            assert got == if transient { 200u16 } else { status }
+        }
+    }
+}
+
 test "redirect hops share the attempt's time and stop at max_redirects" {
     let stub = http.ClientStubConfig.empty().with_route(redirect_to(302u16, "/loop", "/loop")?)
     provide { std.sys.Clock.Test, http.Client.Stub(move stub), SlowHostB } {
