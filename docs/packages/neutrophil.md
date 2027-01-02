@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/neutrophil`](../../packages/neutrophil/package.blood) | **Namespace:** `heme.neutrophil` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` (strictly pure, zero host capabilities) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.capabilities`](./capabilities.md), official Blood `ratelimit` (`caps: []`, locked in [`package.lock`](../../package.lock))  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [THREAT_MODEL_IMMUNE.md](../security/THREAT_MODEL_IMMUNE.md) (`INV-NEU-01`–`08`, `ADV-NEU-01`–`06`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (`#08`)
 
 ---
@@ -40,7 +40,7 @@ Trusting downstream parsers or unhardened map-based limiters to absorb untrusted
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.neutrophil", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/neutrophil" }, caps: [] }
@@ -79,7 +79,7 @@ Ensure root [`package.lock`](../../package.lock) is present (`ratelimit` is alre
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (strictly pure; zero `.Clock`, `.Net`, `.Fs`, `.Random`, `.Scheduler`) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.capabilities`](./capabilities.md), official `.Blood` package `ratelimit` (`v0.1.0`, `v0.0.28`, `caps: []`, locked in [`package.lock`](../../package.lock)) |
 | **Test Dependencies** | None (`test_deps: []`) |

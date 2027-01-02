@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/platelets`](../../packages/platelets/package.blood) | **Namespace:** `heme.platelets` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), official Blood `schedule` (`caps: [.Clock]`), `ratelimit` (`caps: []`), test-only `verify` (`caps: []`) — locked via [`package.lock`](../../package.lock)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [ADR-0007](../decisions/ADR-0007-resilience-and-fault-containment.md) · [THREAT_MODEL_PLATELETS.md](../security/THREAT_MODEL_PLATELETS.md) (`INV-PLT-01`–`10`, `ADV-PLT-01`–`09`)
 
 ---
@@ -41,7 +41,7 @@ Ad-hoc fault handling routinely turns minor downstream slowdowns into cascading 
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "heme.platelets", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/platelets" }, caps: [.Clock, .Scheduler] }
@@ -85,7 +85,7 @@ Ensure root [`package.lock`](../../package.lock) is up to date (`blood pkg lock`
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (zero `.Fs`, `.Net`, `.Env`, `.Process`) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, official `.Blood` packages `schedule` (`v0.1.0`, `v0.0.28`, `caps: [.Clock]`) and `ratelimit` (`v0.1.0`, `v0.0.28`, `caps: []`) |
 | **Test Dependencies** | Official `.Blood` package `verify` (`v0.1.0`, `v0.0.28`, `caps: []`, `test_only: true` in `package.lock`) |

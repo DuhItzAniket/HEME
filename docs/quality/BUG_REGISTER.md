@@ -1,7 +1,7 @@
 # Project HEME — Bug & Defect Register
 
 > **Last Updated:** `2027-01-02`  
-> **Open:** `1` (sections 4 and 5).  
+> **Open:** `0` (sections 4 and 5).  
 > **Upstream Toolchain / Platform Risks:** Tracked separately in [docs/project/BLOCKERS.md](../project/BLOCKERS.md) (`BLK-001`–`BLK-005`).
 
 ---
@@ -125,7 +125,7 @@ An audit by AI agents confirmed 136 defects in commit `d106b5e`. It also found e
 | `BUG-0079` | CORE-07 | Medium | `packages/config/src/store.blood` | Overriding an array, table or scalar with a different shape leaves the old value live; an emptied array is indistinguishable from a missing key | Entries carry their layer index. A later layer replaces an earlier value's shape; tables merge, and entries from the same layer are never pruned. | **Resolved** |
 | `BUG-0080` | CORE-08 | Medium | `packages/lifecycle/src/drain.blood` | A SIGTERM received before mark_starting is swallowed: the service then goes Ready and keeps serving | The request is sticky. mark_starting continues straight to Draining, so mark_ready fails just as it does when the signal arrives during Starting. | **Resolved** |
 | `BUG-0081` | ECO-02 | Medium | `docs/packages/core.md` | Documented external install snippet fails: the .Git dep omits `path`, and required grants are never listed | Every guide has a generated manifest with the required grants, checked in CI. | **Resolved** |
-| `BUG-0082` | ECO-08 | Medium | `packages/observability/src/metrics.blood` | Blood 0.0.29/0.0.30 will break at least three places in HEME | Three definitions need changes together with the toolchain bump to 0.0.30. | Open |
+| `BUG-0082` | ECO-08 | Medium | `packages/observability/src/metrics.blood` | Blood 0.0.29/0.0.30 will break at least three places in HEME | HEME now builds on Blood 0.0.30. The `jwt`, `crypto` and `metrics` calls that had changed were adapted. | **Resolved** |
 | `BUG-0083` | EDGE-05 | Medium | `packages/vascular/src/client.blood` | Redirects bypass the NetScope SSRF allowlist, contradicting INV-CAP-13 and the docs' mandatory SSRF guarantee | A 3xx is final by default. The opt-in max_redirects setting follows redirects inside vascular: every hop passes NetScope and is sent to exactly the canonical URL that was checked, an https to http downgrade is refused, and a hop ... | **Resolved** |
 | `BUG-0084` | EDGE-06 | Medium | `packages/vascular/src/client.blood` | Failover ignores time already spent, so a call can run up to max_attempts times past its deadline | Same as ECO-04. In addition, a timeout counts on a breaker only if the attempt had at least 90% of its full budget. | **Resolved** |
 | `BUG-0085` | EDGE-07 | Medium | `packages/vascular/src/client.blood` | Circuit breaker opens in the past when the upstream is slow, so it does not protect | Outcomes are recorded with the clock reading taken after the transport returns. | **Resolved** |

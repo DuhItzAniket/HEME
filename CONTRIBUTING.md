@@ -26,7 +26,7 @@ Every new package or major feature in Project HEME follows a structured 12-step 
 3. **Specification & ADR Alignment:** Author or update the module's contract in [MODULE_SPECS.md](./docs/architecture/MODULE_SPECS.md), and draft an ADR in [docs/decisions/](./docs/decisions/README.md) for any new cross-cutting invariant.
 4. **Capability Ceiling & Threat Model:** Define the minimal `caps: [...]` ceiling (`caps: []` for pure packages), verify `allow_ffi: false`, and document threat/failure models (especially for security, parsing, and I/O modules per [SECURITY.md](./SECURITY.md)).
 5. **DAG Registration:** Name sibling libraries without a source (`Dep { name: "heme.core" }`, never `.Path`), run `python tools/check_consumers.py <leaf>` to prove the package installs from another project, add the package to [DEPENDENCY_GRAPH.md](./docs/architecture/DEPENDENCY_GRAPH.md) and verify strict acyclicity (`rank(consumer) > rank(dep)`) and capability monotonicity (`caps(consumer) ⊇ caps(dep)`).
-6. **Clean-Room Idiomatic Blood Implementation:** Implement strictly in verified `anomalyco/blood` `v0.0.28` syntax adhering to Rules `R1`–`R10` below (`packages/<leaf>/package.blood`, `namespace heme.<leaf>`).
+6. **Clean-Room Idiomatic Blood Implementation:** Implement strictly in verified `anomalyco/blood` `v0.0.30` syntax adhering to Rules `R1`–`R10` below (`packages/<leaf>/package.blood`, `namespace heme.<leaf>`).
 7. **Static Check, Lint & Policy Verification:** Pass `python tools/verify_workspace.py --strict-security`, `blood check`, and `blood lint` with **0 findings**.
 8. **Unit, Boundary & Adversarial Tests (`*_tests.blood`):** Cover happy paths, edge/overflow bounds, error classifications, and security/negative vectors with zero wall-clock `sleep()` calls.
 9. **Deterministic VM, Property & Model-Check Verification:** Validate concurrency/timing under `blood test --engine vm` (`Tasks.Deterministic` + `SimClock`), fuzz/property-test parsers and state machines via `std.Tape` (`@derive(std.Draw)`), and add `pkg/verify` finite-state models for stateful engines (`platelets`, `lifecycle`, `workflow`, `coagulation`) plus `blood test --guard`.
@@ -36,7 +36,7 @@ Every new package or major feature in Project HEME follows a structured 12-step 
 
 ---
 
-## 3. Mandatory Blood `v0.0.28` Engineering Rules (`R1`–`R10`)
+## 3. Mandatory Blood `v0.0.30` Engineering Rules (`R1`–`R10`)
 
 Full rationale lives in [ARCHITECTURE.md](./ARCHITECTURE.md) §2 and [ADR-0002](./docs/decisions/ADR-0002-effect-and-composition-architecture.md):
 
@@ -44,7 +44,7 @@ Full rationale lives in [ARCHITECTURE.md](./ARCHITECTURE.md) §2 and [ADR-0002](
 - **R2 — Pure `trait`/`impl`:** Never declare `needs` inside a `trait` or `impl`.
 - **R3 — No Stored Capturing Closures (Rule 15 unbuilt):** Use `layer` wrapping (`..` forwarding), `std.sync.Channel<E>` subscriptions, inline pass-through closures `() -> T fails E`, and `@inline` `() -> Result<T, E>` callbacks for failure-inspecting runners (matching `pkg/schedule/run.blood:5-8`).
 - **R4 — Static `service`/`layer`, No Multi-Shot Continuations:** Model resumable orchestration via explicit event-history checkpoints (`heme.workflow`).
-- **R5 — Exact `v0.0.28` Syntax:** Zero `import`/`use` (dot-qualified paths like `heme.core.HemeError`), zero `let mut` (write `let`), zero `/* */` block comments (`//` and `///` only), zero `as` casts (use `.to_u64()` etc.), zero `.unwrap()`, explicitly named error types in `catch` arms (no bare `.Variant` or silent `_ => ()`).
+- **R5 — Exact `v0.0.30` Syntax:** Zero `import`/`use` (dot-qualified paths like `heme.core.HemeError`), zero `let mut` (write `let`), zero `/* */` block comments (`//` and `///` only), zero `as` casts (use `.to_u64()` etc.), zero `.unwrap()`, explicitly named error types in `catch` arms (no bare `.Variant` or silent `_ => ()`).
 - **R6 — Mandatory `std.SecureMap` on Untrusted Keys:** `std.Map` is unseeded; untrusted external keys MUST use `std.SecureMap` (SipHash-1-3).
 - **R7 — Explicit `caps: [...]` on Every Workspace Member:** Omitting `caps` locally grants *all* host capabilities; every pure library package MUST explicitly declare `caps: []`.
 - **R8 — Zero `std.Unsafe` & Audited Production Crypto Only:** Never use `std.Unsafe` or `*.Unaudited` crypto/TLS in production code; wrap secrets in `std.Redacted<T>`.

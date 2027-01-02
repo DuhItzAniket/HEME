@@ -174,7 +174,7 @@ def count_tests_in_dir(pkg_dir: pathlib.Path) -> int:
 def parse_workspace(root: pathlib.Path) -> tuple[str, list[PackageInfo], dict[str, int]]:
     ws_txt = (root / "workspace.blood").read_text(encoding="utf-8")
     tc_m = re.search(r'toolchain:\s*"([^"]+)"', ws_txt)
-    toolchain = tc_m.group(1) if tc_m else "0.0.28"
+    toolchain = tc_m.group(1) if tc_m else "0.0.30"
 
     raw_libs: list[dict[str, object]] = []
     for d in sorted((root / "packages").iterdir()):

@@ -1,9 +1,9 @@
 # Getting Started with Project HEME
 
-> **Verified Toolchain:** `anomalyco/blood` `v0.0.28` (`blood 0.0.28`)  
+> **Verified Toolchain:** `anomalyco/blood` `v0.0.30` (`blood 0.0.30`)  
 > **To use a library** in your own project, start with the [README](../../README.md#use-a-library-in-your-project). This page is for building and testing HEME itself.
 
-This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running the example applications.
+This tutorial walks you through installing the Blood `v0.0.30` compiler, cloning HEME, running the full workspace verification suite, and running the example applications.
 
 ---
 
@@ -17,22 +17,22 @@ This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning
 
 ---
 
-## 2. Install Blood `v0.0.28`
+## 2. Install Blood `v0.0.30`
 
 ### Linux / macOS
 Inspect and run the official Blood installer (verifies SHA-256 against `SHA256SUMS.txt` fail-closed before extracting):
 ```sh
 curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
-sh /tmp/blood-install.sh --version 0.0.28
+sh /tmp/blood-install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
 ### Windows x86-64
-Download `blood-0.0.28-windows-x86_64.zip` and `SHA256SUMS.txt` from [GitHub Releases (`v0.0.28`)](https://github.com/anomalyco/blood/releases/tag/v0.0.28), verify the SHA-256 checksum (`Get-FileHash`), extract into `%LOCALAPPDATA%\Programs\Blood`, and add `%LOCALAPPDATA%\Programs\Blood\bin` to your user `PATH` (or run Blood's official `install.ps1` with `-Version 0.0.28`). Verify:
+Download `blood-0.0.30-windows-x86_64.zip` and `SHA256SUMS.txt` from [GitHub Releases (`v0.0.30`)](https://github.com/anomalyco/blood/releases/tag/v0.0.30), verify the SHA-256 checksum (`Get-FileHash`), extract into `%LOCALAPPDATA%\Programs\Blood`, and add `%LOCALAPPDATA%\Programs\Blood\bin` to your user `PATH` (or run Blood's official `install.ps1` with `-Version 0.0.30`). Verify:
 ```powershell
 blood --version
-# Expected: blood 0.0.28 (...)
+# Expected: blood 0.0.30 (...)
 ```
 
 ---
@@ -147,5 +147,5 @@ blood test tests/phase5_e2e
 - [docs/packages/README.md](../packages/README.md) — API guides & threat models for every HEME library.
 - [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md) — Step-by-step 13-package architecture walkthrough.
 - [docs/performance/RESULTS.md](../performance/RESULTS.md) — Benchmark results, with the commit and machine they were measured on.
-- [VISION.md](../../VISION.md) & [ARCHITECTURE.md](../../ARCHITECTURE.md) — System design & Blood `v0.0.28` rules (`R1`–`R10`).
+- [VISION.md](../../VISION.md) & [ARCHITECTURE.md](../../ARCHITECTURE.md) — System design & Blood `v0.0.30` rules (`R1`–`R10`).
 - [docs/contributing/WORKFLOW.md](../contributing/WORKFLOW.md) — Day-to-day branch, lint, test, and package creation workflow.

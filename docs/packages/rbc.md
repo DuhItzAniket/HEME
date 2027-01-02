@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/rbc`](../../packages/rbc/package.blood) | **Namespace:** `heme.rbc` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)
 
 ---
 
@@ -34,7 +34,7 @@ Custom TCP, Unix-socket, stdio, and IPC transports routinely suffer four recurri
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.rbc", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/rbc" }, caps: [] }
@@ -74,7 +74,7 @@ Blood has zero `import`/`use` statements. Reference public items by dot-qualifie
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (100% pure, zero OS syscalls) |
 | **Workspace Dependencies** | `heme.core` (`caps: []`), `heme.plasma` (`caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
@@ -274,7 +274,7 @@ pub fn send_correlated(
 
 ## 11. Compatibility
 
-- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
+- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.30"`).
 - **Test Engines:** 100% pure (`caps: []`, `test_caps: []`)—all unit, corruption, DoS, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests pass across auto-routed, `--engine vm`, `--engine native`, and `--guard`.
 - **Targets:** Endian-independent big-endian wire encoding; portable across Linux x86-64/ARM64, macOS ARM64, Windows x86-64, and WebAssembly (`wasm32`).
 

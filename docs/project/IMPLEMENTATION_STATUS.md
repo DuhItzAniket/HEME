@@ -8,7 +8,7 @@ State of the repository on 2027-01-02. The long per-phase log that used to be he
 | Installing from another project | Works for every library at a pinned commit; tested in CI |
 | Tests | Pass on the auto, native and guarded engines. Counts are in [TEST_REPORTS.md](../quality/TEST_REPORTS.md) |
 | CI | Linux and Windows, outside installs, documentation samples, fuzzing, ASan, TSan |
-| Blood version | `0.0.28`. The port to `0.0.30` is on the branch `port/blood-0.0.30` ([NEXT_TASKS.md](./NEXT_TASKS.md)) |
+| Blood version | `0.0.30`. `v0.1.0` is for `0.0.28` |
 | Known defects | [BUG_REGISTER.md](../quality/BUG_REGISTER.md), section 4 |
 | Outside review | None |
 

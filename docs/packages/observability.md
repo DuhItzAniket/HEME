@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/observability`](../../packages/observability/package.blood) | **Namespace:** `heme.observability` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` | **Runtime Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), official `pkg/metrics` (`caps: []`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [MODULE_SPECS.md](../architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md) · [ADR-0004](../decisions/ADR-0004-build-vs-integrate-blood-stdlib.md)
 
 ---
@@ -39,7 +39,7 @@ Every production service built with HEME needs consistent telemetry without rein
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.observability", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/observability" }, caps: [] }
@@ -75,7 +75,7 @@ Reference symbols by dot-qualified path (`heme.observability.HemeMetrics`, `heme
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (zero ambient host I/O; zero root `workspace.blood` `grants`) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), official `metrics` (`source: .Blood`, `caps: []`) |
 | **Native FFI / `std.Unsafe`** | None (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |

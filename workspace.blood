@@ -1,4 +1,4 @@
-/// Project HEME root workspace manifest (`anomalyco/blood` v0.0.28).
+/// Project HEME root workspace manifest (`anomalyco/blood` v0.0.30).
 /// All transitive `grants` for fetched external dependencies live here (never in member manifests).
 Workspace {
     toolchain: "0.0.30"

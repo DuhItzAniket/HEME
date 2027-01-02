@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/DuhItzAniket/HEME/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/DuhItzAniket/HEME/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0a0a0a&color=dc1f3a" alt="CI Status" /></a>
   <a href="https://github.com/DuhItzAniket/HEME/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/DuhItzAniket/HEME/security.yml?branch=main&style=flat-square&label=SECURITY&labelColor=0a0a0a&color=dc1f3a" alt="Security Status" /></a>
-  <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/BLOOD-v0.0.28-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Blood v0.0.28" /></a>
+  <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/BLOOD-v0.0.30-dc1f3a?style=flat-square&labelColor=0a0a0a" alt="Blood v0.0.30" /></a>
   <a href="./docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md"><img src="https://img.shields.io/badge/FFI-0%20(PURE%20BLOOD)-262626?style=flat-square&labelColor=0a0a0a" alt="No FFI in the libraries" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/LICENSE-MIT-262626?style=flat-square&labelColor=0a0a0a" alt="MIT License" /></a>
 </p>
@@ -15,18 +15,18 @@
 **HEME** is a set of 27 libraries for building reliable services and AI agents in the [Blood programming language](https://blood-lang.org/): circuit breakers, rate and concurrency limits, authorization, durable workflows, HTTP and LLM clients, and the context that ties them together. Take one or take several. They are written in Blood only, with no FFI, and each declares exactly which host capabilities it can use.
 
 > [!WARNING]
-> **Early software.** The first version is [`v0.1.0`](https://github.com/DuhItzAniket/HEME/releases/tag/v0.1.0), a pre-release. HEME targets Blood `0.0.28`, which is itself pre-alpha and changes between releases. Interfaces still break, and no outside party has reviewed the code. Don't put it in front of production traffic yet. [SECURITY.md](./SECURITY.md) lists the known limits.
+> **Early software.** The first version is [`v0.1.0`](https://github.com/DuhItzAniket/HEME/releases/tag/v0.1.0), a pre-release for Blood `0.0.28`. `main` has moved on to Blood `0.0.30`, which is itself pre-alpha and changes between releases. Interfaces still break, and no outside party has reviewed the code. Don't put it in front of production traffic yet. [SECURITY.md](./SECURITY.md) lists the known limits.
 
 ## Use a library in your project
 
-Name the library you want and pin it to a commit. Blood takes the full SHA; the one of each version is on the [releases page](https://github.com/DuhItzAniket/HEME/releases). This is a complete program that stops calling a backend that is down:
+Name the library you want and pin it to a commit. Blood takes the full SHA. Use a commit of `main` for Blood `0.0.30`, or the one on the [releases page](https://github.com/DuhItzAniket/HEME/releases) for a released version. This is a complete program that stops calling a backend that is down:
 
 ```blood
 Package {
     name: "my_app"
     src: "src"
     entry: "my_app.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Scheduler, .Stdio]
     deps: [
         Dep {
@@ -159,7 +159,7 @@ Under load on the same 4-CPU machine, `heme.capillary` with its security gate an
 
 ## Work on HEME
 
-You need [Blood `0.0.28`](https://blood-lang.org/), Python 3.10 or later, and Clang 16 or later. Avoid Clang `23.1.0` to `23.1.6` for `--release` and `blood bench`: those versions miscompile loops ([BLK-001](./docs/project/BLOCKERS.md)).
+You need [Blood `0.0.30`](https://blood-lang.org/), Python 3.10 or later, and Clang 16 or later. Avoid Clang `23.1.0` to `23.1.6` for `--release` and `blood bench`: those versions miscompile loops ([BLK-001](./docs/project/BLOCKERS.md)).
 
 ```bash
 git clone -c core.autocrlf=false -c core.eol=lf https://github.com/DuhItzAniket/HEME.git
@@ -169,7 +169,7 @@ sh scripts/check_all.sh                                             # Linux, mac
 powershell -ExecutionPolicy Bypass -File .\scripts\check_all.ps1    # Windows
 ```
 
-[GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) covers setup problems, [CONTRIBUTING.md](./CONTRIBUTING.md) the process, and [AGENTS.md](./AGENTS.md) the Blood `0.0.28` traps that bite everyone once.
+[GETTING_STARTED.md](./docs/tutorials/GETTING_STARTED.md) covers setup problems, [CONTRIBUTING.md](./CONTRIBUTING.md) the process, and [AGENTS.md](./AGENTS.md) the Blood `0.0.30` traps that bite everyone once.
 
 ## How this was built
 

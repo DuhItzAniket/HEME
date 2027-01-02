@@ -2,7 +2,7 @@
 
 ## Now
 
-HEME has 27 libraries and a first pre-release, `v0.1.0`. The work ahead is depth, not more packages: port to Blood 0.0.30, run `heme.ai` against a real provider, and get an outside security review. [NEXT_TASKS.md](./docs/project/NEXT_TASKS.md) has the order and the details.
+HEME has 27 libraries and a first pre-release, `v0.1.0`. The work ahead is depth, not more packages: run `heme.ai` against a real provider and get an outside security review. [NEXT_TASKS.md](./docs/project/NEXT_TASKS.md) has the order and the details.
 
 ## Later
 

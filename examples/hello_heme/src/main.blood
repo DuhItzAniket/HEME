@@ -1,4 +1,4 @@
-/// Starter HEME example demonstrating idiomatic Blood v0.0.28 syntax:
+/// Starter HEME example demonstrating idiomatic Blood v0.0.30 syntax:
 /// - Dotted namespace with zero `import`/`use` statements
 /// - Compile-time `service` / `layer` / `needs` / `provide` wiring
 /// - Typed failure row (`fails`) with explicit error handling

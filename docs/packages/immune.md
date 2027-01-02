@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/immune`](../../packages/immune/package.blood) | **Namespace:** `heme.immune` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma`, `heme.capabilities` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Threat Model:** [docs/security/THREAT_MODEL_IMMUNE.md](../security/THREAT_MODEL_IMMUNE.md)
 
 ---
@@ -42,7 +42,7 @@ Authorization layers frequently fail in production due to five well-known failur
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.immune", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/immune" }, caps: [] }
@@ -83,7 +83,7 @@ Blood has zero `import`/`use` statements. Reference public items by dot-qualifie
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (100% pure, zero OS syscalls) |
 | **Workspace Dependencies** | `heme.core`, `heme.plasma`, `heme.capabilities` (all `caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
@@ -296,7 +296,7 @@ pub fn gated_tool_call(
 
 ## 11. Compatibility
 
-- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
+- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.30"`).
 - **Test Engines:**
   - `blood test packages/immune` (auto), `--engine native`, and `--guard`: all unit, adversarial, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests pass cleanly (`0` failed/skipped/refused).
   - `blood test --engine vm packages/immune`: all but one of the tests (including all 3 `std.Tape` property suites and `@budget(max_heap_allocs: 0)`) execute and pass directly on the Blood VM; the 1 test providing `pub shareable service` layers (`heme.plasma.Ctx.Scoped` and `Authz.FromEngine`) routes to native on `blood 0.0.28` (identical to `heme.plasma`'s `Ctx.Scoped` tests).

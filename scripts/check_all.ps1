@@ -22,7 +22,7 @@ function Resolve-BloodExe {
     if ($cmd) { return $cmd.Source }
     $fallback = Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe'
     if (Test-Path -LiteralPath $fallback) { return $fallback }
-    throw "Blood compiler not found on PATH or at '$fallback'. Install Blood v0.0.28 first."
+    throw "Blood compiler not found on PATH or at '$fallback'. Install Blood v0.0.30 first."
 }
 
 function Resolve-PythonExe {

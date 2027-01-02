@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/coagulation`](../../packages/coagulation/package.blood) | **Namespace:** `heme.coagulation` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.platelets`](./platelets.md) (`caps: [.Clock, .Scheduler]`), [`heme.t_reg`](./t_reg.md)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [ADR-0007](../decisions/ADR-0007-resilience-and-fault-containment.md) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (`#34`)
 
 ---
@@ -40,7 +40,7 @@ Single-node circuit breakers and concurrency limiters protect individual call si
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "heme.coagulation", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/coagulation" }, caps: [.Clock, .Scheduler] }
@@ -85,7 +85,7 @@ Reference symbols anywhere via dot-qualified paths (`heme.coagulation.CascadeCoo
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (strictly matching `heme.platelets` dependency ceiling; zero `.Fs`, `.Net`, `.Env`, `.Process`) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.platelets`](./platelets.md), [`heme.t_reg`](./t_reg.md) |
 | **Test Dependencies** | Official Blood package `verify` (`caps: []`, test-only) |

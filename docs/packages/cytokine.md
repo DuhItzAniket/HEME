@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/cytokine`](../../packages/cytokine/package.blood) | **Namespace:** `heme.cytokine` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Scheduler]`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)
 
 ---
 
@@ -34,7 +34,7 @@ In-process event buses in backend services frequently fail in four preventable w
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Scheduler]
     deps: [
         Dep { name: "heme.cytokine", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/cytokine" }, caps: [.Scheduler] }
@@ -74,7 +74,7 @@ Blood has zero `import`/`use` statements. Reference public items by dot-qualifie
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Scheduler]` (for `publish_timeout` and `recv_timeout`), `test_caps: [.Scheduler]` |
 | **Workspace Dependencies** | `heme.core` (`caps: []`), `heme.plasma` (`caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
@@ -329,7 +329,7 @@ pub fn wait_one_event(
 
 ## 11. Compatibility
 
-- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
+- **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.30"`).
 - **Test Engines:**
   - `blood test packages/cytokine` (auto): pure `TopicConfig`/`EventEnvelope` `std.Tape` property tests route to the Blood **VM**, while `Channel`/`Mutex`/`PoolTasks` tests route to **native**.
   - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all tests pass, including the mixed timed/plain publisher stress test in [`timed_publish_tests.blood`](../../packages/cytokine/src/timed_publish_tests.blood).

@@ -41,7 +41,7 @@ Connection pooling is **not** on this list: Blood's `http.Client.Reactor` alread
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "heme.vascular", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/vascular" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -73,7 +73,7 @@ Dep { name: "heme.vascular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sched
 
 | Requirement | Verified Value |
 |---|---|
-| Target Compiler | `anomalyco/blood` **`v0.0.28`** |
+| Target Compiler | `anomalyco/blood` **`v0.0.30`** |
 | Explicit `caps` Ceiling | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (required by `pkg/http`) |
 | Native FFI / `std.Unsafe` | **`allow_ffi: false`**, zero `std.Unsafe` (application roots wire `tls.awslc` per `ADR-0006`) |
 | Workspace Dependencies | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.lifecycle`, `heme.platelets`, `heme.chemokine`, `heme.t_reg`, `heme.coagulation` |

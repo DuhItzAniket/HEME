@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/workflow_fs`](../../packages/workflow_fs/package.blood) | **Namespace:** `heme.workflow_fs` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Fs]`, `test_caps: [.Fs, .Env]` | **Runtime Dependencies:** [`heme.core`](./core.md), [`heme.workflow`](./workflow.md) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Related Specs:** [workflow.md](./workflow.md) · [ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md) · [ADR-0004](../decisions/ADR-0004-build-vs-integrate-blood-stdlib.md)
 
 ---
@@ -43,7 +43,7 @@ It uses only what `std` provides: `std.sys.Fs` for files, locks and flushing, `s
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Fs]
     deps: [
         Dep { name: "heme.workflow_fs", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/workflow_fs" }, caps: [.Fs] }
@@ -77,7 +77,7 @@ The dependency must be granted `.Fs`; without it the build stops with `requires 
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` |
 | **Package Capabilities** | `caps: [.Fs]` (`.Env` in tests only, to find the temporary directory) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.workflow`](./workflow.md) |
 | **External `.Blood` / `.Git` Deps** | None |

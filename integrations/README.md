@@ -4,9 +4,9 @@ Project HEME follows [ADR-0004](../docs/decisions/ADR-0004-build-vs-integrate-bl
 
 ---
 
-## 1. Active Official Blood `v0.0.28` Integrations (Locked in `package.lock`)
+## 1. Active Official Blood `v0.0.30` Integrations (Locked in `package.lock`)
 
-All active `.Blood` integrations below are pinned with 64-hex BLAKE3 digests in root [`package.lock`](../package.lock) (`refs/tags/v0.0.28`, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`) and audited in [DEPENDENCY_AUDIT.md](../docs/research/DEPENDENCY_AUDIT.md):
+All active `.Blood` integrations below are pinned with 64-hex BLAKE3 digests in root [`package.lock`](../package.lock) (`refs/tags/v0.0.30`, commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`) and audited in [DEPENDENCY_AUDIT.md](../docs/research/DEPENDENCY_AUDIT.md):
 
 | Official Blood Package | FFI / Unsafe | Package `caps` | Root `workspace.blood` `grants` | Consumed By | Integration Role |
 |---|---|---|---|---|---|

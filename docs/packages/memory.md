@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/memory`](../../packages/memory/package.blood) | **Namespace:** `heme.memory` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` | **Runtime Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [MODULE_SPECS.md](../architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) · [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md)
 
 ---
@@ -40,7 +40,7 @@ Multi-tenant AI agents and stateful services face four recurring memory failure 
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.memory", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/memory" }, caps: [] }
@@ -78,7 +78,7 @@ Reference exported items by dot-qualified path (`heme.memory.MemoryStore`, `heme
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (pure zero-capability library; zero ambient host I/O) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md) (both `caps: []`) |
 | **External `.Blood` / `.Git` Deps** | None (`test_deps: []`) |

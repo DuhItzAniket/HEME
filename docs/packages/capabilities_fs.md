@@ -13,7 +13,7 @@ Opens a file named by a [`heme.capabilities`](./capabilities.md) `SafePath` only
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Fs]
     deps: [
         Dep { name: "heme.capabilities_fs", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/capabilities_fs" }, caps: [.Fs] }

@@ -1,9 +1,9 @@
 # Project HEME — Developer & Contribution Workflow
 
-> **Target Toolchain:** `anomalyco/blood` `v0.0.28` (pinned in [workspace.blood](../../workspace.blood))  
+> **Target Toolchain:** `anomalyco/blood` `v0.0.30` (pinned in [workspace.blood](../../workspace.blood))  
 > **Companion Documents:** [CONTRIBUTING.md](../../CONTRIBUTING.md) | [ARCHITECTURE.md](../../ARCHITECTURE.md) | [GETTING_STARTED.md](../tutorials/GETTING_STARTED.md) | [BLOCKERS.md](../project/BLOCKERS.md)
 
-This guide covers the exact day-to-day engineering workflow verified live against `blood 0.0.28` on Windows x86_64 and Linux x86_64.
+This guide covers the exact day-to-day engineering workflow verified live against `blood 0.0.30` on Windows x86_64 and Linux x86_64.
 
 ---
 
@@ -109,7 +109,7 @@ Every new library package under `packages/<leaf>/` MUST follow [ADR-0001](../dec
 
 ---
 
-## 5. Blood `v0.0.28` Quick Syntax Checklist
+## 5. Blood `v0.0.30` Quick Syntax Checklist
 
 - Use `//` and `///` comments only (`/* */` is rejected).
 - Omit trailing `;`; write `let x = 0` (never `let mut`).

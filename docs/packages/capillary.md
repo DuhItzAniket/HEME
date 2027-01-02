@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/capillary`](../../packages/capillary/package.blood) | **Namespace:** `heme.capillary` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (inheriting official pure-Blood `pkg/http`)  
-> **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`) | **Target Compiler:** `anomalyco/blood` `v0.0.28`
+> **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`) | **Target Compiler:** `anomalyco/blood` `v0.0.30`
 
 ---
 
@@ -29,7 +29,7 @@ Hand-writing HTTP middleware across microservices leads to inconsistent error pa
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "heme.capillary", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/capillary" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -74,7 +74,7 @@ Reference symbols by dot-qualified path (`heme.capillary.CapillaryGate`, `heme.c
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (required by `pkg/http`) |
 | **Workspace Dependencies** | `core`, `plasma`, `capabilities`, `lifecycle`, `platelets`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `coagulation`, plus official `.Blood` `http`, `schedule`, `ratelimit` |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `std.Unsafe`) |

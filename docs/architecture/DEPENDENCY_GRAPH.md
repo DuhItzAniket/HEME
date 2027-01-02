@@ -1,7 +1,7 @@
 # Project HEME — Acyclic Module Dependency Graph & Capability Ceilings
 
 > **Status:** describes the 27 libraries in `packages/*` as of 2027-01-02. The manifests are authoritative; `tools/verify_workspace.py` checks acyclicity and capability ceilings on every run.  
-> **Target Toolchain:** `blood 0.0.28` (`workspace.blood` `toolchain: "0.0.28"`, `members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]`).
+> **Target Toolchain:** `blood 0.0.30` (`workspace.blood` `toolchain: "0.0.30"`, `members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]`).
 
 ---
 
