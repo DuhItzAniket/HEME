@@ -1,5 +1,5 @@
-/// Outbound SSRF-guarded, load-balanced, pooled, and resilient HTTP/service transport client
-/// integrating Blood's official `pkg/http` and `pkg/pool` with HEME's resilience, drain, and
+/// Outbound SSRF-guarded, load-balanced, and resilient HTTP/service transport client
+/// integrating Blood's official `pkg/http` with HEME's resilience, drain, and
 /// capability-attenuation primitives (`namespace heme.vascular`).
 /// Pure Blood (zero FFI, zero `std.Unsafe`) with explicit least-privilege capabilities.
 Package {
@@ -17,10 +17,11 @@ Package {
         Dep { name: "heme.chemokine" }
         Dep { name: "heme.t_reg" }
         Dep { name: "heme.coagulation", caps: [.Clock, .Scheduler] }
-        Dep { name: "pool", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
-    test_deps: []
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
 }

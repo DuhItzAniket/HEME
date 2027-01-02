@@ -1132,16 +1132,12 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
     let cfg = heme.vascular.VascularConfig {
         max_attempts: 3u64,
         preferred_zone: "us-east",
-        pool_max_size: 16u64,
-        pool_max_per_endpoint: 4u64,
-        pool_idle_ttl_ns: 60_000_000_000u64,
-        pool_max_lifetime_ns: 300_000_000_000u64,
+        max_in_flight_per_endpoint: 4u64,
         default_timeout_ns: 5_000_000_000u64,
         propagate_baggage: true,
         max_response_bytes: 65_536u64,
     }
-    let client = heme.vascular.VascularClient.new(
-        key,
+    let client_owner = heme.vascular.VascularClient.new(
         cfg,
         move net_scope,
         move endpoints,
@@ -1149,6 +1145,8 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
         move limiter,
         move cascade,
     )?
+    defer { let _ = client_owner.close() }
+    let client = client_owner.handle()
 
     // EVERY URL in heme.test.SecurityVectors.ssrf_urls() (15/15) MUST fail closed with SsrfBlocked
     let ssrf_urls = heme.test.SecurityVectors.ssrf_urls()
@@ -1166,63 +1164,60 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
     client.register_endpoint("primary-east", "https://primary.orders.example", "us-east", 100u64)?
     client.register_endpoint("backup-west", "https://backup.orders.example", "us-west", 100u64)?
 
-    let crlf_blocked = match try client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders\r\nX-Inject: 1"),
-        .None,
-        .None,
-        .None,
-        1_000u64,
-        |_ep, _u, _h, _b, _t| .Ok(heme.vascular.TransportOutput { status: 200u16 }),
-    ) {
-        .Ok(_) => false
-        .Err(heme.vascular.VascularError.InvalidRequest { .. }) => true
-        .Err(_) => false
-    }
-    assert crlf_blocked
+    provide { std.sys.Clock.Test } {
+        let crlf_blocked = match try client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders\r\nX-Inject: 1"),
+            .None,
+            .None,
+            .None,
+            |_ep, _u, _h, _b, _t| .Ok(heme.vascular.TransportOutput { status: 200u16 }),
+        ) {
+            .Ok(_) => false
+            .Err(heme.vascular.VascularError.InvalidRequest { .. }) => true
+            .Err(_) => false
+        }
+        assert crlf_blocked
 
-    let resp = client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders").with_query("limit=5"),
-        .None,
-        .None,
-        .None,
-        2_000u64,
-        |ep, _u, _h, _b, _t| {
-            if ep == "primary-east" {
-                .Ok(heme.vascular.TransportOutput { status: 503u16, latency_ns: 1_000_000u64 })
-            } else {
-                .Ok(heme.vascular.TransportOutput {
-                    status: 200u16,
-                    body: std.bytes.of_str("backup-ok"),
-                    latency_ns: 1_000_000u64,
-                })
-            }
-        },
-    )?
-    assert resp.status == 200u16 && resp.endpoint_id == "backup-west" && resp.attempts == 2u64
+        let resp = client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders").with_query("limit=5"),
+            .None,
+            .None,
+            .None,
+            |ep, _u, _h, _b, _t| {
+                if ep == "primary-east" {
+                    .Ok(heme.vascular.TransportOutput { status: 503u16 })
+                } else {
+                    .Ok(heme.vascular.TransportOutput {
+                        status: 200u16,
+                        body: std.bytes.of_str("backup-ok"),
+                    })
+                }
+            },
+        )?
+        assert resp.status == 200u16 && resp.endpoint_id == "backup-west" && resp.attempts == 2u64
 
-    // DrainCoordinator in Draining MUST reject outbound calls before touching transport
-    let drain = heme.lifecycle.DrainCoordinator.new()
-    drain.mark_starting()?
-    drain.mark_ready()?
-    drain.begin_drain()?
-    let transport_called = false
-    let drain_rejected = match try client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders"),
-        .None,
-        .Some(drain),
-        .None,
-        3_000u64,
-        |_ep, _u, _h, _b, _t| {
-            transport_called = true
-            .Ok(heme.vascular.TransportOutput { status: 200u16 })
-        },
-    ) {
-        .Ok(_) => false
-        .Err(heme.vascular.VascularError.Draining) => true
-        .Err(_) => false
+        // DrainCoordinator in Draining MUST reject outbound calls before touching transport
+        let drain = heme.lifecycle.DrainCoordinator.new()
+        drain.mark_starting()?
+        drain.mark_ready()?
+        drain.begin_drain()?
+        let transport_called = false
+        let drain_rejected = match try client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders"),
+            .None,
+            .Some(drain),
+            .None,
+            |_ep, _u, _h, _b, _t| {
+                transport_called = true
+                .Ok(heme.vascular.TransportOutput { status: 200u16 })
+            },
+        ) {
+            .Ok(_) => false
+            .Err(heme.vascular.VascularError.Draining) => true
+            .Err(_) => false
+        }
+        assert drain_rejected && !transport_called
     }
-    assert drain_rejected && !transport_called
-    let _ = client.close_pool()
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 /// (`namespace heme.vascular`).
 ///
 /// Engineering summary: wraps outbound URL SSRF enforcement, graceful-drain rejection, cascade
-/// priority shedding, AIMD concurrency limits, circuit-breaker/bulkhead/pool saturation, and
+/// priority shedding, AIMD concurrency limits, circuit-breaker/bulkhead/per-endpoint saturation, and
 /// upstream HTTP transport failures into a single classified `VascularError`.
 namespace heme.vascular
 
@@ -17,7 +17,7 @@ pub enum VascularError {
     ShedByCascade { priority: str }
     ConcurrencyLimited
     BulkheadRejected { code: str }
-    PoolExhausted { endpoint: str }
+    EndpointSaturated { endpoint: str }
     NoHealthyEndpoints
     CircuitOpen { endpoint: str }
     UpstreamFailed { endpoint: str, status: u16, class: heme.core.ErrorClass, message: str }
@@ -36,7 +36,7 @@ pub fn VascularError.code(err: VascularError) -> str {
         .ShedByCascade { .. } => "VASC_SHED_BY_CASCADE"
         .ConcurrencyLimited => "VASC_CONCURRENCY_LIMITED"
         .BulkheadRejected { code } => code.clone()
-        .PoolExhausted { .. } => "VASC_POOL_EXHAUSTED"
+        .EndpointSaturated { .. } => "VASC_ENDPOINT_SATURATED"
         .NoHealthyEndpoints => "VASC_NO_HEALTHY_ENDPOINTS"
         .CircuitOpen { .. } => "VASC_CIRCUIT_OPEN"
         .UpstreamFailed { .. } => "VASC_UPSTREAM_FAILED"
@@ -54,7 +54,7 @@ impl heme.core.ClassifyError for VascularError {
             .ShedByCascade { .. }
             | .ConcurrencyLimited
             | .BulkheadRejected { .. }
-            | .PoolExhausted { .. } => .Overloaded
+            | .EndpointSaturated { .. } => .Overloaded
             .Draining
             | .NoHealthyEndpoints
             | .CircuitOpen { .. } => .Transient
@@ -74,7 +74,7 @@ impl heme.core.ClassifyError for VascularError {
             | .ShedByCascade { .. }
             | .ConcurrencyLimited
             | .BulkheadRejected { .. }
-            | .PoolExhausted { .. } => .Local
+            | .EndpointSaturated { .. } => .Local
             .DeadlineExceeded
             | .NoHealthyEndpoints
             | .CircuitOpen { .. }
@@ -93,11 +93,11 @@ pub fn VascularError.to_heme_error(err: VascularError) -> heme.core.HemeError {
         .InvalidRequest { reason } => reason.clone()
         .SsrfBlocked { reason } => reason.clone()
         .Draining => "outbound client is draining; new requests rejected"
-        .DeadlineExceeded => "outbound request deadline already exceeded"
+        .DeadlineExceeded => "outbound request deadline exceeded"
         .ShedByCascade { priority } => "outbound request shed by cascade containment (priority=$priority)"
         .ConcurrencyLimited => "outbound AIMD concurrency limit reached"
         .BulkheadRejected { code: c } => "outbound bulkhead rejected request ($c)"
-        .PoolExhausted { endpoint } => "outbound connection pool exhausted for endpoint $endpoint"
+        .EndpointSaturated { endpoint } => "outbound concurrency limit reached for endpoint $endpoint"
         .NoHealthyEndpoints => "no healthy outbound endpoints available"
         .CircuitOpen { endpoint } => "circuit breaker open for endpoint $endpoint"
         .UpstreamFailed { endpoint, status, message, .. } => "upstream $endpoint returned status $status: $message"
