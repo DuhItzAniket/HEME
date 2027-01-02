@@ -1079,7 +1079,11 @@ test "property: token_budget conserves capacity across random spend, refund, and
             let child = b.narrow(child_cap)?
             assert child.capacity() <= b.capacity()
             assert child.remaining() <= b.remaining()
-            assert child.spent() + child.remaining() == child.capacity()
+            assert child.spent() == 0u64 && child.remaining() == child.capacity()
+            // No spend/refund sequence lifts a child above what its parent could still afford.
+            let _ = child.try_spend(tape.pick(cap + 50u64))
+            child.refund(tape.pick(2u64 * cap + 50u64))
+            assert child.remaining() <= b.remaining()
         }
         assert b.remaining() <= b.capacity()
         assert b.spent() + b.remaining() == b.capacity()
@@ -1255,4 +1259,169 @@ test "regression CORE-27: ServiceMeta custom std.Json rejects empty, overlong, a
         std.json.Bad { .. } => true
     }
     assert bad_ver && bad_env
+}
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+test "CORE-10: a narrowed budget starts unspent and can never be refunded above its parent's balance" {
+    let parent = TokenBudget.new(100u64)?
+    parent.spend(90u64)?
+    let child = parent.narrow(50u64)?
+    assert child.capacity() == 10u64 && child.remaining() == 10u64 && child.spent() == 0u64
+    child.refund(40u64)
+    assert child.remaining() == 10u64
+
+    // An exhausted parent still narrows, to a budget that can never spend.
+    parent.spend(10u64)?
+    let empty = parent.narrow(5u64)?
+    empty.refund(std.u64.MAX)
+    assert empty.is_exhausted() && empty.capacity() == 0u64 && !empty.try_spend(1u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn classify_without_allocating(key: str, value: str) -> (bool, bool) {
+    (is_sensitive_key(key), value_has_credentials(value))
+}
+
+// Names the first table entry that is classified differently from `want`, so a failure is readable.
+priv fn first_misjudged(table: [str], want: bool, as_value: bool) -> str {
+    for i in 0u64..table.len() {
+        let got = if as_value { value_has_credentials(table[i]) } else { is_sensitive_key(table[i]) }
+        if got != want {
+            return "#$i '${table[i]}'"
+        }
+    }
+    ""
+}
+
+test "CORE-01/CORE-02/CORE-05: one table decides which keys are secret" {
+    let secret: [str; 77] = [
+        // Names every package already knew.
+        "authorization", "Authorization_Bearer", "bearer", "jwt", "JWT_SIGNING_KEY", "X-JWT-Assertion",
+        "password", "db_password_3", "passwd", "cookie", "Set-Cookie", "client_secret", "secret",
+        "private_key", "api_key", "X-API-Key", "apikey", "api_key_7", "credential", "oauth-credentials",
+        "session", "session-id", "sessionId", "user_session",
+        "token", "auth.token", "auth.api_token", "auth_token", "authtoken", "accessToken", "csrf_token",
+        // Names that used to be secret only in heme.config.
+        "passphrase", "ssh.passphrase", "access_key", "aws.access_key_id", "encryption_key", "hmac_key",
+        "webhook.hmac", "signing_key", "master_key", "auth_key", "dsn", "POSTGRES_DSN", "tls.private_pem",
+        // Names that used to be secret nowhere.
+        "pwd", "DB_PWD", "dbPwd", "userpwd", "DB_PWD2", "pass", "SMTP_PASS", "smtp.pass", "redisPass",
+        "PGP_KEY", "ssh_key", "tls.key", "account_key", "webhook_keys", "connection_string",
+        "ConnectionString", "db.conn_str", "auth", "proxy.auth", "REDIS_AUTH", "pin", "user.pin", "pin_code",
+        "password_pin", "otp", "mfa_otp", "keys.private", "auth.tokens", "api_tokens", "secrets.window",
+        "input.api_tokens", "max_api_tokens", "context.user_sessions",
+    ]
+    assert first_misjudged(secret, true, false) == ""
+
+    let public: [str; 57] = [
+        "", "...", "region", "server.port", "database.host", "database.url", "route", "status",
+        "max_tokens", "ai.max_tokens", "maxTokens", "MAX_TOKENS", "prompt_tokens", "total_tokens",
+        "tokens_used", "tokens_per_minute", "token_budget", "token_count", "token_bucket", "tokenizer",
+        "tokenizer_path", "Tokenization.mode",
+        "session_ttl", "ai.session_ttl", "session.timeout", "session_timeout_ms", "max_sessions",
+        "active_sessions", "max_concurrent_sessions", "jwt_ttl", "cookie_max_age", "password_length", "secret_max_bytes",
+        "private_ttl", "cache.private_ttl", "private_network", "is_private", "allow_private",
+        "bypass", "by_pass", "passthrough", "pass_through", "compass", "passenger", "first_passage",
+        "pinned", "pin_version", "spinner", "opinion", "author", "authority", "auth.enabled", "require_auth",
+        "key", "routing_key", "partition.key", "tls.key_path",
+    ]
+    assert first_misjudged(public, false, false) == ""
+}
+
+test "CORE-01: a credential inside a value is found whatever the key is called" {
+    // Assembled here so that secret scanners do not mistake this file for a leaked key.
+    let pem = "PRIVATE KEY"
+    let secret: [str; 18] = [
+        "postgres://app:hunter2@db/prod",
+        "redis://:hunter2@cache:6379",
+        "mysql://root:S3CR3T@db/x",
+        "https://ghp_token@github.com/o/r.git",
+        "connecting to amqp://u:p@mq/vhost now",
+        "amqps://app:pa/ss?w#d@mq:5671/",
+        "https://x.test/cb?next=redis://:pw@cache",
+        "https://x.test/v1?api_key=abc",
+        "https://x.test/v1?page=2&access_token=abc",
+        "host=db user=app password=hunter2",
+        "host=db password = 'hunter2'",
+        "Server=db;User Id=sa;Pwd=hunter2;",
+        "Server=db;Password=hunter2",
+        "db://h/x?PASSWORD=h",
+        "-----BEGIN $pem-----\nMIIE",
+        "-----BEGIN RSA $pem-----\nMIIE",
+        "session=abc123; theme=dark",
+        "AccountKey=Zm9v;EndpointSuffix=core",
+    ]
+    assert first_misjudged(secret, true, true) == ""
+    let public: [str; 18] = [
+        "", "hunter2", "postgres://db/prod", "https://api.example.com:443/v1/@scope/pkg", "https://medium.com/@user",
+        "ops@example.com", "mailto:ops@example.com", "see https://x.test/a, mail ops@example.com",
+        "a://", "://", "://@h", "max_tokens=4096", "https://x.test/?page=2&token_count=9", "password=",
+        "password=;user=x", "a=b=c==", "-----BEGIN PUBLIC KEY-----", "café=naïve://ünïcode",
+    ]
+    assert first_misjudged(public, false, true) == ""
+    assert classify_without_allocating("X-Api-Key", "redis://:pw@cache?password=x") == (true, true)
+}
+
+test "property: appending a secret word to any key prefix makes it secret, and classification never traps" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let n = tape.pick(48u64)
+    for _ in 0u64..n {
+        buf.push_byte((tape.pick(95u64) + 32u64).to_u8())
+    }
+    let prefix = buf.into_str_lossy()
+    let _ = is_sensitive_key(prefix)
+    let _ = value_has_credentials(prefix)
+    assert is_sensitive_key("${prefix}_password")
+    assert is_sensitive_key("${prefix}.pwd")
+    assert value_has_credentials("$prefix redis://:pw@h")
+}
+
+test "CORE-01: short password names, array elements, and generation limits classify correctly" {
+    let secret: [str; 14] = [
+        "DB_PW", "pw", "dbPw", "DBPASS", "userpass", "smtppass", "wifi.psk", "db_pswd",
+        "redis.auth.0", "mfa.otp.1", "user.pin.0", "keys.private.0", "REDIS_AUTH_2", "auth.0.1",
+    ]
+    assert first_misjudged(secret, true, false) == ""
+    let public: [str; 9] = [
+        "max_new_tokens", "thinking_tokens", "ai.maxNewTokens", "multipass", "subpass", "auth.0.realm",
+        "pin.0.label", "psktest", "pwm_rate",
+    ]
+    assert first_misjudged(public, false, false) == ""
+}
+
+test "CORE-01: credentials behind brackets, quotes, PGP armor, and raw URL punctuation are found" {
+    let pem = "PRIVATE KEY"
+    let secret: [str; 11] = [
+        "-----BEGIN PGP $pem BLOCK-----\nlQ",
+        "user[password]=hunter2",
+        "a=1&user%5Bpassword%5D=hunter2",
+        "\"password\"=\"hunter2\"",
+        "'pwd' = 'hunter2'",
+        "https://acct.blob.x.test/c?sv=2024&sig=abc%3D",
+        "postgres://app:x<y@db/prod",
+        "postgres://app:x'y@db/prod",
+        "postgres://app:'@db/prod",
+        "postgres://app:a\"b>c`d@db",
+        "url=\"redis://:p>w@cache\"",
+    ]
+    assert first_misjudged(secret, true, true) == ""
+    let public: [str; 8] = [
+        "user[name]=ann", "a[max_tokens]=5", "\"http://h:80\" ops@x.test", "<http://h:80>,ops@x.test",
+        "{\"u\":\"http://h:80\",\"m\":\"ops@x.test\"}", "\"http://h\",\"ops@x.test\"", "design=blue", "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+    ]
+    assert first_misjudged(public, false, true) == ""
+}
+
+test "CORE-01: the scan for an unescaped URL password is long enough and bounded" {
+    let near = std.text.repeat("x", 200u64)
+    let far = std.text.repeat("x", 300u64)
+    assert value_has_credentials("amqp://u:p/$near@mq/$far")
+    assert !value_has_credentials("amqp://u:p/$far@mq")
+    // A digit after the first non-digit does not turn the password back into a port.
+    assert value_has_credentials("postgres://app:x1<y@db")
+    assert !value_has_credentials("kill sig=TERM") && !value_has_credentials("sig=abc")
 }

@@ -69,6 +69,27 @@ pub fn ConfigLayer.overrides(move pairs: Vec<(str, str)>) -> ConfigLayer {
     .OverridePairs { pairs }
 }
 
+/// Settings shared by every `ConfigStore` constructor.
+@derive(Eq)
+pub struct ConfigOptions {
+    /// Ceiling on stored keys (`1..=MAX_CONFIG_KEYS`).
+    pub max_keys: u64 = MAX_CONFIG_KEYS
+    /// Keys that are always secret, whatever they are called. An entry also covers everything below
+    /// it: `"db.creds"` covers `db.creds.0` and `db.creds.user`. Wins over `public_keys`.
+    pub secret_keys: Vec<str> = []
+    /// Exact keys that are never secret, although `heme.core.is_sensitive_key` says so
+    /// (`"jwt_issuer"`, `"oauth.token_url"`). A value that embeds a credential is still masked in
+    /// `render_redacted_summary`.
+    pub public_keys: Vec<str> = []
+    /// Prefix of every environment variable named in `env_bindings`.
+    pub env_prefix: str = ""
+    /// `(variable, config_key)` pairs: `env_prefix + variable` in a `.env` layer is stored as
+    /// `config_key` instead of under its own name. When the variable is named like a credential
+    /// (`DB_PASSWORD`), `config_key` is treated as listed in `secret_keys`, whatever layer supplies
+    /// it, unless `public_keys` lists it.
+    pub env_bindings: Vec<(str, str)> = []
+}
+
 /// Declarative file and environment loading specification for `ConfigStore.load_from_files_and_env`.
 /// Intentionally omits `std.Show` so inline defaults/overrides containing secrets are never printed.
 @derive(Eq)
@@ -79,16 +100,34 @@ pub struct FileLoadSpec {
     pub dotenv_path: Option<str> = .None
     pub dotenv_optional: bool = false
     pub env_prefix: str = ""
+    /// Variables read as `env_prefix + name` and stored under `name` exactly as written here. They
+    /// override a TOML key only if the spelling is identical; use `env_bindings` otherwise.
     pub env_keys: Vec<str> = []
     pub overrides: Vec<(str, str)> = []
     pub max_keys: u64 = MAX_CONFIG_KEYS
+    /// `(variable, config_key)` pairs that let the environment and the `.env` file override other
+    /// layers: with `env_prefix: "APP_"`, `("SERVER_PORT", "server.port")` stores
+    /// `APP_SERVER_PORT` from either place as `server.port`.
+    pub env_bindings: Vec<(str, str)> = []
+    /// See `ConfigOptions.secret_keys`.
+    pub secret_keys: Vec<str> = []
+    /// See `ConfigOptions.public_keys`.
+    pub public_keys: Vec<str> = []
 }
 
 priv struct ConfigEntry {
     priv value: str
     priv source: str
     priv kind: ConfigSourceKind
-    priv is_secret: bool
+    priv layer: u64
+}
+
+/// Records that a TOML layer declared `key` as an array, so an empty array is not a missing key.
+priv struct ArrayShape {
+    priv key: str
+    priv len: u64
+    priv source: str
+    priv layer: u64
 }
 
 /// Layered, HashDoS-safe configuration store backed by `std.SecureMap`.
@@ -98,66 +137,38 @@ priv struct ConfigEntry {
 pub struct ConfigStore {
     priv entries: std.SecureMap<str, ConfigEntry>
     priv key_order: Vec<str>
+    priv arrays: Vec<ArrayShape>
+    /// Index of the layer being applied; entries of lower layers may be replaced by shape.
+    priv layer: u64
     priv max_keys: u64
+    priv secret_keys: Vec<str>
+    priv public_keys: Vec<str>
 }
 
 // ---------------------------------------------------------------------------
 // Key classification, lexical validation & duration parsing helpers
 // ---------------------------------------------------------------------------
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+/// Returns `true` when `key` is named like a credential. Alias of `heme.core.is_sensitive_key`, the
+/// one classifier shared with `heme.plasma`, `heme.observability`, and `heme.memory`. A store also
+/// honours its own `secret_keys` / `public_keys`; ask `ConfigStore.is_secret_key` for that answer.
+pub fn is_sensitive_config_key(key: str) -> bool {
+    heme.core.is_sensitive_key(key)
 }
 
-priv fn contains_ci_ascii(haystack: str, needle_lower: str) -> bool {
-    let hn = haystack.len()
-    let nn = needle_lower.len()
-    if nn == 0u64 { return true }
-    if nn > hn { return false }
-    let lim = hn - nn + 1u64
-    for start in 0u64..lim {
-        let matched = for j in 0u64..nn {
-            if ascii_lower_byte(haystack.byte(start + j)) != needle_lower.byte(j) {
-                break false
-            }
-        } else { true }
-        if matched { return true }
+priv fn list_contains(list: Vec<str>, key: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == key {
+            return true
+        }
     }
     false
 }
 
-/// Returns `true` when `key` matches any known credential/secret naming pattern
-/// (ASCII case-insensitive). Keys returning `true` cannot be read via plaintext `get_str` /
-/// `require_str` and are automatically masked as `<REDACTED>` in `render_redacted_summary`.
-pub fn is_sensitive_config_key(key: str) -> bool {
-    contains_ci_ascii(key, "secret")
-        || contains_ci_ascii(key, "password")
-        || contains_ci_ascii(key, "passwd")
-        || contains_ci_ascii(key, "passphrase")
-        || contains_ci_ascii(key, "token")
-        || contains_ci_ascii(key, "api_key")
-        || contains_ci_ascii(key, "apikey")
-        || contains_ci_ascii(key, "api-key")
-        || contains_ci_ascii(key, "access_key")
-        || contains_ci_ascii(key, "access-key")
-        || contains_ci_ascii(key, "encryption_key")
-        || contains_ci_ascii(key, "encryption-key")
-        || contains_ci_ascii(key, "private_key")
-        || contains_ci_ascii(key, "private-key")
-        || contains_ci_ascii(key, "private_pem")
-        || contains_ci_ascii(key, "private")
-        || contains_ci_ascii(key, "hmac")
-        || contains_ci_ascii(key, "auth_key")
-        || contains_ci_ascii(key, "auth-key")
-        || contains_ci_ascii(key, "credential")
-        || contains_ci_ascii(key, "authorization")
-        || contains_ci_ascii(key, "bearer")
-        || contains_ci_ascii(key, "jwt")
-        || contains_ci_ascii(key, "cookie")
-        || contains_ci_ascii(key, "session")
-        || contains_ci_ascii(key, "signing_key")
-        || contains_ci_ascii(key, "master_key")
-        || contains_ci_ascii(key, "dsn")
+/// Returns `true` when `key` lies strictly below `prefix` (`prefix.` is a proper prefix of `key`).
+priv fn is_below(key: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    key.len() > plen + 1u64 && key.byte(plen) == '.' && std.text.starts_with(key, prefix)
 }
 
 priv fn is_blank_str(s: str) -> bool {
@@ -290,46 +301,79 @@ pub fn parse_duration_ns(raw: str) -> Option<u64> {
 // Internal store insertion & TOML flattening helpers
 // ---------------------------------------------------------------------------
 
-priv fn has_canonical_array_index_after(key: str, prefix: str) -> bool {
-    let plen = prefix.len()
-    let klen = key.len()
-    if klen < plen + 2u64 {
-        return false
-    }
-    for i in 0u64..plen {
-        if key.byte(i) != prefix.byte(i) {
-            return false
-        }
-    }
-    if key.byte(plen) != '.' {
-        return false
-    }
-    let start = plen + 1u64
-    let first = key.byte(start)
-    if first == '0' {
-        return start + 1u64 == klen || key.byte(start + 1u64) == '.'
-    }
-    if first < '1' || first > '9' {
-        return false
-    }
-    let i = start + 1u64
-    while i < klen && key.byte(i) >= '0' && key.byte(i) <= '9' {
+/// Returns `true` when `key[from..]` starts with a canonical array index (`0`, `12`, not `01`)
+/// that ends the key or is followed by `.`.
+priv fn has_index_at(key: str, from: u64) -> bool {
+    let n = key.len()
+    let i = from
+    while i < n && key.byte(i) >= '0' && key.byte(i) <= '9' {
         i = i + 1u64
     }
-    i == klen || key.byte(i) == '.'
+    let digits = i - from
+    digits > 0u64 && (digits == 1u64 || key.byte(from) != '0') && (i == n || key.byte(i) == '.')
 }
 
-priv fn prune_array_prefix(mut store: ConfigStore, prefix: str) {
+/// Removes everything earlier layers stored below `prefix`, and at `prefix` itself when `own` is
+/// set. Entries written by the layer being applied stay.
+priv fn drop_earlier(mut store: ConfigStore, prefix: str, own: bool) {
+    if store.layer == 0u64 {
+        return
+    }
     let kept = Vec.with_capacity<str>(store.key_order.len())
     for i in 0u64..store.key_order.len() {
         let k = store.key_order[i]
-        if has_canonical_array_index_after(k, prefix) {
+        let hit = (own && k == prefix) || is_below(k, prefix)
+        let earlier = hit && match store.entries.get_view_str(k) {
+            .Some(e) => e.layer < store.layer
+            .None => true
+        }
+        if earlier {
             let _ = store.entries.remove(k)
         } else {
             kept.push(k.clone())
         }
     }
     store.key_order = move kept
+
+    let layer = store.layer
+    store.arrays.retain { a => a.layer >= layer || !(a.key == prefix || is_below(a.key, prefix)) }
+}
+
+/// Resolves shape conflicts above `key`: a scalar that an earlier layer stored at a parent path is
+/// replaced, and so is an earlier array when `key` does not address one of its elements.
+priv fn replace_earlier_parents(mut store: ConfigStore, key: str) {
+    if store.layer == 0u64 {
+        return
+    }
+    for i in 1u64..key.len() {
+        if key.byte(i) != '.' {
+            continue
+        }
+        let parent = key[0u64..i]
+        let scalar = match store.entries.get_view_str(parent) {
+            .Some(e) => e.layer < store.layer
+            .None => false
+        }
+        let array = match find_array(store, parent) {
+            .Some(at) => store.arrays[at].layer < store.layer && !has_index_at(key, i + 1u64)
+            .None => false
+        }
+        if array {
+            drop_earlier(mut store, parent, true)
+        } else if scalar {
+            let _ = store.entries.remove(parent)
+            store.key_order.retain { k => k != parent }
+        }
+    }
+}
+
+priv fn find_array(store: ConfigStore, key: str) -> Option<u64> {
+    for i in 0u64..store.arrays.len() {
+        if store.arrays[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 priv fn put_entry(
@@ -348,18 +392,19 @@ priv fn put_entry(
         issues.push(key, "configuration value exceeds max bytes or contains NUL", source)
         return
     }
+    drop_earlier(mut store, key, false)
+    replace_earlier_parents(mut store, key)
     let exists = store.entries.contains_str(key)
     if !exists && store.entries.len() >= store.max_keys {
         fail ConfigError.KeyLimitExceeded { max: store.max_keys }
     }
-    let is_sec = is_sensitive_config_key(key)
     store.entries.insert(
         key.clone(),
         ConfigEntry {
             value: value.clone(),
             source: source.clone(),
             kind,
-            is_secret: is_sec,
+            layer: store.layer,
         },
     )
     if !exists {
@@ -401,13 +446,31 @@ priv fn flatten_toml_value(
             put_entry(mut store, prefix, raw, source, .Toml, mut issues)?
         }
         toml.Value.Array { items } => {
-            prune_array_prefix(mut store, prefix)
+            if !is_valid_config_key(prefix) {
+                issues.push("", "invalid configuration key syntax or length", source)
+                return
+            }
+            drop_earlier(mut store, prefix, true)
+            replace_earlier_parents(mut store, prefix)
+            if store.arrays.len() >= store.max_keys {
+                fail ConfigError.KeyLimitExceeded { max: store.max_keys }
+            }
+            store.arrays.push(ArrayShape {
+                key: prefix.clone(),
+                len: items.len(),
+                source: source.clone(),
+                layer: store.layer,
+            })
             for i in 0u64..items.len() {
                 let child = "$prefix.$i"
                 flatten_toml_value(items[i], child, depth + 1u64, source, mut store, mut issues)?
             }
         }
         toml.Value.Table { entries } => {
+            if prefix.len() > 0u64 {
+                // Tables merge with earlier tables, but replace an earlier scalar or array.
+                replace_earlier_parents(mut store, "$prefix.")
+            }
             for i in 0u64..entries.len() {
                 let k = entries[i].key
                 let child = if prefix.len() == 0u64 { k.clone() } else { "$prefix.$k" }
@@ -458,6 +521,7 @@ priv fn apply_dotenv_layer(
     mut store: ConfigStore,
     label: str,
     content: str,
+    options: ConfigOptions,
     mut issues: ConfigValidationReport,
 ) fails { ConfigError } {
     let src = if label.len() > 0u64 { "dotenv:$label" } else { "dotenv" }
@@ -476,7 +540,16 @@ priv fn apply_dotenv_layer(
         .Some(entries) => {
             for entry in move entries {
                 let config.dotenv.Entry { key, value, .. } = move entry
-                put_entry(mut store, key, value, src, .DotEnv, mut issues)?
+                let bound = false
+                for i in 0u64..options.env_bindings.len() {
+                    if "${options.env_prefix}${options.env_bindings[i].0}" == key {
+                        put_entry(mut store, options.env_bindings[i].1, value, src, .DotEnv, mut issues)?
+                        bound = true
+                    }
+                }
+                if !bound {
+                    put_entry(mut store, key, value, src, .DotEnv, mut issues)?
+                }
             }
         }
         .None => ()
@@ -487,6 +560,35 @@ priv fn apply_dotenv_layer(
 // Public `ConfigStore` constructors
 // ---------------------------------------------------------------------------
 
+priv fn validate_options(options: ConfigOptions) fails { ConfigError } {
+    if options.max_keys == 0u64 || options.max_keys > MAX_CONFIG_KEYS {
+        fail ConfigError.InvalidConfig { reason: "max_keys must be in 1..=MAX_CONFIG_KEYS" }
+    }
+    for i in 0u64..options.public_keys.len() {
+        if list_contains(options.secret_keys, options.public_keys[i]) {
+            fail ConfigError.InvalidConfig { reason: "key is in both secret_keys and public_keys: ${options.public_keys[i]}" }
+        }
+    }
+    for i in 0u64..options.env_bindings.len() {
+        if !is_valid_config_key(options.env_bindings[i].0) || !is_valid_config_key(options.env_bindings[i].1) {
+            fail ConfigError.InvalidConfig { reason: "env_bindings entries need a variable name and a configuration key" }
+        }
+    }
+}
+
+/// `secret_keys` plus every key bound to a credential-named variable: storing `DB_PASSWORD` as
+/// `db.login` must not lose the only hint that the value is a secret.
+priv fn secret_keys_with_bindings(options: ConfigOptions) -> Vec<str> {
+    let keys = options.secret_keys.clone()
+    for i in 0u64..options.env_bindings.len() {
+        if heme.core.is_sensitive_key(options.env_bindings[i].0)
+            && !list_contains(options.public_keys, options.env_bindings[i].1) {
+            keys.push(options.env_bindings[i].1.clone())
+        }
+    }
+    keys
+}
+
 /// Constructs a `ConfigStore` from pure in-memory `layers` in precedence order (later layers win),
 /// enforcing `max_keys` (`1..=MAX_CONFIG_KEYS`) and accumulating all layer syntax/key issues.
 pub fn ConfigStore.from_layers_with_limit(
@@ -494,17 +596,36 @@ pub fn ConfigStore.from_layers_with_limit(
     layers: Vec<ConfigLayer>,
     max_keys: u64,
 ) -> ConfigStore fails { ConfigError } {
-    if max_keys == 0u64 || max_keys > MAX_CONFIG_KEYS {
-        fail ConfigError.InvalidConfig { reason: "max_keys must be in 1..=MAX_CONFIG_KEYS" }
-    }
+    ConfigStore.from_layers_with_options(key, layers, ConfigOptions { max_keys })?
+}
+
+/// Constructs a `ConfigStore` from pure in-memory `layers` in precedence order, with explicit
+/// secret and public keys, environment bindings for `.env` layers, and a key ceiling.
+///
+/// A later layer replaces what an earlier layer stored at the same key, including its shape: a
+/// scalar replaces an array or table, an array replaces a scalar, table, or array as a whole, and a
+/// table replaces a scalar or array. Two tables merge key by key. Single array elements can be
+/// overridden by index (`nodes.0`). `EnvMap`, `Defaults`, and `OverridePairs` already hold
+/// configuration keys, so `env_bindings` does not apply to them.
+pub fn ConfigStore.from_layers_with_options(
+    key: std.crypto.SipKey,
+    layers: Vec<ConfigLayer>,
+    options: ConfigOptions,
+) -> ConfigStore fails { ConfigError } {
+    validate_options(options)?
     let store = ConfigStore {
         entries: heme.core.secure_map_with_key<str, ConfigEntry>(key),
         key_order: Vec.new<str>(),
-        max_keys,
+        arrays: Vec.new<ArrayShape>(),
+        layer: 0u64,
+        max_keys: options.max_keys,
+        secret_keys: secret_keys_with_bindings(options),
+        public_keys: options.public_keys.clone(),
     }
     let issues = ConfigValidationReport.new()
 
     for i in 0u64..layers.len() {
+        store.layer = i
         match layers[i] {
             .Defaults { pairs } => {
                 for j in 0u64..pairs.len() {
@@ -515,7 +636,7 @@ pub fn ConfigStore.from_layers_with_limit(
                 apply_toml_layer(mut store, label, content, mut issues)?
             }
             .DotEnvText { label, content } => {
-                apply_dotenv_layer(mut store, label, content, mut issues)?
+                apply_dotenv_layer(mut store, label, content, options, mut issues)?
             }
             .EnvMap { pairs } => {
                 for j in 0u64..pairs.len() {
@@ -549,16 +670,27 @@ pub fn ConfigStore.from_layers(
 
 /// Loads layered configuration from host files and environment variables via Blood's `std.sys.Fs`,
 /// `std.sys.Env`, and official `pkg/config` (`config.Loader`), in strict precedence order:
-/// `defaults` -> `toml_path` -> `dotenv_path` -> `env_prefix + env_keys` -> `overrides`.
+/// `defaults` -> `toml_path` -> `dotenv_path` -> `env_prefix + env_keys` and `env_bindings` ->
+/// `overrides`.
+///
+/// Precedence applies per key, and keys are compared exactly as spelled. An environment variable or
+/// `.env` line named `APP_SERVER_PORT` is a different key from TOML's `server.port` and does not
+/// override it unless `spec.env_bindings` connects the two. Unbound `.env` names are stored
+/// verbatim, prefix included; `env_keys` names are stored without the prefix.
 ///
 /// Accumulates file-read and syntax issues across all configured sources before failing.
 pub fn ConfigStore.load_from_files_and_env(
     key: std.crypto.SipKey,
     spec: FileLoadSpec,
 ) -> ConfigStore needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
-    if spec.max_keys == 0u64 || spec.max_keys > MAX_CONFIG_KEYS {
-        fail ConfigError.InvalidConfig { reason: "max_keys must be in 1..=MAX_CONFIG_KEYS" }
+    let options = ConfigOptions {
+        max_keys: spec.max_keys,
+        secret_keys: spec.secret_keys.clone(),
+        public_keys: spec.public_keys.clone(),
+        env_prefix: spec.env_prefix.clone(),
+        env_bindings: spec.env_bindings.clone(),
     }
+    validate_options(options)?
 
     // Validate host sources through official `config.Loader` to accumulate all I/O & syntax issues.
     let loader = config.Loader.new().with_defaults(spec.defaults.clone())
@@ -658,13 +790,19 @@ pub fn ConfigStore.load_from_files_and_env(
         }
         .None => ()
     }
-    if spec.env_keys.len() > 0u64 {
+    if spec.env_keys.len() > 0u64 || spec.env_bindings.len() > 0u64 {
         let env_pairs = Vec.new<(str, str)>()
         for i in 0u64..spec.env_keys.len() {
             let k = spec.env_keys[i]
             let full = "${spec.env_prefix}$k"
             match std.sys.Env.var(full) {
                 .Some(v) => env_pairs.push((k.clone(), move v))
+                .None => ()
+            }
+        }
+        for i in 0u64..spec.env_bindings.len() {
+            match std.sys.Env.var("${spec.env_prefix}${spec.env_bindings[i].0}") {
+                .Some(v) => env_pairs.push((spec.env_bindings[i].1.clone(), move v))
                 .None => ()
             }
         }
@@ -675,7 +813,7 @@ pub fn ConfigStore.load_from_files_and_env(
     if spec.overrides.len() > 0u64 {
         layers.push(ConfigLayer.overrides(spec.overrides.clone()))
     }
-    ConfigStore.from_layers_with_limit(key, layers, spec.max_keys)?
+    ConfigStore.from_layers_with_options(key, layers, options)?
 }
 
 // ---------------------------------------------------------------------------
@@ -701,12 +839,45 @@ pub fn ConfigStore.source_of(store: ConfigStore, key: str) -> Option<view str> f
     }
 }
 
-/// Returns `true` iff `key` is classified as a secret key (either in `store` or by name).
-pub fn ConfigStore.is_secret_key(store: ConfigStore, key: str) -> bool {
-    match store.entries.get_view_str(key) {
-        .Some(entry) => entry.is_secret
-        .None => is_sensitive_config_key(key)
+/// Returns the number of elements of the array at `key`, or `.None` when no layer provides one.
+///
+/// This tells an explicitly empty array (`.Some(0)`, which `contains` cannot see) from a setting
+/// nobody configured. Read the elements as `key.0`, `key.1`, and so on. Elements supplied by index
+/// from non-TOML layers count as long as they are contiguous.
+pub fn ConfigStore.array_len(store: ConfigStore, key: str) -> Option<u64> {
+    let declared: Option<u64> = match find_array(store, key) {
+        .Some(at) => .Some(store.arrays[at].len)
+        .None => .None
     }
+    let n = declared ?? 0u64
+    while has_node(store, "$key.$n") {
+        n = n + 1u64
+    }
+    if declared is .None && n == 0u64 { .None } else { .Some(n) }
+}
+
+/// Returns `true` when any scalar, table, or array exists at `path`.
+priv fn has_node(store: ConfigStore, path: str) -> bool {
+    if store.entries.contains_str(path) {
+        return true
+    }
+    for i in 0u64..store.key_order.len() {
+        if is_below(store.key_order[i], path) {
+            return true
+        }
+    }
+    find_array(store, path) is .Some(_)
+}
+
+/// Returns `true` iff `key` is secret in this store: listed in (or below an entry of)
+/// `secret_keys`, or named like a credential and not listed in `public_keys`.
+pub fn ConfigStore.is_secret_key(store: ConfigStore, key: str) -> bool {
+    for i in 0u64..store.secret_keys.len() {
+        if key == store.secret_keys[i] || is_below(key, store.secret_keys[i]) {
+            return true
+        }
+    }
+    heme.core.is_sensitive_key(key) && !list_contains(store.public_keys, key)
 }
 
 /// Returns all stored key names in deterministic insertion order.
@@ -715,19 +886,19 @@ pub fn ConfigStore.keys(store: ConfigStore) -> Vec<str> {
 }
 
 /// Reads an optional non-secret string configuration value.
-/// Fails closed with `ConfigError.SecretKeyPlaintextDenied` if `key` matches a secret pattern
-/// so credentials must always flow through `get_secret` / `require_secret` (`std.Redacted<str>`).
+/// Fails closed with `ConfigError.SecretKeyPlaintextDenied` if `is_secret_key(key)`, so credentials
+/// must always flow through `get_secret` / `require_secret` (`std.Redacted<str>`). Every typed
+/// getter follows the same rule.
+///
+/// Only the key is judged here. A connection URL such as `database.url` is masked in
+/// `render_redacted_summary` when it contains a password, but this function still returns it; read
+/// it with `get_secret`, or list it in `secret_keys` to enforce that.
 pub fn ConfigStore.get_str(store: ConfigStore, key: str) -> Option<str> fails { ConfigError } {
-    if is_sensitive_config_key(key) {
+    if store.is_secret_key(key) {
         fail ConfigError.SecretKeyPlaintextDenied { key: key.clone() }
     }
     match store.entries.get_view_str(key) {
-        .Some(entry) => {
-            if entry.is_secret {
-                fail ConfigError.SecretKeyPlaintextDenied { key: key.clone() }
-            }
-            .Some(entry.value.clone())
-        }
+        .Some(entry) => .Some(entry.value.clone())
         .None => .None
     }
 }
@@ -1039,9 +1210,14 @@ priv fn push_escaped_summary_value(mut out: std.bytes.Bytes, raw: str) {
     }
 }
 
-/// Renders a deterministic, secret-masked configuration summary listing every key, its masked or
-/// control-escaped value, and its winning source layer. Any key matching `is_sensitive_config_key`
-/// is ALWAYS rendered as `<REDACTED>` (never echoing length or content).
+/// Renders a deterministic configuration summary listing every key, its masked or control-escaped
+/// value, and its winning source layer, plus one `key = []` line per empty array.
+///
+/// A value is replaced by `<REDACTED>` (never echoing length or content) when `is_secret_key(key)`
+/// or when the value itself contains a credential (`heme.core.value_has_credentials`): a URL with a
+/// password such as `DATABASE_URL`, a `password=...` connection string, or a PEM private key. A bare
+/// secret under an innocent name cannot be recognised and is printed: list such keys in
+/// `secret_keys`.
 pub fn ConfigStore.render_redacted_summary(store: ConfigStore) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0u64..store.key_order.len() {
@@ -1050,7 +1226,7 @@ pub fn ConfigStore.render_redacted_summary(store: ConfigStore) -> str {
             .Some(entry) => {
                 out.push_str(k)
                 out.push_str(" = ")
-                if entry.is_secret || is_sensitive_config_key(k) {
+                if store.is_secret_key(k) || heme.core.value_has_credentials(entry.value) {
                     out.push_str("<REDACTED>")
                 } else {
                     push_escaped_summary_value(mut out, entry.value)
@@ -1060,6 +1236,14 @@ pub fn ConfigStore.render_redacted_summary(store: ConfigStore) -> str {
                 out.push_str(")\n")
             }
             .None => ()
+        }
+    }
+    for i in 0u64..store.arrays.len() {
+        if store.array_len(store.arrays[i].key) == .Some(0u64) {
+            out.push_str(store.arrays[i].key)
+            out.push_str(" = [] (source: ")
+            out.push_str(store.arrays[i].source)
+            out.push_str(")\n")
         }
     }
     out.into_str_lossy()

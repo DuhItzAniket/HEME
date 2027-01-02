@@ -17,7 +17,7 @@ In plain engineering terms, `heme.test` provides five deterministic building blo
 2. **Reproducible PRNG & Pure Virtual Clock (`rng.blood`):** `DeterministicRng` (full-period SplitMix64 with unbiased `next_bounded`/`next_range`, `next_bool_bps`, `from_label`, `next_sip_key`, and `fork`) paired with `TestClock` (pure sans-I/O monotonic virtual clock with saturating `advance`/`advance_ms`, backward-jump rejection in `set`, and `deadline_after`/`is_expired`).
 3. **Deterministic Fault & Latency Injectors (`fault.blood`):** Closed-ADT `FaultMode` (`AlwaysOk`, `FailFirstN`, `FailEveryN`, `FailSequence`, `FailAfterN`, `AlwaysFail`), stateful zero-alloc `FaultScript` (exact `total_calls == total_failures + total_successes` conservation), `LatencySchedule` (`Constant`, `SpikeEveryN`, `Ramp`), and `LatencyScript` (overflow-free RTT sequences without `sleep()`).
 4. **Validated HEME Fixture Builders (`fixtures.blood`):** `FixtureBuilder` constructing deterministic `std.crypto.SipKey`, `heme.plasma.PrincipalRef`, `heme.plasma.RequestContext`, read-only/read-write `heme.capabilities.FsScope`, and HTTPS-only `heme.capabilities.NetScope`.
-5. **Curated Adversarial Security Corpora (`fixtures.blood`):** `SecurityVectors` providing ready-to-loop red-team payloads (`ssrf_urls`, `path_escapes`, `hostile_headers`, `sql_injections`, `json_bombs`, `sensitive_keys`) drawn from Project HEME's Wave 6 red-team and black-box audits.
+5. **Curated Adversarial Security Corpora (`fixtures.blood`):** `SecurityVectors` providing ready-to-loop red-team payloads (`ssrf_urls`, `path_escapes`, `hostile_headers`, `sql_injections`, `json_bombs`, `sensitive_keys`, `public_keys`) drawn from Project HEME's Wave 6 red-team and black-box audits.
 
 ---
 
@@ -109,14 +109,15 @@ All exported symbols live in `namespace heme.test`.
 
 ### 5.4 Fixtures & Adversarial Security Vectors (`packages/test/src/fixtures.blood`)
 
-- **`pub struct FixtureBuilder`** (`@derive(Copy, Eq, Show)`): `new(seed)`, `with_fs_max_bytes(max_bytes)`, `sip_key`, `principal(subject, tenant)`, `request_context(corr_id, tenant, subject, deadline_ns)`, `scoped_fs(root)`, `scoped_fs_read_only(root)`, `scoped_https(hosts)`.
+- **`pub struct FixtureBuilder`** (`@derive(Copy, Eq, Show)`): `new(seed)`, `with_fs_max_bytes(max_bytes)`, `sip_key`, `principal(subject, tenant)`, `request_context(corr_id, tenant, subject, deadline_ns)` (a tenant without a subject fails `InvalidConfig`, because a tenant belongs to a principal), `scoped_fs(root)`, `scoped_fs_read_only(root)`, `scoped_https(hosts)`.
 - **`pub struct SecurityVectors`** (`@derive(Copy, Eq, Show)`):
   - `SecurityVectors.ssrf_urls() -> Vec<str>` (15 hostile URLs: IMDS, loopback, RFC 1918, IPv6/IPv4-mapped, hex/int/octal IP, HTTP downgrade, WHATWG backslash differentials)
   - `SecurityVectors.path_escapes() -> Vec<str>` (16 hostile paths: POSIX/Windows traversal, UNC, drive letters, NTFS ADS, Windows reserved devices `CONIN$`/`CONOUT$`/`CLOCK$`/`COM0`/`LPT0`, NUL smuggling)
   - `SecurityVectors.hostile_headers() -> Vec<str>` (9 hostile headers: CRLF, bare CR/LF, leading/trailing OWS, NUL, non-ASCII, `U+2028`, `U+202E`)
   - `SecurityVectors.sql_injections() -> Vec<str>` (6 hostile SQL identifier strings)
   - `SecurityVectors.json_bombs(nest_depth: u64) -> Vec<str>` (5 hostile JSON payloads: clamped nesting bomb, top-level & nested duplicate keys, lone UTF-16 surrogate, trailing garbage)
-  - `SecurityVectors.sensitive_keys() -> Vec<str>` (8 credential/secret key names)
+  - `SecurityVectors.sensitive_keys() -> Vec<str>` (31 credential names that `heme.plasma`, `heme.observability`, `heme.memory`, and `heme.config` must refuse or mask)
+  - `SecurityVectors.public_keys() -> Vec<str>` (18 look-alikes such as `max_tokens` and `session_ttl` that must stay readable)
 
 ---
 
@@ -208,7 +209,7 @@ blood test --engine native packages/test
 blood test --guard packages/test
 ```
 
-Suite coverage (`packages/test/src/test_tests.blood`, **9 tests** across all 4 engines):
+Suite coverage (`packages/test/src/test_tests.blood`, **10 tests** across all 4 engines):
 - `TestError` `ClassifyError` mapping & `InjectedFault` class preservation.
 - `DeterministicRng` cross-instance determinism (`0`, `u64.MAX`, `from_label`), bounds validation, `BasisPoints` probabilities, `fork`, and `deterministic_sip_key`.
 - `TestClock` monotonicity, `ClockBackwards` rejection, `u64.MAX` saturation, and deadline expiry.

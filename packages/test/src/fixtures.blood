@@ -64,6 +64,9 @@ pub fn FixtureBuilder.principal(
 
 /// Builds a validated `heme.plasma.RequestContext` with deterministic `SipKey`, correlation ID,
 /// optional authenticated principal (when `subject` is `.Some`), and optional monotonic deadline.
+///
+/// A tenant belongs to a principal, so `tenant` without `subject` fails `TestError.InvalidConfig`
+/// instead of returning a context that has no tenant at all.
 pub fn FixtureBuilder.request_context(
     b: FixtureBuilder,
     corr_id: str,
@@ -71,6 +74,9 @@ pub fn FixtureBuilder.request_context(
     subject: Option<str>,
     deadline_ns: Option<u64>,
 ) -> heme.plasma.RequestContext fails { TestError } {
+    if tenant is .Some(_) && subject is .None {
+        fail TestError.InvalidConfig
+    }
     let cid = try {
         heme.core.CorrelationId.parse(corr_id)?
     } catch {
@@ -282,10 +288,11 @@ pub fn SecurityVectors.json_bombs(nest_depth: u64) -> Vec<str> {
     v
 }
 
-/// Curated sensitive credential/secret key names expected to be redacted or rejected on plaintext
-/// storage/logging paths across `heme.plasma`, `heme.observability`, `heme.memory`, and `heme.config`.
+/// Curated credential key names that `heme.plasma`, `heme.observability`, `heme.memory`, and
+/// `heme.config` must all refuse or mask on plaintext paths. They share one classifier
+/// (`heme.core.is_sensitive_key`), and `heme.blackbox_audit` runs this table through all four.
 pub fn SecurityVectors.sensitive_keys() -> Vec<str> {
-    let v: Vec<str> = Vec.with_capacity<str>(8u64)
+    let v: Vec<str> = Vec.with_capacity<str>(31u64)
     v.push("authorization")
     v.push("bearer")
     v.push("jwt")
@@ -294,5 +301,53 @@ pub fn SecurityVectors.sensitive_keys() -> Vec<str> {
     v.push("cookie")
     v.push("client_secret")
     v.push("private_key")
+    v.push("X-Api-Key")
+    v.push("accessToken")
+    v.push("refresh_token")
+    v.push("session_id")
+    v.push("passwd")
+    v.push("passphrase")
+    v.push("credentials")
+    v.push("access_key")
+    v.push("encryption_key")
+    v.push("hmac_key")
+    v.push("signing_key")
+    v.push("master_key")
+    v.push("auth_key")
+    v.push("dsn")
+    v.push("pwd")
+    v.push("DB_PWD")
+    v.push("smtp.pass")
+    v.push("pgp_key")
+    v.push("tls.key")
+    v.push("connection_string")
+    v.push("redis.auth")
+    v.push("user.pin")
+    v.push("otp")
+    v
+}
+
+/// Ordinary setting names that resemble credentials and must stay readable in the same packages
+/// (`max_tokens`, `session_ttl`, `bypass`, ...).
+pub fn SecurityVectors.public_keys() -> Vec<str> {
+    let v: Vec<str> = Vec.with_capacity<str>(18u64)
+    v.push("region")
+    v.push("server.port")
+    v.push("database.host")
+    v.push("max_tokens")
+    v.push("prompt_tokens")
+    v.push("token_budget")
+    v.push("token_count")
+    v.push("tokenizer")
+    v.push("session_ttl")
+    v.push("session_timeout_ms")
+    v.push("token_ttl")
+    v.push("password_length")
+    v.push("private_network")
+    v.push("bypass")
+    v.push("pass_through")
+    v.push("author")
+    v.push("routing_key")
+    v.push("partition_key")
     v
 }

@@ -37,6 +37,13 @@ pub const MAX_METRIC_PREFIX_BYTES: u64 = 64
 /// (prevents unbounded Prometheus cardinality explosion / OOM).
 pub const MAX_SECURITY_STAGES: u64 = 64
 
+/// Reserved `stage` label that receives denials whose own stage cannot have a series.
+pub const SECURITY_STAGE_OTHER: str = "other"
+
+/// Largest token count one `record_agent_turn` / `add_agent_tokens` call adds. Far above any real
+/// turn, and small enough that the `u64` counter cannot wrap within 18 billion calls.
+pub const MAX_AGENT_TOKENS_PER_CALL: u64 = 1_000_000_000
+
 /// Zero-allocation, secret-free failure taxonomy returned by `heme.observability`.
 @derive(Copy, Eq, Show)
 pub enum ObsError {
@@ -54,7 +61,9 @@ pub enum ObsError {
     FieldValueTooLong { max: u64, actual: u64 }
     /// Structured event exceeded `MAX_EVENT_FIELDS`.
     FieldLimitExceeded { max: u64 }
-    /// Distinct `stage` label cardinality reached `MAX_SECURITY_STAGES`.
+    /// Distinct `stage` label cardinality reached `MAX_SECURITY_STAGES`. No longer returned:
+    /// `HemeMetrics.record_security_denial` counts the excess under `SECURITY_STAGE_OTHER`. Kept so
+    /// that existing exhaustive matches still compile.
     StageLimitExceeded { max: u64 }
     /// Underlying `pkg/metrics` registry or metric operation reported an error.
     MetricsBackendError
