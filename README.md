@@ -10,6 +10,15 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/LICENSE-MIT-262626?style=flat-square&labelColor=0a0a0a" alt="MIT License" /></a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/DuhItzAniket/HEME/releases/download/v0.1.0/HEME_film_1080p_captions.mp4"><img src="docs/assets/heme-film.jpg" alt="Watch the HEME film: one request travels through the libraries (1:57, captioned)" width="85%" /></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://github.com/DuhItzAniket/HEME/releases/download/v0.1.0/HEME_film_1080p_captions.mp4">Watch the film</a></strong> (1:57, with sound and captions, 64 MB). It follows one request through the libraries.<br />
+  <strong>Warning: flashing red lights.</strong> Please skip it if you are sensitive to them.
+</p>
+
 ---
 
 **HEME** is a set of 27 libraries for building reliable services and AI agents in the [Blood programming language](https://blood-lang.org/): circuit breakers, rate and concurrency limits, authorization, durable workflows, HTTP and LLM clients, and the context that ties them together. Take one or take several. They are written in Blood only, with no FFI, and each declares exactly which host capabilities it can use.

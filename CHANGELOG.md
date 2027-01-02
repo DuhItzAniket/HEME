@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- A short film in the README that follows one request through the libraries. The video is a file of the `v0.1.0` release, so it adds nothing to a clone.
+
 ### Changed
 - **Breaking:** HEME needs Blood `0.0.30`. `0.1.0` is the last version for `0.0.28`.
 - `heme.antibody` and `heme.observability` follow the changed `jwt`, `crypto` and `metrics` packages. Their own interfaces are the same. (BUG-0082)
