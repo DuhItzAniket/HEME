@@ -136,9 +136,19 @@ pub fn WireStream.finish(s: WireStream, model: str, latency_ns: u64) -> ChatResp
 /// What the stream came to, for `ProviderRouter.finish`, also if it failed or broke off. In those
 /// cases the tokens it used so far are billed.
 pub fn WireStream.outcome(s: WireStream, model: str, latency_ns: u64) -> AttemptOutcome {
+    let received = heme.core.saturating_add_u64(s.acc.bytes_len(), s.thinking_bytes)
     match try s.finish(model, latency_ns) {
-        .Ok(resp) => AttemptOutcome.completed(resp)
-        .Err(err) => failed_stream_outcome(s.failure ?? heme.core.ClassifyError.error_class(err), s.usage())
+        .Ok(resp) => {
+            // The response lacks the thinking and the tool calls of an answer that was cut off.
+            let out = AttemptOutcome.completed(resp)
+            out.output_bytes = max_u64(out.output_bytes, received)
+            out
+        }
+        .Err(err) => failed_stream_outcome(
+            s.failure ?? heme.core.ClassifyError.error_class(err),
+            s.usage(),
+            received,
+        )
     }
 }
 

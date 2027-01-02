@@ -387,7 +387,7 @@ test "property: overlapping calls that end in any way and order leave no slot, l
         now = now + 1u64 + tape.pick(4_000_000_000u64)
         if tape.pick(2u64) == 0u64 {
             // A new request each time; the attempts end in reverse order, mixed with new ones.
-            let fresh = Completion { prompt_tokens: c.prompt_tokens, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 0u64, rate_checked: false, saw_retryable: false, last_class: .Transient }
+            let fresh = Completion { prompt_tokens: c.prompt_tokens, max_prompt_tokens: c.max_prompt_tokens, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 0u64, rate_checked: false, saw_retryable: false, last_class: .Transient }
             if (try router.begin(mut fresh, now)) is .Ok(a) {
                 flying.push_linear(move a)
             }
@@ -414,7 +414,7 @@ test "property: overlapping calls that end in any way and order leave no slot, l
 /// Ends `a` in one of the ways a call can end.
 priv fn rt_end(mut r: ProviderRouter, move a: ProviderAttempt, now: u64, mut tape: std.Tape) {
     let used = tape.pick(1_500u64)
-    let c = Completion { prompt_tokens: 12u64, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 1u64, rate_checked: true, saw_retryable: false, last_class: .Transient }
+    let c = Completion { prompt_tokens: 12u64, max_prompt_tokens: 3_000u64, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 1u64, rate_checked: true, saw_retryable: false, last_class: .Transient }
     let outcome = match tape.pick(6u64) {
         0u64 => {
             r.abandon(move a, used)
@@ -680,4 +680,112 @@ test "callers with tiny deadlines cannot open a healthy provider's breaker for e
         }
         assert router.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Open)
     }
+}
+
+/// A prompt of 40 + 5 bytes and 512 output tokens: see `max_prompt_tokens`.
+priv const HELLO_MOST_TOKENS: u64 = 45u64 + 2_048u64 + 2u64 * 64u64 + 512u64
+
+test "BUG-0179: an absurd token count is billed as what the call can have used" {
+    let req = make_simple_req("Hello")?
+    for outcome_kind in 0u64..3u64 {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64)?
+        match outcome_kind {
+            0u64 => {
+                let resp = make_ok_resp("m", "ok", std.u64.MAX, std.u64.MAX, 1u64)
+                let _ = router.finish(mut c, move a, AttemptOutcome.completed(resp), 2_000u64)?
+            }
+            1u64 => {
+                // A stream that reports nonsense and breaks off.
+                let stream = WireStream.new(.OpenAiChat)
+                let pushed = try stream.push(std.bytes.of_str(
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9000000000,\"completion_tokens\":9000000000,\"total_tokens\":18000000000}}\n\n",
+                ))
+                let _ = router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)?
+                assert pushed is .Ok(_)
+            }
+            _ => router.abandon(move a, std.u64.MAX)
+        }
+        assert router.tokens_billed() == HELLO_MOST_TOKENS
+        assert router.tokens_remaining() == 100_000u64 - HELLO_MOST_TOKENS
+        assert router.total_clamped() == 1u64
+        let reported = if outcome_kind == 1u64 { 18_000_000_000u64 } else { std.u64.MAX }
+        assert router.tokens_clamped() == reported - HELLO_MOST_TOKENS
+        // Other users are still served.
+        let next = Completion.new(req, .None)?
+        assert rt_begin_error(mut router, mut next, 3_000u64) is .None
+    }
+}
+
+test "BUG-0179: a count that the call can explain is billed in full" {
+    let router = build_two_provider_router(1_000_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let _ = router.finish(mut c, move a, AttemptOutcome.completed(make_ok_resp("m", "ok", HELLO_MOST_TOKENS, 0u64, 1u64)), 2_000u64)?
+    assert router.tokens_billed() == HELLO_MOST_TOKENS && router.total_clamped() == 0u64
+
+    // A provider that ignores `max_output_tokens` is paid for the text it delivered.
+    let long = std.text.repeat("x", 20_000u64)
+    let c2 = Completion.new(req, .None)?
+    let b = router.begin(mut c2, 3_000u64)?
+    let _ = router.finish(mut c2, move b, AttemptOutcome.completed(make_ok_resp("m", long, 20u64, 15_000u64, 1u64)), 4_000u64)?
+    assert router.tokens_billed() == HELLO_MOST_TOKENS + 15_020u64 && router.total_clamped() == 0u64
+
+    // Thinking that is sent back is part of the prompt, although `validate` does not count it.
+    let echoed = ChatMessage.assistant("hm")?
+    echoed.provider_echo = .Some(std.text.repeat("t", 50_000u64))
+    req.messages.push(move echoed)
+    req.messages.push(ChatMessage.user("go on")?)
+    let c3 = Completion.new(req, .None)?
+    let d = router.begin(mut c3, 5_000u64)?
+    let _ = router.finish(mut c3, move d, AttemptOutcome.completed(make_ok_resp("m", "ok", 40_000u64, 1u64, 1u64)), 6_000u64)?
+    assert router.total_clamped() == 0u64
+}
+
+test "BUG-0179: names, call ids and tools are part of what a prompt can cost" {
+    let req = make_simple_req("Hello")?
+    let plain = max_prompt_tokens(req, 0u64)
+    req.messages.push(ChatMessage.tool_result("call-0001", "ok")?)
+    let with_result = max_prompt_tokens(req, 0u64)
+    assert with_result == plain + 64u64 + 9u64
+    req.tools.push(ToolSchemaSpec.new("lookup", "d", "{}")?)
+    assert max_prompt_tokens(req, 0u64) == with_result + 64u64 + 6u64
+}
+
+test "BUG-0179: output that the response leaves out still pays for an overrun" {
+    let req = make_simple_req("Hello")?
+    let part = std.text.repeat("x", 20_000u64)
+    let cases: Vec<(WireFormat, str)> = [
+        // Thinking of a finished answer.
+        (.AnthropicMessages, std.text.join([
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"", part.clone(), "\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":20,\"output_tokens\":15000}}\n\n",
+        ], "")),
+        // A tool call that was cut off, and so is dropped.
+        (.OpenAiChat, std.text.join([
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"", part.clone(), "\"}}]},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":15000,\"total_tokens\":15020}}\n\n",
+        ], "")),
+    ]
+    for (format, body) in cases {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64)?
+        let stream = WireStream.new(format)
+        let pushed = try stream.push(std.bytes.of_str(body))
+        let _ = router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)?
+        assert pushed is .Ok(_)
+        assert router.tokens_billed() == 15_020u64 && router.total_clamped() == 0u64
+    }
+
+    // The same for an answer that came whole.
+    let router = build_two_provider_router(100_000u64, "us-east")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let resp = make_ok_resp("m", "ok", 20u64, 15_000u64, 1u64)
+    resp.provider_echo = .Some(std.text.join(["[{\"type\":\"thinking\",\"thinking\":\"", part, "\"}]"], ""))
+    let _ = router.finish(mut c, move a, AttemptOutcome.completed(resp), 2_000u64)?
+    assert router.tokens_billed() == 15_020u64 && router.total_clamped() == 0u64
 }

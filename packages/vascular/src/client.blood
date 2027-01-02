@@ -319,6 +319,9 @@ pub struct TransportOutput {
     pub body: Vec<u8> = []
     /// Where the response came from, if the transport followed redirects away from the given URL.
     pub final_url: Option<str> = .None
+    /// The transport gave up on the rest of a body that was too long. Only meant for answers with a
+    /// failure status, whose body does not decide the result of the call.
+    pub body_truncated: bool = false
 }
 
 /// Failure returned by an inline transport callback supplied to `VascularHandle.execute_with_transport`.
@@ -329,6 +332,9 @@ pub struct TransportError {
     /// Set when only this endpoint is at fault although `class` is not retryable, such as an expired
     /// certificate: the call then moves on to another endpoint and the breaker counts the failure.
     pub endpoint_fault: bool = false
+    /// Set when the endpoint did answer, with a status that is no failure, but the answer cannot be
+    /// used, such as a body over the limit. It counts on the breaker like a 4xx answer.
+    pub endpoint_answered: bool = false
 }
 
 /// Constructs a retryable `Timeout` `TransportError`.
@@ -1013,7 +1019,8 @@ priv linear struct AttemptGuard {
 priv enum AttemptVerdict {
     /// A 2xx or 3xx response.
     Succeeded
-    /// A 4xx response: the endpoint works, the request was refused.
+    /// A 4xx response, or a body over the limit: the endpoint works, the call does not. Lets a half-open breaker close, but
+    /// is no sample for a closed one.
     Answered
     /// No answer within a full attempt budget.
     TimedOut
@@ -1122,7 +1129,15 @@ priv fn finish_attempt(
     match verdict {
         .Succeeded => { let _ = st.breakers.record_success(endpoint, move ticket, done_ns) }
         .TimedOut | .Failed => { let _ = st.breakers.record_failure(endpoint, move ticket, done_ns) }
-        .Answered | .Unjudged => st.breakers.record_ignored(endpoint, move ticket)
+        // A half-open breaker asks whether the endpoint answers again, and a 4xx does. A closed one
+        // watches the failure rate, and anyone who can send bad requests can cause 4xx: counted as
+        // successes, they would dilute the rate and keep a failing endpoint in use.
+        .Answered => if ticket.was_half_open() {
+            let _ = st.breakers.record_success(endpoint, move ticket, done_ns)
+        } else {
+            st.breakers.record_ignored(endpoint, move ticket)
+        }
+        .Unjudged => st.breakers.record_ignored(endpoint, move ticket)
     }
 }
 
@@ -1170,12 +1185,39 @@ priv fn attempt_budget(cfg: VascularConfig, now_ns: u64, deadline_ns: u64) -> u6
 priv fn judge_error(err: TransportError, budget_ns: u64, full_budget_ns: u64) -> AttemptVerdict {
     if err.endpoint_fault {
         .Failed
+    } else if err.endpoint_answered {
+        .Answered
     } else if err.class == .Timeout {
         if budget_ns >= full_budget_ns - full_budget_ns / 10u64 { .TimedOut } else { .Unjudged }
     } else if err.class.is_retryable() {
         .Failed
     } else {
         .Unjudged
+    }
+}
+
+/// Keeps what a caller may need of an answer with a failure status.
+priv fn failed_answer_of(endpoint: str, move out: TransportOutput) -> FailedAnswer needs { std.sys.Clock } {
+    let TransportOutput { status, headers, body, final_url: _, body_truncated } = move out
+    let too_long = body.len() > MAX_FAILED_BODY_BYTES
+    let retry_after_ns: Option<u64> = .None
+    for i in 0u64..headers.len() {
+        if eq_ci_ascii(headers[i].0, "retry-after") {
+            // Seconds or an HTTP date. A date is compared with this host's wall clock.
+            retry_after_ns = match http.parse_retry_after_ns(headers[i].1) {
+                .Some(ns) => .Some(std.num.min(ns, MAX_RETRY_AFTER_NS))
+                .None => .None
+            }
+            break
+        }
+    }
+    FailedAnswer {
+        endpoint_id: endpoint.clone(),
+        status,
+        headers,
+        body: if too_long { body.slice(0u64, MAX_FAILED_BODY_BYTES) } else { body },
+        body_truncated: body_truncated || too_long,
+        retry_after_ns,
     }
 }
 
@@ -1320,6 +1362,7 @@ priv fn run_attempts(
     let attempts = 0u64
     let load = CallLoad.Unknown
     let outcome: Result<OutboundResponse, VascularError> = .Err(VascularError.DeadlineExceeded)
+    let last_answer: Option<FailedAnswer> = .None
 
     while attempts < max_tries {
         let sent_ns = std.sys.Clock.now()
@@ -1374,19 +1417,24 @@ priv fn run_attempts(
                     break
                 }
                 load = CallLoad.Congested
-                let class = classify_http_status(out.status)
+                let status = out.status
+                let class = classify_http_status(status)
+                let answer = failed_answer_of(endpoint, move out)
+                last_answer = .Some(answer.clone())
                 outcome = .Err(if attempts == 1u64 {
                     VascularError.UpstreamFailed {
                         endpoint,
-                        status: out.status,
+                        status,
                         class,
-                        message: "upstream returned HTTP ${out.status}",
+                        message: "upstream returned HTTP $status",
+                        answer,
                     }
                 } else {
                     VascularError.AllAttemptsExhausted {
                         attempts,
                         last_class: class,
-                        last_message: "upstream $endpoint returned HTTP ${out.status}",
+                        last_message: "upstream $endpoint returned HTTP $status",
+                        last_answer: .Some(answer),
                     }
                 })
             }
@@ -1406,6 +1454,7 @@ priv fn run_attempts(
                         attempts,
                         last_class: terr.class,
                         last_message: "$endpoint: ${terr.message}",
+                        last_answer: last_answer.clone(),
                     }
                 })
                 if !retryable && !terr.endpoint_fault {
@@ -1474,13 +1523,9 @@ priv fn map_http_client_error(err: http.ClientError) -> TransportError {
         }
         .Response { status, kind, .. } => match kind {
             .BodyTooLarge { seen, max } => {
+                // With a failure status, `http_attempt` returns the answer instead.
                 let message = "response body exceeds max_response_bytes (seen=$seen, max=$max, status=$status)"
-                // A long error page does not change what its status says about the endpoint.
-                if is_transient_http_status(status) {
-                    TransportError.endpoint_fault(classify_http_status(status), message)
-                } else {
-                    TransportError { class: .BudgetExceeded, message }
-                }
+                TransportError { class: .BudgetExceeded, message, endpoint_answered: true }
             }
             .Status => TransportError {
                 class: classify_http_status(status),
@@ -1594,6 +1639,18 @@ priv fn http_attempt(
     loop {
         let resp = match try http.Client.execute(cur) {
             .Ok(r) => r
+            // A long error page does not change what its status says about the endpoint. `http` keeps its
+            // headers, but nothing of a body over the limit.
+            .Err(.Response { status, headers: sent_back, body: page, kind, .. }) if is_transient_http_status(status)
+                && (kind is .BodyTooLarge { .. } || kind is .Status) => {
+                return .Ok(TransportOutput {
+                    status,
+                    headers: collect_response_headers(sent_back),
+                    body: page.clone(),
+                    final_url: .Some(cur.url.clone()),
+                    body_truncated: kind is .BodyTooLarge { .. },
+                })
+            }
             .Err(err) => return .Err(map_http_client_error(err))
         }
         let here = cur.url.clone()

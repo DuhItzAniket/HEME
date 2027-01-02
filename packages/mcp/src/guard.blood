@@ -463,8 +463,10 @@ priv fn settle_output(
 ) -> SettledOutput {
     let bytes_used = heme.core.saturating_add_u64(arg_bytes, tool_result_output_bytes(result))
     let overrun = heme.core.saturating_sub_u64(bytes_used, lease.reserved_bytes())
+    let same_budget = lease.budget_id() == budget.budget_id()
     let within = lease.commit_and_refund(budget, bytes_used)
-    let bytes_charged = heme.core.saturating_add_u64(within, budget.charge_overrun(overrun))
+    let extra = if same_budget { budget.charge_overrun(overrun) } else { 0u64 }
+    let bytes_charged = heme.core.saturating_add_u64(within, extra)
     let withheld = bytes_charged < bytes_used
     SettledOutput {
         result: if withheld {
@@ -632,14 +634,192 @@ pub fn McpGuard.authorize_and_validate(
     }
 }
 
-/// Enforces every admission gate (`INV-MCP-01`..`04`, `07`), acquires a compiler-checked
-/// `linear CapabilityLease` from `tool_budget` (`INV-MCP-05`), executes `handler` exactly once
-/// with the verified `McpCapabilitiesWitness`, and settles the lease.
+/// One admitted tool call, from `McpGuard.begin_tool`. It borrows nothing, so the guard is free for
+/// other calls while the tool runs. `linear`: give it back with `finish_tool` or `abandon_tool`, or
+/// its budget lease stays taken.
+pub linear struct McpToolCall {
+    priv witness: McpCapabilitiesWitness
+    priv arg_bytes: u64
+    priv lease: heme.capabilities.CapabilityLease
+}
+
+/// What the tool may touch. Pass it to the handler.
+pub fn McpToolCall.witness(c: McpToolCall) -> view McpCapabilitiesWitness from { c } { c.witness }
+
+/// An admitted call that also holds a slot and cost units of the caller's tenant, from
+/// `McpGuard.begin_tool_governed`. Give it back with `finish_tool_governed` or
+/// `abandon_tool_governed`.
+pub linear struct McpGovernedToolCall {
+    priv call: McpToolCall
+    priv tenant_lease: heme.t_reg.TenantLease
+}
+
+/// What the tool may touch. Pass it to the handler.
+pub fn McpGovernedToolCall.witness(c: McpGovernedToolCall) -> view McpCapabilitiesWitness from { c } {
+    c.call.witness
+}
+
+priv fn McpGuard.deny(mut g: McpGuard, err: McpError) -> McpError {
+    g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
+    err
+}
+
+priv fn McpGuard.admit(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    now_ns: u64,
+) -> AdmittedCall fails { McpError } {
+    match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
+        .Ok(a) => a
+        .Err(err) => fail g.deny(err)
+    }
+}
+
+/// Reserves the arguments and the tool's minimum output from `tool_budget`.
+priv fn McpGuard.lease_call(
+    mut g: McpGuard,
+    move admitted: AdmittedCall,
+    tool_budget: heme.capabilities.ToolBudget,
+    now_ns: u64,
+) -> McpToolCall fails { McpError } {
+    let reserve_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, admitted.estimated_cost_units)
+    let lease = match try acquire_tool_lease(tool_budget, reserve_bytes, now_ns) {
+        .Ok(l) => l
+        .Err(err) => fail g.deny(err)
+    }
+    McpToolCall { witness: admitted.witness, arg_bytes: admitted.arg_bytes, lease: move lease }
+}
+
+/// Runs every admission gate (`INV-MCP-01`..`04`, `07`) and reserves the call's budget
+/// (`INV-MCP-05`). Does no I/O and keeps no borrow: for a guard behind a lock, hold the lock for this
+/// call, run the tool without it, and lock again for `finish_tool`.
 ///
-/// The handler ran, so its call is spent whether it returned `.Ok` or `.Err`. Bytes are charged by
-/// real size: arguments plus output, or arguments alone after `.Err`. If the budget cannot cover the
-/// output, the call still returns `.Ok`, because the tool took effect, with the budget emptied and
-/// the output replaced by an `isError` notice (`McpDispatchOutcome.output_withheld`).
+/// Fails `QuotaExceeded` for a tool that requires a tenant quota: use `begin_tool_governed`.
+pub fn McpGuard.begin_tool(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    tool_budget: heme.capabilities.ToolBudget,
+    now_ns: u64,
+) -> McpToolCall fails { McpError } {
+    let admitted = g.admit(call_ctx, req, now_ns)?
+    // SEC-12: a tenant quota must not be bypassed silently.
+    if admitted.requires_tenant_quota {
+        fail g.deny(.QuotaExceeded)
+    }
+    g.lease_call(move admitted, tool_budget, now_ns)?
+}
+
+/// Accounts for a call whose tool has run. `tool_budget` must be the one given to `begin_tool`; no
+/// other budget is charged, and output beyond the reservation is then withheld.
+///
+/// The call is spent whatever `result` is. Bytes are charged by real size: arguments plus output, or
+/// arguments alone after `.Err`, which is passed on. If the budget cannot cover the output, the
+/// outcome is still `.Ok`, because the tool took effect, with the budget emptied and the output
+/// replaced by an `isError` notice (`McpDispatchOutcome.output_withheld`).
+pub fn McpGuard.finish_tool(
+    mut g: McpGuard,
+    move call: McpToolCall,
+    tool_budget: heme.capabilities.ToolBudget,
+    move result: Result<mcp.Tool.Result, McpError>,
+) -> McpDispatchOutcome fails { McpError } {
+    let McpToolCall { witness, arg_bytes, lease } = move call
+    match move result {
+        .Ok(tool_result) => {
+            let settled = settle_output(move lease, tool_budget, arg_bytes, move tool_result)
+            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
+            McpDispatchOutcome {
+                bytes_used: settled.bytes_used,
+                bytes_charged: settled.bytes_charged,
+                output_withheld: settled.withheld,
+                result: settled.result,
+                audit: witness.audit.clone(),
+                file_audit: witness.file_audit.clone(),
+                json_stats: witness.json_stats,
+                quota_charged: 0u64,
+            }
+        }
+        .Err(err) => {
+            let _ = lease.commit_and_refund(tool_budget, arg_bytes)
+            fail g.deny(err)
+        }
+    }
+}
+
+/// Gives `call` back without a result, when nobody waits for the tool any longer. The tool may have
+/// run, so this costs the same as a failed call.
+pub fn McpGuard.abandon_tool(mut g: McpGuard, move call: McpToolCall, tool_budget: heme.capabilities.ToolBudget) {
+    let McpToolCall { arg_bytes, lease, .. } = move call
+    let _ = lease.commit_and_refund(tool_budget, arg_bytes)
+    let _ = g.deny(.ToolExecutionFailed)
+}
+
+/// `begin_tool` that also takes a concurrency slot and the tool's `estimated_cost_units` from the
+/// quota of the caller's own tenant. If the quota refuses, the budget reservation is given back.
+pub fn McpGuard.begin_tool_governed(
+    mut g: McpGuard,
+    call_ctx: McpCallContext,
+    req: McpDispatchRequest,
+    tool_budget: heme.capabilities.ToolBudget,
+    mut governor: heme.t_reg.QuotaGovernor,
+    now_ns: u64,
+) -> McpGovernedToolCall fails { McpError } {
+    let admitted = g.admit(call_ctx, req, now_ns)?
+    let tenant_id = match admitted.tenant_id {
+        .Some(t) => t.clone()
+        .None => match try resolve_tenant_for_quota(call_ctx) {
+            .Ok(t) => t
+            .Err(err) => fail g.deny(err)
+        }
+    }
+    let cost = admitted.estimated_cost_units
+    let call = g.lease_call(move admitted, tool_budget, now_ns)?
+    match governor.try_admit(tenant_id, cost) {
+        .Ok(tenant_lease) => McpGovernedToolCall { call: move call, tenant_lease: move tenant_lease }
+        .Err(_) => {
+            let McpToolCall { lease, .. } = move call
+            lease.release(tool_budget)
+            fail g.deny(.QuotaExceeded)
+        }
+    }
+}
+
+/// `finish_tool` for a governed call: frees the tenant's slot, while its cost units stay spent
+/// whatever `result` is. `governor` must be the one given to `begin_tool_governed`; another one
+/// ignores the call, and the slot stays taken.
+pub fn McpGuard.finish_tool_governed(
+    mut g: McpGuard,
+    move call: McpGovernedToolCall,
+    tool_budget: heme.capabilities.ToolBudget,
+    mut governor: heme.t_reg.QuotaGovernor,
+    move result: Result<mcp.Tool.Result, McpError>,
+) -> McpDispatchOutcome fails { McpError } {
+    let McpGovernedToolCall { call: inner, tenant_lease } = move call
+    let quota_charged = tenant_lease.reserved_cost()
+    governor.complete(move tenant_lease)
+    let done = g.finish_tool(move inner, tool_budget, move result)?
+    done.quota_charged = quota_charged
+    done
+}
+
+/// `abandon_tool` for a governed call. The tenant's slot is free at once, even if the tool still runs.
+pub fn McpGuard.abandon_tool_governed(
+    mut g: McpGuard,
+    move call: McpGovernedToolCall,
+    tool_budget: heme.capabilities.ToolBudget,
+    mut governor: heme.t_reg.QuotaGovernor,
+) {
+    let McpGovernedToolCall { call: inner, tenant_lease } = move call
+    governor.complete(move tenant_lease)
+    g.abandon_tool(move inner, tool_budget)
+}
+
+/// Runs one call from start to end: `begin_tool`, `handler` exactly once with the verified
+/// `McpCapabilitiesWitness`, `finish_tool`.
+///
+/// Borrows the guard until `handler` returns. With a guard that several sessions share, use the two
+/// steps instead, or a slow tool makes all of them wait.
 @inline
 pub fn McpGuard.dispatch_tool(
     mut g: McpGuard,
@@ -649,63 +829,13 @@ pub fn McpGuard.dispatch_tool(
     now_ns: u64,
     handler: (McpCapabilitiesWitness) -> Result<mcp.Tool.Result, McpError>,
 ) -> McpDispatchOutcome fails { McpError } {
-    let admitted = match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
-        .Ok(a) => a
-        .Err(err) => {
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
-
-    // SEC-12: Tools declaring `requires_tenant_quota == true` MUST be invoked via
-    // `dispatch_tool_governed` — fail closed rather than silently bypassing tenant quotas!
-    if admitted.requires_tenant_quota {
-        g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-        fail McpError.QuotaExceeded
-    }
-
-    let reserve_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, admitted.estimated_cost_units)
-    let lease = match try acquire_tool_lease(tool_budget, reserve_bytes, now_ns) {
-        .Ok(l) => l
-        .Err(err) => {
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
-
-    let audit_copy = admitted.witness.audit.clone()
-    let file_audit_copy = admitted.witness.file_audit.clone()
-    let stats_copy = admitted.witness.json_stats
-    let exec_res = handler(admitted.witness)
-    match move exec_res {
-        .Ok(tool_result) => {
-            let settled = settle_output(move lease, tool_budget, admitted.arg_bytes, move tool_result)
-            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
-            McpDispatchOutcome {
-                bytes_used: settled.bytes_used,
-                bytes_charged: settled.bytes_charged,
-                output_withheld: settled.withheld,
-                result: settled.result,
-                audit: audit_copy,
-                file_audit: file_audit_copy,
-                json_stats: stats_copy,
-                quota_charged: 0u64,
-            }
-        }
-        .Err(err) => {
-            let _ = lease.commit_and_refund(tool_budget, admitted.arg_bytes)
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
+    let call = g.begin_tool(call_ctx, req, tool_budget, now_ns)?
+    let result = handler(call.witness())
+    g.finish_tool(move call, tool_budget, move result)?
 }
 
-/// Enforces every admission gate (`INV-MCP-01`..`04`, `07`), acquires BOTH a compiler-checked
-/// `linear CapabilityLease` from `tool_budget` AND a `linear TenantLease` from
-/// `heme.t_reg.QuotaGovernor` (`INV-MCP-05`), executes `handler` exactly once, and settles both.
-///
-/// An admission failure refunds both leases. Once the handler has run, the tenant's reserved cost
-/// stays spent, whatever it returned, and `tool_budget` is settled as in `dispatch_tool`.
+/// `dispatch_tool` with the tenant quota of `begin_tool_governed`. Borrows the guard and the governor
+/// until `handler` returns.
 @inline
 pub fn McpGuard.dispatch_tool_governed(
     mut g: McpGuard,
@@ -716,71 +846,9 @@ pub fn McpGuard.dispatch_tool_governed(
     now_ns: u64,
     handler: (McpCapabilitiesWitness) -> Result<mcp.Tool.Result, McpError>,
 ) -> McpDispatchOutcome fails { McpError } {
-    let admitted = match try admit_pre_execution(mut g, call_ctx, req, now_ns) {
-        .Ok(a) => a
-        .Err(err) => {
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
-
-    let tenant_id = match admitted.tenant_id {
-        .Some(t) => t
-        .None => match try resolve_tenant_for_quota(call_ctx) {
-            .Ok(t) => t
-            .Err(err) => {
-                g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-                fail err
-            }
-        }
-    }
-
-    let reserve_bytes = heme.core.saturating_add_u64(admitted.arg_bytes, admitted.estimated_cost_units)
-    let cap_lease = match try acquire_tool_lease(tool_budget, reserve_bytes, now_ns) {
-        .Ok(l) => l
-        .Err(err) => {
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
-
-    let tenant_lease = match governor.try_admit(tenant_id, admitted.estimated_cost_units) {
-        .Ok(tl) => tl
-        .Err(_) => {
-            cap_lease.release(tool_budget)
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail McpError.QuotaExceeded
-        }
-    }
-
-    let audit_copy = admitted.witness.audit.clone()
-    let file_audit_copy = admitted.witness.file_audit.clone()
-    let stats_copy = admitted.witness.json_stats
-    let exec_res = handler(admitted.witness)
-    match move exec_res {
-        .Ok(tool_result) => {
-            let settled = settle_output(move cap_lease, tool_budget, admitted.arg_bytes, move tool_result)
-            let quota_charged = tenant_lease.reserved_cost()
-            governor.complete(move tenant_lease)
-            g.total_allowed = heme.core.saturating_add_u64(g.total_allowed, 1u64)
-            McpDispatchOutcome {
-                bytes_used: settled.bytes_used,
-                bytes_charged: settled.bytes_charged,
-                output_withheld: settled.withheld,
-                result: settled.result,
-                audit: audit_copy,
-                file_audit: file_audit_copy,
-                json_stats: stats_copy,
-                quota_charged,
-            }
-        }
-        .Err(err) => {
-            let _ = cap_lease.commit_and_refund(tool_budget, admitted.arg_bytes)
-            governor.complete(move tenant_lease)
-            g.total_denied = heme.core.saturating_add_u64(g.total_denied, 1u64)
-            fail err
-        }
-    }
+    let call = g.begin_tool_governed(call_ctx, req, tool_budget, mut governor, now_ns)?
+    let result = handler(call.witness())
+    g.finish_tool_governed(move call, tool_budget, mut governor, move result)?
 }
 
 /// Bridges a guarded dispatch `Result<McpDispatchOutcome, McpError>` directly back into an

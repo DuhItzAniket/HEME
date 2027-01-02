@@ -97,6 +97,8 @@ Dep { name: "heme.vascular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sched
 | `MAX_OUTBOUND_HEADERS` | `64u64` | Maximum custom headers per request |
 | `MAX_OUTBOUND_HEADER_VALUE_BYTES` | `8_192u64` | Maximum header value length (printable ASCII only) |
 | `MAX_OUTBOUND_BODY_BYTES` | `8_388_608u64` | Maximum request body size (8 MiB) |
+| `MAX_FAILED_BODY_BYTES` | `65_536u64` | Most of a failed answer's body that an error keeps (64 KiB) |
+| `MAX_RETRY_AFTER_NS` | `3_600_000_000_000u64` | Longest wait taken from `Retry-After` (1 h) |
 
 ### 5.2 Configuration (`VascularConfig`)
 
@@ -129,13 +131,15 @@ Set `attempt_timeout_ns` whenever there is more than one endpoint. With `0`, an 
   - `@inline execute_in_ctx_with_transport(req, drain_opt, bulkhead_opt, transport) needs { heme.plasma.Ctx, std.sys.Clock }`
 - `OutboundRequest`: `get`, `post`, `put`, `delete`, `with_query`, `with_header`, `with_priority`, `with_retry_non_idempotent`, `validate`
 - `OutboundResponse`: `status`, `headers`, `body`, `endpoint_id`, `canonical_url`, `attempts`, `elapsed_ns`, `is_ok`, `text`
-- `TransportOutput` (`status`, `headers`, `body`, `final_url`), `TransportError` (`timeout`, `unavailable`, `invalid_input`, `endpoint_fault`)
+- `TransportOutput` (`status`, `headers`, `body`, `final_url`, `body_truncated`), `TransportError` (`timeout`, `unavailable`, `invalid_input`, `endpoint_fault`, and the field `endpoint_answered`)
 - `VascularStats`: call counters and the current `in_flight`
 - Pure builders: `build_outbound_headers`, `build_http_client_request`
 
 ### 5.4 Errors (`src/error.blood`)
 
-`VascularError`: `InvalidConfig`, `InvalidRequest`, `SsrfBlocked`, `Draining`, `DeadlineExceeded`, `ShedByCascade`, `ConcurrencyLimited`, `BulkheadRejected`, `EndpointSaturated`, `NoHealthyEndpoints`, `CircuitOpen`, `UpstreamFailed`, `TransportFailed`, `AllAttemptsExhausted`; with `code(err)` and `to_heme_error(err)`.
+`VascularError`: `InvalidConfig`, `InvalidRequest`, `SsrfBlocked`, `Draining`, `DeadlineExceeded`, `ShedByCascade`, `ConcurrencyLimited`, `BulkheadRejected`, `EndpointSaturated`, `NoHealthyEndpoints`, `CircuitOpen`, `UpstreamFailed`, `TransportFailed`, `AllAttemptsExhausted`; with `code(err)`, `to_heme_error(err)`, `failed_answer(err) -> Option<view FailedAnswer>` and `retry_after_ns(err) -> Option<u64>`.
+
+`FailedAnswer`: `endpoint_id`, `status`, `headers`, `body`, `body_truncated`, `retry_after_ns`, and `header(name)`. See section 11.1.
 
 ---
 
@@ -159,15 +163,18 @@ What an attempt's result does:
 | Result | Breaker | EWMA latency | Next endpoint tried |
 |---|---|---|---|
 | 2xx, 3xx | success | measured time | no |
-| 4xx (except 408/425/429) | ignored | measured time | no |
+| 4xx (except 408/425/429) | closed: not counted; half-open: success | measured time | no |
 | 5xx, 408, 425, 429 | failure | unchanged (a fast error must not attract traffic) | yes |
 | Timeout of a full-length attempt | failure | measured time | yes |
 | Timeout of an attempt cut short | ignored | unchanged | yes, if time is left |
 | Connection failure | failure | unchanged | yes |
 | Rejected certificate, TLS handshake failure, malformed response or redirect | failure | unchanged | yes, but the error class is not retryable |
-| Response too large (status not 5xx/408/425/429), private address, cancelled, invalid request | ignored | unchanged | no |
+| Response too large (status not 5xx/408/425/429) | closed: not counted; half-open: success | measured time | no |
+| Private address, cancelled, invalid request | ignored | unchanged | no |
 
 "Next endpoint" applies to idempotent methods and to requests with `with_retry_non_idempotent(true)`. One call holds one adaptive-concurrency lease for all of its attempts; its final result decides whether the limit grows, shrinks, or stays.
+
+**Why a 4xx counts only for a half-open breaker.** An endpoint that answers 4xx is alive, and that is what a half-open breaker wants to know, so the probe succeeds. A closed breaker watches the share of failures. Anyone who can send bad requests can cause 4xx; if they counted as successes, a stream of them would keep a failing endpoint in use. If a 4xx closes the breaker of an endpoint that is still broken for other requests, the breaker opens again after `min_calls` failures. 408, 425 and 429 are failures in both states. An answer whose body is over `max_response_bytes` is treated like a 4xx: it proves that the endpoint works. A transport of your own says so with `TransportError { ..., endpoint_answered: true }`.
 
 An attempt counts as cut short if it got less than 90% of `attempt_timeout_ns`, or, when that is `0`, less than 90% of the time the call started with or of 0.5 s, whichever is more. So a standby that got only the leftover time is not blamed for it.
 
@@ -251,8 +258,27 @@ Every 3xx is returned to the caller by default. With `max_redirects > 0`, `execu
 - `Draining`, `NoHealthyEndpoints`, `CircuitOpen` -> `Transient`. `DeadlineExceeded` -> `Timeout`.
 - A call that made one attempt fails `UpstreamFailed` (with the status) or `TransportFailed`; after several attempts it fails `AllAttemptsExhausted`. All three keep the class of the last failure.
 - Rejected certificates are `Forbidden` and TLS handshake failures `Internal`: neither tells the caller to retry. A TLS connection that closes abruptly is `Transient`.
-- A body over `max_response_bytes` is `BudgetExceeded`, with the limit in the message. If the status is 5xx, 408, 425, or 429, the status decides instead: the error has that status's class, counts on the breaker, and the next endpoint is tried.
+- A body over `max_response_bytes` is `BudgetExceeded`, with the limit in the message. If the status is 5xx, 408, 425, or 429, the status decides instead: the call fails as for any other answer with that status, counts on the breaker, and the next endpoint is tried.
 - A redirect with an unusable `Location` is `Internal`, a fault of the endpoint and not of the caller.
+
+### 11.1 The upstream's answer and `Retry-After`
+
+An answer with status 408, 425, 429 or 5xx is a failure, but the error keeps it. `err.failed_answer()` gives its status, headers and the first 64 KiB of its body. After several attempts it is the last answer that came, also if the very last attempt got none; `endpoint_id` says whose it is. Other 4xx answers are returned as an `OutboundResponse`, with everything in it.
+
+`err.retry_after_ns()` is the wait the upstream asked for, and `to_heme_error` passes it on as `retry_after_ms`. `Retry-After` may be whole seconds or an HTTP date; a date in the past means `0`. Waits over one hour are shortened to one hour, and a value that is neither is ignored. A date is compared with this host's wall clock, so a wrong clock gives a wrong wait. There is no hint if a later attempt failed for a reason that waiting does not cure, such as a rejected certificate.
+
+```blood
+/// The upstream's own error text and how many milliseconds to wait.
+pub fn explain(err: heme.vascular.VascularError) -> (str, u64) {
+    let wait_ms = err.to_heme_error().retry_after_ms ?? 1_000u64
+    match err.failed_answer() {
+        .Some(answer) => (answer.body.to_str() ?? "", wait_ms)
+        .None => ("", wait_ms)
+    }
+}
+```
+
+Body and headers come from outside. They may hold secrets or text meant to fool whoever reads a log, so printing an error shows only how many headers and bytes there are, and `HemeError` carries none of them. Treat them the same way.
 
 ---
 
@@ -269,7 +295,8 @@ Provide `std.sys.Clock.Test` and advance it inside the transport callback to sim
 - Responses are buffered, not streamed.
 - Without `attempt_timeout_ns`, callers whose deadlines are over 0.5 s but still below what an upstream needs can open its breaker for everyone. Set it to prevent that.
 - `drain_opt` refuses calls once its coordinator drains. Pass `.None` for calls made while serving a request that already holds a `DrainGuard` of the same coordinator, or accepted requests fail during a graceful shutdown.
-- A 4xx answer to a half-open breaker probe neither closes nor reopens the breaker.
+- `DeadlineExceeded` has no `failed_answer`: if the time runs out between two attempts, what the first one answered is lost.
+- A failed answer whose body is longer than `max_response_bytes` keeps its status and headers, but `body` is empty: the HTTP layer drops it.
 - DNS resolution, resolved-address checks, and TLS verification belong to the `http.Client` layer. The layer refuses private addresses at connect time unless `allow_private_ips` is set; `NetScope` sees only the URL.
 
 ---
@@ -307,6 +334,8 @@ See [THREAT_MODEL_HTTP.md](../security/THREAT_MODEL_HTTP.md) for threats, invari
 | `pool_max_size`, `pool_idle_ttl_ns`, `pool_max_lifetime_ns`, `evict_expired_pool_slots`, `close_pool`, `pool_reused`, `pool_*` stats | removed; configure `http.ClientReactorConfig` |
 | `VascularError.PoolExhausted` (`VASC_POOL_EXHAUSTED`) | `EndpointSaturated` (`VASC_ENDPOINT_SATURATED`) |
 | `AllAttemptsExhausted { attempts: 1 }` | `UpstreamFailed` / `TransportFailed` |
+| patterns or values of `UpstreamFailed` and `AllAttemptsExhausted` that list every field | add `answer` and `last_answer`, or `..` in patterns |
+| `TransportFailed` for a 5xx, 408, 425 or 429 with a body over `max_response_bytes` | `UpstreamFailed`, as for a short body |
 
 ---
 
