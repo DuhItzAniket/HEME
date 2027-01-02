@@ -174,7 +174,7 @@ flowchart TD
 - `Deny` resources match without ASCII letter case, because `Secrets/key` and `secrets/key` are the same file on NTFS and default APFS. `Allow` resources match exactly, so this never grants anything. On a case-sensitive filesystem the `Deny` also covers names that differ only in case.
 - Other spellings of a denied name are refused before any rule is read: resources may contain only `[A-Za-z0-9/:._-]`, which excludes `~` (the 8.3 alias `SECRET~1`) and all non-ASCII letters. Files with such names cannot be authorized through this bridge.
 - `Deny secrets/*` covers what is below `secrets`, not an entry called `secrets` itself.
-- The decision is about the path as written. A symlink can still point elsewhere, so open the result with `SafePath.read_text_verified`, or call `SafePath.verify_on_disk` first.
+- The decision is about the path as written. A symlink can still point elsewhere, so open the result with `heme.capabilities_fs.read_text_verified`, or call `heme.capabilities_fs.verify_on_disk` first.
 
 **Network (`authorize_net_url`):**
 

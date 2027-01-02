@@ -35,7 +35,7 @@
    Downstream I/O Adapter (heme.vascular / heme.mcp / app root with .Fs / .Net)
      ├── DNS resolution -> MUST re-invoke NetScope.check_resolved_ip(ip) on
      │   EVERY resolved IP immediately before Net.connect(ip, port)
-     └── OS filesystem open -> SafePath.verify_on_disk first; MUST respect TOCTOU symlink caveats (§4.5)
+     └── OS filesystem open -> heme.capabilities_fs.verify_on_disk first; MUST respect TOCTOU symlink caveats (§4.5)
 ```
 
 ### Adversary Profiles
@@ -61,7 +61,7 @@
 | **T-FS-06** | **Input size / path-length DoS:** Megabyte-long path strings or deeply nested segments | D | **`INV-CAP-06`:** Reject paths exceeding a strict byte cap (e.g., `4096` bytes) and segment-depth cap (e.g., `64` segments) with `CapError.InvalidPath`, preventing pathological allocation. |
 | **T-FS-07** | **Dropping a policy by narrowing:** `root.subscope("secrets")` turns the policy resource `secrets/key.txt` into `key.txt`, which `Deny secrets/*` does not match | E / I | **`INV-CAP-17`:** `FsScope` keeps its constructor's root as the policy root. `SafePath.policy_relative()` is always measured from it, and `heme.immune` authorizes against that value. |
 | **T-FS-08** | **Same path on another drive:** a junction to `D:\srv\app` resolves to a path that looks like `/srv/app` once the drive letter is dropped | E / I | **`INV-CAP-18`:** `FsScope.on_drive` stores the drive, and `verify_canonical` / `contains_canonical` reject every other one. `SafePath.verify_resolved` requires root and target on one drive. **Residual:** a scope built with `FsScope.new` names no drive, so its `verify_canonical` ignores the letter. |
-| **T-FS-09** | **Redirection by symlink or junction**, out of the jail or to another file inside it | E / I | **`INV-CAP-19`:** `SafePath.verify_on_disk` / `read_text_verified` require the resolved target to be exactly `resolved_policy_root/policy_relative`, so a narrowed scope whose own root is a link is refused too; this also holds for files that do not exist yet and for dangling links. The race in §4.5 remains. |
+| **T-FS-09** | **Redirection by symlink or junction**, out of the jail or to another file inside it | E / I | **`INV-CAP-19`:** `heme.capabilities_fs.verify_on_disk` / `read_text_verified` require the resolved target to be exactly `resolved_policy_root/policy_relative`, so a narrowed scope whose own root is a link is refused too; this also holds for files that do not exist yet and for dangling links. The race in §4.5 remains. |
 
 ### 3.2 Network Egress & SSRF Threats (`NetScope` / `SafeTarget`)
 
@@ -90,10 +90,10 @@
 
 ### 4.5 TOCTOU Symlink Race Caveat (Mandatory Disclosure)
 
-`FsScope.resolve_read` / `resolve_write` performs **lexical canonicalization and policy enforcement** only, and `SafePath.verify_on_disk` checks the disk in a step of its own before the open. Neither **can** eliminate OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** when a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and `open()`.
+`FsScope.resolve_read` / `resolve_write` performs **lexical canonicalization and policy enforcement** only, and `heme.capabilities_fs.verify_on_disk` checks the disk in a step of its own before the open. Neither **can** eliminate OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** when a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and `open()`.
 
 **Defense-in-Depth Mitigation Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, app roots):**
-1. OS file-open adapters MUST call `SafePath.verify_on_disk` (or `read_text_verified`, or `verify_resolved` with paths they resolved themselves) immediately before opening. This stops links that already exist. Against someone who swaps entries during the call, prefer `DirFd` + `O_NOFOLLOW` step-by-step traversal (`std.os.DirFd`) on POSIX. (Earlier versions of this document named `std.sys.Fs.physical_path`, which does not exist in Blood `0.0.28`. `std.os.physical_path` does, but needs `ffi`.)
+1. OS file-open adapters MUST call `heme.capabilities_fs.verify_on_disk` (or `read_text_verified`, or `verify_resolved` with paths they resolved themselves) immediately before opening. This stops links that already exist. Against someone who swaps entries during the call, prefer `DirFd` + `O_NOFOLLOW` step-by-step traversal (`std.os.DirFd`) on POSIX. (Earlier versions of this document named `std.sys.Fs.physical_path`, which does not exist in Blood `0.0.28`. `std.os.physical_path` does, but needs `ffi`.)
    As of this writing no other HEME package opens a `SafePath`: `heme.mcp` and `heme.agent` hand the witness to the application's tool handler, so that handler carries this obligation.
 2. On Windows, use `FsScope.on_drive`, and combine it with OS ACLs / AppContainer / container mount isolation when untrusted local processes share the host filesystem.
 3. Never treat pure lexical `FsScope` as a substitute for OS kernel isolation against local untrusted binaries (`SECURITY.md` §3).

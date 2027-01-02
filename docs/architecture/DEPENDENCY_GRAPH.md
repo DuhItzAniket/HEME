@@ -1,6 +1,6 @@
 # Project HEME — Acyclic Module Dependency Graph & Capability Ceilings
 
-> **Status:** describes the 26 libraries in `packages/*` as of 2027-01-02. The manifests are authoritative; `tools/verify_workspace.py` checks acyclicity and capability ceilings on every run.  
+> **Status:** describes the 27 libraries in `packages/*` as of 2027-01-02. The manifests are authoritative; `tools/verify_workspace.py` checks acyclicity and capability ceilings on every run.  
 > **Target Toolchain:** `blood 0.0.28` (`workspace.blood` `toolchain: "0.0.28"`, `members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]`).
 
 ---
@@ -13,11 +13,11 @@ Every package in the Project HEME workspace obeys **five hard graph and capabili
 2. **Explicit `caps` Declaration Mandatory on Every Workspace Member:** Because omitting `caps` on a local Blood `v0.0.28` workspace member grants *all* host capabilities locally (empirically verified in the live `ws_test` probe), **every `packages/*/package.blood` MUST declare `caps: [...]` explicitly**.
 3. **Pure Core Ceiling (`caps: []`):** 17 libraries (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.observability`, `heme.test`, `heme.rbc`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.antibody`, `heme.complement`, `heme.t_reg`, `heme.workflow`, `heme.memory`, `heme.mcp`, and `heme.agent`) declare **`caps: []`** and **`allow_ffi: false`**, so none of them can reach the host. `heme.cytokine` was listed here until 2027-01-02: its public functions always needed the scheduler, which only showed when a project outside the workspace installed it.
 4. **Capability Ceiling Monotonicity:** For every intra-workspace and external dependency edge `A -> B`, `caps(A) ⊇ caps(B)` (aligned with Blood's compiler sandbox in `compiler/drive_core/workspace/authority.blood:98` and `cap_sandbox_tests.blood:1128`, where `std.sys.Signals` maps to `.Process` and `std.tasks` maps to `.Scheduler`).
-5. **Zero Native FFI in All HEME Library Packages (`allow_ffi: false`):** All 26 HEME library packages (`packages/*`) are 100% pure Blood with zero `std.Unsafe` and zero `ffi:` blocks. Production cryptography and TLS (`pkg/crypto/awslc`, `pkg/tls/awslc`, `allow_ffi: true`) are wired exclusively at application roots (`apps/*` or user binaries) via `provide { ... }` and root `workspace.blood` `grants` (per [ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
+5. **Zero Native FFI in All HEME Library Packages (`allow_ffi: false`):** All 27 HEME library packages (`packages/*`) are 100% pure Blood with zero `std.Unsafe` and zero `ffi:` blocks. Production cryptography and TLS (`pkg/crypto/awslc`, `pkg/tls/awslc`, `allow_ffi: true`) are wired exclusively at application roots (`apps/*` or user binaries) via `provide { ... }` and root `workspace.blood` `grants` (per [ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
 
 ---
 
-## 2. Acyclic Workspace Dependency DAG (All 26 Libraries)
+## 2. Acyclic Workspace Dependency DAG (All 27 Libraries)
 
 ```mermaid
 flowchart TD
@@ -28,6 +28,7 @@ flowchart TD
     subgraph L1["Layer 1: Core Primitives, Config, Resilience, Observability & Test Harness (allow_ffi: false)"]
         plasma["heme.plasma\npackages/plasma | caps: []"]
         caps["heme.capabilities\npackages/capabilities | caps: []"]
+        capsfs["heme.capabilities_fs\npackages/capabilities_fs | caps: Fs"]
         cfg["heme.config\npackages/config | caps: Env, Fs"]
         life["heme.lifecycle\npackages/lifecycle | caps: Clock, Process, Scheduler"]
         plt["heme.platelets\npackages/platelets | caps: Clock, Scheduler"]
@@ -66,6 +67,7 @@ flowchart TD
     plasma --> core
     caps --> core
     cfg --> core
+    capsfs --> caps
     life --> core & plasma
     plt --> core & plasma
     obs --> core & plasma
@@ -96,11 +98,11 @@ flowchart TD
     ai --> core & plasma & caps & plt & chemo & treg & neut & mem & agt
 ```
 
-*(Note: Arrows denote "depends on". Every arrow points strictly downward from higher topological rank to lower topological rank — zero back-edges or cycles exist across all 26 libraries.)*
+*(Note: Arrows denote "depends on". Every arrow points strictly downward from higher topological rank to lower topological rank — zero back-edges or cycles exist across all 27 libraries.)*
 
 ---
 
-## 3. Complete Adjacency, Capability Ceiling & FFI Boundary Matrix (All 26 Libraries)
+## 3. Complete Adjacency, Capability Ceiling & FFI Boundary Matrix (All 27 Libraries)
 
 Libraries name their siblings without a source (`Dep { name: "heme.<dep>" }`) and official Blood packages with `.Blood`. `.Path` is not allowed in `packages/*`, because Blood refuses it in a fetched package ([ADR-0001](../decisions/ADR-0001-workspace-and-package-layout.md)).
 
@@ -109,6 +111,7 @@ Libraries name their siblings without a source (`Dep { name: "heme.<dep>" }`) an
 | **0** | L0 | P3 | **`heme.core`** | `packages/core` | `[]` | `[]` | `false` | *(none)* | *(none)* |
 | **1** | L1a | P3 | **`heme.plasma`** | `packages/plasma` | `[]` | `[.Scheduler]` | `false` | `heme.core` | *(none)* |
 | **1** | L1a | P3 | **`heme.capabilities`** | `packages/capabilities` | `[]` | `[.Scheduler]` | `false` | `heme.core` | *(none)* |
+| **2** | L1a | — | **`heme.capabilities_fs`** | `packages/capabilities_fs` | `[.Fs]` | `[.Fs]` | `false` | `heme.capabilities` | *(none)* |
 | **1** | L1a | W7 | **`heme.config`** | `packages/config` | `[.Env, .Fs]` | `[.Env, .Fs]` | `false` | `heme.core` | `config` (`[.Env, .Fs]`), `toml` (`[]`) |
 | **2** | L1b | P3 | **`heme.lifecycle`** | `packages/lifecycle` | `[.Clock, .Process, .Scheduler]` | `[.Clock, .Process, .Scheduler]` | `false` | `heme.core`, `heme.plasma` | *(none)* |
 | **2** | L1b | P3 | **`heme.platelets`** | `packages/platelets` | `[.Clock, .Scheduler]` | `[.Clock, .Scheduler]` | `false` | `heme.core`, `heme.plasma` | `schedule` (`.Clock`), `ratelimit` (`[]`) / `verify` |
@@ -140,23 +143,23 @@ Libraries name their siblings without a source (`Dep { name: "heme.<dep>" }`) an
 
 ## 4. Formal Acyclicity & Capability-Monotonicity Verification
 
-### 4.1 Proof of Acyclicity (Strict Topological Ordering Across All 26 Libraries)
+### 4.1 Proof of Acyclicity (Strict Topological Ordering Across All 27 Libraries)
 
 Assign each package `p` its verified topological rank `R(p)` computed dynamically by `tools/build_docs_site.py` from `packages/*/package.blood`:
 - `R = 0` (`1`): `{ core }`
 - `R = 1` (`3`): `{ plasma, capabilities, config }` — every local dep is in `R = 0 < 1`
-- `R = 2` (`12`): `{ lifecycle, platelets, observability, test, rbc, cytokine, chemokine, neutrophil, macrophage, immune, t_reg, memory }` — every local dep is in `R <= 1 < 2`
+- `R = 2` (`13`): `{ capabilities_fs, lifecycle, platelets, observability, test, rbc, cytokine, chemokine, neutrophil, macrophage, immune, t_reg, memory }` — every local dep is in `R <= 1 < 2`
 - `R = 3` (`5`): `{ complement, workflow, antibody, coagulation, mcp }` — every local dep is in `R <= 2 < 3`
 - `R = 4` (`4`): `{ capillary, vascular, agent, workflow_fs }` — every local dep is in `R <= 3 < 4`
 - `R = 5` (`1`): `{ ai }` — every local dep (`core`, `plasma`, `capabilities`, `platelets`, `chemokine`, `t_reg`, `neutrophil`, `memory`, `agent`) is in `R <= 4 < 5`
 
-Because `R(u) > R(v)` holds strictly for **every** directed edge `(u -> v)` across all 26 libraries, the graph is a **provably acyclic DAG (0 cycles)**.
+Because `R(u) > R(v)` holds strictly for **every** directed edge `(u -> v)` across all 27 libraries, the graph is a **provably acyclic DAG (0 cycles)**.
 
 ### 4.2 Proof of Pure-Core Isolation & Zero-FFI Library Boundary
 
-- **Pure `caps: []` closed subgraph (17 of 26 libraries):** `{ core, plasma, capabilities, observability, test, rbc, chemokine, neutrophil, macrophage, immune, antibody, complement, t_reg, workflow, memory, mcp, agent }`. Every HEME dependency of a package in this set is also in this set.
-- **Capability monotonicity on the 9 effectful libraries:** `heme.cytokine` (`[.Scheduler]`), `heme.workflow_fs` (`[.Fs]`), `heme.config` (`[.Env, .Fs]`), `heme.lifecycle` (`[.Clock, .Process, .Scheduler]`), `heme.platelets` (`[.Clock, .Scheduler]`), `heme.coagulation` (`[.Clock, .Scheduler]`), `heme.ai` (`[.Clock, .Scheduler]`), `heme.capillary` (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), and `heme.vascular` (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) strictly satisfy `caps(consumer) ⊇ caps(dep)` and `R(consumer) > R(dep)` on every edge.
-- **Zero-FFI library guarantee:** All 26 library packages in `packages/*` enforce `allow_ffi: false` (no `ffi:` block, zero `std.Unsafe`). Native `allow_ffi: true` bindings (`pkg/crypto/awslc`, `pkg/tls/awslc`) enter strictly at top-level binaries (`apps/*` or consumer roots) via `provide { ... }` and root `workspace.blood` `grants`.
+- **Pure `caps: []` closed subgraph (17 of 27 libraries):** `{ core, plasma, capabilities, observability, test, rbc, chemokine, neutrophil, macrophage, immune, antibody, complement, t_reg, workflow, memory, mcp, agent }`. Every HEME dependency of a package in this set is also in this set.
+- **Capability monotonicity on the 10 effectful libraries:** `heme.capabilities_fs` (`[.Fs]`), `heme.cytokine` (`[.Scheduler]`), `heme.workflow_fs` (`[.Fs]`), `heme.config` (`[.Env, .Fs]`), `heme.lifecycle` (`[.Clock, .Process, .Scheduler]`), `heme.platelets` (`[.Clock, .Scheduler]`), `heme.coagulation` (`[.Clock, .Scheduler]`), `heme.ai` (`[.Clock, .Scheduler]`), `heme.capillary` (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), and `heme.vascular` (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) strictly satisfy `caps(consumer) ⊇ caps(dep)` and `R(consumer) > R(dep)` on every edge.
+- **Zero-FFI library guarantee:** All 27 library packages in `packages/*` enforce `allow_ffi: false` (no `ffi:` block, zero `std.Unsafe`). Native `allow_ffi: true` bindings (`pkg/crypto/awslc`, `pkg/tls/awslc`) enter strictly at top-level binaries (`apps/*` or consumer roots) via `provide { ... }` and root `workspace.blood` `grants`.
 
 ---
 

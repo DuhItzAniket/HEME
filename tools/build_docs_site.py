@@ -41,6 +41,7 @@ DOMAIN_META: dict[str, tuple[str, str]] = {
 PACKAGE_DOMAIN: dict[str, str] = {
     "core": "A",
     "capabilities": "A",
+    "capabilities_fs": "A",
     "lifecycle": "A",
     "config": "A",
     "observability": "A",
@@ -69,6 +70,7 @@ PACKAGE_DOMAIN: dict[str, str] = {
 
 THREAT_MODEL_LINK: dict[str, str] = {
     "capabilities": "THREAT_MODEL_CAPABILITIES.md",
+    "capabilities_fs": "THREAT_MODEL_CAPABILITIES.md",
     "platelets": "THREAT_MODEL_PLATELETS.md",
     "immune": "THREAT_MODEL_IMMUNE.md",
     "neutrophil": "THREAT_MODEL_IMMUNE.md",

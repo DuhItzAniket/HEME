@@ -1,7 +1,7 @@
 # Getting Started with Project HEME
 
 > **Verified Toolchain:** `anomalyco/blood` `v0.0.28` (`blood 0.0.28`)  
-> **Project Status:** Phases 0–5 are merged on `main` (`cfc1f8c`, 31/31 clean-Clang Linux benchmarks published); Phase 6 adds `heme.macrophage`, `heme.complement`, `heme.memory`, `heme.agent`, and `examples/sandboxed_agent` — **17 pure-Blood library packages, 5 runnable examples, 26 workspace packages, `236/236` tests, `0` lint findings**.
+> **To use a library** in your own project, start with the [README](../../README.md#use-a-library-in-your-project). This page is for building and testing HEME itself.
 
 This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running all five included Blood applications (`hello_heme`, `resilient_worker`, `event_pipeline`, `http_service`, and `sandboxed_agent`).
 
@@ -57,12 +57,7 @@ Run the complete local verification suite:
   powershell -ExecutionPolicy Bypass -File .\scripts\check_all.ps1
   ```
 
-Expected output summary:
-- `verify_workspace (strict-security): toolchain=0.0.28 packages=26 ... ok: workspace verification passed`
-- `ok: check`
-- `ok: 0 lint findings`
-- `blood test`, `blood test --engine native`, and `blood test --guard`: `236/236` passed (`0 failed, 0 skipped, 0 refused`)
-- `ALL CHECKS PASSED.`
+Every step must end with `ok` or `failed=0`, and the last line is `ALL CHECKS PASSED.` The current test counts are in [TEST_REPORTS.md](../quality/TEST_REPORTS.md).
 
 ---
 
@@ -91,9 +86,9 @@ blood build --dev heme.resilient_worker.main -o target/resilient_worker
 ./target/resilient_worker
 ```
 
-### 4.3 Flagship 13-Package Event & Order Pipeline (`examples/event_pipeline`)
+### 4.3 Event & Order Pipeline (`examples/event_pipeline`)
 
-Composes **all 13 HEME library packages** across 9 deterministic stages (ingress shield -> context -> AuthZ + SSRF/leases -> `HME1` CRC-32 framing -> `TopicBus` fan-out -> `coagulation` + `t_reg` + `chemokine` + `platelets` -> `workflow` crash-replay & LIFO rollback -> graceful drain):
+Composes 13 HEME libraries across 9 deterministic stages (ingress shield -> context -> AuthZ + SSRF/leases -> `HME1` CRC-32 framing -> `TopicBus` fan-out -> `coagulation` + `t_reg` + `chemokine` + `platelets` -> `workflow` crash-replay & LIFO rollback -> graceful drain):
 
 ```sh
 blood test examples/event_pipeline
@@ -103,21 +98,13 @@ blood build --dev heme.event_pipeline.main -o target/event_pipeline
 
 Read the full annotated guide in [EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md).
 
-### 4.4 Official Blood `pkg/http` API Service (`examples/http_service`)
+### 4.4 HTTP Service (`examples/http_service`)
 
-Wraps Blood's official pure-Blood `pkg/http` (`http.App`, zero-socket `http.call_req` / `http.call_raw`) with HEME's layered middleware stack (`200`, `400` CRLF/bidi/JSON-bomb, `403` cross-tenant/SSRF, `429` HashDoS-safe rate limit, and `503` load shedding & `/readyz` drain flip):
-
-```sh
-blood test examples/http_service
-blood build --dev heme.http_service.main -o target/http_service
-./target/http_service
-```
-
-See [integrations/README.md](../../integrations/README.md) for how HEME integrates official Blood `pkg/*` packages with zero FFI.
+HTTP_SERVICE_PLACEHOLDER
 
 ### 4.5 Sandboxed AI Agent Demo (`examples/sandboxed_agent` — `caps: [.Stdio]`)
 
-Exercises `heme.agent` (`@inline run_agent_loop`) across 4 scripted safety & durability scenarios (happy multi-tool execution, prompt-injected IMDS SSRF / path-traversal / cross-tenant blocking with `0` side effects, infinite tool-loop guard, and crash-resume replay + LIFO tool rollback):
+Exercises `heme.agent` across 4 scripted safety & durability scenarios (happy multi-tool execution, prompt-injected IMDS SSRF / path-traversal / cross-tenant blocking with `0` side effects, infinite tool-loop guard, and crash-resume replay + LIFO tool rollback):
 
 ```sh
 blood test examples/sandboxed_agent
@@ -141,8 +128,8 @@ blood test tests/phase5_e2e
 
 ## 5. Where to Read Next
 
-- [docs/packages/README.md](../packages/README.md) — API guides & threat models for all 17 implemented HEME libraries.
+- [docs/packages/README.md](../packages/README.md) — API guides & threat models for every HEME library.
 - [docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELINE_WALKTHROUGH.md) — Step-by-step 13-package architecture walkthrough.
-- [docs/performance/RESULTS.md](../performance/RESULTS.md) — Authoritative clean-Clang Linux benchmark report (`31/31` measured benchmarks).
+- [docs/performance/RESULTS.md](../performance/RESULTS.md) — Benchmark results, with the commit and machine they were measured on.
 - [VISION.md](../../VISION.md) & [ARCHITECTURE.md](../../ARCHITECTURE.md) — System design & Blood `v0.0.28` rules (`R1`–`R10`).
 - [docs/contributing/WORKFLOW.md](../contributing/WORKFLOW.md) — Day-to-day branch, lint, test, and package creation workflow.

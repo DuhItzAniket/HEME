@@ -596,8 +596,8 @@ priv fn authorize_safe_path(
 /// Resolves `rel_path` through `fs_scope.resolve_read` FIRST, binds `req.resource` strictly to
 /// `safe_path.policy_relative()` (preventing `/./` normalization differentials or resource/path
 /// mismatch), and then authorizes `req` fail-closed against `engine`, matching `Deny` resources
-/// without ASCII case. This is a lexical check; open the result with `SafePath.read_text_verified`
-/// or after `SafePath.verify_on_disk`, so that a symlink cannot redirect it.
+/// without ASCII case. This is a lexical check; open the result with `heme.capabilities_fs.read_text_verified`
+/// or after `heme.capabilities_fs.verify_on_disk`, so that a symlink cannot redirect it.
 pub fn authorize_fs_read(
     engine: PolicyEngine,
     req: AuthzRequest,
@@ -610,7 +610,7 @@ pub fn authorize_fs_read(
 }
 
 /// Write counterpart of `authorize_fs_read`, through `fs_scope.resolve_write`. Call
-/// `SafePath.verify_on_disk` on the result before writing.
+/// `heme.capabilities_fs.verify_on_disk` on the result before writing.
 pub fn authorize_fs_write(
     engine: PolicyEngine,
     req: AuthzRequest,

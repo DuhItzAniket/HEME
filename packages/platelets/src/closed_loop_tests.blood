@@ -71,7 +71,9 @@ test "RESIL-01: concurrent execute_resilient_with_handle calls share one bulkhea
         let peak = std.sync.Atomic.new<u64>(0u64)
         let succeeded = std.sync.Atomic.new<u64>(0u64)
         let full = std.sync.Atomic.new<u64>(0u64)
-        let others_rejected = std.sync.WaitFlag.new()
+        // Every task either enters the body or is rejected. Permits are held until all 16 have done so.
+        let arrived = std.sync.Atomic.new<u64>(0u64)
+        let all_arrived = std.sync.WaitFlag.new()
         let cfg = PipelineConfig {
             per_attempt_timeout_ns: 30_000u64 * MS,
             total_timeout_ns: 30_000u64 * MS,
@@ -86,16 +88,21 @@ test "RESIL-01: concurrent execute_resilient_with_handle calls share one bulkhea
                     let outcome = try execute_resilient_with_handle(cfg, cb, handle, sched, budget, i) {
                         let cur = active.fetch_add(1u64, .AcqRel) + 1u64
                         raise_to(peak, cur)
-                        // Hold the permit until every task that cannot get one has been rejected.
-                        let _ = others_rejected.wait_timeout(20_000u64 * MS)
+                        if arrived.fetch_add(1u64, .AcqRel) + 1u64 == 16u64 {
+                            all_arrived.notify_all()
+                        }
+                        let _ = all_arrived.wait_timeout(20_000u64 * MS)
                         let _ = active.fetch_sub(1u64, .AcqRel)
                         Result<u64, DownstreamError>.Ok(i)
                     }
                     match outcome {
                         .Ok(.Ok(_)) => { let _ = succeeded.fetch_add(1u64, .AcqRel) }
                         .Err(PlateletError.BulkheadFull { max_concurrent }) => {
-                            if max_concurrent == 3u64 && full.fetch_add(1u64, .AcqRel) + 1u64 == 13u64 {
-                                others_rejected.notify_all()
+                            if max_concurrent == 3u64 {
+                                let _ = full.fetch_add(1u64, .AcqRel)
+                            }
+                            if arrived.fetch_add(1u64, .AcqRel) + 1u64 == 16u64 {
+                                all_arrived.notify_all()
                             }
                         }
                         _ => ()
@@ -105,7 +112,7 @@ test "RESIL-01: concurrent execute_resilient_with_handle calls share one bulkhea
             }
             Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
         }
-        std.sync.WaitFlag.close(move others_rejected)
+        std.sync.WaitFlag.close(move all_arrived)
 
         assert peak.load(.Acquire) == 3u64
         assert succeeded.load(.Acquire) == 3u64 && full.load(.Acquire) == 13u64

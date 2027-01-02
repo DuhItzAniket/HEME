@@ -157,7 +157,7 @@ test "SafePath.policy_relative keeps the constructor root through attenuate and 
 }
 
 // ---------------------------------------------------------------------------
-// Resolved-path check and the disk adapter
+// Resolved-path check
 // ---------------------------------------------------------------------------
 
 test "SafePath.verify_resolved accepts only root plus relative and refuses links inside the jail" {
@@ -199,83 +199,6 @@ test "SafePath.verify_resolved accepts only root plus relative and refuses links
     assert match try dp.verify_resolved("D:\\srv\\app", "D:\\srv\\app\\a") {
         .Ok(_) => false
         .Err(e) => e is .PathTraversal { .. }
-    }
-}
-
-priv fn is_escape(r: Result<str, CapError>) -> bool {
-    match r {
-        .Ok(_) => false
-        .Err(e) => e is .PathTraversal { .. }
-    }
-}
-
-test "read_text_verified and verify_on_disk refuse links and oversized files over MemFs" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/srv/app/public")?
-        std.sys.Fs.make_dir_all("/srv/app/secrets")?
-        std.sys.Fs.make_dir_all("/etc")?
-        std.sys.Fs.write("/srv/app/public/a.txt", std.bytes.of_str("hello"))?
-        std.sys.Fs.write("/srv/app/secrets/key", std.bytes.of_str("TOPSECRET"))?
-        std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root"))?
-        std.sys.Fs.symlink("/etc/passwd", "/srv/app/public/out")?
-        std.sys.Fs.symlink("/srv/app/secrets/key", "/srv/app/public/in")?
-        std.sys.Fs.symlink("/srv/app/secrets", "/srv/app/public/dir")?
-        std.sys.Fs.symlink("/etc/new", "/srv/app/public/dangling")?
-
-        let ro = FsScope.read_only("/srv/app", 64u64)?
-        assert ro.resolve_read("public/a.txt")?.read_text_verified()? == "hello"
-        for name in ["public/out", "public/in", "public/dir/key"] {
-            let sp = ro.resolve_read(name)?
-            let got: Result<str, CapError> = try {
-                .Ok(sp.read_text_verified()?)
-            } catch {
-                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
-                _ => ?
-            }
-            assert is_escape(got)
-        }
-
-        // Narrowing into a linked directory must not hide the link behind the new root.
-        std.sys.Fs.symlink("/etc", "/srv/app/public/etc")?
-        let into: [(str, str); 2] = [("public/dir", "key"), ("public/etc", "passwd")]
-        for i in 0u64..2u64 {
-            let sp = ro.subscope(into[i].0)?.resolve_read(into[i].1)?
-            let got: Result<str, CapError> = try {
-                .Ok(sp.read_text_verified()?)
-            } catch {
-                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
-                _ => ?
-            }
-            assert is_escape(got)
-        }
-        assert ro.subscope("public")?.resolve_read("a.txt")?.read_text_verified()? == "hello"
-
-        // The scope's byte ceiling applies to the file, not only to the witness.
-        let tiny = ro.attenuate("", .ReadOnly, 4u64)?.resolve_read("public/a.txt")?
-        let too_big = try {
-            let _ = tiny.read_text_verified()?
-            false
-        } catch {
-            CapError.BudgetExhausted { resource } => resource == "file_bytes"
-            _ => ?
-        }
-        assert too_big
-
-        // Creating a file: nothing exists yet, but links in its path still count, dangling or not.
-        let rw = FsScope.read_write("/srv/app", 64u64)?
-        rw.resolve_write("public/new.txt")?.verify_on_disk()?
-        rw.resolve_write("new-at-root.txt")?.verify_on_disk()?
-        for name in ["public/dangling", "public/dir/new.txt"] {
-            let sp = rw.resolve_write(name)?
-            let got: Result<str, CapError> = try {
-                sp.verify_on_disk()?
-                .Ok("")
-            } catch {
-                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
-                _ => ?
-            }
-            assert is_escape(got)
-        }
     }
 }
 

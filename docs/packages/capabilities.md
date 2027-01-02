@@ -119,9 +119,7 @@ All public symbols below match live `blood map --docs packages/capabilities` out
   - `FsScope.resolve_write(scope: FsScope, rel_path: str) -> SafePath fails { CapError }`
   - `FsScope.contains_canonical(scope: FsScope, canonical_path: str) -> bool`
   - `FsScope.verify_canonical(scope: FsScope, canonical_path: str) fails { CapError }`
-- **Disk checks (`packages/capabilities/src/fs_adapter.blood`)**, which run on whatever `std.sys.Fs` the caller provides. The package itself stays `caps: []`:
-  - `SafePath.verify_on_disk(p: SafePath) needs { std.sys.Fs } fails { CapError, std.sys.IoError }`
-  - `SafePath.read_text_verified(p: SafePath) -> str needs { std.sys.Fs } fails { CapError, std.sys.IoError, std.Malformed }`
+- **Disk checks** live in [`heme.capabilities_fs`](./capabilities_fs.md) (`caps: [.Fs]`): `verify_on_disk(p)` and `read_text_verified(p)`.
 
 ### 5.4 Network Egress & SSRF Attenuation (`packages/capabilities/src/net_scope.blood`)
 
@@ -188,12 +186,12 @@ flowchart LR
 
     subgraph cap["packages/capabilities (caps: [], zero FFI)"]
         err["src/error.blood\nAccessMode, CapError\nClassifyError"]
-        fs["src/fs_scope.blood + fs_adapter.blood\nFsScope -> SafePath\nverify_resolved / verify_on_disk"]
+        fs["src/fs_scope.blood\nFsScope -> SafePath\nverify_resolved"]
         net["src/net_scope.blood\nNetScope -> SafeTarget\ncheck_resolved_ip / check_redirect"]
         bud["src/budget.blood\nToolBudget -> linear CapabilityLease\nCAS + rollback"]
     end
 
-    fs --> iofs["Downstream .Fs Adapter\n(verify_on_disk, then open)"]
+    fs --> iofs["heme.capabilities_fs\n(verify_on_disk, then open)"]
     net --> ionet["Downstream .Net Adapter\n(resolve DNS once -> check_resolved_ip\n-> connect to validated IP)"]
     bud --> tool["Tool / Handler Execution\n(commit_and_refund or release)"]
 ```
@@ -234,7 +232,7 @@ pub fn read_tenant_report(
     let tenant_scope = root_scope.attenuate(tenant_dir, .ReadOnly, 65_536u64)?
     let witness = tenant_scope.resolve_read(rel_file)?
     // Resolves the constructor's root and the file on disk, refuses any link between them, enforces the 64 KiB cap
-    witness.read_text_verified()?
+    heme.capabilities_fs.read_text_verified(witness)?
 }
 ```
 
@@ -342,7 +340,7 @@ try {
 > `FsScope.resolve_read` and `FsScope.resolve_write` perform **lexical canonicalization and policy enforcement only**. They **cannot** prevent OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** if a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and the OS `open()` syscall.
 
 **Mandatory Defense-in-Depth Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, application roots):**
-1. Read with `SafePath.read_text_verified`, or call `SafePath.verify_on_disk` right before opening or creating a file. It resolves the policy root (the root given to the `FsScope` constructor) and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `policy_root/policy_relative`. Every symlink and junction below the policy root is refused, including a directory that `subscope` or `attenuate` narrowed into, and including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved` with the resolved `SafePath.policy_root()`, not the resolved `root()`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
+1. Read with `heme.capabilities_fs.read_text_verified`, or call `heme.capabilities_fs.verify_on_disk` right before opening or creating a file. It resolves the policy root (the root given to the `FsScope` constructor) and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `policy_root/policy_relative`. Every symlink and junction below the policy root is refused, including a directory that `subscope` or `attenuate` narrowed into, and including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved` with the resolved `SafePath.policy_root()`, not the resolved `root()`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
    - There is no option to allow links. The former `FsScope.allow_symlinks()` was always `false`, had no setter and changed nothing, so it was removed.
    - The check and the open are separate steps, so the race above remains. Closing it takes descriptor-by-descriptor traversal (`std.os.DirFd` + `O_NOFOLLOW`) on POSIX, which needs a package that is allowed to use the OS directly.
    - `std.sys.Fs.resolve` returns the spelling it was given, not the stored one. Different letter case and Windows 8.3 short names (`SECRET~1`) therefore pass this check. They still name files inside the jail; `heme.immune`'s file bridge handles them for policy. `std.os.physical_path` does return the stored case, but it needs `std.os.Libc` and so an `ffi` declaration, which HEME libraries do not allow.
@@ -383,7 +381,7 @@ All 16 normative invariants (`INV-CAP-01`–`16`) and all 9 mandatory adversaria
 | `ADV-CAP-08` | `INV-CAP-14`, `15`, `16` | Concurrent `PoolTasks` `scope`/`fork` CAS contention, deterministic interleaved `linear CapabilityLease` conservation, `std.u64.MAX` rollback, exact deadline expiry, and revocation |
 | `ADV-CAP-09` | `INV-CAP-01`–`11` | `std.Tape` property/fuzz testing of `FsScope.resolve_read`, `NetScope.check_url`, and synthesized IPv4/IPv6 classifiers |
 
-[`hardening_tests.blood`](../../packages/capabilities/src/hardening_tests.blood) adds the first and last address of every reserved IPv4 and IPv6 range with their public neighbours, drive-bound scopes, the fixed policy root, `verify_on_disk` against links in `std.sys.MemFs`, and shared quota under `narrow` / `narrow_scoped`.
+[`hardening_tests.blood`](../../packages/capabilities/src/hardening_tests.blood) adds the first and last address of every reserved IPv4 and IPv6 range with their public neighbours, drive-bound scopes, the fixed policy root, and shared quota under `narrow` / `narrow_scoped`.
 
 - **Zero Secrets in Error Details:** Never interpolate credentials into URLs or error details; wrap secrets in `std.Redacted<T>` ([ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
 - **Witness Unforgeability:** `SafePath` and `SafeTarget` expose read-only getters over `priv` fields so downstream I/O adapters can accept them as unforgeable capability tokens.

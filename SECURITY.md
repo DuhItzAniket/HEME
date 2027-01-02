@@ -1,6 +1,6 @@
 # Project HEME — Security Policy
 
-> **Pre-Alpha Security Notice (`2026-12-31`):** Project HEME is currently in **pre-alpha** and targets **`anomalyco/blood` `v0.0.28`**, which is itself explicitly pre-alpha. **Do NOT deploy pre-alpha HEME or Blood `0.x` builds into security-critical production environments** until upstream ownership-checker soundness gaps and independent security audits are completed (Phase 7).
+> **Pre-Alpha Security Notice (`2026-12-31`):** Project HEME is currently in **pre-alpha** and targets **`anomalyco/blood` `v0.0.28`**, which is itself explicitly pre-alpha. **Do NOT deploy pre-alpha HEME or Blood `0.x` builds into security-critical production environments** until upstream ownership-checker soundness gaps are closed and an outside party has audited this code. Every review so far, including those called "independent" in this repository, was done by AI agents.
 
 ---
 
@@ -29,10 +29,10 @@ Project HEME enforces defense-in-depth across four explicit trust layers (govern
 
 | Trust Layer | Mechanism | Guarantee & Boundary |
 |---|---|---|
-| **1. Supply-Chain Capability Sandbox** | Blood `package.blood` `caps`, `workspace.blood` `grants`, BLAKE3 `package.lock`, `tools/verify_workspace.py --strict-security` | All **11 pure HEME library packages** explicitly declare `caps: []`; all **24 Phase 3/4 library packages** declare `allow_ffi: false` and zero `std.Unsafe`. Explicit `caps:` is mandatory on every local workspace member because omitting `caps` locally grants all host capabilities. |
-| **2. Runtime Capability Attenuation** | `heme.capabilities` (`FsScope` -> `SafePath`, `NetScope` -> `SafeTarget`, `ToolBudget`, `linear CapabilityLease`) | Narrows `.Fs` and `.Net` authority per tenant/request/MCP tool: blocks `..` / Windows drive / UNC / symlink escapes and blocks SSRF targets (loopback, RFC 1918, link-local `169.254.169.254`, IPv4-mapped IPv6, DNS-rebinding re-checks). |
+| **1. Supply-Chain Capability Sandbox** | Blood `package.blood` `caps`, `workspace.blood` `grants`, BLAKE3 `package.lock`, `tools/verify_workspace.py --strict-security` | 17 of the 27 libraries declare `caps: []`. All of them declare `allow_ffi: false` and use no `std.Unsafe`. Explicit `caps:` is mandatory on every local workspace member because omitting `caps` locally grants all host capabilities. |
+| **2. Runtime Capability Attenuation** | `heme.capabilities` (`FsScope` -> `SafePath`, `NetScope` -> `SafeTarget`, `ToolBudget`, `linear CapabilityLease`) | Narrows `.Fs` and `.Net` authority per tenant/request/MCP tool: blocks `..` / Windows drive / UNC escapes by name, and link escapes when the handler opens files through `heme.capabilities_fs.verify_on_disk` or `read_text_verified` and blocks SSRF targets (loopback, RFC 1918, link-local `169.254.169.254`, IPv4-mapped IPv6, DNS-rebinding re-checks). |
 | **3. Application Immunity & Hygiene** | `heme.immune`, `heme.neutrophil`, `heme.antibody`, `heme.complement`, `heme.macrophage`, `std.SecureMap`, `std.Redacted<T>` | Fail-closed authorization; `std.SecureMap` (keyed SipHash-1-3) required for all untrusted keys (mitigating unseeded `std.Map` HashDoS); `std.Redacted<T>` required for all secrets; bounded payload/baggage/frame ceilings; sanitized external error responses. |
-| **4. Cryptographic & FFI Isolation** | Abstract `crypto.Crypto` & `tls.Tls` services in HEME libraries; root-only `pkg/crypto/awslc` & `pkg/tls/awslc` (`allow_ffi: true`) | Zero home-rolled cryptographic primitives or TLS handshakes in HEME. Production mode **refuses** `std.crypto`, `crypto.Unaudited`, and `tls.Unaudited`. |
+| **4. Cryptographic & FFI Isolation** | Abstract `crypto.Crypto` & `tls.Tls` services in HEME libraries; root-only `pkg/crypto/awslc` & `pkg/tls/awslc` (`allow_ffi: true`) | Zero home-rolled cryptographic primitives or TLS handshakes in HEME. Production mode requires the application to **state** that its crypto backend is audited. This is an attestation: a library cannot detect which layer is wired, so wiring `crypto.Unaudited` and claiming otherwise is not caught. |
 
 ---
 
@@ -46,7 +46,7 @@ Contributors and evaluators MUST understand these verified upstream limitations 
    - Blood's thin C shims (`crypto_shim.c`, `crypto_asym_shim.c`, `tls_shim.c`) are pre-alpha, **not yet independently audited**, and make **no FIPS claim**.
    - `allow_ffi: true` executes linked native C code with **full host process privileges** (not sandboxed).
    - `tls.awslc` supports **TLS 1.3 only** (no TLS 1.2, no client-cert mTLS yet, no OCSP/CRL). Consequently, mTLS-dependent workload attestation (`heme.nk`) is deferred to Phase 6.
-   - `crypto.awslc`'s `ed25519_verify` does not automatically reject small-order/non-canonical public keys; `heme.antibody` MUST validate Ed25519 public keys explicitly before verification.
+   - `crypto.awslc`'s `ed25519_verify` does not automatically reject small-order/non-canonical public keys; `heme.antibody` refuses non-canonical and small-order keys when they are registered. Mixed-order and off-curve keys are left to the backend.
 4. **Build Mode Caveats (`BLK-001`, `std/crypto/README.md:42-43`):**
    - Blood's direct `--dev` native backends omit constant-time protections (`black_box` compiles to a plain copy) and MUST NOT be used for security-sensitive deployments.
    - Release builds MUST use a verified clean Clang driver (`<=22.x` or `>=23.1.8`; never Clang `23.1.0..=23.1.6` due to upstream `-O2`/`-O3` loop-vectorization miscompile).

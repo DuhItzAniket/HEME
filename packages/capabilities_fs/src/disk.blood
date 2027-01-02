@@ -1,0 +1,45 @@
+/// Disk checks for the `SafePath` witnesses of `heme.capabilities`.
+///
+/// `heme.capabilities` decides from the text of a path and touches nothing (`caps: []`). Opening the
+/// file is where a symlink or junction can still redirect it, so a handler calls
+/// `read_text_verified`, or `verify_on_disk` right before it opens or creates a file. Both resolve
+/// the policy root (the root given to the `FsScope` constructor) and the target, and require the
+/// target to be exactly where the lexical path says it is. Links below the policy root are refused,
+/// including a directory that `subscope` narrowed into.
+///
+/// Limits, all from using only the portable `std.sys.Fs` service:
+/// - The check and the open are two steps. Someone who can swap directory entries inside the jail
+///   between them can still win the race. Only `O_NOFOLLOW`-style descriptor traversal closes that.
+/// - `std.sys.Fs.resolve` returns the caller's spelling, not the stored one, so case variants and
+///   Windows 8.3 short names are not detected here. They cannot leave the jail; policy rules handle
+///   them in `heme.immune`.
+/// - Hard links are not links as far as path resolution is concerned.
+namespace heme.capabilities_fs
+
+/// Resolves the policy root and `p` and requires that no component between them is a link. Call it
+/// immediately before opening or creating the file.
+///
+/// The file does not have to exist: `std.sys.Fs.resolve` follows the links that do and keeps the
+/// rest of the path, so a dangling link, or a link in a parent directory of a new file, is refused
+/// as well. Fails `heme.capabilities.CapError.PathTraversal` on any redirection and passes `std.sys.IoError` through.
+pub fn verify_on_disk(p: heme.capabilities.SafePath) needs { std.sys.Fs } fails { heme.capabilities.CapError, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(p.policy_root().to_owned())?
+    let target = std.sys.Fs.resolve(p.as_str().to_owned())?
+    p.verify_resolved(root, target)?
+}
+
+/// Reads `p` as UTF-8 text after `verify_on_disk`, enforcing the scope's `max_file_bytes`.
+/// Fails `heme.capabilities.CapError.BudgetExhausted` for a larger file.
+pub fn read_text_verified(
+    p: heme.capabilities.SafePath,
+) -> str needs { std.sys.Fs } fails { heme.capabilities.CapError, std.sys.IoError, std.Malformed } {
+    verify_on_disk(p)?
+    if std.sys.Fs.stat(p.as_str().to_owned())?.len > p.max_file_bytes() {
+        fail heme.capabilities.CapError.BudgetExhausted { resource: "file_bytes" }
+    }
+    let text = std.sys.Fs.read_text(p.as_str().to_owned())?
+    if text.len() > p.max_file_bytes() {
+        fail heme.capabilities.CapError.BudgetExhausted { resource: "file_bytes" }
+    }
+    text
+}
