@@ -1,0 +1,338 @@
+/// Exhaustive `pkg/verify` model of `DrainCoordinator`: every order in which the single atomic
+/// accesses of its concurrent callers can interleave.
+///
+/// The callers are an owner that starts, serves and drains, a signal handler calling
+/// `request_drain`, three requests that enter and finish work again and again, one `wait_drained`
+/// waiter, and a failure at any moment. They run the real code: each step puts a real coordinator
+/// into the current state and calls the same `drain_step`, `work_step`, `drain_verdict` and
+/// `transition_phase` that the public functions run in a loop. In every state reached, the public
+/// functions are also called once, uninterrupted, and compared with what they promise.
+///
+/// Bounds: those callers, and sequentially consistent memory. The accesses that need it are
+/// `SeqCst` in the code, but a model cannot notice one that is weakened. Timeouts are left out.
+namespace heme.lifecycle
+
+priv const MODEL_WORKERS: u64 = 3
+
+/// Where the owner is in starting, serving, draining and stopping.
+@derive(Copy, Eq, Hash, Show)
+priv enum OwnerAt {
+    Created
+    AfterStarting { at: DrainStep }
+    Started
+    Serving
+    Closing { at: DrainStep }
+    Ending
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WaiterAt {
+    Looking
+    Parked
+    Answered { drained: bool }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DrainModelState {
+    pub phase: LifecyclePhase
+    pub in_flight: u8
+    pub woken: bool
+    pub requested: bool
+    pub owner: OwnerAt
+    /// `.None` until the signal arrives.
+    pub signal: Option<DrainStep>
+    pub workers: [WorkStep; 3]
+    pub waiter: WaiterAt
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DrainModelAction {
+    Owner
+    OwnerDrains
+    SignalArrives
+    Signal
+    Arrives { worker: u64 }
+    Works { worker: u64 }
+    Waiter
+    Fails
+}
+
+@derive(Copy, Eq)
+priv enum DrainPred {
+    Draining
+    WaiterAnswered
+    Requested
+    Ending
+}
+
+@derive(Copy)
+priv struct DrainModel {}
+
+/// A real coordinator in state `s`.
+priv fn drain_coordinator_of(s: DrainModelState) -> DrainCoordinator {
+    let c = DrainCoordinator {
+        coord_id: 1u64,
+        phase: std.sync.Atomic.new<u8>(s.phase.to_u8()),
+        in_flight: std.sync.Atomic.new<u64>(s.in_flight.to_u64()),
+        drained_flag: std.sync.WaitFlag.new(),
+        drain_requested: std.sync.Atomic.new<bool>(s.requested),
+        misrouted: std.sync.Atomic.new<u64>(0u64),
+    }
+    if s.woken {
+        c.drained_flag.notify_all()
+    }
+    c
+}
+
+/// `s` with its shared part read back from `c`.
+priv fn read_back(s: DrainModelState, c: DrainCoordinator) -> DrainModelState {
+    let next = s
+    next.phase = c.phase()
+    next.in_flight = c.in_flight().to_u8()
+    next.woken = c.drained_flag.is_set()
+    next.requested = c.is_drain_requested()
+    next
+}
+
+priv fn is_over(at: DrainStep) -> bool { at is .Done { .. } }
+
+priv fn step_owner(c: DrainCoordinator, owner: OwnerAt, waiter: WaiterAt) -> Option<OwnerAt> {
+    match owner {
+        .Created => .Some(match try transition_phase(c, .Starting) {
+            .Ok(_) => .AfterStarting { at: .CheckRequest }
+            .Err(_) => .Ending
+        })
+        .AfterStarting { at } => {
+            let next = drain_step(c, at)
+            .Some(if is_over(next) { .Started } else { .AfterStarting { at: next } })
+        }
+        .Started => .Some(if (try c.mark_ready()) is .Ok(_) { .Serving } else { .Ending })
+        .Serving => .None
+        .Closing { at } => {
+            let next = drain_step(c, at)
+            .Some(if is_over(next) { .Ending } else { .Closing { at: next } })
+        }
+        // Stops as the guide says to: once `wait_drained` has returned `true`.
+        .Ending => {
+            if waiter != (.Answered { drained: true }) || c.phase() != .Draining {
+                return .None
+            }
+            let _ = try c.mark_stopped()
+            .Some(.Ending)
+        }
+    }
+}
+
+impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
+    fn init(_m: DrainModel, mut out: Vec<DrainModelState>) {
+        out.push(DrainModelState {
+            phase: .Created,
+            in_flight: 0u8,
+            woken: false,
+            requested: false,
+            owner: .Created,
+            signal: .None,
+            workers: [.Out, .Out, .Out],
+            waiter: .Looking,
+        })
+    }
+
+    fn actions(_m: DrainModel, s: DrainModelState, mut out: Vec<DrainModelAction>) {
+        if step_owner(drain_coordinator_of(s), s.owner, s.waiter) is .Some(_) {
+            out.push(.Owner)
+        }
+        if s.owner == .Serving {
+            out.push(.OwnerDrains)
+        }
+        match s.signal {
+            .None => out.push(.SignalArrives)
+            .Some(at) => if !is_over(at) { out.push(.Signal) }
+        }
+        for i in 0u64..MODEL_WORKERS {
+            out.push(if s.workers[i] == .Out { .Arrives { worker: i } } else { .Works { worker: i } })
+        }
+        // A parked waiter runs again only once the flag is set.
+        if s.waiter == .Looking || (s.waiter == .Parked && s.woken) {
+            out.push(.Waiter)
+        }
+        if !s.phase.is_terminal() {
+            out.push(.Fails)
+        }
+    }
+
+    fn step(_m: DrainModel, s: DrainModelState, a: DrainModelAction) -> Option<DrainModelState> {
+        let c = drain_coordinator_of(s)
+        let next = s
+        match a {
+            .Owner => { next.owner = step_owner(c, s.owner, s.waiter)? }
+            .OwnerDrains => {
+                let began = (try transition_phase(c, .Draining)) is .Ok(_)
+                next.owner = if began { .Closing { at: .WakeIfIdle } } else { .Ending }
+            }
+            .SignalArrives => { next.signal = .Some(drain_step(c, .Remember)) }
+            .Signal => { next.signal = .Some(drain_step(c, s.signal?)) }
+            .Arrives { worker } => { next.workers[worker] = work_step(c, .Check) }
+            .Works { worker } => {
+                let at = s.workers[worker]
+                next.workers[worker] = work_step(c, if at == .Admitted { .Release } else { at })
+            }
+            .Waiter => {
+                next.waiter = match s.waiter {
+                    .Looking => match drain_verdict(c) {
+                        .Some(drained) => .Answered { drained }
+                        .None => .Parked
+                    }
+                    _ => .Looking
+                }
+            }
+            .Fails => { let _ = try c.mark_failed() }
+        }
+        .Some(read_back(next, c))
+    }
+
+    fn check(_m: DrainModel, s: DrainModelState, mut broken: Vec<verify.FailureId>) {
+        let counted: u8 = 0
+        let admitted: u8 = 0
+        for i in 0u64..MODEL_WORKERS {
+            if s.workers[i] is .Confirm | .Admitted | .Release {
+                counted = counted + 1u8
+            }
+            if s.workers[i] == .Admitted {
+                admitted = admitted + 1u8
+            }
+        }
+        if counted != s.in_flight {
+            broken.push(verify.FailureId.invariant("count", .Custom("in_flight is not the number of slots taken")))
+        }
+        if s.waiter == (.Answered { drained: true }) && admitted != 0u8 {
+            broken.push(verify.FailureId.invariant("drained", .Custom("work runs after wait_drained returned true")))
+        }
+        if s.waiter == (.Answered { drained: false }) && s.phase != .Failed {
+            broken.push(verify.FailureId.invariant("drained", .Custom("wait_drained gave up on a drain that goes on")))
+        }
+        // The flag never goes off again, so a waiter woken too early would spin.
+        if s.woken && s.phase != .Failed && admitted != 0u8 {
+            broken.push(verify.FailureId.invariant("wakeup", .Custom("waiters are woken while work runs")))
+        }
+        let owner_idle = s.owner is .Started | .Serving | .Ending
+        if s.signal == (.Some(.Done { began: false })) && owner_idle && (s.phase == .Starting || s.phase == .Ready) {
+            broken.push(verify.FailureId.invariant("request", .Custom("a drain request was forgotten")))
+        }
+        if public_call_differs(s) is .Some(name) {
+            broken.push(verify.FailureId.invariant("call", .Custom(name)))
+        }
+    }
+}
+
+/// The public function that, called in `s` with nothing running beside it, does not do what it
+/// promises. This covers the code around the steps, which the interleavings do not run.
+priv fn public_call_differs(s: DrainModelState) -> Option<str> {
+    let can_drain = s.phase == .Starting || s.phase == .Ready
+
+    let c = drain_coordinator_of(s)
+    let entered = match c.enter_work() {
+        .Some(guard) => {
+            let one_more = c.in_flight() == s.in_flight.to_u64() + 1u64
+            c.finish_work(move guard)
+            one_more
+        }
+        .None => false
+    }
+    if entered != (s.phase == .Ready) || read_back(s, c) != s {
+        return .Some("enter_work and finish_work")
+    }
+
+    let want = s
+    if s.in_flight > 0u8 {
+        let last = drain_coordinator_of(s)
+        last.finish_work(DrainGuard { coord_id: 1u64, active: true })
+        want.in_flight = s.in_flight - 1u8
+        want.woken = s.woken || (want.in_flight == 0u8 && s.phase == .Draining)
+        if read_back(s, last) != want {
+            return .Some("finish_work")
+        }
+    }
+
+    want = s
+    if can_drain {
+        want.phase = .Draining
+        want.woken = s.woken || s.in_flight == 0u8
+    }
+    let begun = drain_coordinator_of(s)
+    if ((try begun.begin_drain()) is .Ok(_)) != can_drain || read_back(s, begun) != want {
+        return .Some("begin_drain")
+    }
+    let asked = drain_coordinator_of(s)
+    want.requested = true
+    if asked.request_drain() != can_drain || read_back(s, asked) != want {
+        return .Some("request_drain")
+    }
+
+    want = s
+    if s.phase == .Created {
+        want.phase = if s.requested { .Draining } else { .Starting }
+        want.woken = s.woken || (s.requested && s.in_flight == 0u8)
+    }
+    let started = drain_coordinator_of(s)
+    if ((try started.mark_starting()) is .Ok(_)) != (s.phase == .Created) || read_back(s, started) != want {
+        return .Some("mark_starting")
+    }
+
+    // Whoever waits must be woken by the end of the coordinator, too.
+    let ended = drain_coordinator_of(s)
+    if (try ended.mark_stopped()) is .Ok(_) && !ended.drained_flag.is_set() {
+        return .Some("mark_stopped")
+    }
+    .None
+}
+
+/// One fairness law per caller: none of them is suspended forever in the middle of a call.
+impl verify.Temporal<DrainModelState, DrainModelAction, DrainPred, u8> for DrainModel {
+    fn holds(_m: DrainModel, p: DrainPred, s: DrainModelState) -> bool {
+        match p {
+            .Draining => s.phase == .Draining
+            .WaiterAnswered => s.waiter is .Answered { .. }
+            .Requested => s.requested
+            .Ending => s.phase is .Draining | .Stopped | .Failed
+        }
+    }
+
+    fn law(_m: DrainModel, a: DrainModelAction) -> Option<u8> {
+        match a {
+            .Owner => .Some(0u8)
+            .Signal => .Some(1u8)
+            .Waiter => .Some(2u8)
+            .Works { worker } => .Some(3u8 + worker.to_u8())
+            .OwnerDrains | .SignalArrives | .Arrives { .. } | .Fails => .None
+        }
+    }
+
+    fn law_bit(_m: DrainModel, law: u8) -> u8 { law }
+
+    fn properties(_m: DrainModel, mut props: Vec<verify.Property<DrainPred>>, mut fair: Vec<verify.Fairness<u8>>) {
+        // No wakeup is lost: if admitted work finishes, the waiter hears of it.
+        props.push(.LeadsTo { trigger: .Draining, response: .WaiterAnswered })
+        props.push(.LeadsTo { trigger: .Requested, response: .Ending })
+        for law in 0u8..6u8 {
+            fair.push(.Weak { law })
+        }
+    }
+}
+
+/// Fails the test with the actions that lead to a broken rule.
+priv fn explain_drain(found: verify.Proof<DrainModelAction>) needs { std.test.Asserts } {
+    match found {
+        .Violated { detail, witness: .Trace { steps, .. }, .. } => std.test.fail_msg("$detail: $steps")
+        .Violated { detail, witness: .Lasso { stem, cycle, .. }, .. } => std.test.fail_msg("$detail: $stem then forever $cycle")
+        _ => found.assert_proved()
+    }
+}
+
+test "model: in every interleaving a drain admits nothing new, loses no wakeup and forgets no request" {
+    let sp = verify.spec<DrainModel, DrainModelState, DrainModelAction>(DrainModel {})
+    let found = sp.try_explore(.{ name: "drain", max_states: .Some(200_000u64) })
+    explain_drain(found.verdict)
+    explain_drain(sp.try_liveness(found.space, .{ name: "drain" }))
+    // Guards against a model that no longer gets anywhere.
+    assert found.space.states_len() > 20_000u64
+}

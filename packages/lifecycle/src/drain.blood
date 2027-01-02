@@ -72,7 +72,8 @@ pub fn DrainCoordinator.is_drained(c: DrainCoordinator) -> bool {
 priv fn transition_phase(c: DrainCoordinator, target: LifecyclePhase) fails { LifecycleError } {
     let target_u8 = target.to_u8()
     loop {
-        let cur_u8 = c.phase.load(std.sync.Ordering.Acquire)
+        // `SeqCst`: `request_drain` and `mark_starting` each write one flag and read the other's.
+        let cur_u8 = c.phase.load(std.sync.Ordering.SeqCst)
         let cur = LifecyclePhase.from_u8(cur_u8) ?? .Failed
         if !LifecyclePhase.can_transition(cur, target) {
             fail LifecycleError.InvalidTransition { from: cur, to: target }
@@ -81,11 +82,155 @@ priv fn transition_phase(c: DrainCoordinator, target: LifecyclePhase) fails { Li
             cur_u8,
             target_u8,
             std.sync.Ordering.SeqCst,
-            std.sync.Ordering.Acquire,
+            std.sync.Ordering.SeqCst,
         )
         if swapped {
             return
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lock-free protocol, one atomic access at a time
+//
+// `enter_work`, `finish_work`, `request_drain` and the phase changes run concurrently, so what
+// matters is every order in which their single atomic accesses can interleave. Each `*_step`
+// function makes at most one access that another thread can observe (plus a wakeup, which is never
+// undone) and names the next one. The public functions only run these steps in a loop, and
+// `drain_model_tests.blood` runs the same steps in every possible order.
+// ---------------------------------------------------------------------------
+
+/// Steps towards `Draining`.
+@derive(Copy, Eq, Hash, Show)
+priv enum DrainStep {
+    /// Read whether a drain was requested before `Starting`.
+    CheckRequest
+    /// Note the request, so that one made while `Created` is not lost.
+    Remember
+    Begin
+    WakeIfIdle
+    Done { began: bool }
+}
+
+priv fn drain_step(c: DrainCoordinator, at: DrainStep) -> DrainStep {
+    match at {
+        // `Remember` comes before `Begin` reads the phase, and this comes after `Starting` is
+        // written (all `SeqCst`), so at least one side sees the other.
+        .CheckRequest => if c.drain_requested.load(std.sync.Ordering.SeqCst) { .Begin } else { .Done { began: false } }
+        .Remember => {
+            c.drain_requested.store(true, std.sync.Ordering.SeqCst)
+            .Begin
+        }
+        .Begin => match try transition_phase(c, .Draining) {
+            .Ok(_) => .WakeIfIdle
+            .Err(_) => .Done { began: false }
+        }
+        .WakeIfIdle => {
+            wake_if_idle(c)
+            .Done { began: true }
+        }
+        .Done { .. } => at
+    }
+}
+
+/// Sets the flag if nothing is in flight. Only for a coordinator seen `Draining`: then nothing more
+/// is admitted, so the flag, which never goes off again, stays true.
+priv fn wake_if_idle(c: DrainCoordinator) {
+    if c.in_flight.load(std.sync.Ordering.SeqCst) == 0u64 {
+        c.drained_flag.notify_all()
+    }
+}
+
+priv fn run_drain(c: DrainCoordinator, from: DrainStep) -> bool {
+    loop (at: DrainStep = from) {
+        match drain_step(c, at) {
+            .Done { began } => break began
+            next => continue(next)
+        }
+    }
+}
+
+/// Steps of one unit of work, in and out.
+@derive(Copy, Eq, Hash, Show)
+priv enum WorkStep {
+    /// Refuse early, without touching the count.
+    Check
+    Reserve
+    /// Read the phase again: a drain may have begun since `Check`, and may have seen no work.
+    Confirm
+    Admitted
+    /// Give the slot back, after the work or because `Confirm` refused it.
+    Release
+    WakeIfDraining
+    WakeIfIdle
+    Out
+}
+
+priv fn work_step(c: DrainCoordinator, at: WorkStep) -> WorkStep {
+    match at {
+        .Check => if c.phase.load(std.sync.Ordering.Acquire) == LifecyclePhase.Ready.to_u8() { .Reserve } else { .Out }
+        .Reserve => {
+            let _ = c.in_flight.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            .Confirm
+        }
+        .Confirm => {
+            let ready = c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Ready.to_u8()
+            if ready { .Admitted } else { .Release }
+        }
+        .Release => if release_slot(c) { .WakeIfDraining } else { .Out }
+        // Since `Release` counted zero, other work may have entered and a drain begun. So the count
+        // is read again: waking waiters early would leave them spinning until that work ends.
+        .WakeIfDraining => {
+            let draining = c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Draining.to_u8()
+            if draining { .WakeIfIdle } else { .Out }
+        }
+        .WakeIfIdle => {
+            wake_if_idle(c)
+            .Out
+        }
+        .Admitted | .Out => at
+    }
+}
+
+/// Runs `from` up to `Admitted` (returning `true`) or `Out`.
+priv fn run_work(c: DrainCoordinator, from: WorkStep) -> bool {
+    loop (at: WorkStep = from) {
+        match work_step(c, at) {
+            .Admitted => break true
+            .Out => break false
+            next => continue(next)
+        }
+    }
+}
+
+/// Takes one off the in-flight count, returning `true` if that was the last. Never below zero.
+priv fn release_slot(c: DrainCoordinator) -> bool {
+    loop {
+        let cur = c.in_flight.load(std.sync.Ordering.Acquire)
+        if cur == 0u64 {
+            break false
+        }
+        let (_, swapped) = c.in_flight.compare_exchange(
+            cur,
+            cur - 1u64,
+            std.sync.Ordering.SeqCst,
+            std.sync.Ordering.Acquire,
+        )
+        if swapped {
+            break cur == 1u64
+        }
+    }
+}
+
+/// What a waiter learns when it looks: `.Some(true)` once drained, `.Some(false)` if the
+/// coordinator ended with work still in flight, `.None` while it must keep waiting.
+priv fn drain_verdict(c: DrainCoordinator) -> Option<bool> {
+    if c.is_drained() {
+        .Some(true)
+    } else if c.phase().is_terminal() {
+        .Some(false)
+    } else {
+        .None
     }
 }
 
@@ -97,11 +242,7 @@ priv fn transition_phase(c: DrainCoordinator, target: LifecyclePhase) fails { Li
 /// arrives during `Starting`.
 pub fn DrainCoordinator.mark_starting(c: DrainCoordinator) fails { LifecycleError } {
     transition_phase(c, .Starting)?
-    // `request_drain` sets the flag before it reads the phase, and this reads the flag after writing
-    // the phase (all `SeqCst`), so a concurrent request is seen by at least one side.
-    if c.drain_requested.load(std.sync.Ordering.SeqCst) {
-        let _ = c.request_drain()
-    }
+    let _ = run_drain(c, .CheckRequest)
 }
 
 /// Transitions `Starting -> Ready`, permitting `enter_work` to issue `DrainGuard`s.
@@ -113,9 +254,7 @@ pub fn DrainCoordinator.mark_ready(c: DrainCoordinator) fails { LifecycleError }
 /// and notifying drain waiters if in-flight work is already `0`.
 pub fn DrainCoordinator.begin_drain(c: DrainCoordinator) fails { LifecycleError } {
     transition_phase(c, .Draining)?
-    if c.in_flight.load(std.sync.Ordering.SeqCst) == 0u64 {
-        c.drained_flag.notify_all()
-    }
+    let _ = run_drain(c, .WakeIfIdle)
 }
 
 /// Idempotent drain trigger for signal handlers and shutdown hooks: transitions
@@ -124,27 +263,7 @@ pub fn DrainCoordinator.begin_drain(c: DrainCoordinator) fails { LifecycleError 
 /// The request is sticky: one made while `Created` takes effect as soon as `mark_starting` runs, so
 /// the service never becomes `Ready`.
 pub fn DrainCoordinator.request_drain(c: DrainCoordinator) -> bool {
-    c.drain_requested.store(true, std.sync.Ordering.SeqCst)
-    let draining_u8 = LifecyclePhase.Draining.to_u8()
-    loop {
-        let cur_u8 = c.phase.load(std.sync.Ordering.SeqCst)
-        let cur = LifecyclePhase.from_u8(cur_u8) ?? .Failed
-        if !LifecyclePhase.can_transition(cur, .Draining) {
-            break false
-        }
-        let (_, swapped) = c.phase.compare_exchange(
-            cur_u8,
-            draining_u8,
-            std.sync.Ordering.SeqCst,
-            std.sync.Ordering.Acquire,
-        )
-        if swapped {
-            if c.in_flight.load(std.sync.Ordering.SeqCst) == 0u64 {
-                c.drained_flag.notify_all()
-            }
-            break true
-        }
-    }
+    run_drain(c, .Remember)
 }
 
 /// Returns `true` once `request_drain` has been called, in any phase. Long startup work can poll
@@ -173,20 +292,11 @@ pub fn DrainCoordinator.mark_failed(c: DrainCoordinator) fails { LifecycleError 
 /// Returns `.None` once draining or outside `Ready`. Double-checks phase after incrementing
 /// `in_flight` so concurrent `begin_drain` calls never miss a wakeup.
 pub fn DrainCoordinator.enter_work(c: DrainCoordinator) -> Option<DrainGuard> {
-    let ready_u8 = LifecyclePhase.Ready.to_u8()
-    if c.phase.load(std.sync.Ordering.Acquire) != ready_u8 {
-        return .None
+    if run_work(c, .Check) {
+        .Some(DrainGuard { coord_id: c.coord_id, active: true })
+    } else {
+        .None
     }
-    let _ = c.in_flight.fetch_add(1u64, std.sync.Ordering.SeqCst)
-    let after = c.phase.load(std.sync.Ordering.SeqCst)
-    if after != ready_u8 {
-        let prev = c.in_flight.fetch_sub(1u64, std.sync.Ordering.SeqCst)
-        if prev == 1u64 && after == LifecyclePhase.Draining.to_u8() {
-            c.drained_flag.notify_all()
-        }
-        return .None
-    }
-    .Some(DrainGuard { coord_id: c.coord_id, active: true })
 }
 
 /// Consumes a `DrainGuard`, decrementing in-flight count and waking drain waiters
@@ -222,24 +332,8 @@ pub fn DrainCoordinator.try_finish_work(
         return .Err(move guard)
     }
     let DrainGuard { coord_id: _, active: _ } = move guard
-    loop {
-        let cur = c.in_flight.load(std.sync.Ordering.Acquire)
-        if cur == 0u64 {
-            return .Ok(())
-        }
-        let (_, swapped) = c.in_flight.compare_exchange(
-            cur,
-            cur - 1u64,
-            std.sync.Ordering.SeqCst,
-            std.sync.Ordering.Acquire,
-        )
-        if swapped {
-            if cur == 1u64 && c.phase.load(std.sync.Ordering.SeqCst) == LifecyclePhase.Draining.to_u8() {
-                c.drained_flag.notify_all()
-            }
-            return .Ok(())
-        }
-    }
+    let _ = run_work(c, .Release)
+    .Ok(())
 }
 
 /// Scoped in-flight work helper: admits work via `enter_work`, runs `body` forwarding caller
@@ -267,34 +361,24 @@ pub fn DrainCoordinator.wait_drained(
     c: DrainCoordinator,
     timeout_ns: u64,
 ) -> bool needs { std.sys.Clock } {
-    if c.is_drained() {
-        return true
-    }
-    if c.phase().is_terminal() {
-        return false
+    if drain_verdict(c) is .Some(drained) {
+        return drained
     }
     if timeout_ns == 0u64 {
         return false
     }
     let deadline = heme.core.deadline_at(std.sys.Clock.now(), timeout_ns)
     loop {
-        if c.is_drained() {
-            break true
-        }
-        if c.phase().is_terminal() {
-            break false
+        if drain_verdict(c) is .Some(drained) {
+            break drained
         }
         let now = std.sys.Clock.now()
         if heme.core.is_expired(now, deadline) {
             break c.is_drained()
         }
-        let rem = heme.core.remaining_ns(now, deadline)
-        let woken = c.drained_flag.wait_cancel(.Some(rem))
-        if c.is_drained() {
-            break true
-        }
-        if c.phase().is_terminal() || !woken {
-            break false
+        // The flag stays set once set, so a wakeup between the look and this wait is not lost.
+        if !c.drained_flag.wait_cancel(.Some(heme.core.remaining_ns(now, deadline))) {
+            break c.is_drained()
         }
     }
 }
