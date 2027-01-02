@@ -1,4 +1,4 @@
-# Project HEME External & Official Blood Integrations
+# Blood packages that HEME uses
 
 Project HEME follows [ADR-0004](../docs/decisions/ADR-0004-build-vs-integrate-blood-stdlib.md) (**Build vs. Integrate**) and [ADR-0006](../docs/decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md) (**Cryptography, TLS & FFI Provenance**): never rewrite commodity protocols already shipped in `anomalyco/blood`'s official `pkg/*` ecosystem, and keep every HEME library package under `packages/` strictly `allow_ffi: false` with explicit least-privilege `caps`.
 
@@ -39,11 +39,6 @@ blood build --dev heme.http_service.main -o target/http_service
 
 ---
 
-## 3. Planned Phase 6 Integrations
+## 3. Not integrated
 
-| Planned Integration | Official Blood Package(s) | Target HEME Package / Root | Notes |
-|---|---|---|---|
-| **Audited TLS & Cryptography** | `pkg/crypto/awslc`, `pkg/tls/awslc`, `pkg/jwt` | `heme.antibody` + prod app roots | Mandatory `allow_ffi: true` at application roots only; `heme.immune.require_audited_crypto` rejects unaudited backends in production. |
-| **gRPC & Bidirectional Transport** | `pkg/grpc`, `pkg/pool`, `pkg/redis` | `heme.vascular`, `heme.capillary` | Connects `heme.chemokine` load balancing, `heme.capabilities.NetScope` two-phase DNS-rebinding checks, and `heme.lifecycle` drain onto gRPC and pooled network transports. |
-| **Observability & OpenTelemetry** | `pkg/log`, `pkg/metrics`, `pkg/otel`, `pkg/otel/http` | `heme.observability` | Correlates `heme.plasma.Ctx` spans/correlation IDs with Prometheus metrics and OTLP export with explicit `flush()` on `heme.lifecycle` drain. |
-| **Model Context Protocol (MCP) & AI** | `pkg/mcp`, `pkg/mcp/client`, `pkg/mcp/stdio`, `pkg/mcp/http` | `heme.ai`, `heme.mcp`, `heme.agent` | Binds tool calls to `heme.capabilities` (`FsScope`, `NetScope`, `ToolBudget` `linear CapabilityLease`), `heme.neutrophil` input guards, and `heme.t_reg` token/cost budgets. |
+Adapters for gRPC, Redis, SQL, OpenTelemetry export, and the MCP client and transports were planned and are not built. Use Blood's own packages for those. `heme.antibody` and `heme.vascular` work with `crypto.awslc` and `tls.awslc` if your application wires them; nothing in this repository tests that combination.
