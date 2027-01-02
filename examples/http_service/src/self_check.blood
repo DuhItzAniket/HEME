@@ -1,0 +1,373 @@
+/// The default mode: starts both servers on ports the system picks, talks to them over real
+/// connections, stops the API with a signal while a request is in flight, and reports what it saw.
+namespace heme.http_service
+
+/// What the self-check observed. Every field is read from a reply or a counter; status `0` means
+/// that the call got no reply.
+@derive(Eq, Show)
+pub struct HttpDemoReport {
+    pub healthz_status: u16
+    pub readyz_status: u16
+    pub order_ok_status: u16
+    pub order_upstream: str
+    pub order_correlation_echo: str
+    pub order_traceparent_echo: str
+    /// Correlation ID and remaining deadline as the inventory received them from the API.
+    pub upstream_correlation: str
+    pub upstream_budget_ms: u64
+    pub stock_left: u64
+    pub sold_out_status: u16
+    pub raw_crlf_status: u16
+    pub bidi_header_status: u16
+    pub json_bomb_status: u16
+    pub rate_limit_status: u16
+    pub rate_limit_retry_after: str
+    pub other_client_status: u16
+    pub cross_tenant_status: u16
+    pub split_role_status: u16
+    pub ssrf_blocked_status: u16
+    pub webhook_ok_status: u16
+    pub webhook_ok_body: str
+    /// A request the inventory was still working on when the signal arrived.
+    pub in_flight_status: u16
+    pub drain_signal: str
+    /// Requests still running when the API had stopped.
+    pub unfinished: u64
+    /// From a second run that does not trust proxy headers: an order that claims an identity, and
+    /// orders that claim a new `X-Client-Key` each.
+    pub untrusted_identity_status: u16
+    pub rotated_key_status: u16
+}
+
+priv const TRACEPARENT: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+priv const ALICE: str = "X-Subject: alice\r\nX-Tenant: tenant-a\r\nX-Role: order-writer\r\n"
+priv const INITIAL_STOCK: u64 = 100u64
+priv const HELD_ITEM: str = "slow-item"
+/// Long enough for a busy CI machine, short enough to fail instead of hanging.
+priv const PATIENCE_NS: u64 = 10_000_000_000u64
+
+/// The expectations that `r` does not meet; empty if the service behaved.
+pub fn HttpDemoReport.problems(r: HttpDemoReport) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let statuses: Vec<(str, u16, u16)> = [
+        ("healthz", r.healthz_status, 200u16),
+        ("readyz", r.readyz_status, 200u16),
+        ("order", r.order_ok_status, 200u16),
+        ("sold out order", r.sold_out_status, 409u16),
+        ("CRLF injection", r.raw_crlf_status, 400u16),
+        ("bidi override in a header", r.bidi_header_status, 400u16),
+        ("JSON bomb", r.json_bomb_status, 400u16),
+        ("exhausted rate limit", r.rate_limit_status, 429u16),
+        ("other client meanwhile", r.other_client_status, 200u16),
+        ("cross-tenant order", r.cross_tenant_status, 403u16),
+        ("deny role on a second X-Role line", r.split_role_status, 403u16),
+        ("webhook to the metadata address", r.ssrf_blocked_status, 403u16),
+        ("webhook to an allowed host", r.webhook_ok_status, 200u16),
+        ("order in flight at the signal", r.in_flight_status, 200u16),
+        ("identity claimed without a proxy", r.untrusted_identity_status, 401u16),
+        ("rotating X-Client-Key", r.rotated_key_status, 429u16),
+    ]
+    for i in 0u64..statuses.len() {
+        let (name, got, want) = statuses[i]
+        if got != want {
+            out.push("$name: got $got, expected $want")
+        }
+    }
+    let facts: Vec<(str, bool)> = [
+        ("the order names its upstream", r.order_upstream == "inventory"),
+        ("the correlation ID is echoed", r.order_correlation_echo == "corr-http-demo-01"),
+        ("the traceparent is echoed", r.order_traceparent_echo == TRACEPARENT),
+        ("the correlation ID reaches the inventory", r.upstream_correlation == r.order_correlation_echo),
+        ("the inventory gets less time than the client allowed", r.upstream_budget_ms > 0u64 && r.upstream_budget_ms <= 1_500u64),
+        ("the order reduced the stock", r.stock_left == INITIAL_STOCK - 4u64),
+        ("a refusal says when to retry", r.rate_limit_retry_after == "1"),
+        ("a checked webhook is not called sent", std.text.contains(r.webhook_ok_body, "\"validated\"")),
+        ("the signal ended the service", r.drain_signal == "Term"),
+        ("nothing was left unfinished", r.unfinished == 0u64),
+    ]
+    for i in 0u64..facts.len() {
+        let (name, holds) = facts[i]
+        if !holds {
+            out.push("not true: $name")
+        }
+    }
+    out
+}
+
+/// Holds back the answer to one item until the API is stopping, so that the signal arrives while
+/// the order is in flight. The inventory has one thread, so it serves nobody else meanwhile.
+priv layer HoldItem(arrived: std.sync.WaitFlag, stopping: std.sync.Shared<std.sync.WaitFlag>): http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if std.text.contains(req.body_bytes().to_vec().into_str_lossy(), HELD_ITEM) {
+            arrived.notify_all()
+            let _ = stopping.with { f => f.wait_timeout(1_500_000_000u64) }
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+/// Lets `std.sys.Signals.Test` wait like the real thing: nothing arrives before `raised` is set.
+priv layer SignalsOnCue(raised: std.sync.WaitFlag): std.sys.Signals needs { std.sys.Signals } {
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        if raised.wait_timeout(timeout_ns ?? PATIENCE_NS) { std.sys.Signals.try_recv(w)? } else { .None }
+    }
+    ..
+}
+
+priv fn call(port: u16, method: http.Method, path: str, headers: str, body: str) -> http.Reply needs { Dial } {
+    let json = if body.len() > 0u64 { "Content-Type: application/json\r\n" } else { "" }
+    match move (try Dial.send(method, "http://127.0.0.1:$port$path", std.text.concat(json, headers), body, PATIENCE_NS)) {
+        .Ok(reply) => reply
+        .Err(_) => http.Reply { status: 0u16, headers: "", body: Vec.new() }
+    }
+}
+
+priv fn order(port: u16, headers: str, tenant: str, item: str, quantity: u64) -> http.Reply needs { Dial } {
+    let body = std.json.encode(OrderRequest { tenant: tenant.clone(), item: item.clone(), quantity })
+    call(port, http.Method.Post, "/api/v1/orders", headers, body)
+}
+
+priv fn hook(port: u16, target: str) -> http.Reply needs { Dial } {
+    let body = std.json.encode(WebhookRequest { tenant: "tenant-a", target_url: target.clone() })
+    call(port, http.Method.Post, "/api/v1/webhooks", "X-Client-Key: hooks\r\n$ALICE", body)
+}
+
+/// Sends `text` exactly as written, which a well-behaved HTTP client would refuse to do.
+priv fn raw_status(port: u16, text: str) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match try send_bytes(port, text, heme.core.deadline_at(std.sys.Clock.now(), PATIENCE_NS)) {
+        .Ok(reply) => reply.status
+        .Err(_) => 0u16
+    }
+}
+
+priv fn reply_header(r: http.Reply, name: str) -> str {
+    http.reply_header(r, name) ?? ""
+}
+
+/// Runs the whole check, which takes a few seconds at most.
+pub fn run_self_check() -> HttpDemoReport
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { ServiceError } {
+    provide { Dial.Plain } {
+        let report = check_behind_proxy()?
+        let (identity, rotated) = check_open_port()?
+        report.untrusted_identity_status = identity
+        report.rotated_key_status = rotated
+        report
+    }
+}
+
+priv fn check_behind_proxy() -> HttpDemoReport
+    needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { ServiceError } {
+    let (inv_listener, inventory_port) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move inv_listener)
+    let (listener, port) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let state = ServiceState.open(
+        ServiceConfig { inventory_port, trust_proxy_headers: true, per_second: 1u64, burst: 8u64 },
+        std.sys.Clock.now(),
+    )?
+    defer ServiceState.release(move state)
+    let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
+    defer heme.platelets.Bulkhead.close(move bulkhead)
+    let stock = std.sync.Mutex.new<u64>(INITIAL_STOCK)
+    defer { let _ = std.sync.Mutex.into_inner(move stock) }
+    let arrived = std.sync.WaitFlag.new()
+    let raised = std.sync.WaitFlag.new()
+    run_until_cue(inv_listener, listener, port, state, bulkhead.handle(), stock, arrived, raised)?
+}
+
+priv fn run_until_cue(
+    inv_listener: std.os.Fd,
+    listener: std.os.Fd,
+    port: u16,
+    state: ServiceState,
+    bh: heme.platelets.BulkheadHandle,
+    stock: std.sync.Mutex<u64>,
+    arrived: std.sync.WaitFlag,
+    raised: std.sync.WaitFlag,
+) -> HttpDemoReport
+    needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { ServiceError } {
+    let inventory_stop = std.sync.Atomic.new<bool>(false)
+    provide { SignalsOnCue(raised) } {
+        let watcher = heme.lifecycle.open_shutdown_watcher() ?? fail ServiceError { stage: "signals", detail: "no watcher" }
+        defer { let _ = try std.sys.Signals.close(move watcher) }
+        std.sys.Signals.TestControl.inject(.Term)
+
+        let (report, ended) = scope {
+            let inventory = fork {
+                provide { InventoryApp(stock), HoldItem(arrived, state.stopping) } {
+                    try run_inventory(inv_listener, inventory_stop)
+                }
+            }
+            let checks = fork { proxy_checks(port, arrived, raised) }
+            let ended = try run_api(listener, watcher, state, bh)
+            let report = std.tasks.Task.join_ok(move checks)
+            inventory_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move inventory)
+            (report, ended)
+        }
+        report.drain_signal = match ended? {
+            .Some(.Term) => "Term"
+            .Some(.Int) => "Int"
+            _ => "none"
+        }
+        report.unfinished = state.drain.with { d => d.in_flight() }
+        report
+    }
+}
+
+/// The client side of the run behind a proxy. Plays the proxy: it sends the identity headers.
+priv fn proxy_checks(
+    port: u16,
+    arrived: std.sync.WaitFlag,
+    raised: std.sync.WaitFlag,
+) -> HttpDemoReport needs { Dial, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let healthz = call(port, http.Method.Get, "/healthz", "", "")
+    let readyz = call(port, http.Method.Get, "/readyz", "", "")
+
+    let ok = order(
+        port,
+        "X-Client-Key: c-ok\r\nX-Correlation-Id: corr-http-demo-01\r\nX-Timeout-Ms: 1500\r\ntraceparent: $TRACEPARENT\r\n$ALICE",
+        "tenant-a",
+        "reagent-kit",
+        4u64,
+    )
+    let (upstream, reservation) = match try std.json.decode_bytes<OrderResponse>(ok.body) {
+        .Ok(o) => (o.upstream, o.reservation)
+        .Err(_) => ("", Reservation { remaining: 0u64, correlation_id: "", budget_ms: "", baggage: "" })
+    }
+    let sold_out = order(port, "X-Client-Key: c-ok\r\n$ALICE", "tenant-a", "reagent-kit", 1_000u64)
+
+    let crlf = raw_status(port, "POST /api/v1/orders HTTP/1.1\r\nHost: localhost\r\nX-Bad: 1\rX-Split: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    let bidi = raw_status(port, "POST /api/v1/orders HTTP/1.1\r\nHost: localhost\r\nX-Client-Key: client-\u{202E}spoof\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    let bomb = call(port, http.Method.Post, "/api/v1/orders", "X-Client-Key: c-bomb\r\n$ALICE", std.text.concat(std.text.repeat("[", 2_048u64), std.text.repeat("]", 2_048u64)))
+
+    // One token a second and a burst of 8: refused long before 60 requests.
+    let limited = http.Reply { status: 0u16, headers: "", body: Vec.new() }
+    for _ in 0u64..60u64 {
+        limited = order(port, "X-Client-Key: c-greedy\r\n$ALICE", "tenant-b", "secret", 1u64)
+        if limited.status != 403u16 {
+            break
+        }
+    }
+    let other = order(port, "X-Client-Key: c-other\r\n$ALICE", "tenant-a", "vial", 0u64)
+
+    let cross = order(port, "X-Client-Key: c-cross\r\n$ALICE", "tenant-b", "secret", 1u64)
+    let split_role = order(port, "X-Client-Key: c-split\r\n${ALICE}X-Role: suspended\r\n", "tenant-a", "vial", 1u64)
+    let ssrf = hook(port, "http://169.254.169.254/latest/meta-data/")
+    let hook_ok = hook(port, "https://hooks.example.com/v1/events")
+
+    // Last: an order the inventory holds back until the signal has been handled.
+    let in_flight = scope {
+        let held = fork { order(port, "X-Client-Key: c-held\r\n$ALICE", "tenant-a", HELD_ITEM, 0u64) }
+        let _ = arrived.wait_timeout(PATIENCE_NS)
+        raised.notify_all()
+        std.tasks.Task.join_ok(move held)
+    }
+
+    HttpDemoReport {
+        healthz_status: healthz.status,
+        readyz_status: readyz.status,
+        order_ok_status: ok.status,
+        order_upstream: upstream,
+        order_correlation_echo: reply_header(ok, "X-Correlation-Id"),
+        order_traceparent_echo: reply_header(ok, "traceparent"),
+        upstream_correlation: reservation.correlation_id,
+        upstream_budget_ms: parse_decimal(reservation.budget_ms) ?? 0u64,
+        stock_left: reservation.remaining,
+        sold_out_status: sold_out.status,
+        raw_crlf_status: crlf,
+        bidi_header_status: bidi,
+        json_bomb_status: bomb.status,
+        rate_limit_status: limited.status,
+        rate_limit_retry_after: reply_header(limited, "Retry-After"),
+        other_client_status: other.status,
+        cross_tenant_status: cross.status,
+        split_role_status: split_role.status,
+        ssrf_blocked_status: ssrf.status,
+        webhook_ok_status: hook_ok.status,
+        webhook_ok_body: hook_ok.body.into_str_lossy(),
+        in_flight_status: in_flight.status,
+        drain_signal: "",
+        unfinished: 0u64,
+        untrusted_identity_status: 0u16,
+        rotated_key_status: 0u16,
+    }
+}
+
+/// The API as it would face clients directly. No order gets far enough to need the inventory.
+priv fn check_open_port() -> (u16, u16)
+    needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { ServiceError } {
+    let (listener, port) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let state = ServiceState.open(
+        ServiceConfig { inventory_port: port, trust_proxy_headers: false, per_second: 1u64, burst: 4u64 },
+        std.sys.Clock.now(),
+    )?
+    defer ServiceState.release(move state)
+    let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
+    defer heme.platelets.Bulkhead.close(move bulkhead)
+    let raised = std.sync.WaitFlag.new()
+    open_port_until_cue(listener, port, state, bulkhead.handle(), raised)?
+}
+
+priv fn open_port_until_cue(
+    listener: std.os.Fd,
+    port: u16,
+    state: ServiceState,
+    bh: heme.platelets.BulkheadHandle,
+    raised: std.sync.WaitFlag,
+) -> (u16, u16)
+    needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
+    fails { ServiceError } {
+    provide { SignalsOnCue(raised) } {
+        let watcher = heme.lifecycle.open_shutdown_watcher() ?? fail ServiceError { stage: "signals", detail: "no watcher" }
+        defer { let _ = try std.sys.Signals.close(move watcher) }
+        std.sys.Signals.TestControl.inject(.Term)
+        let (seen, ended) = scope {
+            let checks = fork {
+                let claimed = order(port, ALICE, "tenant-a", "vial", 1u64).status
+                let rotated = claimed
+                for i in 0u64..60u64 {
+                    rotated = order(port, "X-Client-Key: rot-$i\r\n$ALICE", "tenant-a", "vial", 1u64).status
+                    if rotated != 401u16 {
+                        break
+                    }
+                }
+                raised.notify_all()
+                (claimed, rotated)
+            }
+            let ended = try run_api(listener, watcher, state, bh)
+            (std.tasks.Task.join_ok(move checks), ended)
+        }
+        let _ = ended?
+        seen
+    }
+}
+
+/// Renders `r` for stdout.
+pub fn format_demo_report(r: HttpDemoReport) -> str {
+    let tag = "[heme.http_service]"
+    let out = std.bytes.Bytes.new()
+    let (hz, rz) = (r.healthz_status, r.readyz_status)
+    out.push_str("$tag probes healthz=$hz readyz=$rz\n")
+    let (ok, up, cid) = (r.order_ok_status, r.order_upstream.clone(), r.order_correlation_echo.clone())
+    out.push_str("$tag order status=$ok upstream=$up correlation=$cid\n")
+    let (budget, left, sold) = (r.upstream_budget_ms, r.stock_left, r.sold_out_status)
+    out.push_str("$tag inventory budget_ms=$budget stock_left=$left sold_out=$sold\n")
+    let (crlf, bidi, bomb) = (r.raw_crlf_status, r.bidi_header_status, r.json_bomb_status)
+    let (rl, ra, other) = (r.rate_limit_status, r.rate_limit_retry_after.clone(), r.other_client_status)
+    out.push_str("$tag ingress crlf=$crlf bidi=$bidi json_bomb=$bomb rate_limit=$rl retry_after=$ra other_client=$other\n")
+    let (ct, role, ssrf, wh) = (r.cross_tenant_status, r.split_role_status, r.ssrf_blocked_status, r.webhook_ok_status)
+    out.push_str("$tag authorization cross_tenant=$ct split_role=$role ssrf=$ssrf webhook=$wh\n")
+    let (ident, rot) = (r.untrusted_identity_status, r.rotated_key_status)
+    out.push_str("$tag open_port claimed_identity=$ident rotated_client_key=$rot\n")
+    let (sig, inflight, unfinished) = (r.drain_signal.clone(), r.in_flight_status, r.unfinished)
+    out.push_str("$tag drain signal=$sig in_flight=$inflight unfinished=$unfinished\n")
+    out.into_str_lossy()
+}
