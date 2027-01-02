@@ -1,0 +1,131 @@
+/// Registration check for Ed25519 public keys: refuses small-order points and non-canonical
+/// encodings (`ADR-0006`).
+///
+/// Why: a signature under a small-order key says nothing about who signed, and the two encodings
+/// of one point can make two verifiers disagree. Some backends (`crypto.awslc`) leave this check to
+/// the caller. This is a comparison against public constants, not cryptography.
+///
+/// `jwt.VerifyingKey` does not expose its bytes. The only place `pkg/jwt` hands them out is the
+/// `public_key` argument of `crypto.Crypto.ed25519_verify`. So the check runs `jwt.verify` once on
+/// a fixed dummy token with a local `Crypto` layer that looks at the key and verifies nothing.
+///
+/// Not covered: a key of mixed order (a full-order point plus a small-order one) and a `y` that is
+/// not on the curve. Rejecting those needs curve arithmetic, which belongs to the backend.
+namespace heme.antibody
+
+/// `{"alg":"EdDSA"}` . `{}` . 64 zero bytes.
+priv const KEY_CHECK_TOKEN: str = "eyJhbGciOiJFZERTQSJ9.e30.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+/// `true` iff the 32 bytes encode a canonical `y` (`y < 2^255 - 19`) that is not one of the five
+/// `y` values of the eight small-order points. The sign bit is ignored, so both `x` are covered.
+priv fn is_strong_ed25519_public(key: [u8; 32]) -> bool {
+    let top = key[31u64] & 0x7Fu8
+
+    // y >= p: little-endian ED FF .. FF 7F up to FF FF .. FF 7F.
+    let middle_ff = true
+    for i in 1u64..31u64 {
+        if key[i] != 0xFFu8 {
+            middle_ff = false
+        }
+    }
+    if top == 0x7Fu8 && middle_ff && key[0u64] >= 0xEDu8 {
+        return false
+    }
+
+    let small_order_y: [[u8; 32]; 5] = [
+        // y = 0 (order 4)
+        [
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ],
+        // y = 1 (the identity)
+        [
+            0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ],
+        // y = p - 1 (order 2)
+        [
+            0xECu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+            0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+        ],
+        // The two y values of the four order-8 points
+        [
+            0x26u8, 0xE8u8, 0x95u8, 0x8Fu8, 0xC2u8, 0xB2u8, 0x27u8, 0xB0u8,
+            0x45u8, 0xC3u8, 0xF4u8, 0x89u8, 0xF2u8, 0xEFu8, 0x98u8, 0xF0u8,
+            0xD5u8, 0xDFu8, 0xACu8, 0x05u8, 0xD3u8, 0xC6u8, 0x33u8, 0x39u8,
+            0xB1u8, 0x38u8, 0x02u8, 0x88u8, 0x6Du8, 0x53u8, 0xFCu8, 0x05u8,
+        ],
+        [
+            0xC7u8, 0x17u8, 0x6Au8, 0x70u8, 0x3Du8, 0x4Du8, 0xD8u8, 0x4Fu8,
+            0xBAu8, 0x3Cu8, 0x0Bu8, 0x76u8, 0x0Du8, 0x10u8, 0x67u8, 0x0Fu8,
+            0x2Au8, 0x20u8, 0x53u8, 0xFAu8, 0x2Cu8, 0x39u8, 0xCCu8, 0xC6u8,
+            0x4Eu8, 0xC7u8, 0xFDu8, 0x77u8, 0x92u8, 0xACu8, 0x03u8, 0x7Au8,
+        ],
+    ]
+    for k in 0u64..5u64 {
+        let same = top == small_order_y[k][31u64]
+        for i in 0u64..31u64 {
+            if key[i] != small_order_y[k][i] {
+                same = false
+            }
+        }
+        if same {
+            return false
+        }
+    }
+    true
+}
+
+/// Reports on the key instead of verifying. It never leaves `is_strong_verifying_key`.
+priv layer KeyInspector: crypto.Crypto {
+    fn hmac_sha256(_key: [u8], _data: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
+    fn hmac_sha384(_key: [u8], _data: [u8]) -> [u8; 48] fails { crypto.Error } { fail .Unsupported }
+    fn hmac_sha512(_key: [u8], _data: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
+    fn pbkdf2_sha256_into(_password: [u8], _salt: [u8], _iterations: u32, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
+    fn argon2_hash_into(_password: [u8], _salt: [u8], _params: crypto.argon2.Params, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_public_key(_seed: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_sign(_seed: [u8], _message: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
+    fn ed25519_verify(public_key: [u8; 32], _message: [u8], _signature: [u8; 64]) -> bool {
+        is_strong_ed25519_public(public_key)
+    }
+    fn aes_gcm_seal_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
+    fn aes_gcm_open_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _sealed: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
+}
+
+/// `true` for every non-EdDSA key, and for an Ed25519 key that passes `is_strong_ed25519_public`.
+/// Any surprise from `pkg/jwt` counts as a refusal.
+priv fn is_strong_verifying_key(key: jwt.VerifyingKey) -> bool {
+    if key.algorithm() != .EdDSA {
+        return true
+    }
+    let validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
+        now: 0i64,
+        leeway: 0u64,
+        require_exp: false,
+        require_nbf: false,
+        require_iat: false,
+        require_iss: false,
+        require_aud: false,
+        require_sub: false,
+        require_jti: false,
+        reject_future_iat: false,
+        issuer: .None,
+        audience: .None,
+        subject: .None,
+        required_typ: .None,
+        limits: jwt.Limits {},
+    }
+    provide { KeyInspector } {
+        match try jwt.verify(KEY_CHECK_TOKEN, key, validation) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    }
+}

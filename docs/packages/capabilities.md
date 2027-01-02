@@ -97,24 +97,31 @@ All public symbols below match live `blood map --docs packages/capabilities` out
 - **`pub struct SafePath`** (`@derive(Eq, Show)`; all fields `priv` — unforgeable outside `namespace heme.capabilities`):
   - `SafePath.as_str(p: SafePath) -> view str from { p }`
   - `SafePath.root(p: SafePath) -> view str from { p }`
-  - `SafePath.relative(p: SafePath) -> view str from { p }`
+  - `SafePath.relative(p: SafePath) -> view str from { p }` *(below the root of the scope that minted it)*
+  - `SafePath.policy_relative(p: SafePath) -> view str from { p }` *(below the constructor's root; use this for authorization, see section 6)*
+  - `SafePath.policy_root(p: SafePath) -> view str from { p }` *(the constructor's root)*
+  - `SafePath.verify_resolved(p: SafePath, resolved_policy_root: str, resolved_target: str) fails { CapError }`
   - `SafePath.mode(p: SafePath) -> AccessMode`
   - `SafePath.max_file_bytes(p: SafePath) -> u64`
 - **`pub struct FsScope`** (`@derive(Eq, Show)`):
   - `FsScope.new(root: str, mode: AccessMode, max_file_bytes: u64) -> FsScope fails { CapError }`
   - `FsScope.read_only(root: str, max_file_bytes: u64) -> FsScope fails { CapError }`
   - `FsScope.read_write(root: str, max_file_bytes: u64) -> FsScope fails { CapError }`
+  - `FsScope.on_drive(drive_letter: u8, root: str, mode: AccessMode, max_file_bytes: u64) -> FsScope fails { CapError }` *(Windows: paths are spelled `C:/srv/app/...`)*
   - `FsScope.with_byte_limit(root: str, mode: AccessMode, limit: heme.core.ByteLimit) -> FsScope fails { CapError }`
   - `FsScope.root(scope: FsScope) -> view str from { scope }`
   - `FsScope.mode(scope: FsScope) -> AccessMode`
   - `FsScope.max_file_bytes(scope: FsScope) -> u64`
-  - `FsScope.allow_symlinks(scope: FsScope) -> bool`
+  - `FsScope.drive_letter(scope: FsScope) -> Option<u8>`, `FsScope.policy_prefix(scope: FsScope) -> view str from { scope }`
   - `FsScope.attenuate(parent: FsScope, sub_dir: str, mode: AccessMode, max_file_bytes: u64) -> FsScope fails { CapError }`
   - `FsScope.subscope(parent: FsScope, sub_dir: str) -> FsScope fails { CapError }`
   - `FsScope.resolve_read(scope: FsScope, rel_path: str) -> SafePath fails { CapError }`
   - `FsScope.resolve_write(scope: FsScope, rel_path: str) -> SafePath fails { CapError }`
   - `FsScope.contains_canonical(scope: FsScope, canonical_path: str) -> bool`
   - `FsScope.verify_canonical(scope: FsScope, canonical_path: str) fails { CapError }`
+- **Disk checks (`packages/capabilities/src/fs_adapter.blood`)**, which run on whatever `std.sys.Fs` the caller provides. The package itself stays `caps: []`:
+  - `SafePath.verify_on_disk(p: SafePath) needs { std.sys.Fs } fails { CapError, std.sys.IoError }`
+  - `SafePath.read_text_verified(p: SafePath) -> str needs { std.sys.Fs } fails { CapError, std.sys.IoError, std.Malformed }`
 
 ### 5.4 Network Egress & SSRF Attenuation (`packages/capabilities/src/net_scope.blood`)
 
@@ -155,8 +162,8 @@ All public symbols below match live `blood map --docs packages/capabilities` out
   - `ToolBudget.deadline_ns(b: ToolBudget) -> Option<i64>`
   - `ToolBudget.is_revoked(b: ToolBudget) -> bool`, `ToolBudget.revoke(b: ToolBudget)`
   - `ToolBudget.is_expired(b: ToolBudget, now_ns: i64) -> bool`
-  - `ToolBudget.narrow(parent: ToolBudget, max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned child copy)*
-  - `ToolBudget.carve(parent: ToolBudget, calls: u64, bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned carved copy)*
+  - `ToolBudget.narrow(parent: ToolBudget, max_calls: u64, max_bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned child; takes its quota out of `parent`)*
+  - `ToolBudget.carve(parent: ToolBudget, calls: u64, bytes: u64, deadline_ns: Option<i64>) -> ToolBudget fails { CapError }` *(owned child; takes its quota out of `parent`)*
   - **`pub struct ScopedToolBudget`** (zero-alloc origin-borrowed child budget via `ToolBudget.carve_scoped` / `ToolBudget.narrow_scoped` borrowing `parent` `from { parent }` so `parent.revoke()` cascades immediately to all scoped children!)
   - `ToolBudget.acquire_lease(b: ToolBudget, scope_id: u64, bytes: u64, now_ns: i64) -> CapabilityLease fails { CapError }`
 - **`pub linear struct CapabilityLease`** (compiler-enforced linear handle — cannot be dropped; carries `budget_id` checked on refund/release):
@@ -181,12 +188,12 @@ flowchart LR
 
     subgraph cap["packages/capabilities (caps: [], zero FFI)"]
         err["src/error.blood\nAccessMode, CapError\nClassifyError"]
-        fs["src/fs_scope.blood\nFsScope -> SafePath\nverify_canonical"]
+        fs["src/fs_scope.blood + fs_adapter.blood\nFsScope -> SafePath\nverify_resolved / verify_on_disk"]
         net["src/net_scope.blood\nNetScope -> SafeTarget\ncheck_resolved_ip / check_redirect"]
         bud["src/budget.blood\nToolBudget -> linear CapabilityLease\nCAS + rollback"]
     end
 
-    fs --> iofs["Downstream .Fs Adapter\n(physical_path + DirFd / O_NOFOLLOW)"]
+    fs --> iofs["Downstream .Fs Adapter\n(verify_on_disk, then open)"]
     net --> ionet["Downstream .Net Adapter\n(resolve DNS once -> check_resolved_ip\n-> connect to validated IP)"]
     bud --> tool["Tool / Handler Execution\n(commit_and_refund or release)"]
 ```
@@ -195,7 +202,18 @@ flowchart LR
 
 - **Exact Segment-Boundary Containment (`INV-CAP-01`–`03`, `INV-CAP-06`):** `FsScope` rejects `..`, `/`, `\`, `:`, NUL/control bytes, trailing space/dot segments, Windows DOS device names (`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, case-insensitive, stem before first `.`), and paths exceeding `4096` bytes or `64` segments on all OS targets. Containment checks verify an exact `/` boundary so `/srv/app` never matches `/srv/app2`.
 - **Monotonic Attenuation & Unforgeable Witnesses (`INV-CAP-04`–`05`):** `FsScope.attenuate`, `NetScope.attenuate`, and `ToolBudget.narrow` fail with `CapError.AttenuationWidening` on any privilege upgrade. `SafePath` and `SafeTarget` have `priv` fields constructible solely inside `namespace heme.capabilities`.
+- **The Policy Root Does Not Move (`INV-CAP-17`):** A scope remembers the root it was constructed with. `attenuate` and `subscope` change `SafePath.relative()` but never what `SafePath.policy_relative()` is measured from, so `root.subscope("secrets")` still yields the policy resource `secrets/key.txt` and a `Deny secrets/*` rule still applies. Calling `FsScope.new` on the subdirectory starts a new policy root: rules written for the larger tree do not apply to such a scope.
+- **Drives (`INV-CAP-18`):** A scope from `FsScope.on_drive` accepts resolved paths only on its own drive and compares ASCII letters without case. A scope from `FsScope.new` names no drive and ignores the drive letter.
 - **Two-Phase SSRF & DNS-Rebinding Defense (`INV-CAP-07`–`13`):** `NetScope.check_url` rejects control/whitespace bytes and authority backslashes before WHATWG parsing, enforces scheme/userinfo/port/host allowlists, blocks all non-global IPv4/IPv6 ranges and obfuscated IPv4 spellings, and pairs with `check_resolved_ip`/`check_resolved_ips` (post-DNS) and `check_redirect` (per hop).
+- **A Parent's Quota Is a Ceiling (`INV-CAP-14`):** Children can never spend more than their parent, however many are created:
+
+  | Method | Quota | Unused quota | `parent.revoke()` stops the child |
+  |---|---|---|---|
+  | `narrow`, `carve` | moved out of the parent at creation | stays with the child | no |
+  | `carve_scoped` | moved out of the parent at creation | stays with the child | yes |
+  | `narrow_scoped` | shared: each lease debits child and parent, each refund goes to both | never left the parent | yes |
+
+  `narrow` and `carve` differ only in the error for too large a request (`AttenuationWidening` or `BudgetExhausted`).
 - **Exact Atomic Quota Conservation (`INV-CAP-14`–`16`):** `ToolBudget.acquire_lease` uses lock-free CAS loops on both `remaining_calls` and `remaining_bytes`, rolling back `remaining_calls` on byte exhaustion, rejecting expired/revoked budgets cleanly, and minting a `linear CapabilityLease` that cannot be silently dropped.
 
 ---
@@ -207,18 +225,16 @@ flowchart LR
 ```blood
 namespace example.fs_jail
 
-pub fn resolve_tenant_report(
+pub fn read_tenant_report(
     tenant_dir: str,
     rel_file: str,
-    os_physical_path: str,
-) -> heme.capabilities.SafePath fails { heme.capabilities.CapError } {
+) -> str needs { std.sys.Fs } fails { heme.capabilities.CapError, std.sys.IoError, std.Malformed } {
     let root_scope = heme.capabilities.FsScope.read_write("/srv/app", 1_048_576u64)?
     // Narrow to a read-only tenant subdirectory with a tighter 64 KiB cap
     let tenant_scope = root_scope.attenuate(tenant_dir, .ReadOnly, 65_536u64)?
     let witness = tenant_scope.resolve_read(rel_file)?
-    // Downstream .Fs adapter validates resolved physical path against symlink escape
-    tenant_scope.verify_canonical(os_physical_path)?
-    witness
+    // Resolves the constructor's root and the file on disk, refuses any link between them, enforces the 64 KiB cap
+    witness.read_text_verified()?
 }
 ```
 
@@ -323,11 +339,15 @@ try {
 ### Explicit TOCTOU Symlink Race Disclosure ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5)
 
 > [!WARNING]
-> Because `heme.capabilities` is intentionally **`caps: []`** (pure, zero OS syscalls), `FsScope.resolve_read` and `FsScope.resolve_write` perform **lexical canonicalization and policy enforcement only**. They **cannot** prevent OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** if a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and the OS `open()` syscall.
+> `FsScope.resolve_read` and `FsScope.resolve_write` perform **lexical canonicalization and policy enforcement only**. They **cannot** prevent OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** if a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and the OS `open()` syscall.
 
 **Mandatory Defense-in-Depth Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, application roots):**
-1. When `scope.allow_symlinks() == false` (the default), OS file-open adapters MUST resolve the physical path (`std.sys.Fs.physical_path`) and call `scope.verify_canonical(physical_path)?`, and on POSIX MUST prefer `std.os.DirFd` + `O_NOFOLLOW` step-by-step directory traversal over raw path strings.
-2. On Windows, combine `FsScope` with OS ACLs, AppContainer, or container/mount isolation whenever untrusted local processes share the host filesystem.
+1. Read with `SafePath.read_text_verified`, or call `SafePath.verify_on_disk` right before opening or creating a file. It resolves the policy root (the root given to the `FsScope` constructor) and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `policy_root/policy_relative`. Every symlink and junction below the policy root is refused, including a directory that `subscope` or `attenuate` narrowed into, and including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved` with the resolved `SafePath.policy_root()`, not the resolved `root()`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
+   - There is no option to allow links. The former `FsScope.allow_symlinks()` was always `false`, had no setter and changed nothing, so it was removed.
+   - The check and the open are separate steps, so the race above remains. Closing it takes descriptor-by-descriptor traversal (`std.os.DirFd` + `O_NOFOLLOW`) on POSIX, which needs a package that is allowed to use the OS directly.
+   - `std.sys.Fs.resolve` returns the spelling it was given, not the stored one. Different letter case and Windows 8.3 short names (`SECRET~1`) therefore pass this check. They still name files inside the jail; `heme.immune`'s file bridge handles them for policy. `std.os.physical_path` does return the stored case, but it needs `std.os.Libc` and so an `ffi` declaration, which HEME libraries do not allow.
+   - Hard links are ordinary directory entries and are not detected.
+2. On Windows, build the scope with `FsScope.on_drive`. A scope without a drive cannot tell `C:\srv\app` from `D:\srv\app`, and its paths (`/srv/app/...`) open on whatever drive the process is on. Its case-insensitive comparison assumes the NTFS default; a directory switched to case-sensitive mode could hold a sibling that differs only in case. Also combine `FsScope` with OS ACLs, AppContainer, or container/mount isolation whenever untrusted local processes share the host filesystem.
 3. Never treat pure lexical `FsScope` validation as a standalone substitute for OS kernel isolation against untrusted local binaries.
 
 ### Additional Architectural Boundaries
@@ -341,7 +361,7 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings, `17/17` tests passing under `blood test packages/capabilities`, `17/17` passing under `blood test --engine native packages/capabilities`, `17/17` passing under `blood test --guard packages/capabilities`, and `13/13` pure tests (including `std.Tape` property/fuzz suites) passing under `blood test --engine vm packages/capabilities/src/capabilities_tests.blood`.
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors and `0` lint findings. All tests pass under `blood test packages/capabilities` and `blood test --engine native packages/capabilities`, and the pure tests (including `std.Tape` property/fuzz suites) pass under `blood test --engine vm packages/capabilities/src/capabilities_tests.blood`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha (`BLK-002`) and `heme.capabilities` is `0.1.0`; APIs may evolve before `1.0`.
 - **Wasm32 Freestanding:** Library code declares `caps: []`, zero FFI, and zero OS syscalls; `std.sync.Atomic` degrades cleanly on single-threaded Wasm targets.
 
@@ -363,6 +383,8 @@ All 16 normative invariants (`INV-CAP-01`–`16`) and all 9 mandatory adversaria
 | `ADV-CAP-08` | `INV-CAP-14`, `15`, `16` | Concurrent `PoolTasks` `scope`/`fork` CAS contention, deterministic interleaved `linear CapabilityLease` conservation, `std.u64.MAX` rollback, exact deadline expiry, and revocation |
 | `ADV-CAP-09` | `INV-CAP-01`–`11` | `std.Tape` property/fuzz testing of `FsScope.resolve_read`, `NetScope.check_url`, and synthesized IPv4/IPv6 classifiers |
 
+[`hardening_tests.blood`](../../packages/capabilities/src/hardening_tests.blood) adds the first and last address of every reserved IPv4 and IPv6 range with their public neighbours, drive-bound scopes, the fixed policy root, `verify_on_disk` against links in `std.sys.MemFs`, and shared quota under `narrow` / `narrow_scoped`.
+
 - **Zero Secrets in Error Details:** Never interpolate credentials into URLs or error details; wrap secrets in `std.Redacted<T>` ([ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
 - **Witness Unforgeability:** `SafePath` and `SafeTarget` expose read-only getters over `priv` fields so downstream I/O adapters can accept them as unforgeable capability tokens.
 
@@ -373,7 +395,8 @@ All 16 normative invariants (`INV-CAP-01`–`16`) and all 9 mandatory adversaria
 | Symptom / Compiler Diagnostic | Cause & Fix |
 |---|---|
 | `rejected linear_not_consumed: linear value 'lease' must be consumed before scope exit` | `CapabilityLease` is `linear`. Consume it on every branch (including before `?` returns) via `lease.commit(...)`, `lease.commit_and_refund(...)`, `lease.release(budget)`, or `lease.revoke(budget)`. |
-| `CapError.AttenuationWidening` from `FsScope.attenuate`, `NetScope.attenuate`, or `ToolBudget.narrow` | Child scopes can only tighten permissions. Verify you are not upgrading `ReadOnly -> ReadWrite`, raising `max_file_bytes` / call / byte caps, extending a deadline, enabling `allow_http`, or widening host/port rules. |
+| `CapError.BudgetExhausted` from a `narrow_scoped` child that has quota left | The child shares its parent's quota, and the parent or a sibling used it. Use `carve_scoped` to reserve quota for one child. |
+| `CapError.AttenuationWidening` from `FsScope.attenuate`, `NetScope.attenuate`, or `ToolBudget.narrow` | Child scopes can only tighten permissions. `narrow` takes its quota from what the parent has left, so earlier children count. Verify you are not upgrading `ReadOnly -> ReadWrite`, raising `max_file_bytes` / call / byte caps, extending a deadline, enabling `allow_http`, or widening host/port rules. |
 | `CapError.InvalidPath` on Windows filenames like `NUL.txt`, `CON`, `file.`, `C:\foo`, or `a\b` | By design (`INV-CAP-03`), `FsScope` enforces cross-platform `/`-separated relative paths and rejects Windows device names, trailing dots/spaces, colons, and backslashes on every OS. |
 | `CapError.PrivateIpBlocked` for `localhost`, `0x7f000001`, `[::ffff:127.0.0.1]`, or `169.254.169.254` | Default `NetScope` blocks all non-globally-routable IPv4/IPv6 addresses and `localhost` to prevent SSRF. For explicitly trusted local dev or internal VPC gateways only, construct a root scope with `NetScope.new_allow_private(...)`. |
 | `blood test --engine vm packages/capabilities` refuses tests touching `Atomic` / `PoolTasks` | Known Blood `v0.0.28` VM boundary: tests touching host thread pools or certain `Atomic` paths require native execution. Run `blood test packages/capabilities` (auto-routes), `blood test --engine native packages/capabilities`, `blood test --guard packages/capabilities`, or `blood test --engine vm packages/capabilities/src/capabilities_tests.blood` for pure + VM fuzz tests. |

@@ -58,6 +58,17 @@ priv fn map_jwt_error(err: jwt.Error) -> AntibodyError {
     }
 }
 
+/// What a token's `jti` means to the verifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReplayMode {
+    /// A token is accepted once. Its `jti` is recorded, and presenting it again fails
+    /// `TokenReplayed`. Right for one-time credentials such as login assertions.
+    SingleUse
+    /// A token is accepted on every request until it expires, like a normal OAuth access token.
+    /// Whoever holds a copy can use it too. Only a `jti` passed to `TokenVerifier.revoke_jti` is refused.
+    Reusable
+}
+
 /// Fail-closed JWT verification policy governing algorithm allowlists, issuer/audience pinning,
 /// temporal skew, replay enforcement, and `ADR-0006` cryptographic provenance checks.
 @derive(Eq, Show)
@@ -74,13 +85,22 @@ pub struct TokenPolicy {
     pub require_tenant: bool = false
     pub require_nbf: bool = false
     pub reject_future_iat: bool = false
-    pub provenance: heme.immune.CryptoProvenance = .AuditedProduction
+    /// The application root's statement about its `crypto.Crypto` layer. It starts as unaudited, so
+    /// a policy is refused until someone states otherwise with `with_provenance`.
+    pub provenance: heme.immune.CryptoProvenance = .UnauditedTestOnly
     pub enforce_audited_crypto: bool = true
+    pub replay: ReplayMode = .SingleUse
 }
 
 /// Constructs a fail-closed production `TokenPolicy` with explicit non-empty `allowed_algorithms`,
 /// mandatory `issuer`, and mandatory `audience`. Enforces `require_jti: true`, `required_typ: "JWT"`,
-/// `clock_skew_secs: 30`, `provenance: .AuditedProduction`, and `enforce_audited_crypto: true`.
+/// `clock_skew_secs: 30`, and `enforce_audited_crypto: true`.
+///
+/// Two settings need a decision before the policy fits a service:
+/// - Provenance starts as `.UnauditedTestOnly`, which `validate` and `TokenVerifier.new` refuse. A root
+///   that wires an audited backend must say so: `.with_provenance(.AuditedProduction)`.
+/// - Replay starts as `ReplayMode.SingleUse`: each token works for ONE request. For access tokens
+///   that clients send on every request, use `.with_replay_mode(.Reusable)`.
 pub fn TokenPolicy.new(
     allowed_algorithms: jwt.AlgorithmSet,
     issuer: str,
@@ -132,7 +152,16 @@ pub fn TokenPolicy.with_required_typ(p: TokenPolicy, typ: Option<str>) -> TokenP
     next
 }
 
-/// Returns a copy of `p` configuring whether a `jti` replay claim is mandatory.
+/// Returns a copy of `p` with `mode` deciding whether a token may be presented more than once.
+pub fn TokenPolicy.with_replay_mode(p: TokenPolicy, mode: ReplayMode) -> TokenPolicy {
+    let next = p.clone()
+    next.replay = mode
+    next
+}
+
+/// Returns a copy of `p` configuring whether a `jti` claim is mandatory. This does not change what
+/// happens to tokens that do have one: that is `with_replay_mode`. In `SingleUse` mode a token
+/// without a `jti` can be replayed, and in `Reusable` mode it cannot be revoked by `jti`.
 pub fn TokenPolicy.with_require_jti(p: TokenPolicy, require_jti: bool) -> TokenPolicy {
     let next = p.clone()
     next.require_jti = require_jti
@@ -184,6 +213,8 @@ pub fn TokenPolicy.with_max_token_bytes(p: TokenPolicy, max_bytes: u64) -> Token
 }
 
 /// Returns a copy of `p` declaring the active cryptographic backend provenance (`ADR-0006`).
+/// This is an attestation by the caller, not a detection: Blood has no way to ask which
+/// `crypto.Crypto` layer is wired, so stating `.AuditedProduction` over `crypto.Unaudited` is believed.
 /// Note: passing `.UnauditedTestOnly` while `enforce_audited_crypto == true` fails closed with
 /// `AntibodyError.UnauditedCryptoRejected` during validation and verification.
 pub fn TokenPolicy.with_provenance(
@@ -260,17 +291,34 @@ pub fn TokenPolicy.validate(p: TokenPolicy) fails { AntibodyError } {
 
 /// Authenticated, validated identity produced exclusively after cryptographic signature,
 /// policy, key-ring, and replay checks succeed (`INV-AB-06`). Never carries raw JWT bytes.
+/// All fields are `priv`, so code outside `heme.antibody` cannot build or alter one: holding a
+/// `VerifiedIdentity` proves that `verify_token` accepted a token.
 @derive(Eq, Show)
 pub struct VerifiedIdentity {
-    pub principal: heme.plasma.PrincipalRef
-    pub roles: Vec<str>
-    pub issuer: str
-    pub audience: str
-    pub jti: Option<str>
-    pub kid: str
-    pub algorithm: jwt.Algorithm
-    pub expires_at_secs: u64
-    pub issued_at_secs: Option<u64>
+    priv principal: heme.plasma.PrincipalRef
+    priv roles: Vec<str>
+    priv issuer: str
+    priv audience: str
+    priv jti: Option<str>
+    priv kid: str
+    priv algorithm: jwt.Algorithm
+    priv expires_at_secs: u64
+    priv issued_at_secs: Option<u64>
+}
+
+pub fn VerifiedIdentity.principal(id: VerifiedIdentity) -> view heme.plasma.PrincipalRef from { id } { id.principal }
+pub fn VerifiedIdentity.roles(id: VerifiedIdentity) -> [str] from { id } { id.roles }
+pub fn VerifiedIdentity.issuer(id: VerifiedIdentity) -> view str from { id } { id.issuer }
+pub fn VerifiedIdentity.audience(id: VerifiedIdentity) -> view str from { id } { id.audience }
+pub fn VerifiedIdentity.kid(id: VerifiedIdentity) -> view str from { id } { id.kid }
+pub fn VerifiedIdentity.algorithm(id: VerifiedIdentity) -> jwt.Algorithm { id.algorithm }
+pub fn VerifiedIdentity.expires_at_secs(id: VerifiedIdentity) -> u64 { id.expires_at_secs }
+pub fn VerifiedIdentity.issued_at_secs(id: VerifiedIdentity) -> Option<u64> { id.issued_at_secs }
+pub fn VerifiedIdentity.jti(id: VerifiedIdentity) -> Option<view str> from { id } {
+    match id.jti {
+        .Some(j) => .Some(j)
+        .None => .None
+    }
 }
 
 /// Attaches `id.principal` onto a `heme.plasma.RequestContext` for downstream authorization
@@ -395,6 +443,25 @@ priv fn validate_claim_identifier(raw: str) fails { AntibodyError } {
     }
 }
 
+priv fn validate_claim_subject(raw: str) fails { AntibodyError } {
+    let ok = try {
+        heme.immune.validate_subject(raw)?
+        true
+    } catch {
+        heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => false
+    }
+    if !ok {
+        fail AntibodyError.InvalidClaims
+    }
+}
+
 priv fn build_principal(sub: str, tenant: Option<str>) -> heme.plasma.PrincipalRef fails { AntibodyError } {
     try {
         heme.plasma.PrincipalRef.new(sub, tenant, "bearer-jwt")?
@@ -426,7 +493,8 @@ priv fn build_principal(sub: str, tenant: Option<str>) -> heme.plasma.PrincipalR
 /// 5. Cryptographic signature verification via `jwt.verify` (`needs { crypto.Crypto }`) BEFORE
 ///    decoding payload claims, followed by `exp`/`nbf`/`iat`/`iss`/`aud`/`sub`/`typ` checks.
 /// 6. Strict `"tenant"` & `"roles"` extraction + validated `heme.plasma.PrincipalRef` construction.
-/// 7. Bounded `ReplayCache.check_and_record` when `jti` is present (or mandatory via `require_jti`).
+/// 7. When `jti` is present (or mandatory via `require_jti`): `ReplayMode.SingleUse` records it and
+///    refuses a second use, `ReplayMode.Reusable` refuses it only if it was revoked.
 pub fn verify_token(
     policy: TokenPolicy,
     keyring: KeyRing,
@@ -533,9 +601,9 @@ pub fn verify_token(
     if policy.require_tenant && tenant is .None {
         fail AntibodyError.InvalidClaims
     }
-    // SEC-22: validate `sub` and optional `tenant` against strict `heme.immune` identifier syntax
-    // before minting a PrincipalRef (blocks `../other`, whitespace, or path-separator injections).
-    validate_claim_identifier(sub)?
+    // SEC-22: `tenant` is a strict identifier. `sub` follows `heme.immune.validate_subject`, which
+    // admits `auth0|x`, e-mail and SPIFFE subjects but still blocks `../other` and whitespace.
+    validate_claim_subject(sub)?
     match tenant {
         .Some(t) => validate_claim_identifier(t)?
         .None => ()
@@ -544,8 +612,18 @@ pub fn verify_token(
 
     let jti_out: Option<str> = match verified.claims.jti {
         .Some(j) => {
-            let exp_with_skew = heme.core.saturating_add_u64(exp_secs, policy.clock_skew_secs)
-            replay_cache.check_and_record(j, exp_with_skew, now_secs)?
+            match policy.replay {
+                .SingleUse => {
+                    let exp_with_skew = heme.core.saturating_add_u64(exp_secs, policy.clock_skew_secs)
+                    replay_cache.check_and_record(j, exp_with_skew, now_secs)?
+                }
+                .Reusable => {
+                    validate_jti(j)?
+                    if replay_cache.is_replayed(j, now_secs) {
+                        fail AntibodyError.TokenRevoked
+                    }
+                }
+            }
             .Some(j)
         }
         .None => {
@@ -612,6 +690,21 @@ pub fn TokenVerifier.rotate_key(
 /// Revokes and wipes `kid` inside `v.keyring`.
 pub fn TokenVerifier.revoke_key(mut v: TokenVerifier, kid: str) -> bool {
     v.keyring.revoke_key(kid)
+}
+
+/// Revokes the token with this `jti` and expiry (`exp` claim, or `VerifiedIdentity.expires_at_secs`)
+/// in either replay mode. The entry is kept until the token is past its expiry plus clock skew.
+/// If the expiry is unknown pass `std.u64.MAX`; that entry then holds its slot until
+/// the cache is cleared. Fails `ReplayCacheFull` without revoking when the cache has no room.
+/// The list lives in this process: other instances keep accepting the token.
+pub fn TokenVerifier.revoke_jti(
+    mut v: TokenVerifier,
+    jti: str,
+    exp_secs: u64,
+    now_secs: u64,
+) fails { AntibodyError } {
+    let until = heme.core.saturating_add_u64(exp_secs, v.policy.clock_skew_secs)
+    v.replay_cache.revoke(jti, until, now_secs)?
 }
 
 /// Reclaims expired `jti` entries from `v.replay_cache` at Unix timestamp `now_secs`.

@@ -105,8 +105,11 @@ test "ADV-CAP-08: ToolBudget handles expiry, u64::MAX rollback, linear commit/re
     }
     assert widen_deadline
 
-    let child = b.narrow(2u64, 400u64, .None)?
+    // A valid `narrow` takes the child's quota out of its parent
+    let narrow_parent = ToolBudget.new(3u64, 680u64, .Some(10_000i64))
+    let child = narrow_parent.narrow(2u64, 400u64, .None)?
     assert child.max_calls() == 2u64 && child.max_bytes() == 400u64 && child.deadline_ns() == .Some(10_000i64)
+    assert narrow_parent.remaining_calls() == 1u64 && narrow_parent.remaining_bytes() == 280u64
 
     // Conserved `carve` atomically debits parent and rolls back on bytes exhaustion
     let carve_over = try {
@@ -332,9 +335,10 @@ test "ADV-CAP-08 property: ToolBudget and linear CapabilityLease conserve calls 
             let child_calls = tape.pick(max_calls + 4u64)
             let child_bytes = tape.pick(max_bytes + 200u64)
             let _ = try {
-                let child = b.narrow(child_calls, child_bytes, .Some(deadline))?
-                assert child.max_calls() <= b.remaining_calls()
-                assert child.max_bytes() <= b.remaining_bytes()
+                let _ = b.narrow(child_calls, child_bytes, .Some(deadline))?
+                // The child owns this quota now, so it counts as spent by the parent.
+                spent_calls = spent_calls + child_calls
+                spent_bytes = spent_bytes + child_bytes
                 true
             } catch {
                 CapError.AttenuationWidening | CapError.LeaseExpired => false

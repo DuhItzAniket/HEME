@@ -89,6 +89,8 @@ pub struct QuarantineTable {
     priv cfg: QuarantineConfig
     priv total_violations: u64
     priv total_quarantines: u64
+    priv sip_key: std.crypto.SipKey
+    priv max_key_bytes: u64
 }
 
 /// Constructs an empty `QuarantineTable` keyed by `sip_key` after validating `cfg`.
@@ -102,6 +104,8 @@ pub fn QuarantineTable.new(
         cfg,
         total_violations: 0u64,
         total_quarantines: 0u64,
+        sip_key,
+        max_key_bytes: MAX_KEY_BYTES,
     }
 }
 
@@ -112,8 +116,37 @@ pub fn QuarantineTable.with_defaults(sip_key: std.crypto.SipKey) -> QuarantineTa
         cfg: QuarantineConfig {},
         total_violations: 0u64,
         total_quarantines: 0u64,
+        sip_key,
+        max_key_bytes: MAX_KEY_BYTES,
     }
 }
+
+/// Constructs a table with the same SipHash key and `QuarantineConfig` as `table`, accepting keys up
+/// to `max_key_bytes` (`1..=MAX_COMPOSITE_KEY_BYTES`), for a second kind of key that must not
+/// share entries with the first. Records already in `table` are copied under `seed_prefix + key`.
+/// Fails `InvalidConfig` for a bad bound and `InvalidKey` if a prefixed key is invalid or too long.
+pub fn QuarantineTable.sibling(
+    table: QuarantineTable,
+    seed_prefix: str,
+    max_key_bytes: u64,
+) -> QuarantineTable fails { MacrophageError } {
+    if max_key_bytes == 0u64 || max_key_bytes > MAX_COMPOSITE_KEY_BYTES {
+        fail MacrophageError.InvalidConfig
+    }
+    let next = QuarantineTable.new(table.sip_key, table.cfg)?
+    next.max_key_bytes = max_key_bytes
+    let keys = table.entries.keys_view()
+    let vals = table.entries.values_view()
+    for i in 0u64..keys.len() {
+        let key = "${seed_prefix}${keys[i]}"
+        validate_key_within(key, max_key_bytes)?
+        next.entries.insert(move key, vals[i].clone())
+    }
+    next
+}
+
+/// Borrows all tracked subject keys, in no particular order, without allocating.
+pub fn QuarantineTable.keys_view(table: QuarantineTable) -> [str] from { table } { table.entries.keys_view() }
 
 pub fn QuarantineTable.config(table: QuarantineTable) -> QuarantineConfig { table.cfg }
 pub fn QuarantineTable.len(table: QuarantineTable) -> u64 { table.entries.len() }
@@ -194,7 +227,9 @@ priv fn record_is_expired_for_sweep(cfg: QuarantineConfig, rec: QuarantineRecord
     }
 }
 
-/// Records one security violation for `subject` at `now_ns` and returns the updated `QuarantineStatus`.
+/// Records one security violation for `subject` at `now_ns` and returns the updated
+/// `QuarantineStatus`, the same value `status_of` gives afterwards. `Quarantined` means the subject is
+/// banned now, not that this call started the ban: `quarantine_count` rises only when it did.
 ///
 /// Once a subject's cumulative strike count reaches `cfg.strike_threshold`, it transitions to
 /// `Quarantined` for `base_duration_ns`; each subsequent violation escalates the quarantine
@@ -206,7 +241,7 @@ pub fn QuarantineTable.record_violation(
     reason_code: str,
     now_ns: u64,
 ) -> QuarantineStatus fails { MacrophageError } {
-    validate_key(subject)?
+    validate_key_within(subject, table.max_key_bytes)?
     validate_reason(reason_code)?
 
     match table.entries.index_of_str_opt(subject) {
@@ -240,6 +275,13 @@ pub fn QuarantineTable.record_violation(
                     strikes: new_strikes,
                     quarantine_count: next_q,
                     expires_at_ns: until,
+                }
+            } else if vals[idx].quarantined_until_ns > now_ns {
+                // Below the strike threshold but still serving a `quarantine_immediately` ban.
+                .Quarantined {
+                    strikes: new_strikes,
+                    quarantine_count: vals[idx].quarantine_count,
+                    expires_at_ns: vals[idx].quarantined_until_ns,
                 }
             } else {
                 .Clear { strikes: new_strikes }
@@ -291,7 +333,7 @@ pub fn QuarantineTable.quarantine_immediately(
     duration_ns: u64,
     now_ns: u64,
 ) -> QuarantineStatus fails { MacrophageError } {
-    validate_key(subject)?
+    validate_key_within(subject, table.max_key_bytes)?
     validate_reason(reason_code)?
     if duration_ns == 0u64 {
         fail MacrophageError.InvalidTtl

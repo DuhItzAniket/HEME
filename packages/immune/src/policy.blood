@@ -58,6 +58,24 @@ priv fn str_starts_with_bytes(haystack: str, prefix: str) -> bool {
     true
 }
 
+priv fn ascii_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// `true` iff the first `prefix.len()` bytes of `s` equal `prefix` ignoring ASCII case.
+priv fn str_starts_with_ignore_case(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if ascii_fold(s.byte(i)) != ascii_fold(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn contains_dot_dot(s: str) -> bool {
     let n = s.len()
     if n < 2u64 {
@@ -84,7 +102,8 @@ priv fn contains_double_slash(s: str) -> bool {
     false
 }
 
-/// Validates a rule ID, role name, or subject token (`1..=128` safe ASCII bytes, no `*` or `..`).
+/// Validates a rule ID, role name, or tenant (`1..=128` safe ASCII bytes, no `*` or `..`).
+/// Subjects have their own rule: see `validate_subject`.
 pub fn validate_identifier(raw: str) fails { ImmuneError } {
     let n = raw.len()
     if n == 0u64 || n > MAX_IDENT_BYTES {
@@ -96,6 +115,37 @@ pub fn validate_identifier(raw: str) fails { ImmuneError } {
     for i in 0u64..n {
         if !is_ident_byte(raw.byte(i)) {
             fail ImmuneError.InvalidPolicy { reason: "identifier contains forbidden byte" }
+        }
+    }
+}
+
+/// `true` iff `raw` is a subject this engine accepts: `1..=128` visible ASCII bytes
+/// (`0x21..=0x7E`, so no whitespace or control bytes), no `*`, and no `..`.
+priv fn is_valid_subject(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_IDENT_BYTES || contains_dot_dot(raw) {
+        return false
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 || b == '*' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an authenticated subject. It admits the forms identity providers really issue:
+/// `auth0|5f7c`, `alice@example.com`, `spiffe://td/ns/x`.
+///
+/// Requests and `SubjectMatcher.subject` use this same rule, so every subject that can be
+/// authorized can also be named in a `Deny` rule. Subjects are only compared for equality here.
+/// They may contain `/`, `\` and `:`, so never build a file path or a delimited key from one
+/// without checking or encoding it first.
+pub fn validate_subject(raw: str) fails { ImmuneError } {
+    if !is_valid_subject(raw) {
+        fail ImmuneError.InvalidPolicy {
+            reason: "subject must be 1..=128 visible ASCII bytes without '*' or '..'",
         }
     }
 }
@@ -208,7 +258,7 @@ pub fn SubjectMatcher.role(name: str) -> SubjectMatcher fails { ImmuneError } {
 
 /// Constructs a validated `SubjectMatcher.Subject`.
 pub fn SubjectMatcher.subject(name: str) -> SubjectMatcher fails { ImmuneError } {
-    validate_identifier(name)?
+    validate_subject(name)?
     SubjectMatcher.Subject { name: name.clone() }
 }
 
@@ -324,6 +374,16 @@ pub fn ResourcePattern.matches(pat: ResourcePattern, resource: str) -> bool {
     }
 }
 
+/// Like `ResourcePattern.matches`, but ignores ASCII case. Used only for `Deny` rules on file paths
+/// and host names, where two spellings can name the same object (zero heap allocations).
+pub fn ResourcePattern.matches_ignore_case(pat: ResourcePattern, resource: str) -> bool {
+    match pat {
+        .Any => true
+        .Exact { value } => resource.len() == value.len() && str_starts_with_ignore_case(resource, value)
+        .Prefix { prefix } => resource.len() > prefix.len() && str_starts_with_ignore_case(resource, prefix)
+    }
+}
+
 /// Single validated authorization rule evaluated by `PolicyEngine`.
 @derive(Eq, Show)
 pub struct PolicyRule {
@@ -406,7 +466,7 @@ pub fn AuthzRequest.new(
     resource: str,
     move target_tenant: Option<str>,
 ) -> AuthzRequest fails { ImmuneError } {
-    if principal.subject.len() == 0u64 {
+    if !is_valid_subject(principal.subject) {
         fail ImmuneError.PrincipalMissing
     }
     try {
@@ -472,6 +532,9 @@ pub struct AuditRecord {
     pub action: str
     pub resource: str
     pub decision: AuthzDecision
+    /// Canonical host the request was authorized to contact. Set only by `authorize_net_url` and
+    /// `authorize_net_host`, because there `resource` may be a logical name.
+    pub target_host: Option<str> = .None
 }
 
 /// Returns the matched `rule_id` if an explicit `Allow` or `Deny` rule matched, or `.None`.

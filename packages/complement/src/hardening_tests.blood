@@ -1,0 +1,255 @@
+/// Regression tests for the independent audit: separate namespaces for client keys and principals,
+/// escalation with a full table, per-principal rate limits, and seeded bans.
+namespace heme.complement
+
+priv fn gate_with(
+    threshold: u64,
+    max_subjects: u64,
+    burst: u64,
+    cfg: GateConfig,
+    seeds: Vec<str>,
+) -> SecurityGate fails {
+    ComplementError,
+    heme.macrophage.MacrophageError,
+    heme.neutrophil.NeutrophilError,
+    heme.immune.ImmuneError,
+} {
+    let key = test_sip_key()
+    let qt = heme.macrophage.QuarantineTable.new(key, heme.macrophage.QuarantineConfig {
+        max_subjects,
+        strike_threshold: threshold,
+        base_duration_ns: 10_000u64,
+        max_duration_ns: 100_000u64,
+    })?
+    for s in seeds {
+        let _ = qt.quarantine_immediately(s, "OPERATOR_BAN", 50_000u64, 0u64)?
+    }
+    let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 1u64, burst, 256u64)?
+    let policy = heme.immune.PolicyEngine.with_defaults(key)
+    policy.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-orders",
+        role: "writer",
+        action: "orders:write",
+        resource: "orders/*",
+    })?)?
+    SecurityGate.new(cfg, move qt, move rl, move policy)?
+}
+
+/// A request from `client` by `subject` in `tenant`. `ok: false` asks for something no rule allows.
+priv fn req(client: str, subject: str, tenant: Option<str>, ok: bool) -> GateRequest fails { heme.plasma.PlasmaError } {
+    GateRequest {
+        client_key: client.clone(),
+        principal: heme.plasma.PrincipalRef.new(subject, tenant, "mtls")?,
+        roles: make_roles("writer"),
+        action: "orders:write",
+        resource: if ok { "orders/1" } else { "vault/1" },
+        target_tenant: tenant.clone(),
+        headers: Vec.new<HeaderPair>(),
+        body_json: .None,
+        correlation_id: .None,
+    }
+}
+
+priv fn no_seeds() -> Vec<str> { Vec.new<str>() }
+
+test "a subject spelled like a victim's client_key cannot get that client quarantined" {
+    let gate = gate_with(3u64, 64u64, 100u64, GateConfig {}, no_seeds())?
+    for _ in 0u64..3u64 {
+        let tr = gate.evaluate(req("198.51.100.9", "203.0.113.5", .Some("acme"), false)?, 10u64)
+        assert tr.verdict == .DeniedAuthz
+    }
+    // The attacker is banned under both of his own names ...
+    assert gate.evaluate(req("198.51.100.9", "clean", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+    assert gate.evaluate(req("new-ip", "203.0.113.5", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+    // ... and the user behind that address is not.
+    assert gate.evaluate(req("203.0.113.5", "alice", .Some("acme"), true)?, 11u64).verdict == .Allowed
+}
+
+test "equal subjects in different tenants do not share strikes" {
+    let gate = gate_with(3u64, 64u64, 100u64, GateConfig {}, no_seeds())?
+    for i in 0u64..3u64 {
+        let _ = gate.evaluate(req("ip-$i", "admin", .Some("t2"), false)?, 10u64)
+    }
+    assert gate.evaluate(req("ip-9", "admin", .Some("t2"), true)?, 11u64).stopped_at == .QuarantineCheck
+    assert gate.evaluate(req("ip-9", "admin", .Some("t1"), true)?, 11u64).verdict == .Allowed
+    assert gate.evaluate(req("ip-9", "admin", .None, true)?, 11u64).verdict == .DeniedAuthz
+
+    let t1 = heme.plasma.PrincipalRef.new("admin", .Some("t1"), "mtls")?
+    let t2 = heme.plasma.PrincipalRef.new("admin", .Some("t2"), "mtls")?
+    assert !gate.principal_status(t1, 11u64).is_quarantined()
+    assert gate.principal_status(t2, 11u64).is_quarantined()
+    // The by-name operator view reports the worst case over all tenants, and release covers all.
+    assert gate.is_quarantined("admin", 11u64) && !gate.is_quarantined("t2:admin", 11u64)
+    assert gate.release_quarantine("admin") && !gate.release_quarantine("admin")
+    assert !gate.is_quarantined("admin", 11u64)
+}
+
+test "principal keys are unambiguous at the longest tenant and subject" {
+    let keys: Vec<str> = Vec.new()
+    let pairs: [(Option<str>, str); 6] = [
+        (.Some("a"), "b:c"), (.Some("a:b"), "c"), (.None, "a:b:c"), (.Some("1"), ":x"), (.None, "*:x"),
+        (.Some(std.text.repeat("t", 128u64)), std.text.repeat("s", 128u64)),
+    ]
+    for i in 0u64..6u64 {
+        let p = heme.plasma.PrincipalRef.new(pairs[i].1, pairs[i].0, "mtls")?
+        let .Some(key) = principal_key(p) else {
+            assert false
+            return
+        }
+        assert subject_of_key(key) == pairs[i].1
+        assert key.len() <= MAX_PRINCIPAL_KEY_BYTES
+        for j in 0u64..keys.len() { assert keys[j] != key }
+        keys.push(move key)
+    }
+    // Those longest names are really tracked, so they cannot slip past escalation.
+    let gate = gate_with(2u64, 64u64, 100u64, GateConfig {}, no_seeds())?
+    for i in 0u64..2u64 {
+        let tr = gate.evaluate(req("ip-$i", pairs[5u64].1, pairs[5u64].0, false)?, 10u64)
+        assert tr.verdict == .DeniedAuthz
+    }
+    assert gate.evaluate(req("ip-9", pairs[5u64].1, pairs[5u64].0, true)?, 11u64).stopped_at == .QuarantineCheck
+}
+
+test "a client table full of throwaway keys does not stop an offender from being banned" {
+    let gate = gate_with(3u64, 8u64, 100u64, GateConfig {}, no_seeds())?
+    // One other principal burns through client keys until the client table is full.
+    for i in 0u64..2u64 {
+        let _ = gate.evaluate(req("fill-$i", "filler", .Some("acme"), false)?, 10u64)
+    }
+    for i in 2u64..8u64 {
+        let _ = gate.evaluate(req("fill-$i", "filler-$i", .Some("acme"), false)?, 10u64)
+    }
+    let first = gate.evaluate(req("rot-0", "mallory", .Some("acme"), false)?, 10u64)
+    assert first.verdict == .DeniedQuarantineFull { max: 8u64 }
+    let _ = gate.evaluate(req("rot-1", "mallory", .Some("acme"), false)?, 10u64)
+    // The third strike starts the ban, and the trace says so instead of reporting a full table.
+    let third = gate.evaluate(req("rot-2", "mallory", .Some("acme"), false)?, 10u64)
+    assert third.verdict == .DeniedAuthz && third.escalated_to_quarantine && third.strike_count == 3u64
+    assert third.stopped_at == .QuarantineEscalation
+    assert gate.evaluate(req("rot-3", "mallory", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+    assert gate.stats().escalations_triggered == 1u64
+}
+
+test "rotating client_key does not buy a principal more requests" {
+    let gate = gate_with(3u64, 64u64, 2u64, GateConfig {}, no_seeds())?
+    let allowed = 0u64
+    for i in 0u64..60u64 {
+        if gate.evaluate(req("ip-$i", "mallory", .Some("acme"), true)?, 10u64).verdict.is_allowed() {
+            allowed = allowed + 1u64
+        }
+    }
+    assert allowed == 2u64
+    // Others, including the same subject in another tenant, keep their own budget.
+    assert gate.evaluate(req("ip-0", "alice", .Some("acme"), true)?, 10u64).verdict == .Allowed
+    assert gate.evaluate(req("ip-1", "mallory", .Some("beta"), true)?, 10u64).verdict == .Allowed
+
+    // One client cannot multiply its budget by changing principals either.
+    let by_client = 0u64
+    for i in 0u64..10u64 {
+        if gate.evaluate(req("one-ip", "user-$i", .Some("acme"), true)?, 10u64).verdict.is_allowed() {
+            by_client = by_client + 1u64
+        }
+    }
+    assert by_client == 2u64
+}
+
+test "the principal limit can be widened for a shared principal or switched off" {
+    let wide = gate_with(3u64, 64u64, 2u64, GateConfig {}, no_seeds())?
+        .with_principal_rate_per_second(1u64, 5u64, 16u64)?
+    let off = gate_with(3u64, 64u64, 2u64, GateConfig { limit_principal_rate: false }, no_seeds())?
+    let wide_ok = 0u64
+    let off_ok = 0u64
+    for i in 0u64..20u64 {
+        if wide.evaluate(req("ip-$i", "anonymous", .Some("acme"), true)?, 10u64).verdict.is_allowed() { wide_ok = wide_ok + 1u64 }
+        if off.evaluate(req("ip-$i", "anonymous", .Some("acme"), true)?, 10u64).verdict.is_allowed() { off_ok = off_ok + 1u64 }
+    }
+    assert wide_ok == 5u64 && off_ok == 20u64
+    assert match try gate_with(3u64, 64u64, 2u64, GateConfig {}, no_seeds())?.with_principal_rate_per_second(1u64, 0u64, 16u64) {
+        .Ok(_) => false
+        .Err(e) => e is .InvalidConfig { .. }
+    }
+}
+
+test "records already in the table passed to new keep covering clients and subjects in every tenant" {
+    let seeds: Vec<str> = Vec.new()
+    seeds.push("mallory")
+    let gate = gate_with(3u64, 64u64, 100u64, GateConfig {}, seeds)?
+    assert gate.evaluate(req("mallory", "x", .Some("acme"), true)?, 10u64).stopped_at == .QuarantineCheck
+    assert gate.evaluate(req("ip-1", "mallory", .Some("acme"), true)?, 10u64).stopped_at == .QuarantineCheck
+    assert gate.evaluate(req("ip-1", "mallory", .Some("beta"), true)?, 10u64).stopped_at == .QuarantineCheck
+    assert gate.evaluate(req("ip-1", "alice", .Some("beta"), true)?, 10u64).verdict == .Allowed
+    assert gate.release_quarantine("mallory")
+    assert gate.evaluate(req("ip-1", "mallory", .Some("acme"), true)?, 10u64).verdict == .Allowed
+}
+
+test "SecurityStage order, stages_passed and the real evaluation order agree" {
+    assert SecurityStage.QuarantineCheck < SecurityStage.RateLimit
+    assert SecurityStage.RateLimit < SecurityStage.IngressSanitize
+    assert SecurityStage.IngressSanitize < SecurityStage.Authorization
+
+    // burst 1: the malformed request spends the only token, so the next one never gets parsed.
+    let gate = gate_with(9u64, 64u64, 1u64, GateConfig {}, no_seeds())?
+    let first = gate.evaluate(req("ip", "a", .None, true)?.with_header("X", "a\r\nb: c"), 10u64)
+    assert first.stopped_at == .IngressSanitize && first.stages_passed == 2u64
+    let second = gate.evaluate(req("ip", "a", .None, true)?.with_header("X", "a\r\nb: c"), 10u64)
+    assert second.stopped_at == .RateLimit && second.stages_passed == 1u64 && second.strike_count == 1u64
+
+    // An oversized JSON body is InvalidInput, HTTP 400. There is no 413 from this package.
+    let big = gate_with(9u64, 64u64, 9u64, GateConfig {
+        json_guard: heme.neutrophil.JsonGuardConfig { max_bytes: 8u64 },
+    }, no_seeds())?
+    let status = try {
+        let _ = big.enforce(req("ip", "a", .None, true)?.with_json_body("[1,2,3,4,5]"), 10u64)?
+        200u16
+    } catch {
+        ComplementError.IngressRejected { code, class } => {
+            assert code == "NEU_PAYLOAD_TOO_LARGE"
+            ComplementError.IngressRejected { code: code.clone(), class }.to_heme_error("x").http_status()
+        }
+        _ => ?
+    }
+    assert status == 400u16
+}
+
+test "ingress and rate-limit violations strike the principal as well as the client" {
+    let cfg = GateConfig { escalate_on_rate_limit: true }
+    // Malformed headers from changing addresses.
+    let ingress = gate_with(3u64, 64u64, 100u64, cfg, no_seeds())?
+    for i in 0u64..3u64 {
+        let tr = ingress.evaluate(req("ip-$i", "mallory", .Some("acme"), true)?.with_header("X", "a\r\nb: c"), 10u64)
+        assert tr.verdict == .DeniedIngress
+    }
+    assert ingress.evaluate(req("ip-9", "mallory", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+
+    // Requests over the principal's limit from changing addresses.
+    let rate = gate_with(3u64, 64u64, 1u64, cfg, no_seeds())?
+    assert rate.evaluate(req("ip", "mallory", .Some("acme"), true)?, 10u64).verdict == .Allowed
+    for i in 0u64..3u64 {
+        let tr = rate.evaluate(req("ip-$i", "mallory", .Some("acme"), true)?, 10u64)
+        assert tr.verdict is .DeniedRateLimited { .. }
+    }
+    assert rate.evaluate(req("ip-9", "mallory", .Some("acme"), true)?, 11u64).stopped_at == .QuarantineCheck
+}
+
+test "a full principal table is reported when the client strike starts no ban" {
+    let gate = gate_with(9u64, 2u64, 100u64, GateConfig {}, no_seeds())?
+    for who in ["a", "b"] {
+        assert gate.evaluate(req("ip", who, .Some("acme"), false)?, 10u64).verdict == .DeniedAuthz
+    }
+    let tr = gate.evaluate(req("ip", "c", .Some("acme"), false)?, 10u64)
+    assert tr.verdict == .DeniedQuarantineFull { max: 2u64 } && !tr.escalated_to_quarantine
+}
+
+test "quarantine_status reports the later of two bans, and sweep_expired covers both rate tables" {
+    let gate = gate_with(1u64, 64u64, 100u64, GateConfig {}, no_seeds())?
+    // "x" is banned as a client key at t = 10 and as a subject at t = 20, each for 10_000 ns.
+    let _ = gate.evaluate(req("x", "other", .Some("acme"), false)?, 10u64)
+    let _ = gate.evaluate(req("ip", "x", .Some("acme"), false)?, 20u64)
+    assert match gate.quarantine_status("x", 30u64) {
+        .Quarantined { expires_at_ns, .. } => expires_at_ns == 10_020u64
+        .Clear { .. } => false
+    }
+    // Two clients and two principals have a rate bucket.
+    let (_, buckets) = gate.sweep_expired(3_600_000_000_000u64, 1u64)
+    assert buckets == 4u64
+}

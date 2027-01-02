@@ -252,7 +252,8 @@ test "security_gate escalates repeated ingress/authz attacks into quarantine and
     let t_ok = gate.enforce(r_recovered, 11_100u64)?
     assert t_ok.verdict.is_allowed() && t_ok.stages_passed == 4u64
     let (q_swept, _) = gate.sweep_expired(31_100u64, 1_000_000_000u64)
-    assert q_swept == 1u64
+    // One record for the client key and one for the principal
+    assert q_swept == 2u64
 }
 
 // ---------------------------------------------------------------------------

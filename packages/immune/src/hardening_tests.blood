@@ -1,0 +1,197 @@
+/// Regression tests for the independent audit: letter-case and scope-narrowing bypasses of file
+/// `Deny` rules, host `Deny` rules on the network bridge, and the subject syntax.
+namespace heme.immune
+
+/// Result of a capability bridge call, reduced to what these tests check.
+@derive(Eq, Show)
+priv enum Outcome {
+    Allowed { target: str }
+    Denied { rule_id: str }
+    BadResource
+    CapRejected
+}
+
+priv fn allow_all_except(deny_id: str, deny_resource: str) -> PolicyEngine fails { ImmuneError } {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+    eng.add_rule(PolicyRule.new(deny_id, .Deny, SubjectMatcher.any(), "*", deny_resource, false)?)?
+    eng
+}
+
+priv fn request(action: str, resource: str) -> AuthzRequest fails { ImmuneError, heme.plasma.PlasmaError } {
+    let p = heme.plasma.PrincipalRef.new("mallory", .Some("acme"), "mtls")?
+    AuthzRequest.new(move p, make_roles("reader"), action, resource, .Some("acme"))?
+}
+
+priv fn try_fs(eng: PolicyEngine, scope: heme.capabilities.FsScope, resource: str, rel: str, write: bool) -> Outcome fails { heme.plasma.PlasmaError } {
+    try {
+        let req = request(if write { "fs:write" } else { "fs:read" }, resource)?
+        let (_, sp) = if write {
+            authorize_fs_write(eng, req, scope, rel)?
+        } else {
+            authorize_fs_read(eng, req, scope, rel)?
+        }
+        Outcome.Allowed { target: sp.as_str().to_owned() }
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => Outcome.CapRejected
+        ImmuneError.AccessDenied { rule_id, .. } => Outcome.Denied { rule_id: rule_id.clone() }
+        ImmuneError.ResourceInvalid { .. } => Outcome.BadResource
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing => Outcome.Denied { rule_id: "unexpected" }
+        _ => ?
+    }
+}
+
+test "a file Deny rule holds for every letter case, while Allow rules stay exact" {
+    let eng = allow_all_except("deny-secrets", "secrets/*")?
+    let root = heme.capabilities.FsScope.read_write("/srv/app", 4_096u64)?
+    let spellings: [str; 4] = ["secrets/key.txt", "Secrets/key.txt", "SECRETS/KEY.TXT", "./sEcReTs/./key.txt"]
+    let resources: [str; 4] = ["secrets/key.txt", "Secrets/key.txt", "SECRETS/KEY.TXT", "sEcReTs/key.txt"]
+    for i in 0u64..4u64 {
+        assert try_fs(eng, root, resources[i], spellings[i], false)? == .Denied { rule_id: "deny-secrets" }
+        assert try_fs(eng, root, resources[i], spellings[i], true)? == .Denied { rule_id: "deny-secrets" }
+    }
+    // The boundary stays at the '/': a sibling whose name only starts alike is not denied.
+    assert try_fs(eng, root, "Secrets2/key.txt", "Secrets2/key.txt", false)? == .Allowed { target: "/srv/app/Secrets2/key.txt" }
+    // Other aliases of a denied name cannot be written as a resource at all: 8.3 short names and
+    // non-ASCII letters that NTFS folds.
+    assert try_fs(eng, root, "SECRET~1/key.txt", "SECRET~1/key.txt", false)? == .BadResource
+    assert try_fs(eng, root, "\u{17F}ecrets/key.txt", "\u{17F}ecrets/key.txt", false)? == .BadResource
+
+    // An exact Deny folds too.
+    let exact = allow_all_except("deny-env", ".env")?
+    assert try_fs(exact, root, ".ENV", ".ENV", false)? == .Denied { rule_id: "deny-env" }
+    // ... and still means the whole name.
+    assert try_fs(exact, root, ".env.example", ".env.example", false)? == .Allowed { target: "/srv/app/.env.example" }
+    let prefix = ResourcePattern.parse("Tenant:*")?
+    assert prefix.matches_ignore_case("tENANT:x") && !prefix.matches_ignore_case("tenant:")
+
+    // An Allow rule never grows: a differently cased path is not what the rule names.
+    let narrow = PolicyEngine.with_defaults(test_sip_key())
+    narrow.add_rule(PolicyRule.new("allow-pub", .Allow, SubjectMatcher.any(), "fs:read", "public/*", false)?)?
+    assert try_fs(narrow, root, "public/a", "public/a", false)? == .Allowed { target: "/srv/app/public/a" }
+    assert try_fs(narrow, root, "Public/a", "Public/a", false)? == .Denied { rule_id: "" }
+}
+
+test "narrowing a scope into a denied directory keeps the Deny rule" {
+    let eng = allow_all_except("deny-secrets", "secrets/*")?
+    let root = heme.capabilities.FsScope.read_write("/srv/app", 4_096u64)?
+    let sub = root.subscope("secrets")?
+    // The resource must be written from the policy root, where the rule applies.
+    assert try_fs(eng, sub, "secrets/key.txt", "key.txt", false)? == .Denied { rule_id: "deny-secrets" }
+    assert try_fs(eng, sub, "secrets/key.txt", "key.txt", true)? == .Denied { rule_id: "deny-secrets" }
+    // The scope-relative spelling that used to slip past it is refused.
+    assert try_fs(eng, sub, "key.txt", "key.txt", false)? == .BadResource
+    // Harmless narrowing still works.
+    let docs = root.subscope("docs")?
+    assert try_fs(eng, docs, "docs/a.txt", "a.txt", false)? == .Allowed { target: "/srv/app/docs/a.txt" }
+}
+
+priv fn try_net(eng: PolicyEngine, scope: heme.capabilities.NetScope, resource: str, url: str, strict: bool) -> Outcome fails { heme.plasma.PlasmaError } {
+    try {
+        let req = request("net:get", resource)?
+        let (audit, target) = if strict {
+            authorize_net_host(eng, req, scope, url)?
+        } else {
+            authorize_net_url(eng, req, scope, url)?
+        }
+        assert audit.resource == resource
+        assert audit.target_host == .Some(target.host().to_owned())
+        Outcome.Allowed { target: target.host().to_owned() }
+    } catch {
+        heme.capabilities.CapError.PathTraversal { .. } | heme.capabilities.CapError.InvalidPath { .. } | heme.capabilities.CapError.ReadOnlyViolation | heme.capabilities.CapError.HostDenied { .. } | heme.capabilities.CapError.PrivateIpBlocked { .. } | heme.capabilities.CapError.SchemeDenied { .. } | heme.capabilities.CapError.PortDenied { .. } | heme.capabilities.CapError.InvalidUrl { .. } | heme.capabilities.CapError.BudgetExhausted { .. } | heme.capabilities.CapError.LeaseExpired | heme.capabilities.CapError.AttenuationWidening | heme.capabilities.CapError.InvalidConfig { .. } => Outcome.CapRejected
+        ImmuneError.AccessDenied { rule_id, .. } => Outcome.Denied { rule_id: rule_id.clone() }
+        ImmuneError.ResourceInvalid { .. } => Outcome.BadResource
+        ImmuneError.InvalidConfig { .. } | ImmuneError.InvalidPolicy { .. } | ImmuneError.RuleLimitExceeded { .. } | ImmuneError.RoleLimitExceeded { .. } | ImmuneError.TenantMismatch { .. } | ImmuneError.PrincipalMissing => Outcome.Denied { rule_id: "unexpected" }
+        _ => ?
+    }
+}
+
+test "authorize_net_url honours a Deny on the real target host and records that host" {
+    // The Deny is spelled with capitals; canonical hosts are lowercase.
+    let eng = allow_all_except("deny-payments", "Payments.partner.com")?
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("api.partner.com")
+    hosts.push("payments.partner.com")
+    hosts.push("2606:4700::1111")
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+
+    // Authorized as host A (or as a logical name), aimed at denied host B.
+    assert try_net(eng, net, "api.partner.com", "https://payments.partner.com/transfer", false)? == .Denied { rule_id: "deny-payments" }
+    assert try_net(eng, net, "hooks:orders", "https://PAYMENTS.partner.com:443/x", false)? == .Denied { rule_id: "deny-payments" }
+    // Logical names keep working for hosts that no rule denies, including IPv6 literals.
+    assert try_net(eng, net, "hooks:orders", "https://api.partner.com/x", false)? == .Allowed { target: "api.partner.com" }
+    assert try_net(eng, net, "hooks:orders", "https://[2606:4700::1111]/", false)? == .Allowed { target: "2606:4700::1111" }
+
+    // The strict form ties the authorized resource to the host.
+    assert try_net(eng, net, "api.partner.com", "https://api.partner.com/x", true)? == .Allowed { target: "api.partner.com" }
+    assert try_net(eng, net, "hooks:orders", "https://api.partner.com/x", true)? == .BadResource
+}
+
+test "every subject the engine accepts can be denied by name, and ambiguous ones are refused" {
+    let subjects: [str; 6] = [
+        "auth0|5f7c8ec7c33c6c004bbafe82", "mallory@example.com", "spiffe://td/ns/x",
+        "google-oauth2|1142", "CORP\\mallory", "plain-uuid-1234",
+    ]
+    for i in 0u64..6u64 {
+        let eng = PolicyEngine.with_defaults(test_sip_key())
+        eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+        let p = heme.plasma.PrincipalRef.new(subjects[i], .None, "mtls")?
+        let req = AuthzRequest.new(move p, Vec.new<str>(), "doc:read", "docs/a", .None)?
+        assert eng.evaluate_verdict(req).is_allowed()
+        eng.add_rule(PolicyRule.new("deny-one", .Deny, SubjectMatcher.subject(subjects[i])?, "*", "*", false)?)?
+        assert eng.evaluate(req) == .Deny { matched_rule_id: "deny-one", reason: "explicit deny policy rule matched" }
+    }
+
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+    let long = std.text.repeat("a", 129u64)
+    let bad: [str; 7] = ["", "../other", "a*", "has space", "tab\tx", "del\u{7F}", long]
+    for i in 0u64..7u64 {
+        assert match try SubjectMatcher.subject(bad[i]) {
+            .Ok(_) => false
+            .Err(e) => e is .InvalidPolicy { .. }
+        }
+        // A struct literal that skips AuthzRequest.new is caught at evaluation, before any rule.
+        let raw = AuthzRequest {
+            principal: heme.plasma.PrincipalRef { subject: bad[i].clone() },
+            roles: Vec.new<str>(),
+            action: "doc:read",
+            resource: "docs/a",
+        }
+        assert eng.evaluate_verdict(raw) == .InvalidRequest
+    }
+    // Roles and tenants keep the strict identifier syntax.
+    assert match try SubjectMatcher.role("auth0|x") { .Ok(_) => false, .Err(_) => true }
+}
+
+test "evaluate_verdict accepts 64 roles and refuses 65 before looking at any rule" {
+    let eng = PolicyEngine.with_defaults(test_sip_key())
+    eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+    let roles: Vec<str> = Vec.new()
+    for i in 0u64..MAX_REQUEST_ROLES {
+        roles.push("r$i")
+    }
+    let p = heme.plasma.PrincipalRef.new("svc", .None, "mtls")?
+    let req = AuthzRequest { principal: move p, roles: move roles, action: "doc:read", resource: "docs/a" }
+    assert eng.evaluate_verdict(req).is_allowed()
+    req.roles.push("one-too-many")
+    assert eng.evaluate_verdict(req) == .InvalidRequest
+}
+
+test "file and host Deny rules written for a role or a subject hold like those for everyone" {
+    let root = heme.capabilities.FsScope.read_write("/srv/app", 4_096u64)?
+    let hosts: Vec<str> = Vec.new()
+    hosts.push("payments.partner.com")
+    let net = heme.capabilities.NetScope.https_only(move hosts)?
+    // `request` is made by subject "mallory" with role "reader".
+    for by_role in [true, false] {
+        let eng = PolicyEngine.with_defaults(test_sip_key())
+        eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
+        for pair in [("deny-file", "secrets/*"), ("deny-host", "Payments.partner.com")] {
+            let who = if by_role { SubjectMatcher.role("reader")? } else { SubjectMatcher.subject("mallory")? }
+            eng.add_rule(PolicyRule.new(pair.0, .Deny, move who, "*", pair.1, false)?)?
+        }
+        assert try_fs(eng, root, "Secrets/key", "Secrets/key", false)? == .Denied { rule_id: "deny-file" }
+        assert try_net(eng, net, "hooks:orders", "https://payments.partner.com/x", false)? == .Denied { rule_id: "deny-host" }
+    }
+}

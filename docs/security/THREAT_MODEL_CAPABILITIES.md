@@ -35,7 +35,7 @@
    Downstream I/O Adapter (heme.vascular / heme.mcp / app root with .Fs / .Net)
      ├── DNS resolution -> MUST re-invoke NetScope.check_resolved_ip(ip) on
      │   EVERY resolved IP immediately before Net.connect(ip, port)
-     └── OS filesystem open -> MUST respect TOCTOU symlink caveats (§4.5)
+     └── OS filesystem open -> SafePath.verify_on_disk first; MUST respect TOCTOU symlink caveats (§4.5)
 ```
 
 ### Adversary Profiles
@@ -59,6 +59,9 @@
 | **T-FS-04** | **Privilege widening via `attenuate`:** Child calls `FsScope.attenuate(parent, "../other", .ReadWrite, larger_bytes)` on a `.ReadOnly` parent | E | **`INV-CAP-04`:** Monotonic attenuation — `attenuate` MUST fail with `CapError.AttenuationWidening` if `parent.mode == .ReadOnly && mode == .ReadWrite`, if `max_file_bytes > parent.max_file_bytes`, or if `sub_dir` fails jail containment under `parent.root`. |
 | **T-FS-05** | **Write on `ReadOnly` scope or forged `SafePath`:** Calling `resolve_write` on a `.ReadOnly` scope, or mutating `SafePath` fields directly | S / E | **`INV-CAP-05`:** `resolve_write` fails with `CapError.ReadOnlyViolation` when `scope.mode == .ReadOnly`. `SafePath` fields are `priv` (cannot be constructed or mutated outside `namespace heme.capabilities`). |
 | **T-FS-06** | **Input size / path-length DoS:** Megabyte-long path strings or deeply nested segments | D | **`INV-CAP-06`:** Reject paths exceeding a strict byte cap (e.g., `4096` bytes) and segment-depth cap (e.g., `64` segments) with `CapError.InvalidPath`, preventing pathological allocation. |
+| **T-FS-07** | **Dropping a policy by narrowing:** `root.subscope("secrets")` turns the policy resource `secrets/key.txt` into `key.txt`, which `Deny secrets/*` does not match | E / I | **`INV-CAP-17`:** `FsScope` keeps its constructor's root as the policy root. `SafePath.policy_relative()` is always measured from it, and `heme.immune` authorizes against that value. |
+| **T-FS-08** | **Same path on another drive:** a junction to `D:\srv\app` resolves to a path that looks like `/srv/app` once the drive letter is dropped | E / I | **`INV-CAP-18`:** `FsScope.on_drive` stores the drive, and `verify_canonical` / `contains_canonical` reject every other one. `SafePath.verify_resolved` requires root and target on one drive. **Residual:** a scope built with `FsScope.new` names no drive, so its `verify_canonical` ignores the letter. |
+| **T-FS-09** | **Redirection by symlink or junction**, out of the jail or to another file inside it | E / I | **`INV-CAP-19`:** `SafePath.verify_on_disk` / `read_text_verified` require the resolved target to be exactly `resolved_policy_root/policy_relative`, so a narrowed scope whose own root is a link is refused too; this also holds for files that do not exist yet and for dangling links. The race in §4.5 remains. |
 
 ### 3.2 Network Egress & SSRF Threats (`NetScope` / `SafeTarget`)
 
@@ -77,6 +80,7 @@
 | ID | Threat / Attack Vector | STRIDE | Security Invariant (`INV-CAP-*`) |
 |---|---|---|---|
 | **T-BUD-01** | **Concurrent race oversubscription:** Parallel `std.tasks.fork` workers race `acquire_lease` past `remaining_calls` or `remaining_bytes` | D / E | **`INV-CAP-14`:** `ToolBudget.acquire_lease` MUST use lock-free CAS (`Atomic.compare_exchange`) loops for BOTH `remaining_calls` and `remaining_bytes` (rolling back `remaining_calls` if `remaining_bytes` CAS fails!) so concurrent callers can NEVER exceed configured caps or underflow `u64` (trapping!). |
+| **T-BUD-04** | **Quota multiplication by narrowing:** a holder creates many children from one budget and spends each child's quota in full | D / E | **`INV-CAP-14`:** `narrow`, `carve` and `carve_scoped` move quota out of the parent atomically; leases from a `narrow_scoped` child debit child and parent and roll back both on failure. **Residual:** owned children (`narrow`, `carve`) outlive `parent.revoke()`; use the scoped forms for cascading revocation. |
 | **T-BUD-02** | **Leaked reservations / forgotten release:** Caller acquires a lease, hits `?` error before executing, and permanently drains quota | D | **`INV-CAP-15`:** `CapabilityLease` is a `pub linear struct` (`?Discard`), statically forcing every code path to call `commit(move lease, actual_bytes)` or `release(move lease, budget)`. |
 | **T-BUD-03** | **Expired lease or integer overflow on `bytes` / `commit`:** Caller passes `now_ns > deadline_ns`, `bytes == std.u64.MAX`, or `actual_bytes > reserved_bytes` | T / D | **`INV-CAP-16`:** Reject expired budgets (`now_ns >= deadline_ns`) with `CapError.LeaseExpired`; use checked/saturating `u64` math so zero arithmetic traps occur; `release` restores `reserved_bytes` and `1` call cleanly; `commit` clamps or rejects `actual_bytes > reserved_bytes` without underflow. |
 
@@ -86,14 +90,16 @@
 
 ### 4.5 TOCTOU Symlink Race Caveat (Mandatory Disclosure)
 
-Because `heme.capabilities` is intentionally **`caps: []`** (pure, zero OS syscalls), `FsScope.resolve_read` / `resolve_write` performs **lexical canonicalization and policy enforcement** only. It **cannot** eliminate OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** when a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and `open()`.
+`FsScope.resolve_read` / `resolve_write` performs **lexical canonicalization and policy enforcement** only, and `SafePath.verify_on_disk` checks the disk in a step of its own before the open. Neither **can** eliminate OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** when a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and `open()`.
 
 **Defense-in-Depth Mitigation Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, app roots):**
-1. When `allow_symlinks == false` (default), OS file-open adapters MUST verify canonical path containment (`std.sys.Fs.physical_path`) and, on POSIX, prefer `DirFd` + `O_NOFOLLOW` step-by-step traversal (`std.os.DirFd`) rather than raw path strings.
-2. On Windows, combine `FsScope` with OS ACLs / AppContainer / container mount isolation when untrusted local processes share the host filesystem.
+1. OS file-open adapters MUST call `SafePath.verify_on_disk` (or `read_text_verified`, or `verify_resolved` with paths they resolved themselves) immediately before opening. This stops links that already exist. Against someone who swaps entries during the call, prefer `DirFd` + `O_NOFOLLOW` step-by-step traversal (`std.os.DirFd`) on POSIX. (Earlier versions of this document named `std.sys.Fs.physical_path`, which does not exist in Blood `0.0.28`. `std.os.physical_path` does, but needs `ffi`.)
+   As of this writing no other HEME package opens a `SafePath`: `heme.mcp` and `heme.agent` hand the witness to the application's tool handler, so that handler carries this obligation.
+2. On Windows, use `FsScope.on_drive`, and combine it with OS ACLs / AppContainer / container mount isolation when untrusted local processes share the host filesystem.
 3. Never treat pure lexical `FsScope` as a substitute for OS kernel isolation against local untrusted binaries (`SECURITY.md` §3).
 
 ### Other Residual Risks
+- **Names that differ but mean the same file:** `std.sys.Fs.resolve` does not reveal the stored letter case or expand 8.3 short names, and hard links are invisible to path resolution. None of these leave the jail. `heme.immune` covers case and short names when it applies `Deny` rules to files.
 - **Pre-alpha Blood ownership soundness (`BLK-002`):** Mitigated via zero `std.Unsafe`, `blood test --guard`, and process isolation.
 - **Unbounded `NetScope.allowed_hosts` linear scan:** Cap `allowed_hosts` length or store normalized exact hosts in `std.SecureMap` if large allowlists are supported so host checks stay `O(1)` and HashDoS-immune.
 
@@ -114,3 +120,4 @@ Wave 3B (`packages/capabilities/src/*_tests.blood`) MUST implement and pass **ev
 | **`ADV-CAP-07`** | `NetScope` DNS rebinding simulation | Allowlisted host passes `check_url("https://api.example.com/v1")`, then simulated resolver returns `[93.184.216.34, 169.254.169.254]` -> `check_resolved_ip` called on each | Second IP fails closed with `PrivateIpBlocked` |
 | **`ADV-CAP-08`** | `ToolBudget` & `linear CapabilityLease` | Concurrent `std.tasks.scope`/`fork` stress under `Tasks.Deterministic` + `std.Tape` property test with `max_calls=5, max_bytes=1000`, `bytes=std.u64.MAX`, expired `now_ns == deadline_ns`, rollback when `bytes` check fails after `calls` check, and `release(move lease, b)` conservation | Zero oversubscription, zero `u64` traps, exact conservation of `remaining_calls` and `remaining_bytes`, compile-time linear enforcement |
 | **`ADV-CAP-09`** | `std.Tape` fuzz property | Random byte strings into `FsScope.resolve_read` and `NetScope.check_url` | Zero traps/panics; every `SafePath` stays strictly inside `root` with zero `..`/`\`/`\0` |
+| **`ADV-CAP-10`** | Audit regressions (`hardening_tests.blood`) | First and last address of every reserved range incl. both halves of `198.18.0.0/15` and `2001:2::/48`; another drive; `subscope` into a denied directory; links out of and inside the jail; children spending more than their parent | Blocked ranges and nothing next to them; `PathTraversal`; policy path unchanged; combined spending never above the parent |

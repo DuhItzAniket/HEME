@@ -35,13 +35,13 @@ priv struct ClientEntry {
     last_seen_ns: u64
 }
 
-priv fn validate_client_key(client_key: str) fails { NeutrophilError } {
+priv fn validate_client_key(client_key: str, max_bytes: u64) fails { NeutrophilError } {
     let n = client_key.len()
     if n == 0u64 {
         fail NeutrophilError.InvalidIdentifier { at: 0u64 }
     }
-    if n > MAX_CLIENT_KEY_BYTES {
-        fail NeutrophilError.PayloadTooLarge { max: MAX_CLIENT_KEY_BYTES, actual: n }
+    if n > max_bytes {
+        fail NeutrophilError.PayloadTooLarge { max: max_bytes, actual: n }
     }
     reject_control_chars(client_key, false)?
 }
@@ -60,6 +60,10 @@ pub struct BoundaryRateGuard {
     priv clients: std.SecureMap<str, ClientEntry>
     priv config: ratelimit.Config
     priv max_clients: u64
+    priv sip_key: std.crypto.SipKey
+    priv max_key_bytes: u64
+    /// Entries still to examine in the current reclamation pass; `0` starts a new one.
+    priv reclaim_left: u64
 }
 
 /// Constructs a `BoundaryRateGuard` keyed by `sip_key` with per-client policy `config`
@@ -79,7 +83,41 @@ pub fn BoundaryRateGuard.new(
         clients: heme.core.secure_map_with_key<str, ClientEntry>(sip_key),
         config,
         max_clients,
+        sip_key,
+        max_key_bytes: MAX_CLIENT_KEY_BYTES,
+        reclaim_left: 0u64,
     }
+}
+
+/// Constructs an empty guard with the same SipHash key, rate policy and client ceiling as `g`, but
+/// accepting keys up to `max_key_bytes` (`1..=MAX_COMPOSITE_KEY_BYTES`). Use it to limit a second
+/// kind of key without letting the two kinds share buckets or table slots.
+pub fn BoundaryRateGuard.sibling(
+    g: BoundaryRateGuard,
+    max_key_bytes: u64,
+) -> BoundaryRateGuard fails { NeutrophilError } {
+    if max_key_bytes == 0u64 || max_key_bytes > MAX_COMPOSITE_KEY_BYTES {
+        fail NeutrophilError.InvalidConfig
+    }
+    let next = BoundaryRateGuard.new(g.sip_key, g.config, g.max_clients)?
+    next.max_key_bytes = max_key_bytes
+    next
+}
+
+/// Like `sibling`, with its own per-second rate, burst and client ceiling.
+pub fn BoundaryRateGuard.sibling_per_second(
+    g: BoundaryRateGuard,
+    tokens_per_sec: u64,
+    burst: u64,
+    max_clients: u64,
+    max_key_bytes: u64,
+) -> BoundaryRateGuard fails { NeutrophilError } {
+    if max_key_bytes == 0u64 || max_key_bytes > MAX_COMPOSITE_KEY_BYTES {
+        fail NeutrophilError.InvalidConfig
+    }
+    let next = BoundaryRateGuard.per_second(g.sip_key, tokens_per_sec, burst, max_clients)?
+    next.max_key_bytes = max_key_bytes
+    next
 }
 
 /// Convenience constructor for a per-second `BoundaryRateGuard` (`tokens_per_sec`, `burst >= 1`,
@@ -117,16 +155,50 @@ pub fn BoundaryRateGuard.contains_client(g: BoundaryRateGuard, client_key: str) 
     g.clients.contains_str(client_key)
 }
 
+/// Examines at most `RECLAIM_SCAN_PER_CALL` entries and removes those that were last seen strictly
+/// before `now_ns` and have refilled to full burst (`SEC-19`: a depleted or zero-rate bucket is
+/// never reset). It resumes where the previous call stopped, so repeated calls cover the table.
+priv fn reclaim_some(mut g: BoundaryRateGuard, now_ns: u64) {
+    let unlimited = g.config.rate.is_unlimited()
+    let burst = g.config.burst
+    let n = g.clients.len()
+    let budget = std.num.min(RECLAIM_SCAN_PER_CALL, n)
+    // `SecureMap.remove` moves the last entry into the hole. Walking down from the top means that
+    // entry was already examined in this pass or arrived after it began, so no step is repeated
+    // and the pass always ends. This runs only when the table is full, so `n` is always
+    // `max_clients`, and a table that fits in one call is scanned from the top every time.
+    let left = std.num.min(g.reclaim_left, n)
+    for _ in 0u64..budget {
+        if left == 0u64 {
+            left = g.clients.len()
+            if left == 0u64 { break }
+        }
+        let idx = left - 1u64
+        let vals = g.clients.values_view()
+        if now_ns > vals[idx].last_seen_ns
+            && (unlimited || vals[idx].limiter.available_tokens(now_ns) >= burst)
+        {
+            let _ = g.clients.remove(g.clients.keys_view()[idx].clone())
+        }
+        left = idx
+    }
+    g.reclaim_left = left
+}
+
 /// Checks and consumes `weight` tokens for `client_key` at monotonic timestamp `now_ns`.
 /// Existing clients update in place in O(1) with **zero heap allocations**.
-/// Unseen clients fail `NeutrophilError.ClientRegistryFull` once `g.len() >= g.max_clients()`.
+///
+/// When the table is full, an unseen client first triggers a bounded search for refilled entries
+/// to reclaim (`RECLAIM_SCAN_PER_CALL`), and fails `NeutrophilError.ClientRegistryFull` if that
+/// finds none. In a table larger than that bound a free slot may therefore take several unseen
+/// requests to find; `evict_idle` scans everything at a time the caller chooses.
 pub fn BoundaryRateGuard.check_client_n(
     mut g: BoundaryRateGuard,
     client_key: str,
     now_ns: u64,
     weight: u64,
 ) -> RateDecision fails { NeutrophilError } {
-    validate_client_key(client_key)?
+    validate_client_key(client_key, g.max_key_bytes)?
     if weight == 0u64 {
         fail NeutrophilError.InvalidConfig
     }
@@ -142,15 +214,7 @@ pub fn BoundaryRateGuard.check_client_n(
         }
         .None => {
             if g.clients.len() >= g.max_clients {
-                // Reclaim strictly past, fully-refilled buckets before denying (`SEC-19`),
-                // without ever resetting depleted or zero-rate buckets.
-                let cfg = g.config
-                let unlimited = cfg.rate.is_unlimited()
-                let burst = cfg.burst
-                g.clients.retain(|_, entry| {
-                    !(now_ns > entry.last_seen_ns
-                        && (unlimited || entry.limiter.available_tokens(now_ns) >= burst))
-                })
+                reclaim_some(mut g, now_ns)
                 if g.clients.len() >= g.max_clients {
                     fail NeutrophilError.ClientRegistryFull { max_clients: g.max_clients }
                 }

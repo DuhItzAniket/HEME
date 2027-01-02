@@ -1,0 +1,88 @@
+/// Regression tests for the independent audit: bounded work and full coverage when the client table
+/// is full, a monotonic `last_seen`, and sibling guards.
+namespace heme.neutrophil
+
+priv fn fill(mut g: BoundaryRateGuard, n: u64, now: u64) fails { NeutrophilError } {
+    for i in 0u64..n {
+        g.enforce_client(key_with_idx("c-", i), now)?
+    }
+}
+
+priv fn admitted(mut g: BoundaryRateGuard, key: str, now: u64) -> bool fails { NeutrophilError } {
+    try {
+        g.enforce_client(key, now)?
+        true
+    } catch {
+        NeutrophilError.ClientRegistryFull { .. } => false
+        _ => ?
+    }
+}
+
+test "an unseen key at capacity examines a bounded number of entries and never the whole table" {
+    // 1 token per second, burst 1: everyone has refilled at t = 2 s.
+    let n = 4u64 * RECLAIM_SCAN_PER_CALL
+    let g = BoundaryRateGuard.per_second(test_sip_key(), 1u64, 1u64, n)?
+    fill(mut g, n, 0u64)?
+    assert g.len() == n
+    // All entries are reclaimable. A full scan would remove all of them at once; the bounded one
+    // removes its batch and then inserts the newcomer.
+    assert admitted(mut g, "new", 2_000_000_000u64)?
+    assert g.len() == n - RECLAIM_SCAN_PER_CALL + 1u64
+}
+
+test "repeated unseen keys reach the only reclaimable entry wherever it is" {
+    let n = 3u64 * RECLAIM_SCAN_PER_CALL + 7u64
+    let calls = (n + RECLAIM_SCAN_PER_CALL - 1u64) / RECLAIM_SCAN_PER_CALL
+    for at in [0u64, 1u64, RECLAIM_SCAN_PER_CALL, n / 2u64, n - 1u64] {
+        let g = BoundaryRateGuard.per_second(test_sip_key(), 1u64, 1u64, n)?
+        for i in 0u64..n {
+            // One early client, everyone else still depleted at t = 2 s.
+            g.enforce_client(key_with_idx("c-", i), if i == at { 0u64 } else { 1_999_999_999u64 })?
+        }
+        let tries = 0u64
+        while !admitted(mut g, "new", 2_000_000_000u64)? {
+            tries = tries + 1u64
+            assert tries < calls
+        }
+        // Nobody else lost a depleted bucket.
+        assert g.len() == n && !g.contains_client(key_with_idx("c-", at))
+    }
+}
+
+test "last_seen only moves forward, so a clock step backwards cannot make a client look idle" {
+    let sec = 1_000_000_000u64
+    // Fast refill keeps every bucket full, so only idleness decides eviction.
+    let g = BoundaryRateGuard.per_second(test_sip_key(), 1_000_000u64, 1_000u64, 4u64)?
+    g.enforce_client("a", sec)?
+    g.enforce_client("a", 5u64 * sec)?
+    assert g.evict_idle(5u64 * sec + sec / 2u64, sec) == 0u64
+    g.enforce_client("a", 4u64 * sec)?
+    assert g.evict_idle(5u64 * sec + sec / 2u64, sec) == 0u64
+    assert g.evict_idle(6u64 * sec, sec) == 1u64
+}
+
+test "sibling guards share the policy but not buckets, and accept composite keys" {
+    let g = BoundaryRateGuard.per_second(test_sip_key(), 1u64, 1u64, 8u64)?
+    g.enforce_client("k", 0u64)?
+    let s = g.sibling(300u64)?
+    assert s.is_empty() && s.max_clients() == 8u64
+    assert s.check_client("k", 0u64)?.is_allowed()
+    assert !s.check_client("k", 0u64)?.is_allowed()
+    assert s.check_client(std.text.repeat("x", 300u64), 0u64)?.is_allowed()
+    assert (try s.check_client(std.text.repeat("x", 301u64), 0u64)).is_err()
+
+    let wide = g.sibling_per_second(1u64, 3u64, 2u64, 300u64)?
+    for _ in 0u64..3u64 {
+        assert wide.check_client("k", 0u64)?.is_allowed()
+    }
+    assert !wide.check_client("k", 0u64)?.is_allowed()
+    assert (try g.sibling(0u64)).is_err()
+    assert (try g.sibling(MAX_COMPOSITE_KEY_BYTES + 1u64)).is_err()
+}
+
+test "a full table never evicts a client that was seen at this very instant" {
+    let g = BoundaryRateGuard.new(test_sip_key(), ratelimit.Config { rate: ratelimit.Rate.unlimited(), burst: 1u64 }, 1u64)?
+    g.enforce_client("a", 5u64)?
+    assert !admitted(mut g, "b", 5u64)? && g.contains_client("a")
+    assert admitted(mut g, "b", 6u64)? && !g.contains_client("a")
+}

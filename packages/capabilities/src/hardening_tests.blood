@@ -1,0 +1,358 @@
+/// Regression tests for the independent audit: one address per reserved IP range, drive-bound
+/// scopes, the stable policy root, the disk adapter over an in-memory filesystem, and shared
+/// quota under `narrow` / `narrow_scoped`.
+namespace heme.capabilities
+
+priv fn v6_global(text: str) -> bool fails { std.Malformed } {
+    is_global_ipv6(std.sys.Ipv6Addr.parse(text)?)
+}
+
+// ---------------------------------------------------------------------------
+// Reserved IP ranges: first and last address of each range, and the addresses next to it
+// ---------------------------------------------------------------------------
+
+test "is_global_ipv4 blocks the first and last address of every reserved range and nothing next to them" {
+    let reserved: [[u8; 4]; 32] = [
+        [0u8, 0u8, 0u8, 0u8], [0u8, 255u8, 255u8, 255u8],
+        [10u8, 0u8, 0u8, 0u8], [10u8, 255u8, 255u8, 255u8],
+        [100u8, 64u8, 0u8, 0u8], [100u8, 127u8, 255u8, 255u8],
+        [127u8, 0u8, 0u8, 0u8], [127u8, 255u8, 255u8, 255u8],
+        [169u8, 254u8, 0u8, 0u8], [169u8, 254u8, 255u8, 255u8],
+        [172u8, 16u8, 0u8, 0u8], [172u8, 31u8, 255u8, 255u8],
+        [192u8, 0u8, 0u8, 0u8], [192u8, 0u8, 0u8, 255u8],
+        [192u8, 0u8, 2u8, 0u8], [192u8, 0u8, 2u8, 255u8],
+        [192u8, 88u8, 99u8, 0u8], [192u8, 88u8, 99u8, 255u8],
+        [192u8, 168u8, 0u8, 0u8], [192u8, 168u8, 255u8, 255u8],
+        // 198.18.0.0/15 is two /16 halves; both must be covered.
+        [198u8, 18u8, 0u8, 0u8], [198u8, 18u8, 255u8, 255u8],
+        [198u8, 19u8, 0u8, 0u8], [198u8, 19u8, 255u8, 255u8],
+        [198u8, 51u8, 100u8, 0u8], [198u8, 51u8, 100u8, 255u8],
+        [203u8, 0u8, 113u8, 0u8], [203u8, 0u8, 113u8, 255u8],
+        [224u8, 0u8, 0u8, 0u8], [239u8, 255u8, 255u8, 255u8],
+        [240u8, 0u8, 0u8, 0u8], [255u8, 255u8, 255u8, 255u8],
+    ]
+    for i in 0u64..32u64 {
+        assert !is_global_ipv4(std.sys.Ipv4Addr.from_octets(reserved[i]))
+    }
+    let public: [[u8; 4]; 24] = [
+        [1u8, 0u8, 0u8, 0u8], [9u8, 255u8, 255u8, 255u8], [11u8, 0u8, 0u8, 0u8],
+        [100u8, 63u8, 255u8, 255u8], [100u8, 128u8, 0u8, 0u8],
+        [126u8, 255u8, 255u8, 255u8], [128u8, 0u8, 0u8, 0u8],
+        [169u8, 253u8, 255u8, 255u8], [169u8, 255u8, 0u8, 0u8],
+        [172u8, 15u8, 255u8, 255u8], [172u8, 32u8, 0u8, 0u8],
+        [192u8, 0u8, 1u8, 0u8], [192u8, 0u8, 3u8, 0u8],
+        [192u8, 88u8, 98u8, 255u8], [192u8, 88u8, 100u8, 0u8],
+        [192u8, 167u8, 255u8, 255u8], [192u8, 169u8, 0u8, 0u8],
+        [198u8, 17u8, 255u8, 255u8], [198u8, 20u8, 0u8, 0u8],
+        [198u8, 51u8, 99u8, 255u8], [198u8, 51u8, 101u8, 0u8],
+        [203u8, 0u8, 112u8, 255u8], [203u8, 0u8, 114u8, 0u8],
+        [223u8, 255u8, 255u8, 255u8],
+    ]
+    for i in 0u64..24u64 {
+        assert is_global_ipv4(std.sys.Ipv4Addr.from_octets(public[i]))
+    }
+}
+
+test "is_global_ipv6 blocks the first and last address of every reserved range and nothing next to them" {
+    let reserved: [str; 38] = [
+        "::", "::1",
+        "::0.0.0.2", "::255.255.255.255",
+        "::ffff:0:0", "::ffff:ffff:ffff",
+        "::ffff:0:0:0", "::ffff:0:ffff:ffff",
+        "64:ff9b::", "64:ff9b::ffff:ffff",
+        "64:ff9b:1::", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+        "100::", "100::ffff:ffff:ffff:ffff",
+        "2001::", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:2::", "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+        "2001:10::", "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:20::", "2001:2f:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+        "2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fc00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fe80::", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fec0::", "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "ff00::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        // Both sides of IANA global unicast 2000::/3.
+        "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "4000::",
+    ]
+    for i in 0u64..38u64 {
+        assert !v6_global(reserved[i])?
+    }
+    let public: [str; 13] = [
+        "2000::", "2001:1::1", "2001:2:1::", "2001:3::", "2001:f:ffff::", "2001:30::",
+        "2001:db7:ffff::", "2001:db9::", "2001:ffff::", "2003::", "2606:4700::1111",
+        "3ffe:ffff::", "3fff:1000::",
+    ]
+    for i in 0u64..13u64 {
+        assert v6_global(public[i])?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drive-bound scopes
+// ---------------------------------------------------------------------------
+
+test "FsScope.on_drive rejects the same directory on another drive and folds case like NTFS" {
+    let c = FsScope.on_drive('c', "/srv/app", .ReadWrite, 4_096u64)?
+    assert c.root() == "C:/srv/app" && c.drive_letter() == .Some('C')
+    let sp = c.resolve_read("docs/a.txt")?
+    assert sp.as_str() == "C:/srv/app/docs/a.txt" && sp.relative() == "docs/a.txt"
+
+    assert c.contains_canonical("C:\\srv\\app\\docs\\a.txt")
+    assert c.contains_canonical("\\\\?\\c:\\srv\\app\\docs\\a.txt")
+    assert c.contains_canonical("C:\\Srv\\App\\docs\\a.txt")
+    assert !c.contains_canonical("D:\\srv\\app\\docs\\a.txt")
+    assert !c.contains_canonical("C:\\srv\\app2\\a.txt")
+    assert !c.contains_canonical("/srv/app/docs/a.txt")
+    assert match try c.verify_canonical("D:\\srv\\app\\docs\\a.txt") {
+        .Ok(_) => false
+        .Err(e) => e is .PathTraversal { .. }
+    }
+
+    // Narrowing keeps the drive, and a whole-drive root still stops at its own drive.
+    let sub = c.subscope("docs")?
+    assert sub.root() == "C:/srv/app/docs" && !sub.contains_canonical("D:\\srv\\app\\docs\\a.txt")
+    let whole = FsScope.on_drive('E', "/", .ReadOnly, 64u64)?
+    assert whole.resolve_read("x/y")?.as_str() == "E:/x/y"
+    assert whole.subscope("x")?.root() == "E:/x"
+    assert whole.contains_canonical("E:\\x") && !whole.contains_canonical("C:\\x")
+
+    let bad_letters: [u8; 4] = ['1', ':', '/', 0u8]
+    for i in 0u64..4u64 {
+        assert match try FsScope.on_drive(bad_letters[i], "/srv", .ReadOnly, 1u64) {
+            .Ok(_) => false
+            .Err(e) => e is .InvalidPath { .. }
+        }
+    }
+    // The two extra bytes of the drive count against MAX_PATH_BYTES.
+    let longest = "/${std.text.repeat("a", MAX_PATH_BYTES - 3u64)}"
+    assert FsScope.on_drive('C', longest, .ReadOnly, 1u64)?.root().len() == MAX_PATH_BYTES
+    assert (try FsScope.on_drive('C', "${longest}a", .ReadOnly, 1u64)).is_err()
+    // A drive-less scope cannot tell drives apart. This is the documented limit, not a goal.
+    assert FsScope.read_only("/srv/app", 1u64)?.contains_canonical("D:\\srv\\app\\x")
+}
+
+// ---------------------------------------------------------------------------
+// Stable policy root
+// ---------------------------------------------------------------------------
+
+test "SafePath.policy_relative keeps the constructor root through attenuate and subscope" {
+    let root = FsScope.read_write("/srv/app", 4_096u64)?
+    let direct = root.resolve_read("secrets/prod/key.txt")?
+    assert direct.policy_relative() == "secrets/prod/key.txt" && direct.relative() == "secrets/prod/key.txt"
+
+    let prod = root.subscope("secrets")?.attenuate("./prod", .ReadOnly, 1_024u64)?
+    assert prod.policy_prefix() == "secrets/prod"
+    let sp = prod.resolve_read("key.txt")?
+    assert sp.relative() == "key.txt"
+    assert sp.policy_relative() == "secrets/prod/key.txt"
+    assert sp.as_str() == direct.as_str()
+    assert sp.policy_root() == "/srv/app" && direct.policy_root() == "/srv/app"
+    // Narrowing only the mode or size does not move anything.
+    assert prod.attenuate("", .ReadOnly, 1u64)?.resolve_read("k")?.policy_relative() == "secrets/prod/k"
+    assert prod.attenuate("", .ReadOnly, 1u64)?.resolve_read("k")?.policy_root() == "/srv/app"
+    let drive = FsScope.on_drive('C', "/srv/app", .ReadOnly, 64u64)?.subscope("a")?.subscope("b")?
+    assert drive.resolve_read("k")?.policy_root() == "C:/srv/app"
+}
+
+// ---------------------------------------------------------------------------
+// Resolved-path check and the disk adapter
+// ---------------------------------------------------------------------------
+
+test "SafePath.verify_resolved accepts only root plus relative and refuses links inside the jail" {
+    let sp = FsScope.read_only("/srv/app", 64u64)?.resolve_read("public/a.txt")?
+    sp.verify_resolved("/srv/app", "/srv/app/public/a.txt")?
+    // The root may itself be a link: both sides are resolved.
+    sp.verify_resolved("/private/srv/app", "/private/srv/app/public/a.txt")?
+    sp.verify_resolved("C:\\srv\\app", "C:\\srv\\App\\PUBLIC\\a.txt")?
+
+    let bad: [(str, str); 6] = [
+        ("/srv/app", "/srv/app/secrets/a.txt"),
+        ("/srv/app", "/srv/app/PUBLIC/a.txt"),
+        ("/srv/app", "/srv/app"),
+        ("/srv/app", "/srv/app/public/a.txt/more"),
+        ("/srv/app", "/etc/passwd"),
+        ("C:\\srv\\app", "D:\\srv\\app\\public\\a.txt"),
+    ]
+    for i in 0u64..6u64 {
+        assert match try sp.verify_resolved(bad[i].0, bad[i].1) {
+            .Ok(_) => false
+            .Err(e) => e is .PathTraversal { .. }
+        }
+    }
+    // After narrowing, the check still starts at the constructor's root, so a link at the narrowed
+    // directory itself (`link -> secrets`, or out of the jail) is refused.
+    let np = FsScope.read_only("/srv/app", 64u64)?.subscope("link")?.resolve_read("key")?
+    assert np.root() == "/srv/app/link" && np.policy_root() == "/srv/app"
+    np.verify_resolved("/srv/app", "/srv/app/link/key")?
+    let redirected: [str; 2] = ["/srv/app/secrets/key", "/etc/key"]
+    for i in 0u64..2u64 {
+        assert match try np.verify_resolved("/srv/app", redirected[i]) {
+            .Ok(_) => false
+            .Err(e) => e is .PathTraversal { .. }
+        }
+    }
+    // A drive-bound path also pins the drive of the resolved root.
+    let dp = FsScope.on_drive('C', "/srv/app", .ReadOnly, 64u64)?.resolve_read("a")?
+    dp.verify_resolved("C:\\srv\\app", "C:\\srv\\app\\a")?
+    assert match try dp.verify_resolved("D:\\srv\\app", "D:\\srv\\app\\a") {
+        .Ok(_) => false
+        .Err(e) => e is .PathTraversal { .. }
+    }
+}
+
+priv fn is_escape(r: Result<str, CapError>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e is .PathTraversal { .. }
+    }
+}
+
+test "read_text_verified and verify_on_disk refuse links and oversized files over MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/app/public")?
+        std.sys.Fs.make_dir_all("/srv/app/secrets")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/srv/app/public/a.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("/srv/app/secrets/key", std.bytes.of_str("TOPSECRET"))?
+        std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root"))?
+        std.sys.Fs.symlink("/etc/passwd", "/srv/app/public/out")?
+        std.sys.Fs.symlink("/srv/app/secrets/key", "/srv/app/public/in")?
+        std.sys.Fs.symlink("/srv/app/secrets", "/srv/app/public/dir")?
+        std.sys.Fs.symlink("/etc/new", "/srv/app/public/dangling")?
+
+        let ro = FsScope.read_only("/srv/app", 64u64)?
+        assert ro.resolve_read("public/a.txt")?.read_text_verified()? == "hello"
+        for name in ["public/out", "public/in", "public/dir/key"] {
+            let sp = ro.resolve_read(name)?
+            let got: Result<str, CapError> = try {
+                .Ok(sp.read_text_verified()?)
+            } catch {
+                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
+                _ => ?
+            }
+            assert is_escape(got)
+        }
+
+        // Narrowing into a linked directory must not hide the link behind the new root.
+        std.sys.Fs.symlink("/etc", "/srv/app/public/etc")?
+        let into: [(str, str); 2] = [("public/dir", "key"), ("public/etc", "passwd")]
+        for i in 0u64..2u64 {
+            let sp = ro.subscope(into[i].0)?.resolve_read(into[i].1)?
+            let got: Result<str, CapError> = try {
+                .Ok(sp.read_text_verified()?)
+            } catch {
+                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
+                _ => ?
+            }
+            assert is_escape(got)
+        }
+        assert ro.subscope("public")?.resolve_read("a.txt")?.read_text_verified()? == "hello"
+
+        // The scope's byte ceiling applies to the file, not only to the witness.
+        let tiny = ro.attenuate("", .ReadOnly, 4u64)?.resolve_read("public/a.txt")?
+        let too_big = try {
+            let _ = tiny.read_text_verified()?
+            false
+        } catch {
+            CapError.BudgetExhausted { resource } => resource == "file_bytes"
+            _ => ?
+        }
+        assert too_big
+
+        // Creating a file: nothing exists yet, but links in its path still count, dangling or not.
+        let rw = FsScope.read_write("/srv/app", 64u64)?
+        rw.resolve_write("public/new.txt")?.verify_on_disk()?
+        rw.resolve_write("new-at-root.txt")?.verify_on_disk()?
+        for name in ["public/dangling", "public/dir/new.txt"] {
+            let sp = rw.resolve_write(name)?
+            let got: Result<str, CapError> = try {
+                sp.verify_on_disk()?
+                .Ok("")
+            } catch {
+                CapError.PathTraversal { attempted } => .Err(.PathTraversal { attempted: attempted.clone() })
+                _ => ?
+            }
+            assert is_escape(got)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quota under narrowing
+// ---------------------------------------------------------------------------
+
+test "children from narrow and narrow_scoped cannot spend more than their parent together" {
+    // Owned children: the quota moves out of the parent, so a second large child is refused.
+    let owned = ToolBudget.new(10u64, 1_000u64, .None)
+    let spent = 0u64
+    for _ in 0u64..5u64 {
+        let got = try {
+            let child = owned.narrow(4u64, 400u64, .None)?
+            for k in 0u64..4u64 {
+                let used = child.acquire_lease(k, 100u64, 0i64)?.commit(100u64)
+                assert used == 100u64
+                spent = spent + 1u64
+            }
+            true
+        } catch {
+            CapError.AttenuationWidening => false
+            _ => ?
+        }
+        let _ = got
+    }
+    assert spent == 8u64 && owned.remaining_calls() == 2u64 && owned.remaining_bytes() == 200u64
+
+    // Scoped children share the parent's quota lease by lease.
+    let parent = ToolBudget.new(3u64, 1_000u64, .None)
+    let a = parent.narrow_scoped(3u64, 1_000u64, .None)?
+    let b = parent.narrow_scoped(3u64, 1_000u64, .None)?
+    let _ = a.acquire_lease(1u64, 100u64, 0i64)?.commit(100u64)
+    let _ = b.acquire_lease(1u64, 100u64, 0i64)?.commit(100u64)
+    assert parent.remaining_calls() == 1u64 && parent.remaining_bytes() == 800u64
+
+    // A refund reaches both levels.
+    a.acquire_lease(1u64, 300u64, 0i64)?.release_scoped(a)
+    assert parent.remaining_calls() == 1u64 && parent.remaining_bytes() == 800u64
+    assert a.remaining_calls() == 2u64 && a.remaining_bytes() == 900u64
+
+    // If the parent is short of bytes, all three other debits are rolled back.
+    let drain = parent.acquire_lease(9u64, 750u64, 0i64)?
+    drain.release(parent)
+    let hold = parent.carve(0u64, 750u64, .None)?
+    assert hold.max_bytes() == 750u64
+    let short = try {
+        a.acquire_lease(1u64, 100u64, 0i64)?.release_scoped(a)
+        false
+    } catch {
+        CapError.BudgetExhausted { resource } => resource == "bytes"
+        _ => ?
+    }
+    assert short
+    assert parent.remaining_calls() == 1u64 && parent.remaining_bytes() == 50u64
+    assert a.remaining_calls() == 2u64 && a.remaining_bytes() == 900u64
+
+    // commit_and_refund returns unused bytes to both; the third call is the parent's last.
+    assert b.acquire_lease(2u64, 50u64, 0i64)?.commit_and_refund_scoped(b, 20u64) == 20u64
+    assert parent.remaining_calls() == 0u64 && parent.remaining_bytes() == 30u64
+    let no_calls = try {
+        b.acquire_lease(3u64, 1u64, 0i64)?.release_scoped(b)
+        false
+    } catch {
+        CapError.BudgetExhausted { resource } => resource == "calls"
+        _ => ?
+    }
+    assert no_calls && b.remaining_calls() == 1u64 && b.remaining_bytes() == 880u64
+
+    // revoke_scoped refunds the parent but revokes only the child. A carved child already took
+    // its quota, so its leases leave the parent alone.
+    let p2 = ToolBudget.new(4u64, 400u64, .None)
+    let c = p2.narrow_scoped(2u64, 200u64, .None)?
+    c.acquire_lease(1u64, 50u64, 0i64)?.revoke_scoped(c)
+    assert c.is_revoked() && !p2.is_revoked()
+    assert p2.remaining_calls() == 4u64 && p2.remaining_bytes() == 400u64
+    let d = p2.carve_scoped(2u64, 200u64, .None)?
+    let _ = d.acquire_lease(1u64, 50u64, 0i64)?.commit(50u64)
+    assert p2.remaining_calls() == 2u64 && p2.remaining_bytes() == 200u64
+}

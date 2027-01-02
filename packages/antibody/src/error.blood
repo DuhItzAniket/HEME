@@ -47,7 +47,8 @@ pub const MAX_TOKEN_LIFETIME_SECS_CEILING: u64 = 31_536_000u64
 @derive(Copy, Eq, Show)
 pub enum AntibodyError {
     /// Policy, key-ring, or replay-cache configuration was invalid (empty allowlist, zero cap,
-    /// missing required `iss`/`aud`, excessive clock skew, or wiped key).
+    /// missing required `iss`/`aud`, excessive clock skew, wiped key, or a small-order or
+    /// non-canonical Ed25519 public key).
     InvalidConfig
     /// Token failed compact 3-segment framing, strict base64url, UTF-8, or RFC 8259 JSON rules.
     MalformedToken
@@ -72,6 +73,9 @@ pub enum AntibodyError {
     InvalidClaims
     /// Token `jti` was already recorded as active in `ReplayCache`.
     TokenReplayed
+    /// Token `jti` was revoked with `TokenVerifier.revoke_jti` (`ReplayMode.Reusable` policies; a
+    /// `SingleUse` policy reports `TokenReplayed` for it).
+    TokenRevoked
     /// Recording a new active `jti` would exceed `ReplayCache.max_entries` (fail closed).
     ReplayCacheFull { max_entries: u64 }
     /// `TokenPolicy` attempted to run with `CryptoProvenance.UnauditedTestOnly` under production
@@ -94,7 +98,8 @@ impl heme.core.ClassifyError for AntibodyError {
             | .TokenExpired
             | .TokenNotYetValid
             | .InvalidClaims
-            | .TokenReplayed => .Unauthorized
+            | .TokenReplayed
+            | .TokenRevoked => .Unauthorized
             .UnauditedCryptoRejected => .Forbidden
             .KeyRingFull { .. } | .ReplayCacheFull { .. } => .BudgetExceeded
             .CryptoBackendFailed => .Internal
@@ -117,6 +122,7 @@ pub fn AntibodyError.code(e: AntibodyError) -> str {
         .TokenNotYetValid => "AB_TOKEN_NOT_YET_VALID"
         .InvalidClaims => "AB_INVALID_CLAIMS"
         .TokenReplayed => "AB_TOKEN_REPLAYED"
+        .TokenRevoked => "AB_TOKEN_REVOKED"
         .ReplayCacheFull { .. } => "AB_REPLAY_CACHE_FULL"
         .UnauditedCryptoRejected => "AB_UNAUDITED_CRYPTO_REJECTED"
         .CryptoBackendFailed => "AB_CRYPTO_BACKEND_FAILED"
