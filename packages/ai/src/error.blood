@@ -32,8 +32,12 @@ pub const MAX_MODEL_NAME_BYTES: u64 = 128u64
 /// Maximum UTF-8 byte length permitted for a `ToolSchemaSpec.description`.
 pub const MAX_TOOL_DESC_BYTES: u64 = 1_024u64
 
-/// Maximum number of incremental `StreamChunk` frames accepted by a `StreamAccumulator`.
-pub const MAX_STREAM_CHUNKS: u64 = 4_096u64
+/// Maximum number of incremental `StreamChunk` frames accepted by a `StreamAccumulator`. A chunk may
+/// hold a single byte, so this is `MAX_RESPONSE_BYTES`; it bounds chunks that carry nothing.
+pub const MAX_STREAM_CHUNKS: u64 = 262_144u64
+
+/// Maximum byte length of `ChatResponse.provider_echo` (`1 MiB`).
+pub const MAX_PROVIDER_ECHO_BYTES: u64 = 1_048_576u64
 
 /// Maximum number of tool calls permitted inside a single `ChatResponse`.
 pub const MAX_TOOL_CALLS_PER_RESPONSE: u64 = 32u64
@@ -43,6 +47,12 @@ pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: u64 = 3u64
 
 /// Hard ceiling on `RouterConfig.max_failover_attempts`.
 pub const MAX_FAILOVER_ATTEMPTS_CEILING: u64 = 16u64
+
+/// Maximum byte length of a provider's response body or of one server-sent event (`4 MiB`).
+pub const MAX_WIRE_RESPONSE_BYTES: u64 = 4_194_304u64
+
+/// Maximum byte length of an encoded request body (`8 MiB`).
+pub const MAX_WIRE_REQUEST_BYTES: u64 = 8_388_608u64
 
 /// Secret-free, `Copy` error taxonomy returned by `heme.ai` request validation, streaming,
 /// provider routing, failover, and structured-output decoding. Never embeds prompt or secret text.
@@ -62,14 +72,17 @@ pub enum AiError {
     RateLimited { retry_after_ns: u64 }
     /// Adaptive `heme.t_reg.AimdLimiter` concurrency ceiling rejected the call.
     Overloaded
-    /// Cumulative `heme.core.TokenBudget` lacked headroom for the request or billed completion.
+    /// The `heme.core.TokenBudget` has less left than the request's prompt needs.
     TokenBudgetExceeded { requested: u64, remaining: u64 }
     /// Monotonic `heme.plasma` request deadline already expired before or during dispatch.
     DeadlineExceeded
     /// Model structured JSON output failed strict object, duplicate-key, complexity, or `std.Json` decoding.
     StructuredOutputInvalid
-    /// Provider returned a non-retryable or classified fault (preserving exact `ErrorClass`).
+    /// The request was refused as invalid or cancelled, or every provider that could serve it was
+    /// asked and none of the failures is worth a retry. `class` is the (last) provider's `ErrorClass`.
     ProviderFailed { class: heme.core.ErrorClass }
+    /// The provider's answer or stream was not valid for its API. Another provider may do better.
+    MalformedResponse
     /// All eligible failover providers failed or exhausted failover budget after `attempts` tries.
     AllProvidersExhausted { attempts: u64 }
 }
@@ -82,7 +95,7 @@ impl heme.core.ClassifyError for AiError {
             | .PromptTooLarge { .. }
             | .UnsafeInput
             | .StructuredOutputInvalid => .InvalidInput
-            .ProviderUnavailable | .AllProvidersExhausted { .. } => .Transient
+            .ProviderUnavailable | .MalformedResponse | .AllProvidersExhausted { .. } => .Transient
             .RateLimited { .. } | .Overloaded => .Overloaded
             .TokenBudgetExceeded { .. } => .BudgetExceeded
             .DeadlineExceeded => .Timeout
@@ -105,6 +118,7 @@ pub fn AiError.code(e: AiError) -> str {
         .DeadlineExceeded => "AI_DEADLINE_EXCEEDED"
         .StructuredOutputInvalid => "AI_STRUCTURED_OUTPUT_INVALID"
         .ProviderFailed { .. } => "AI_PROVIDER_FAILED"
+        .MalformedResponse => "AI_MALFORMED_RESPONSE"
         .AllProvidersExhausted { .. } => "AI_ALL_PROVIDERS_EXHAUSTED"
     }
 }

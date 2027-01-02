@@ -10,12 +10,14 @@
 
 ## 1. Overview
 
-`heme.ai` is Project HEME's provider-agnostic, sans-I/O LLM inference, multi-provider failover, bounded streaming, and strict structured-output engine. In plain engineering terms, it wraps untrusted LLM provider backends (OpenAI, Anthropic, Gemini, or local OpenAI-compatible servers) behind HEME's security, resilience, and load-control primitives without holding ambient `.Net` or `.Fs` capabilities:
+`heme.ai` lets a program call large language models through more than one provider, within limits. It does no network I/O and holds no keys: your code sends the HTTP request, and `heme.ai` supplies everything around it.
 
-1. **Validated Closed-ADT Prompt & Response Models (`types.blood`):** `ChatRole`, `ChatMessage`, `ToolSchemaSpec`, `ChatRequest`, `TokenUsage`, `FinishReason`, `ToolCallRequest`, `ChatResponse`, and `StreamChunk` / `StreamAccumulator` enforcing strict byte/message/chunk ceilings (`MAX_MESSAGE_BYTES = 65_536`, `MAX_TOTAL_PROMPT_BYTES = 524_288`, `MAX_RESPONSE_BYTES = 262_144`, `MAX_STREAM_CHUNKS = 4_096`), NUL/control/bidi hygiene (`heme.neutrophil.reject_control_chars`), and duplicate-key-free JSON tool schemas (`heme.neutrophil.validate_json_object_no_dup_keys`).
-2. **Secret-Free Memory Prompt Assembly & Agent Bridge (`types.blood`):** `ChatRequest.from_memory_window` builds prompts exclusively from `heme.memory.ContextWindow.items` (guaranteeing `MemoryValue.Redacted` secrets excluded by `heme.memory` never enter LLM prompts), and `ChatResponse.to_agent_directive` bridges verified completions and tool calls directly into `heme.agent.ModelDirective`.
-3. **Multi-Provider Failover Router (`router.blood`):** `ProviderEndpoint`, `RouterConfig`, and `ProviderRouter` compose `heme.chemokine.EndpointRegistry` (P2C EWMA + zone preference), `heme.platelets.BreakerRegistry` (per-provider 3-state circuit breakers), `heme.t_reg.AimdLimiter` (`linear ConcurrencyLease`), `ratelimit.Limiter` (QPS ceiling), `schedule.RetryBudget` (failover storm damper), and `heme.core.TokenBudget` (with byte-derived minimum token floor).
-4. **Resilient Completion & Hardened Structured Output (`router.blood`):** `@inline complete_resilient` and `@inline complete_resilient_in_ctx` automatically fail over to healthy backup providers on transient/overloaded provider faults while never retrying or tripping breakers on caller faults; `@inline complete_structured<T: std.Json>` and `parse_structured_output<T>` run `heme.neutrophil.validate_json_object_no_dup_keys` before decoding `std.json.decode<T>`.
+1. **Messages (`types.blood`):** conversations with system, user, assistant and tool messages, tool calls and their results, size limits, and rules against hidden or reordering characters. Stored memory enters a prompt as quoted data with the user's role, never as system text.
+2. **Codecs (`wire.blood`, `wire_stream.blood`, `sse.blood`):** request and response JSON, error classification and streaming for two public APIs, the [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages) and the OpenAI-compatible [Chat Completions API](https://developers.openai.com/api/reference/resources/chat). Section 6.3 lists what is covered.
+3. **Router (`router.blood`):** picks a provider (latency, zone, load), skips those whose circuit breaker is open, fails over, and enforces a token budget, a request rate and an adaptive concurrency limit. The router is not borrowed while a provider call runs.
+4. **Streams, agents, structured output:** bounded assembly of streamed answers, bridges to and from `heme.agent`, and JSON answers decoded into your own types after a duplicate-key and complexity check.
+
+[`examples/ai_chat`](../../examples/ai_chat/src/main.blood) is a complete program: HTTP, streaming, failover and a tool call, against fake providers on the loopback interface.
 
 **Naming rationale ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) §2):** Plain technical name `heme.ai` — hematology and immunology contain no honest analog for LLM inference, streaming completion, or structured JSON extraction.
 
@@ -27,7 +29,9 @@ Production LLM integrations fail in ways that standard HTTP clients cannot conta
 
 - **Cascading provider outages and retry storms:** Single-provider setups stall when one region returns HTTP `503` or `429`. Composing `heme.chemokine` P2C EWMA routing, `heme.platelets.BreakerRegistry`, `heme.t_reg.AimdLimiter`, and `schedule.RetryBudget` shifts traffic immediately to healthy secondary providers without amplifying congestion.
 - **Hostile or hallucinated LLM JSON outputs:** LLMs frequently emit malformed JSON, deeply nested objects, lone UTF-16 surrogates, or duplicate keys (`{"role":"user","role":"admin"}`) that trigger parser differentials. Validating raw completion text through `heme.neutrophil.validate_json_object_no_dup_keys` before `std.json.decode<T>` eliminates parser-differential and stack-exhaustion exploits.
-- **Prompt secret leakage & token-budget bypass:** `ChatRequest.from_memory_window` consumes only plaintext items vetted by `heme.memory.assemble_context_window`, while `estimate_min_tokens` enforces a deterministic `max(1, ceil(bytes / 4))` floor so zero-usage lies cannot bypass `heme.core.TokenBudget`.
+- **Stored text that gives orders:** a web page saved to memory today is part of the prompt tomorrow. `ChatRequest.from_memory_window` quotes it as data with the user's role and leaves `Redacted` secrets out.
+- **Cost caps that do not cap:** tokens are used whether or not they fit the budget. The router reserves them before a call and debits what was really used after it, with a floor of `ceil(bytes / 4)` for providers that report too little.
+- **Long calls behind one lock:** an answer takes seconds. Requests that share a router (for a shared budget and breakers) must not wait for each other.
 
 ---
 
@@ -42,8 +46,8 @@ Package {
     name: "heme.my_llm_service"
     version: "0.1.0"
     src: "src"
-    caps: [.Clock, .Scheduler]
-    test_caps: [.Clock, .Scheduler]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "heme.core", source: .Path { path: "../core" } }
         Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
@@ -55,6 +59,8 @@ Package {
         Dep { name: "heme.memory", source: .Path { path: "../memory" } }
         Dep { name: "heme.agent", source: .Path { path: "../agent" } }
         Dep { name: "heme.ai", source: .Path { path: "../ai" }, caps: [.Clock, .Scheduler] }
+        // To send the requests: Blood's own HTTP package, or any other transport.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: []
 }
@@ -85,13 +91,16 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 |---|---|---|---|
 | `MAX_PROVIDERS` | `u64` | `64` | Hard ceiling on registered LLM providers in a `ProviderRouter`. |
 | `MAX_MESSAGES` | `u64` | `256` | Hard ceiling on `ChatRequest.messages.len()`. |
-| `MAX_MESSAGE_BYTES` | `u64` | `65_536` | Maximum UTF-8 byte length for any single `ChatMessage.content` (`64 KiB`). |
-| `MAX_TOTAL_PROMPT_BYTES` | `u64` | `524_288` | Maximum cumulative UTF-8 prompt bytes across messages and tool schemas (`512 KiB`). |
+| `MAX_MESSAGE_BYTES` | `u64` | `65_536` | Maximum UTF-8 byte length for one message (`64 KiB`); an assistant message may have `MAX_RESPONSE_BYTES`. Also the limit for the arguments of one tool call. |
+| `MAX_TOTAL_PROMPT_BYTES` | `u64` | `524_288` | Maximum cumulative UTF-8 prompt bytes across messages, tool calls and tool schemas (`512 KiB`). |
 | `MAX_TOOLS_PER_REQUEST` | `u64` | `64` | Maximum tool schemas declared on a `ChatRequest`. |
 | `MAX_RESPONSE_BYTES` | `u64` | `262_144` | Maximum UTF-8 byte length for a completion or accumulated stream (`256 KiB`). |
 | `MAX_MODEL_NAME_BYTES` | `u64` | `128` | Maximum byte length for model/provider/call identifiers. |
 | `MAX_TOOL_DESC_BYTES` | `u64` | `1_024` | Maximum byte length for `ToolSchemaSpec.description`. |
-| `MAX_STREAM_CHUNKS` | `u64` | `4_096` | Maximum incremental `StreamChunk` frames accepted by `StreamAccumulator`. |
+| `MAX_STREAM_CHUNKS` | `u64` | `262_144` | Maximum `StreamChunk`s accepted by `StreamAccumulator`, one per possible byte. |
+| `MAX_PROVIDER_ECHO_BYTES` | `u64` | `1_048_576` | Maximum size of `ChatResponse.provider_echo`. |
+| `MAX_WIRE_RESPONSE_BYTES` | `u64` | `4_194_304` | Maximum response body, or one server-sent event. |
+| `MAX_WIRE_REQUEST_BYTES` | `u64` | `8_388_608` | Maximum encoded request body. |
 | `MAX_TOOL_CALLS_PER_RESPONSE` | `u64` | `32` | Maximum tool calls accepted in a single `ChatResponse`. |
 | `DEFAULT_MAX_FAILOVER_ATTEMPTS` | `u64` | `3` | Default maximum attempts (initial + failovers) per `complete_resilient` call. |
 | `MAX_FAILOVER_ATTEMPTS_CEILING` | `u64` | `16` | Hard ceiling on `RouterConfig.max_failover_attempts`. |
@@ -99,61 +108,156 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 ### 5.2 Errors (`packages/ai/src/error.blood`)
 
 - **`pub enum AiError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`):
-  - Variants: `InvalidConfig`, `InvalidRequest`, `PromptTooLarge { max_bytes: u64, actual_bytes: u64 }`, `UnsafeInput`, `ProviderUnavailable`, `RateLimited { retry_after_ns: u64 }`, `Overloaded`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `StructuredOutputInvalid`, `ProviderFailed { class: heme.core.ErrorClass }`, `AllProvidersExhausted { attempts: u64 }`.
+  - Variants: `InvalidConfig`, `InvalidRequest`, `PromptTooLarge { max_bytes: u64, actual_bytes: u64 }`, `UnsafeInput`, `ProviderUnavailable`, `RateLimited { retry_after_ns: u64 }`, `Overloaded`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `StructuredOutputInvalid`, `ProviderFailed { class: heme.core.ErrorClass }`, `MalformedResponse`, `AllProvidersExhausted { attempts: u64 }`.
   - Methods: `AiError.code(e) -> str`, `AiError.to_heme_error(e, move detail: str) -> heme.core.HemeError`.
 
-### 5.3 Messages, Requests, Responses, Streaming & Bridges (`packages/ai/src/types.blood`)
+### 5.3 Messages, Requests & Responses (`types.blood`)
 
-- **`estimate_min_tokens(byte_len: u64) -> u64`** — deterministic `max(1, ceil(byte_len / 4))` minimum token floor.
-- **`pub enum ChatRole`** (`System | User | Assistant | Tool`): `ChatRole.as_str(r) -> str`.
-- **`pub struct ChatMessage`**: `{ role, content, name = .None, tool_call_id = .None }`.
-  - Constructors/validators: `ChatMessage.{new, system, user, assistant, tool_result, validate}`.
-- **`pub struct ToolSchemaSpec`**: `{ name, description, parameters_json }` with `ToolSchemaSpec.{new, validate}`.
-- **`pub struct ChatRequest`**: `{ model, messages, tools, max_output_tokens, temperature_bps }`.
-  - Methods: `ChatRequest.{new, with_tools, from_memory_window, validate, estimated_prompt_tokens}`.
-- **`pub struct TokenUsage`**: `{ prompt_tokens, completion_tokens, total_tokens }` with `TokenUsage.{new, effective_total}`.
-- **`pub enum FinishReason`**: `Stop | ToolCalls | Length | ContentFilter`.
-- **`pub struct ToolCallRequest`**: `{ call_id, tool_name, arguments_json, target_path = .None, target_url = .None }` with `ToolCallRequest.validate`.
-- **`pub struct ChatResponse`**: `{ provider_id, model, content, tool_calls, finish_reason, usage, latency_ns, attempts }` with `ChatResponse.{validate, to_agent_directive, to_agent_directives}` (`to_agent_directive` fails closed with `InvalidRequest` if `tool_calls.len() > 1` so extra tool calls are never silently dropped; use `to_agent_directives` for multi-tool batches).
-- **`pub struct StreamChunk`** (`{ delta_text, finish_reason = .None, usage = .None }`) & **`pub struct StreamAccumulator`**: `StreamAccumulator.{new, with_defaults, bytes_len, chunks_received, is_finished, push, finish}`.
-- **`parse_structured_output<T: std.Json>(raw_json: str, cfg: heme.neutrophil.JsonGuardConfig) -> T fails { AiError }`**.
+- **`pub struct ChatMessage`**: `{ role, content, name = .None, tool_call_id = .None, tool_calls = [], is_error = false, provider_echo = .None }`.
+  - `ChatMessage.{new, system, user, assistant}(...)`; `assistant_tool_calls(content, move tool_calls)`; `tool_result(call_id, content)` and `tool_error(call_id, content)`; `validate(msg)`.
+  - Constructors turn `\r\n` into `\n`. Text may contain `\n`, `\t`, direction marks (`U+200E`, `U+200F`, `U+061C`) and joiners (`U+200C`, `U+200D`); a lone `\r`, other control characters, bidi overrides, `U+200B`, `U+2028`, `U+2029` and `U+FEFF` are refused with `UnsafeInput`. Names, ids and URLs allow none of these.
+- **`pub struct ToolCallRequest`**: `{ call_id, tool_name, arguments_json, target_path = .None, target_url = .None }` with `validate`. The codecs leave the last two empty.
+- **`pub struct ToolSchemaSpec`**: `{ name, description, parameters_json }` with `{new, validate}`.
+- **`pub struct ChatRequest`**: `{ model, messages, tools, max_output_tokens, temperature_bps }` with `{new, with_tools, from_memory_window, validate, estimated_prompt_tokens}`.
+  - `validate` requires that the calls of an assistant message are answered by the `.Tool` messages directly after it, each exactly once and in any order, and that no other `.Tool` message exists. Providers refuse anything else.
+  - `from_memory_window` yields the system prompt and one user message: the notes as a JSON array between `<memory>` and `</memory>`, then the user's prompt. `<` inside a note is escaped, so a note cannot end the block. Characters that prompts refuse are removed from notes, and a note too long for one message becomes several with a `part` number. If they exceed `MAX_MESSAGE_BYTES` together, several user messages follow each other; the Messages codec joins those, Chat Completions servers that insist on alternating roles may refuse them.
+- **`pub struct ChatResponse`**: `{ provider_id, model, content, tool_calls, finish_reason, usage, latency_ns, attempts, provider_echo = .None }` with `{validate, to_message, to_agent_directive, to_agent_directives}`.
+  - `to_message` is the assistant message that repeats the answer in the next request.
+- **`pub enum FinishReason`**: `Stop | ToolCalls | Length | ContentFilter | Other`, with `allows_tool_calls`. Tool calls may only be run after `Stop` or `ToolCalls`; the codecs drop them otherwise.
+- **`pub struct TokenUsage`**: `{ prompt_tokens, completion_tokens, total_tokens }` with `{new, effective_total}`. **`estimate_min_tokens(byte_len) -> u64`**: `max(1, ceil(byte_len / 4))`.
+- **`parse_structured_output<T: std.Json>(raw_json, cfg) -> T fails { AiError }`**.
 
-### 5.4 Multi-Provider Router & Resilient Execution (`packages/ai/src/router.blood`)
+### 5.4 Streams (`stream.blood`) and the Agent Bridge (`agent_bridge.blood`)
 
-- **`pub struct ProviderEndpointSpec`**: `{ id, provider_kind, model, base_url, zone, weight = 100, max_tokens_per_req = 4_096 }` (named spec preventing adjacent string transposition).
-- **`pub struct ProviderEndpoint`**: `{ id, provider_kind, model, base_url, zone, weight, max_tokens_per_req }` with `ProviderEndpoint.new(spec: ProviderEndpointSpec) -> ProviderEndpoint fails { AiError }` and `ProviderEndpoint.validate_egress(ep, scope) -> SafeTarget fails { AiError }`.
-- **`pub struct RouterConfig`**: `{ max_providers, max_failover_attempts, preferred_zone, breaker_cfg, aimd_cfg, rate_per_sec, rate_burst, token_budget_capacity, failover_budget_capacity, failover_cost, json_guard }` with `RouterConfig.with_defaults() -> RouterConfig fails { AiError }` and `RouterConfig.validate(cfg) fails { AiError }`.
+- **`pub struct StreamChunk`**: `{ delta_text = "", finish_reason = .None, usage = .None, tool_deltas = [] }`; **`pub struct ToolCallDelta`**: `{ index, call_id = .None, tool_name = .None, arguments_fragment = "" }`.
+- **`pub struct StreamAccumulator`**: `{new, with_defaults, push, finish, usage, bytes_len, chunks_received, is_finished}`. After the chunk with a `finish_reason`, chunks without content are still accepted, because usage may come last. `finish` fails `MalformedResponse` if no `finish_reason` came: the stream broke off.
+- **`chat_messages_from_transcript(transcript: [heme.agent.TranscriptEntry]) -> Vec<ChatMessage> fails { AiError }`**: the tool calls and results of an agent run so far, also after a resume. Inside `next_directive`, append them to the run's first messages, call a provider with `single_tool_call`, and return `ChatResponse.to_agent_directive()`.
+
+### 5.5 Codecs (`wire.blood`, `wire_stream.blood`, `sse.blood`)
+
+- **`pub enum WireFormat`**: `AnthropicMessages | OpenAiChat`.
+  - `from_provider_kind(kind: str) -> WireFormat fails { AiError }` (`"anthropic"`, `"openai"`)
+  - `encode_request(f, req, model: str, opts: WireOptions) -> str fails { AiError }`
+  - `auth_headers(f, key: std.Redacted<str>) -> Vec<WireHeader> fails { AiError }`; `WireHeader { name: str, value: std.Redacted<str> }`
+  - `decode_response(f, body: [u8], latency_ns: u64) -> ChatResponse fails { AiError }`
+  - `classify_error(f, status: u16, body: [u8]) -> heme.core.ErrorClass`
+- **`pub struct WireOptions`**: `{ stream = false, single_tool_call = false, send_temperature = true, legacy_max_tokens = false }`.
+- **`pub struct WireStream`**: `new(format)`, `push(mut s, bytes: [u8]) -> Vec<StreamChunk> fails { AiError }`, `is_done`, `usage`, `finish(s, model, latency_ns) -> ChatResponse fails { AiError }`, `outcome(s, model, latency_ns) -> AttemptOutcome`.
+- **`pub struct SseDecoder`**: `{new, with_defaults, push}` yielding `SseEvent { event, data }`.
+
+### 5.6 Router (`router.blood`)
+
+- **`ProviderEndpointSpec`**, **`ProviderEndpoint`** (`{new, validate_egress}`), **`RouterConfig`** (`{with_defaults, validate}`) as before.
 - **`pub struct ProviderRouter`**:
-  - Lifecycle/admin: `ProviderRouter.{new, register_provider, register_provider_with_net_scope, deregister_provider, eject_provider, restore_provider}`.
-  - Introspection: `ProviderRouter.{config, provider_count, healthy_provider_count, tokens_remaining, tokens_spent, in_flight, total_requests, total_succeeded, total_failovers, total_rejected, failover_budget_available, provider_view, breaker_state}`.
-- **Execution Kernels (`@inline`, zero stored closures, zero `dyn Trait`):**
-  - `@inline complete_resilient<E: heme.core.ClassifyError>(mut router, req, deadline_ns, now_ns, invoke) -> ChatResponse fails { AiError }`
-  - `@inline complete_resilient_in_ctx<E: heme.core.ClassifyError>(mut router, req, invoke) -> ChatResponse needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError }`
-  - `@inline complete_structured<T: std.Json, E: heme.core.ClassifyError>(mut router, req, deadline_ns, now_ns, invoke) -> (T, ChatResponse) fails { AiError }`
-  - `@inline complete_structured_in_ctx<T: std.Json, E: heme.core.ClassifyError>(mut router, req, invoke) -> (T, ChatResponse) needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError }`
+  - Setup: `{new, register_provider, register_provider_with_net_scope, deregister_provider, eject_provider, restore_provider}`.
+  - One call in two steps: `begin(mut r, mut c: Completion, now_ns) -> ProviderAttempt fails { AiError }`, then `finish(mut r, mut c, move attempt, move outcome: AttemptOutcome, now_ns) -> AttemptStep fails { AiError }` or `abandon(mut r, move attempt, tokens_used)`.
+  - Reading: `{config, provider_count, healthy_provider_count, tokens_remaining, tokens_spent, tokens_billed, in_flight, total_requests, total_succeeded, total_failovers, total_rejected, failover_budget_available, provider_view, breaker_state}`.
+- **`pub struct Completion`**: `new(req, deadline_ns) -> Completion fails { AiError }`, `attempts`, `deadline_ns`.
+- **`pub linear struct ProviderAttempt`**: `endpoint`, `number`, `reserved_tokens`. The compiler makes you give it back.
+- **`pub struct AttemptOutcome`**: `completed(move resp)`, `failed(class, tokens_used)`, `from_result(move res)`.
+- **`pub enum AttemptStep`**: `Done { response } | TryNext`.
+- Wrappers that run the whole loop around an `invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>` callback, with `E: heme.core.ClassifyError`:
+
+| Function | Router | Time |
+|---|---|---|
+| `complete_shared(router: Shared<Mutex<ProviderRouter>>, req, deadline_ns, clock_now_ns, invoke)` | locked for `begin` and `finish` only | callback |
+| `complete_resilient_with_clock(mut router, req, deadline_ns, clock_now_ns, invoke)` | borrowed throughout | callback |
+| `complete_resilient_in_ctx(mut router, req, invoke)` | borrowed throughout | `std.sys.Clock`, deadline of `heme.plasma.Ctx` |
+| `complete_resilient(mut router, req, deadline_ns, now_ns, invoke)` | borrowed throughout | fixed `now_ns`, for tests |
+| `complete_structured<T, E>`, `complete_structured_in_ctx<T, E>` | as the two above | and decode the answer into `T` |
 
 ---
 
 ## 6. Architecture
 
-### Multi-Provider LLM Failover & Structured-Output Pipeline
+### 6.1 One Completion
 
 ```mermaid
 flowchart LR
-    req["ChatRequest\n(or Memory ContextWindow)"] --> val["1. Prompt Bounds &\nNeutrophil Hygiene"]
-    val --> dl["2. Deadline, TokenBudget\n& QPS RateLimit"]
-    dl --> pick["3. heme.chemokine P2C EWMA\n+ Per-Provider BreakerRegistry"]
-    pick --> aimd["4. heme.t_reg AimdLimiter\n(linear ConcurrencyLease)"]
-    aimd --> call["5. @inline Provider Callback\n(invoke)"]
-    call -->|Transient / Timeout| retry["schedule.RetryBudget\nFailover to Next Provider"]
-    retry --> pick
-    call -->|Caller Fault| stop["Fail Fast\n(0 Breaker Trip / 0 Retry)"]
-    call -->|Ok| json["6. validate_json_object_no_dup_keys\n+ std.json.decode&lt;T&gt;"]
+    new["Completion.new\nvalidate request"] --> begin["router.begin\ndeadline, budget, rate,\nprovider, breaker, slot"]
+    begin --> call["your HTTP call\n(router free)"]
+    call --> finish["router.finish\nbill, breaker, limiter"]
+    finish -->|Done| out["ChatResponse"]
+    finish -->|TryNext| begin
+    begin -->|refused| err["AiError"]
+    finish -->|caller's fault| err
 ```
+
+`begin` and `finish` are short and do no I/O. A router shared by many tasks is locked for those moments only, so calls overlap, the adaptive limiter sees real concurrency (`Overloaded` beyond its limit), and load balancing sees busy providers.
+
+### 6.2 Rules
+
+**Budget.** `begin` reserves the prompt estimate plus `max_output_tokens`, or everything left if that is less but covers the prompt. `finish` gives the reservation back and debits the tokens used: the reported count, or the size-based estimate if that is higher. If they exceed what is left, the budget goes to zero, the answer is still returned, and `tokens_billed()` shows the real sum. What could not be debited is taken from the reservations that other calls in flight give back. So the budget can be overdrawn by the last calls admitted, not by more. Calls in flight can make others fail `TokenBudgetExceeded` although part of the reservation will come back. Answers that fail validation and streams that break off are billed too; a broken stream counts the text, tool arguments and visible thinking received, if the provider had reported fewer output tokens.
+
+**Failover.** By the class of the failure:
+
+| Class | Example | Next provider | Breaker | Concurrency limit |
+|---|---|---|---|---|
+| `Transient`, `Timeout`, `Overloaded`, `Internal` | 500, 503, 429 rate | yes | failure | shrinks |
+| `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`, `BudgetExceeded` | bad key, no credit, unknown model | yes | failure | unchanged |
+| `InvalidInput`, `Cancelled` | malformed request, caller gone | no | unchanged | unchanged |
+
+If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, or the provider is blamed. A provider is tried once per completion. When the completion ends without an answer, the error is `ProviderFailed` with the last class if every provider that could serve the request was asked and each refused for good. Otherwise it is `AllProvidersExhausted`: a failure was worth a retry, or a provider was not asked because its breaker is open or the failover limit was reached.
+
+**Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout.
+
+**Concurrency.** The limit starts at 16, grows by one per answer up to 128, and shrinks when a provider reports overload, fails or times out. Duration counts as overload only above 10 minutes, because a long answer takes long on an idle provider too; set `aimd_cfg.rtt_threshold_ns` lower if all your answers are short.
+
+**Model output is cleaned, not refused.** `\r\n` and `\r` become `\n`, and characters that prompts refuse are removed. An answer that is still unusable (bad tool arguments, too long) fails the completion with that error; it is billed and not held against the provider's breaker.
+
+### 6.3 What the Codecs Cover
+
+Written from the public API references as of January 2027, without a call to a real provider. Tested with hand-written bodies, random damage and random splits, and over loopback HTTP in `examples/ai_chat`.
+
+| | Messages API (`anthropic-version: 2026-10-21`) | Chat Completions API |
+|---|---|---|
+| System text | all `.System` messages, in order, in the top-level `system` field | `system` messages in place |
+| Output limit | `max_tokens` | `max_completion_tokens`, or `max_tokens` with `legacy_max_tokens` |
+| `temperature_bps` | never sent: this API version refuses it | sent unless `send_temperature` is off; some models accept only their default |
+| Tools | `tools`; `tool_choice` with `disable_parallel_tool_use` for `single_tool_call` | `tools`; `parallel_tool_calls: false` for `single_tool_call` |
+| Tool results | joined into one user message, results first, with `is_error` | one `tool` message each; there is no error flag, so say it in the text |
+| `ChatMessage.name` | not sent, no such field | sent, except for tool messages |
+| Thinking | returned in `provider_echo` and sent back unchanged | reasoning is not returned by this API |
+| Usage | `input_tokens` plus both cache counts, and `output_tokens` | `usage`; requested for streams |
+| Streaming | message, content block, ping and error events; unknown ones skipped | chunks up to `[DONE]`; usage in the last chunk |
+| Refusals | `refusal` becomes `ContentFilter` | `refusal` text becomes the content, with `ContentFilter` |
+| Quota errors | `billing_error`, `enforced_spend_limit_reached` | `insufficient_quota`, `credit_balance_exhausted`, the spend and usage `*_limit_exceeded` codes |
+| Errors that end the completion | `invalid_request_error`, `request_too_large` | `context_length_exceeded`, `invalid_prompt`, `misalignment_policy_violation`, and statuses such as 400 without a known code |
+
+`provider_echo` holds the verbatim answer if it has thinking blocks. The Messages API requires them back while a tool call is open, and some models tie them to the account and conversation: clear the field if you edit the history or continue on another account. Chat Completions requests ignore it.
+
+**Not supported:** images, documents, audio and other non-text content; prompt caching controls; thinking and effort settings; forced tool choice; provider-side tools and `pause_turn`; structured-output parameters (use `complete_structured`); log probabilities, several choices, stop sequences, batches; the Responses API; Gemini and other APIs. Retries after a `retry-after` header are up to you: the router goes on to the next provider instead.
 
 ---
 
 ## 7. Compiling Examples
+
+### Example 0: One HTTP Call
+
+The part between `begin` and `finish`, without streaming, for any transport. `examples/ai_chat` has the streaming version over Blood's `http` package.
+
+```blood
+namespace example.ai_call
+
+/// `send` posts the body with the headers and returns the HTTP status and the response body.
+pub fn call_provider(
+    ep: heme.ai.ProviderEndpoint,
+    req: heme.ai.ChatRequest,
+    key: std.Redacted<str>,
+    send: (str, Vec<heme.ai.WireHeader>, str) -> (u16, Vec<u8>),
+) -> Result<heme.ai.ChatResponse, heme.ai.AiError> {
+    try {
+        let format = heme.ai.WireFormat.from_provider_kind(ep.provider_kind)?
+        let body = format.encode_request(req, ep.model, heme.ai.WireOptions {})?
+        let headers = format.auth_headers(key)?
+        let (status, answer) = send(ep.base_url, headers, body)
+        if status < 200u16 || status >= 300u16 {
+            fail heme.ai.AiError.ProviderFailed { class: format.classify_error(status, answer) }
+        }
+        format.decode_response(answer, 0u64)?
+    }
+}
+```
 
 ### Example 1: Multi-Provider Failover & Typed Structured Extraction
 
@@ -217,40 +321,51 @@ Every failure returns a `Copy`, secret-free `AiError` mapped onto `heme.core.Cla
 | `AiError` Variant | `code()` | `ErrorClass` | HTTP Status | When Raised |
 |---|---|---|---|---|
 | `InvalidConfig` | `AI_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `RouterConfig` (incl. `rate_per_sec == 0`, `failover_cost == 0`, or `failover_cost > failover_budget_capacity`), `ProviderEndpoint`, duplicate provider ID, or invalid `StreamAccumulator` caps |
-| `InvalidRequest` | `AI_INVALID_REQUEST` | `InvalidInput` | `400` | Empty messages, duplicate `ChatRequest.tools` names, invalid model/tool name, missing `tool_call_id` on `.Tool` role, `to_agent_directive` on `tool_calls.len() > 1`, or push after stream finish |
+| `InvalidRequest` | `AI_INVALID_REQUEST` | `InvalidInput` | `400` | Empty messages, tool calls and results that do not pair up, duplicate tool names, invalid model/tool name, a request the chosen API cannot express, text after the end of a stream, an answer that is neither text nor runnable tool calls, or an attempt given to another router |
 | `PromptTooLarge { max_bytes, actual_bytes }` | `AI_PROMPT_TOO_LARGE` | `InvalidInput` | `400` | Message, cumulative prompt, response, or stream chunk exceeded configured ceilings |
-| `UnsafeInput` | `AI_UNSAFE_INPUT` | `InvalidInput` | `400` | Forbidden NUL, control, bidi override (`U+202E`), `U+2028`/`U+2029`, duplicate-key schema, or SSRF provider URL |
-| `StructuredOutputInvalid` | `AI_STRUCTURED_OUTPUT_INVALID` | `InvalidInput` | `400` | Model JSON failed RFC 8259 object, duplicate-key, lone-surrogate, complexity, or `std.json.decode<T>` validation |
-| `DeadlineExceeded` | `AI_DEADLINE_EXCEEDED` | `Timeout` | `408` | `now_ns >= deadline_ns` before dispatch |
+| `UnsafeInput` | `AI_UNSAFE_INPUT` | `InvalidInput` | `400` | Forbidden characters in a prompt, name, id or URL, duplicate-key tool schema, SSRF provider URL, or a key that could not stand in a header |
+| `StructuredOutputInvalid` | `AI_STRUCTURED_OUTPUT_INVALID` | `InvalidInput` | `400` | The model's JSON answer or tool arguments are not a valid, duplicate-free, bounded object, or do not decode into `T` |
+| `DeadlineExceeded` | `AI_DEADLINE_EXCEEDED` | `Timeout` | `408` | The deadline had passed before an attempt, the first or a failover |
 | `RateLimited { retry_after_ns }` | `AI_RATE_LIMITED` | `Overloaded` | `429` | Outbound QPS `ratelimit.Limiter` denied admission (including `.ExceedsBurst`) |
 | `Overloaded` | `AI_OVERLOADED` | `Overloaded` | `429` | `heme.t_reg.AimdLimiter` reached active concurrency ceiling |
-| `TokenBudgetExceeded { requested, remaining }` | `AI_TOKEN_BUDGET_EXCEEDED` | `BudgetExceeded` | `429` | Cumulative `heme.core.TokenBudget` lacked headroom for minimum floor or billed tokens |
+| `TokenBudgetExceeded { requested, remaining }` | `AI_TOKEN_BUDGET_EXCEEDED` | `BudgetExceeded` | `429` | Less is left than the prompt needs. Never raised for an answer already received |
 | `ProviderUnavailable` | `AI_PROVIDER_UNAVAILABLE` | `Transient` | `503` | Zero registered/routable providers or all circuit breakers Open |
-| `AllProvidersExhausted { attempts }` | `AI_ALL_PROVIDERS_EXHAUSTED` | `Transient` | `503` | Every eligible provider failed transiently or `schedule.RetryBudget` prevented further failovers |
-| `ProviderFailed { class }` | `AI_PROVIDER_FAILED` | *(preserved `class`)* | *(per `class`)* | Non-retryable provider/caller fault (`.InvalidInput`, `.Unauthorized`, `.Forbidden`, `.Cancelled`, `.BudgetExceeded`) propagated without failover or breaker trip |
+| `AllProvidersExhausted { attempts }` | `AI_ALL_PROVIDERS_EXHAUSTED` | `Transient` | `503` | No provider answered and a later try may work: a failure was temporary, or a provider was not asked (open breaker, `max_failover_attempts`, `schedule.RetryBudget`) |
+| `MalformedResponse` | `AI_MALFORMED_RESPONSE` | `Transient` | `503` | A provider's body or stream is not valid for its API, its parts contradict each other, or the stream broke off |
+| `ProviderFailed { class }` | `AI_PROVIDER_FAILED` | *(preserved `class`)* | *(per `class`)* | `.InvalidInput` or `.Cancelled` from a provider call, or every provider that could serve the request refused for good |
 
 ---
 
 ## 9. Performance Characteristics
 
 - **HashDoS-Safe O(1) Lookups:** Provider metadata (`std.SecureMap`), `EndpointRegistry`, and `BreakerRegistry` all use keyed SipHash-1-3 tables capped at `MAX_PROVIDERS <= 64`, guaranteeing bounded memory and O(1) failover selection.
-- **Zero-Sleep Deterministic Control:** `complete_resilient` performs zero wall-clock `sleep()` calls; adaptive latency feedback flows directly through `EndpointRegistry.record_rtt` and `AimdLimiter.complete_ok`/`complete_dropped`.
+- **Lock Time:** `begin` and `finish` do table lookups only. Validating the request (`Completion.new`) and cleaning and checking the answer (`AttemptOutcome.completed`), which grow with the text, need no router. Neither sleeps.
 - **Benchmark Status:** Dedicated clean-Clang Linux `-O3` microbenchmarks for `heme.ai` are pending addition in a future benchmark suite update; no fabricated numbers are reported here.
 
 ---
 
 ## 10. Limitations
 
-- **Sans-I/O Transport Abstraction:** `heme.ai` intentionally carries `caps: [.Clock, .Scheduler]` without `.Net` or `.Fs` so business logic, failover policies, and structured-output guards can be tested deterministically without live sockets. Application roots supply the HTTP/TLS wire callback (`pkg/http` + `pkg/tls/awslc` or `heme.vascular`) inside `invoke` and validate provider URLs via `register_provider_with_net_scope`.
-- **Single-Call-Site `@inline` Callback:** Because Blood `v0.0.28` forbids stored capturing closures (Ownership Rule 15), `complete_resilient` and `complete_structured` accept `@inline` callbacks rather than `Box<dyn LlmProvider>` trait objects.
+- **No Transport:** the package has no `.Net` capability. Your code sends the request with a transport and TLS layer of its choice, as `examples/ai_chat` does over cleartext loopback, and checks provider URLs with `register_provider_with_net_scope`.
+- **Callbacks:** Blood `v0.0.28` has no stored capturing closures (Ownership Rule 15), so the wrappers take the provider call as a closure. A closure can only return a class of failure, not the tokens a failed call used; to bill streams that break off, use `begin` and `finish` with `WireStream.outcome`.
+- **Large Answers Without Streaming:** an answer over `MAX_RESPONSE_BYTES` fails `decode_response` with `PromptTooLarge`, and its tokens are not billed. Keep `max_output_tokens` under about 60,000.
+- **Prompt Injection:** quoting memory as data and giving it the user's role limits what injected text can claim to be. It does not stop a model from following it; tool calls still need the checks of `heme.agent`.
+- **VM Tests:** `ProviderRouter` mints unique breaker ids and uses atomics, so plain tests with a router run natively, not with `--engine vm`. Messages, streams and codecs run on both.
 - **Static Prompt Budgets:** `estimate_min_tokens` uses a deterministic 4-bytes-per-token floor (`max(1, ceil(bytes / 4))`) rather than model-specific BPE tokenizers; exact billing still honors higher provider-reported `TokenUsage` counts.
 
 ---
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check --all-errors packages/ai`), `0` lint findings (`ok: 0 lint findings`), and **8/8** tests passing (`0` failed, `0` skipped, `0` refused) across `blood test` (auto, with `std.Tape` property test executing on `vm`), `blood test --engine native`, and `blood test --guard`.
-- **Native Execution Note:** Because `ProviderRouter` embeds `schedule.RetryBudget` (which uses `std.sync.Atomic<u64>`), tests exercising `ProviderRouter` execute on the native/guarded backend while the `std.Tape` property test exercises randomized failure trajectories cleanly under auto/native/guard.
+- **Blood Compiler:** `blood 0.0.28`. Tests: `blood test packages/ai examples/ai_chat`.
+- **Changed since the first 0.1.0 tree:**
+  - `ChatMessage` and `ChatResponse` have new fields, all with defaults. `ChatRequest.validate` refuses tool messages without a matching call.
+  - `from_memory_window` returns two messages, and no memory has `.System` role.
+  - An answer that exceeds the budget is returned instead of failing `TokenBudgetExceeded`; the budget goes to zero.
+  - `Unauthorized`, `Forbidden`, `NotFound`, `Conflict` and `BudgetExceeded` from a provider cause failover and count against its breaker.
+  - Model output with `\r`, control characters or bidi overrides is cleaned instead of failing `UnsafeInput`. `\r\n`, direction marks and joiners are accepted in prompts.
+  - `StreamAccumulator` accepts usage after the end, `finish` fails if the stream never ended, and `bytes_len` counts tool calls.
+  - `FinishReason.Other` and `AiError.MalformedResponse` are new variants, so exhaustive matches need an arm.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.ai` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---
@@ -259,8 +374,10 @@ Every failure returns a `Copy`, secret-free `AiError` mapped onto `heme.core.Cla
 
 All key LLM attack surfaces are tested explicitly in [`ai_tests.blood`](../../packages/ai/src/ai_tests.blood):
 
-- **Prompt Hygiene & Injection Defense:** Rejects NUL bytes, non-permitted control characters, Unicode bidirectional overrides (`U+202E`), and line separators (`U+2028`/`U+2029`) across messages, tool descriptions, stream chunks, and provider URLs while allowing safe multiline `\n`/`\t` prompts.
-- **Secret Isolation (`heme.memory`):** `ChatRequest.from_memory_window` accepts only `heme.memory.ContextWindow` whose `Redacted` entries have already been excluded (`skipped_redacted`), verified by test to never leak `std.Redacted` credentials into prompt messages.
+- **Prompt Hygiene:** control characters, bidi overrides and isolates, zero-width spaces and line separators are refused in prompts and removed from answers.
+- **Memory Has No Authority:** `from_memory_window` gives notes the user's role inside a block they cannot close.
+- **Secrets:** `Redacted` memory entries never reach a prompt. API keys exist only as `std.Redacted` in `auth_headers`, show as `<REDACTED>`, and are in no error. `classify_error` reads types and codes, never the message, which may repeat the prompt.
+- **Hostile Providers:** bodies and events are limited in size, depth and token count before a tree is built. Truncated, repeated and damaged streams are covered by property tests. `provider_echo` is only sent back if it is one JSON array with exactly the validated tool calls, arguments included.
 - **SSRF Provider Registration Defense (`heme.capabilities`):** `register_provider_with_net_scope` validates every provider `base_url` through `NetScope.check_url`, blocking cloud metadata (`169.254.169.254`), loopback, private CIDRs, and unanchored URL differentials before registration.
 - **Structured-Output Parser-Differential & Bomb Defense (`heme.neutrophil`):** `complete_structured` and `parse_structured_output` run `validate_json_object_no_dup_keys` before `std.json.decode<T>`, rejecting duplicate JSON keys, deep nesting bombs (`> max_depth`), token floods, and lone UTF-16 surrogates (`\uD800`).
 - **Streaming OOM & Budget Conservation:** `StreamAccumulator` caps total bytes (`<= MAX_RESPONSE_BYTES`) and chunk counts (`<= MAX_STREAM_CHUNKS`), while `TokenUsage.effective_total` enforces a non-zero byte-derived floor preventing zero-usage lies from bypassing `TokenBudget`.
@@ -271,8 +388,11 @@ All key LLM attack surfaces are tested explicitly in [`ai_tests.blood`](../../pa
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| `AiError.UnsafeInput` on a valid multiline prompt | Check for stray `\r` (CRLF) or invisible Unicode bidi/zero-width characters (`U+200B`, `U+2028`, `U+202E`, `U+FEFF`). Standard `\n` and `\t` are allowed in `ChatMessage.content` and `StreamChunk.delta_text`. |
+| `AiError.UnsafeInput` on ordinary text | Look for a lone `\r` or an invisible character such as `U+200B`, `U+2028`, `U+202E` or `U+FEFF`. `\r\n`, direction marks and joiners are fine. |
+| `AiError.InvalidRequest` from `ChatRequest.new` in a tool loop | Push `resp.to_message()` before the results, and give every call of that answer exactly one `tool_result` or `tool_error`. |
+| A Chat Completions model answers 400 to every request | Try `send_temperature: false`; for compatible servers also `legacy_max_tokens: true`. |
+| `TokenBudgetExceeded` although `tokens_billed()` is low | Calls in flight hold reservations of their prompt plus `max_output_tokens`. Lower that limit or raise the budget. |
 | `AiError.StructuredOutputInvalid` when model wraps JSON in Markdown fences | Strip any ```` ```json ... ``` ```` wrapper before calling `parse_structured_output`, or instruct the provider to emit strict raw JSON object mode. Duplicate object keys and non-object top-level JSON values are rejected fail-closed. |
-| `AiError.ProviderFailed { class: .Unauthorized }` without failing over to backup provider | By design, caller/auth faults (`.InvalidInput`, `.Unauthorized`, `.Forbidden`, `.Cancelled`, `.BudgetExceeded`) are never retried and never trip the shared circuit breaker. Fix credentials or prompt syntax instead of failing over. |
+| `AiError.ProviderFailed { class: .Unauthorized }` | Every provider tried refused for good, the last one for its key. One bad key among good ones shows as failovers and an open breaker instead. |
 | `AiError.ProviderUnavailable` despite registered providers | Verify at least one non-ejected provider has `max_tokens_per_req >= req.max_output_tokens` and its `CircuitBreaker` is `Closed` or past `open_duration_ns`. |
 | `blood build --release` fails on Clang `23.1.0..=23.1.6` | Known upstream Clang `-O2`/`-O3` loop-vectorization miscompile ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-001`). Use `--dev` locally or set `BLOOD_CC` to a clean Clang (`<=22.x` or `>=23.1.8`). |

@@ -1,0 +1,305 @@
+/// A chat with one tool call through `heme.ai`, over real HTTP on the loopback interface.
+///
+/// Two fake providers run in this process. `fake-openai` speaks Chat Completions and is out of
+/// credit; `fake-anthropic` speaks the Messages API and answers with server-sent events. The
+/// program asks a question, fails over, runs the tool the model asks for, and prints the answer.
+///
+/// To call real providers, register their URLs, take the keys from your secret store, and provide a
+/// TLS layer (`docs/packages/ai.md`). This program never does so by itself.
+namespace heme.ai_chat
+
+priv const MESSAGES_ROUTE: u32 = 1u32
+priv const CHAT_ROUTE: u32 = 2u32
+/// Long enough for loopback; a real call to a large model may need minutes.
+priv const TIMEOUT_NS: u64 = 20_000_000_000u64
+
+// ---------------------------------------------------------------------------
+// The caller's side: everything needed to use heme.ai over HTTP
+// ---------------------------------------------------------------------------
+
+/// Sends `req` to one provider and reads the streamed answer. Never fails: what goes wrong becomes
+/// the outcome the router accounts for.
+priv fn call_provider(
+    ep: heme.ai.ProviderEndpoint,
+    req: heme.ai.ChatRequest,
+    key: std.Redacted<str>,
+    deadline_ns: u64,
+) -> heme.ai.AttemptOutcome
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let left_ms = heme.core.saturating_sub_u64(deadline_ns, started) / 1_000_000u64
+    let (format, hreq) = match try build_request(ep, req, key, left_ms) {
+        .Ok(built) => built
+        .Err(err) => return heme.ai.AttemptOutcome.failed(heme.core.ClassifyError.error_class(err), 0u64)
+    }
+    // Cleartext and private addresses are for the fake providers. Leave both off for real ones.
+    let transport = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_body_bytes: .Some(67_108_864u64),
+    }
+    let reply = match try http.HttpStream.open(hreq, transport) {
+        .Ok(opened) => opened
+        // Another provider may be reachable.
+        .Err(_) => return heme.ai.AttemptOutcome.failed(.Transient, 0u64)
+    }
+    defer http.HttpStream.close(move reply)
+
+    let status = reply.reply_head().status
+    if status < 200u16 || status >= 300u16 {
+        let body: Vec<u8> = match try reply.read_all_bytes() {
+            .Ok(bytes) => bytes
+            .Err(_) => []
+        }
+        return heme.ai.AttemptOutcome.failed(format.classify_error(status, body), 0u64)
+    }
+    let stream = heme.ai.WireStream.new(format)
+    while !stream.is_done() {
+        let chunk = match try reply.next_chunk() {
+            .Ok(.Some(bytes)) => bytes
+            // The body ended, or the connection broke: `outcome` knows if the answer is complete.
+            .Ok(.None) | .Err(_) => break
+        }
+        // A user interface would show the text of the parts this returns.
+        if (try stream.push(chunk)) is .Err(_) {
+            break
+        }
+    }
+    stream.outcome(ep.model, heme.core.elapsed_ns(started, std.sys.Clock.now()))
+}
+
+priv fn build_request(
+    ep: heme.ai.ProviderEndpoint,
+    req: heme.ai.ChatRequest,
+    key: std.Redacted<str>,
+    left_ms: u64,
+) -> (heme.ai.WireFormat, http.ClientRequest) fails { heme.ai.AiError } {
+    let format = heme.ai.WireFormat.from_provider_kind(ep.provider_kind)?
+    let body = format.encode_request(req, ep.model, heme.ai.WireOptions { stream: true, single_tool_call: true })?
+    // The router does not interrupt a call, so the call must end itself. `0` would mean no limit.
+    let total_ms = if left_ms > 0u64 { left_ms } else { 1u64 }
+    let hreq = http.ClientRequest.post(ep.base_url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms, ..http.ClientTimeout.default() })
+    for h in format.auth_headers(key)? {
+        hreq = match try hreq.with_header(h.name, h.value.expose()) {
+            .Ok(r) => r
+            .Err(_) => fail .UnsafeInput
+        }
+    }
+    (format, hreq)
+}
+
+/// One completion with failover. The router is only used between calls, so it could be shared.
+priv fn ask(
+    mut router: heme.ai.ProviderRouter,
+    req: heme.ai.ChatRequest,
+    key: std.Redacted<str>,
+) -> heme.ai.ChatResponse
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.ai.AiError } {
+    let deadline = heme.core.deadline_at(std.sys.Clock.now(), TIMEOUT_NS)
+    let c = heme.ai.Completion.new(req, .Some(deadline))?
+    while true {
+        let attempt = router.begin(mut c, std.sys.Clock.now())?
+        let outcome = call_provider(attempt.endpoint(), req, key, deadline)
+        match router.finish(mut c, move attempt, move outcome, std.sys.Clock.now())? {
+            .Done { response } => return response
+            .TryNext => ()
+        }
+    }
+    fail .ProviderUnavailable
+}
+
+/// The tool the model may call.
+priv fn run_tool(call: heme.ai.ToolCallRequest) -> str {
+    if call.tool_name == "get_weather" && call.arguments_json.contains("Oslo") { "-4 C, snow" } else { "unknown city" }
+}
+
+/// What the demo shows, apart from the port.
+@derive(Eq, Show)
+pub struct ChatReport {
+    pub tool_called: str
+    pub answer: str
+    pub served_by: str
+    pub failovers: u64
+    pub tokens: u64
+}
+
+priv fn chat(port: u16) -> ChatReport
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.ai.AiError } {
+    let config = heme.ai.RouterConfig.with_defaults()?
+    config.preferred_zone = "first"
+    // The key only matters for hash tables here; take a random one in a real program.
+    let router = heme.ai.ProviderRouter.new(std.crypto.SipKey.from_bytes([7u8; 16]), config)?
+    for (id, kind, path, zone) in [
+        ("fake-openai", "openai", "/v1/chat/completions", "first"),
+        ("fake-anthropic", "anthropic", "/v1/messages", "second"),
+    ] {
+        router.register_provider(heme.ai.ProviderEndpoint.new(heme.ai.ProviderEndpointSpec {
+            id: id.clone(),
+            provider_kind: kind.clone(),
+            model: "fake-model",
+            base_url: "http://127.0.0.1:$port$path",
+            zone: zone.clone(),
+        })?)?
+    }
+
+    let key = std.Redacted.new("not-a-real-key")
+    let zero = match try heme.core.BasisPoints.new(0u64) {
+        .Ok(z) => z
+        .Err(_) => fail .InvalidConfig
+    }
+    let tools: Vec<heme.ai.ToolSchemaSpec> = [heme.ai.ToolSchemaSpec.new(
+        "get_weather", "Current weather in a city.",
+        r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
+    )?]
+    let messages: Vec<heme.ai.ChatMessage> = [
+        heme.ai.ChatMessage.system("Answer in one sentence.")?,
+        heme.ai.ChatMessage.user("How is the weather in Oslo?")?,
+    ]
+    let tool_called = ""
+    for _ in 0u64..4u64 {
+        let req = heme.ai.ChatRequest.new("fake-model", messages.clone(), 256u64, zero)?.with_tools(tools.clone())?
+        let resp = ask(mut router, req, key)?
+        if resp.tool_calls.len() == 0u64 {
+            return ChatReport {
+                tool_called,
+                answer: resp.content,
+                served_by: resp.provider_id,
+                failovers: router.total_failovers(),
+                tokens: router.tokens_billed(),
+            }
+        }
+        messages.push(resp.to_message()?)
+        for call in resp.tool_calls {
+            tool_called = call.tool_name.clone()
+            messages.push(heme.ai.ChatMessage.tool_result(call.call_id, run_tool(call))?)
+        }
+    }
+    fail .InvalidRequest
+}
+
+// ---------------------------------------------------------------------------
+// The fake providers
+// ---------------------------------------------------------------------------
+
+priv fn sse_line(mut out: std.bytes.Bytes, event: str, data: str) {
+    out.push_str("event: $event\ndata: $data\n\n")
+}
+
+/// Streams a tool call for the first question, and an answer once the tool result has come back.
+priv fn fake_messages_answer(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    sse_line(mut out, "message_start", r#"{"type":"message_start","message":{"type":"message","role":"assistant","model":"fake-model","content":[],"stop_reason":null,"usage":{"input_tokens":50,"output_tokens":1}}}"#)
+    let stop = if body.contains(r#"{"type":"tool_result","tool_use_id":"toolu_1","content":"-4 C, snow"}"#) {
+        sse_line(mut out, "content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#)
+        sse_line(mut out, "content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"It is snowing in Oslo"}}"#)
+        sse_line(mut out, "content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" at -4 C."}}"#)
+        "end_turn"
+    } else {
+        sse_line(mut out, "content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}"#)
+        sse_line(mut out, "content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":"}}"#)
+        sse_line(mut out, "content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"Oslo\"}"}}"#)
+        "tool_use"
+    }
+    sse_line(mut out, "content_block_stop", r#"{"type":"content_block_stop","index":0}"#)
+    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":25}}\n\n")
+    sse_line(mut out, "message_stop", r#"{"type":"message_stop"}"#)
+    out.into_str_lossy()
+}
+
+priv layer FakeProviders: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/messages", MESSAGES_ROUTE)?
+        b.add(http.Method.Post, "/v1/chat/completions", CHAT_ROUTE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        if req.route_id() == CHAT_ROUTE {
+            return http.Response.text(429u16, r#"{"error":{"message":"No credit left.","type":"insufficient_quota","param":null,"code":"credit_balance_exhausted"}}"#)
+                .with_content_type("application/json")
+        }
+        if req.header("x-api-key") != .Some("not-a-real-key") || req.header("anthropic-version") is .None {
+            return http.Response.text(401u16, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#)
+                .with_content_type("application/json")
+        }
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(req.body_bytes())
+        http.Response.text(200u16, fake_messages_answer(body.into_str_lossy())).with_content_type("text/event-stream")
+    }
+}
+
+/// Serves until `stop` is set. Returns `false` if the server failed.
+priv fn serve_until(listener: std.os.Fd, options: http.ServeOptions, stop: std.sync.Atomic<bool>) -> bool
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        http.serve_on(listener, options, |_ms| if stop.load(.Acquire) { .Stop } else { .Continue })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => false
+    }
+}
+
+/// Serves the fake providers on a free loopback port while the chat runs against them.
+pub fn run_demo() -> ChatReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { heme.ai.AiError, std.sys.IoError } {
+    let listener = http.listen_on(http.LOOPBACK, 0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Atomic.new(false)
+    let result: Result<ChatReport, heme.ai.AiError> = .Err(.ProviderUnavailable)
+    scope {
+        let server = fork {
+            provide { FakeProviders } {
+                let options = http.ServeOptions { tick_ms: .Some(20u64), drain_ms: 100u64 }
+                serve_until(listener, options, stop)
+            }
+        }
+        // No DNS and no TLS: with these layers only the cleartext loopback calls are possible.
+        provide { http.LiteralLookup, http.TlsNone } {
+            result = try chat(port)
+        }
+        stop.store(true, .Release)
+        if !std.tasks.Task.join_ok(move server) {
+            result = .Err(.ProviderUnavailable)
+        }
+    }
+    match move result {
+        .Ok(report) => report
+        .Err(err) => fail err
+    }
+}
+
+/// Runs the demo and prints what happened.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let r = run_demo()?
+            std.sys.Stdio.write_out("[heme.ai_chat] failovers=${r.failovers} served_by=${r.served_by} tool=${r.tool_called} tokens=${r.tokens}\n")?
+            std.sys.Stdio.write_out("[heme.ai_chat] answer: ${r.answer}\n")?
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("ai_chat: I/O error: ${std.sys.IoKind.message(kind)}")
+                1u8
+            }
+            heme.ai.AiError.ProviderFailed { class } => {
+                std.sys.Stdio.eprintln("ai_chat: provider failed: $class")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("ai_chat: the chat failed")
+                1u8
+            }
+        }
+    }
+}

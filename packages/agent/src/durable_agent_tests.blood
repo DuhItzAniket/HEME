@@ -95,6 +95,7 @@ test "AI-02: resuming with fresh provider call ids replays committed work and un
                 turn: 0u64,
                 call_id: "toolu_1",
                 tool_name: "reserve",
+                args_json: "{}",
                 output: "r-1",
                 replayed: true,
             }
@@ -501,13 +502,13 @@ test "AI-28: the model is told about its mistakes and can correct them without l
                 1u64 => call("b", "chrage", "{}")
                 2u64 => {
                     assert tr[1u64] == .ToolFailed {
-                        turn: 1u64, call_id: "b", tool_name: "chrage",
+                        turn: 1u64, call_id: "b", tool_name: "chrage", args_json: "{}",
                         reason: .UnknownTool, class: .NotFound, replayed: false,
                     }
                     call("c", "charge", "not json")
                 }
                 3u64 => {
-                    assert tr[2u64] is .ToolFailed { reason: .InvalidArguments, .. }
+                    assert tr[2u64] is .ToolFailed { reason: .InvalidArguments, args_json: "not json", .. }
                     call("d", "charge", "{\"card\":1}")
                 }
                 4u64 => {

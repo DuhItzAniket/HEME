@@ -55,6 +55,8 @@ pub enum TranscriptEntry {
         turn: u64
         call_id: str
         tool_name: str
+        /// The arguments the model gave, needed to show it its own call again.
+        args_json: str
         output: str
         replayed: bool
     }
@@ -63,6 +65,8 @@ pub enum TranscriptEntry {
         turn: u64
         call_id: str
         tool_name: str
+        /// The arguments as the model gave them: not necessarily JSON, or a safe size.
+        args_json: str
         reason: ToolFailureReason
         class: heme.core.ErrorClass
         replayed: bool
@@ -928,6 +932,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                         turn,
                         call_id,
                         tool_name,
+                        args_json,
                         reason: rejection_reason_of_class(class),
                         class,
                         replayed: true,
@@ -972,6 +977,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                                 turn,
                                 call_id,
                                 tool_name,
+                                args_json,
                                 reason,
                                 class: heme.core.ClassifyError.error_class(err),
                                 replayed: false,
@@ -1071,6 +1077,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                             turn,
                             call_id,
                             tool_name,
+                            args_json,
                             output,
                             replayed: outcome_replayed,
                         })
@@ -1090,6 +1097,7 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                             turn,
                             call_id,
                             tool_name,
+                            args_json,
                             reason: .ExecutionFailed,
                             class,
                             replayed: outcome_replayed,

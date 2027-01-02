@@ -142,7 +142,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 - **`pub enum ModelDirective`** (`@derive(Eq, Show, std.Json)`; its JSON form is part of the journal):
   - `FinalAnswer { text: str, tokens_used: u64 }`
   - `InvokeTool { call_id: str, tool_name: str, args_json: str, target_path: Option<str>, target_url: Option<str>, tokens_used: u64 }`
-- **`pub enum TranscriptEntry`** (`@derive(Eq, Show)`): `ToolObserved { turn, call_id, tool_name, output, replayed }`, `ToolFailed { turn, call_id, tool_name, reason, class, replayed }`, `FinalResponse { turn, text }`.
+- **`pub enum TranscriptEntry`** (`@derive(Eq, Show)`): `ToolObserved { turn, call_id, tool_name, args_json, output, replayed }`, `ToolFailed { turn, call_id, tool_name, args_json, reason, class, replayed }`, `FinalResponse { turn, text }`. `args_json` is what the model sent: in `ToolFailed` it need not be JSON. `heme.ai.chat_messages_from_transcript` turns a transcript into messages for a real provider.
 - **`pub enum ToolFailureReason`**: `UnknownTool`, `InvalidArguments`, `Denied`, `ExecutionFailed`. Show it to the model so it can correct itself.
 - **`pub struct AgentConfig`** (`@derive(Eq, Show)`): `max_turns = 16`, `max_identical_calls = 2`, `max_calls_per_tool = 16`, `token_budget_capacity = 16_384`, `json_guard = JsonGuardConfig {}`, `compensate_on_fatal = true`, `max_tool_errors = 3`, `feed_back_denials = false`, `max_model_retries = 0`; `AgentConfig.validate(cfg) fails { AgentError }`.
 - **`pub struct AgentSandbox`**: `{ principal, roles, target_tenant, deadline_ns, fs_scope, net_scope, tool_budget, sip_key }`; `AgentSandbox.from_request_ctx(...) -> AgentSandbox fails { AgentError }`.
