@@ -37,6 +37,28 @@ Production LLM integrations fail in ways that standard HTTP clients cannot conta
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.ai", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/ai" }, caps: [.Clock, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["heme.ai", "heme.platelets"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Grant { via: ["heme.ai", "schedule"], source: .Blood, caps: [.Clock] }
+    ]
+}
+```
+
+The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Add `.Path` dependencies in your workspace member's `package.blood` (note: Blood `v0.0.28` requires `.Path` dependencies to share a common ancestor `Workspace`; external repositories should depend on HEME via pinned `.Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit>" }`):
@@ -49,16 +71,16 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
-        Dep { name: "heme.platelets", source: .Path { path: "../platelets" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "heme.chemokine", source: .Path { path: "../chemokine" } }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
-        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
-        Dep { name: "heme.memory", source: .Path { path: "../memory" } }
-        Dep { name: "heme.agent", source: .Path { path: "../agent" } }
-        Dep { name: "heme.ai", source: .Path { path: "../ai" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.capabilities" }
+        Dep { name: "heme.platelets", caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.chemokine" }
+        Dep { name: "heme.t_reg" }
+        Dep { name: "heme.neutrophil" }
+        Dep { name: "heme.memory" }
+        Dep { name: "heme.agent" }
+        Dep { name: "heme.ai", caps: [.Clock, .Scheduler] }
         // To send the requests: Blood's own HTTP package, or any other transport.
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

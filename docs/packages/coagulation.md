@@ -33,6 +33,28 @@ Single-node circuit breakers and concurrency limiters protect individual call si
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.coagulation", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/coagulation" }, caps: [.Clock, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["heme.coagulation", "heme.platelets"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Grant { via: ["heme.coagulation", "heme.platelets", "schedule"], source: .Blood, caps: [.Clock] }
+    ]
+}
+```
+
+The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Add `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
@@ -45,11 +67,11 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.platelets", source: .Path { path: "../platelets" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
-        Dep { name: "heme.coagulation", source: .Path { path: "../coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.platelets", caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.t_reg" }
+        Dep { name: "heme.coagulation", caps: [.Clock, .Scheduler] }
     ]
     test_deps: []
 }

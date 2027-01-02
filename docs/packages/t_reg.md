@@ -32,6 +32,23 @@ Static concurrency caps (`heme.platelets.Bulkhead`) and static rate limits prote
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.t_reg", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/t_reg" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Add a `.Path` dependency in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
@@ -44,8 +61,8 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.t_reg" }
     ]
     test_deps: []
 }

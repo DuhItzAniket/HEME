@@ -34,6 +34,23 @@ Testing distributed resilience, adaptive concurrency, and security boundaries ro
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.test", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/test" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Add `heme.test` under `test_deps` (or `deps` in dedicated integration/audit suites) in `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
@@ -46,10 +63,10 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: [
-        Dep { name: "heme.test", source: .Path { path: "../test" } }
+        Dep { name: "heme.test" }
     ]
 }
 ```

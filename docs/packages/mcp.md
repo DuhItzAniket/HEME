@@ -76,6 +76,23 @@ MCP servers expose local filesystems, internal HTTP APIs, and business tools to 
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.mcp", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/mcp" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Declare the dependencies in your member `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and zero `import`/`use` statements):

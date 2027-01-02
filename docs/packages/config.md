@@ -24,10 +24,31 @@ Raw configuration maps fail production services in three recurring ways:
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "heme.config", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/config" }, caps: [.Env, .Fs] }
+    ]
+    grants: [
+        Grant { via: ["heme.config", "config"], source: .Blood, caps: [.Env, .Fs] }
+    ]
+}
+```
+
+The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
+<!-- END GENERATED INSTALL -->
+
 Inside the HEME workspace (`workspace.blood`), add `heme.config` as a `.Path` dependency with explicit capabilities:
 
 ```blood
-Dep { name: "heme.config", source: .Path { path: "../config" }, caps: [.Env, .Fs] }
+Dep { name: "heme.config", caps: [.Env, .Fs] }
 ```
 
 *(Note: Blood `v0.0.28` requires `.Path` dependencies to live inside a shared ancestor `workspace.blood`; external repositories consume HEME packages via a pinned `.Git` dependency.)*

@@ -30,6 +30,23 @@ Production services routinely suffer four avoidable lifecycle failure modes:
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "heme.lifecycle", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Declare `.Path` dependencies in your member's `package.blood` with explicit capability propagation (`caps` MUST be a superset of `[.Clock, .Process, .Scheduler]`):
@@ -42,9 +59,9 @@ Package {
     caps: [.Clock, .Process, .Scheduler]
     test_caps: [.Clock, .Process, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.lifecycle", source: .Path { path: "../lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.lifecycle", caps: [.Clock, .Process, .Scheduler] }
     ]
     test_deps: []
 }

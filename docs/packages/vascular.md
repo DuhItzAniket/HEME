@@ -34,6 +34,33 @@ Connection pooling is **not** on this list: Blood's `http.Client.Reactor` alread
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "heme.vascular", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/vascular" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["heme.vascular", "heme.coagulation"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Grant { via: ["heme.vascular", "heme.lifecycle"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Grant { via: ["heme.vascular", "heme.platelets"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Grant { via: ["heme.vascular", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["heme.vascular", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["heme.vascular", "http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["heme.vascular", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+```
+
+The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
+<!-- END GENERATED INSTALL -->
+
 Inside the HEME workspace, library packages name the dependency only:
 
 ```blood

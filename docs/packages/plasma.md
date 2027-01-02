@@ -33,6 +33,23 @@ In Blood `v0.0.28`, request-scoped telemetry and control primitives live across 
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.plasma", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/plasma" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Declare `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, zero `import`/`use` statements, and dot-qualified cross-package paths):
@@ -45,8 +62,8 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
     ]
     test_deps: []
 }
@@ -64,7 +81,7 @@ Reference public symbols directly via dot-qualified paths: `heme.plasma.Ctx`, `h
 |---|---|
 | **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: [.Scheduler]` (library requires zero host authority) |
-| **Dependencies** | `heme.core` (`.Path { path: "../core" }`, `caps: []`) + Blood `std` only |
+| **Dependencies** | `heme.core` (`caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
 | **Supported Hosts** | Linux x86-64/ARM64 (Tier 1), macOS ARM64 (Tier 1), Windows x86-64 (`--dev` + native/guard/VM), freestanding `wasm32-unknown-unknown` |
 

@@ -36,6 +36,23 @@ It uses only what `std` provides: `std.sys.Fs` for files, locks and flushing, `s
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "heme.workflow_fs", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/workflow_fs" }, caps: [.Fs] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ```blood
 Package {
     name: "heme.my_service"

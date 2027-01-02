@@ -27,6 +27,23 @@ In-process event buses in backend services frequently fail in four preventable w
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.cytokine", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/cytokine" }, caps: [.Scheduler] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
 Add `.Path` dependencies to your member's `package.blood` (note `heme.cytokine` requires `caps: []`—zero capability expansion):
@@ -39,9 +56,9 @@ Package {
     caps: [.Scheduler]
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.cytokine", source: .Path { path: "../cytokine" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.cytokine", caps: [.Scheduler] }
     ]
     test_deps: []
 }
