@@ -53,10 +53,10 @@ MCP clients may skip asking the user when a tool says `readOnlyHint: true`. `to_
 
 A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII, or a path over 256 bytes) are refused. For `target_url`, `Deny` rules for the bare host apply; an `Allow` for the host is not required.
 
-These checks read only the path's text. This library has no filesystem, so a symlink on disk is the handler's job, and one call does it. The application root provides the filesystem:
+These checks read only the path's text. This library has no filesystem, so a symlink on disk is the handler's job. Pass `witness.safe_path` to [`heme.capabilities_fs`](./capabilities_fs.md):
 
-- `witness.read_text()` checks the path on disk and reads the file, up to the scope's `max_file_bytes`.
-- `witness.verified_path()` checks it and returns the path, for a handler that writes or opens the file itself.
+- `read_text_verified(path)` checks the path on disk and reads the file, up to the scope's `max_file_bytes`.
+- `verify_on_disk(path)` only checks it, for a handler that then writes or opens the file itself.
 
 A link that is swapped in between the check and the open is not caught ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
 
@@ -162,7 +162,6 @@ All public symbols below match live `blood map --docs packages/mcp` output on `b
 - **`pub struct McpCallContext`**: `McpCallContext.from_request_ctx(ctx, client_key, move roles, move target_tenant, move fs_scope, move net_scope) -> McpCallContext`.
 - **`pub struct McpDispatchRequest`** (`@derive(Eq, Show)`): `McpDispatchRequest.from_mcp_call(call: mcp.Tool.Call, move call_id, move target_path, move target_url) -> McpDispatchRequest`.
 - **`pub struct McpCapabilitiesWitness`**: `{ safe_path: Option<SafePath>, safe_target: Option<SafeTarget>, audit: AuditRecord, file_audit: Option<AuditRecord>, json_stats: JsonGuardStats }`.
-  - `verified_path(w) -> str needs { std.sys.Fs } fails { McpError }`, `read_text(w) -> str needs { std.sys.Fs } fails { McpError }`
 - **`pub struct McpDispatchOutcome`**: `{ result: mcp.Tool.Result, audit: AuditRecord, file_audit: Option<AuditRecord>, json_stats: JsonGuardStats, bytes_used: u64, bytes_charged: u64, output_withheld: bool, quota_charged: u64 }`.
 - **`pub struct McpGuard`**:
   - `McpGuard.new(config, move registry, move rate_guard, move policy_engine) -> McpGuard fails { McpError }`
@@ -211,10 +210,13 @@ pub fn handle_mcp_call(
         .None,
     )
     let outcome = try guard.dispatch_tool(call_ctx, req, budget, now_ns, |witness| {
-        // Runs only after every gate passed. `read_text` also checks the disk for symlinks.
-        match try witness.read_text() {
-            .Ok(text) => Result<mcp.Tool.Result, heme.mcp.McpError>.Ok(mcp.Tool.Result.text(text))
-            .Err(err) => Result<mcp.Tool.Result, heme.mcp.McpError>.Err(err)
+        // Runs only after every gate passed. The last check, for symlinks, needs the disk.
+        try {
+            let path = witness.safe_path ?? fail heme.mcp.McpError.CapabilityDenied
+            Result<mcp.Tool.Result, heme.mcp.McpError>.Ok(mcp.Tool.Result.text(heme.capabilities_fs.read_text_verified(path)?))
+        } catch {
+            heme.capabilities.CapError.PathTraversal { .. } => .Err(.CapabilityDenied)
+            _ => .Err(.ToolExecutionFailed)
         }
     })
     heme.mcp.reply_to_session(mut session, call_id, move outcome)
@@ -262,7 +264,7 @@ Every failure returns a `Copy`, secret-free `McpError` mapped onto `heme.core.Cl
 Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 
 - **Sans-I/O Security Guard Only:** `heme.mcp` hardens protocol dispatch and capability admission without performing OS I/O. Concrete stdio/HTTP transports (`pkg/mcp/stdio`, `pkg/mcp/http`), OAuth 2.1 authorization servers (`pkg/mcp/oauth`), TLS termination (`pkg/tls/awslc`), and OS-level subprocess sandboxing remain host-application responsibilities.
-- **DNS Rebinding and Links:** `NetScope.check_url` validates URL syntax and IP literals; a handler that connects must also call `NetScope.check_resolved_ip` on the resolved address. A handler that opens a file must go through `witness.read_text()` or `witness.verified_path()`; the library cannot force it to. An `O_NOFOLLOW`-style open is needed if an attacker can rename entries inside the jail at the same time ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
+- **DNS Rebinding and Links:** `NetScope.check_url` validates URL syntax and IP literals; a handler that connects must also call `NetScope.check_resolved_ip` on the resolved address. A handler that opens a file must go through `heme.capabilities_fs`; the library cannot force it to. An `O_NOFOLLOW`-style open is needed if an attacker can rename entries inside the jail at the same time ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
 - **Rate Limiting Is Per `client_key`:** the caller chooses the key. If a client can change its own key, limits do not hold, and the registry of keys fills up until idle ones are evicted.
 - **Schema Subset:** see "Input validation". Large `enum` or `properties` lists are searched linearly.
 - **Single-Call-Site `@inline` Handler:** Per Blood `v0.0.28` Ownership Rule 15 (`second_class_closure`), `dispatch_tool` and `dispatch_tool_governed` accept an inline pass-through `handler` closure rather than storing trait objects.

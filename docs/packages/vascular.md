@@ -84,6 +84,8 @@ Dep { name: "heme.vascular", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sched
 | `max_response_bytes` | `pkg/http` default | Larger bodies fail with `ErrorClass.BudgetExceeded`, except error pages with a retryable status (see section 11) |
 | `max_redirects` | `0` | Redirect hops `execute_http` may follow per attempt |
 
+`VascularClient` is linear, so it cannot go inside `std.sync.Shared` or a struct that tasks share. Keep it in the function that starts your tasks and pass `client.handle()` to them, as [`examples/http_service`](../../examples/http_service/src/main.blood) does.
+
 Set `attempt_timeout_ns` whenever there is more than one endpoint. With `0`, an endpoint that accepts the connection and never answers uses up the whole deadline, and nothing is left for failover.
 
 ### 5.3 Client and handle (`src/client.blood`)

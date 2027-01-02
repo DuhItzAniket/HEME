@@ -75,6 +75,11 @@ pub fn McpDispatchRequest.from_mcp_call(
 
 /// Attenuated, verified capability witnesses and secret-free audit record minted ONLY after
 /// every perimeter, authorization, and scope check passes (`INV-MCP-01`..`04`).
+///
+/// The guard checks only the text of a path, because a library with `caps: []` has no disk. A
+/// handler opens `safe_path` with `heme.capabilities_fs.read_text_verified`, or calls
+/// `heme.capabilities_fs.verify_on_disk` right before it opens the file itself, so that a symlink
+/// cannot redirect it.
 pub struct McpCapabilitiesWitness {
     pub safe_path: Option<heme.capabilities.SafePath>
     pub safe_target: Option<heme.capabilities.SafeTarget>
@@ -83,49 +88,6 @@ pub struct McpCapabilitiesWitness {
     /// Decision on the file, when the call names one.
     pub file_audit: Option<heme.immune.AuditRecord>
     pub json_stats: heme.neutrophil.JsonGuardStats
-}
-
-/// The path to open for a tool that writes or opens its file itself, after checking on disk that
-/// no symlink or junction redirects it. Call it immediately before the open.
-///
-/// The guard only checks the path's text, because a library with `caps: []` has no disk. This
-/// method borrows the filesystem that the application root provides. Fails
-/// `McpError.CapabilityDenied` if the path is redirected or the call named no file, and
-/// `McpError.ToolExecutionFailed` if the disk cannot be read. The limits of the check, notably the
-/// race between it and the open, are those of `heme.capabilities.SafePath.verify_on_disk`.
-pub fn McpCapabilitiesWitness.verified_path(
-    w: McpCapabilitiesWitness,
-) -> str needs { std.sys.Fs } fails { McpError } {
-    let path = match w.safe_path {
-        .Some(p) => p
-        .None => fail McpError.CapabilityDenied
-    }
-    try {
-        path.verify_on_disk()?
-    } catch {
-        std.sys.IoError { .. } => fail McpError.ToolExecutionFailed
-        _ => fail McpError.CapabilityDenied
-    }
-    path.as_str().to_owned()
-}
-
-/// Reads the call's file as UTF-8 text after the same check as `verified_path`, up to the
-/// `max_file_bytes` of the `FsScope`. A missing, unreadable or non-UTF-8 file fails
-/// `McpError.ToolExecutionFailed`, and a redirected or oversized one `McpError.CapabilityDenied`.
-pub fn McpCapabilitiesWitness.read_text(
-    w: McpCapabilitiesWitness,
-) -> str needs { std.sys.Fs } fails { McpError } {
-    let path = match w.safe_path {
-        .Some(p) => p
-        .None => fail McpError.CapabilityDenied
-    }
-    try {
-        path.read_text_verified()?
-    } catch {
-        std.sys.IoError { .. } => fail McpError.ToolExecutionFailed
-        std.Malformed { .. } => fail McpError.ToolExecutionFailed
-        _ => fail McpError.CapabilityDenied
-    }
 }
 
 /// Structured outcome of a call whose handler returned a result.

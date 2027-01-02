@@ -463,53 +463,14 @@ priv fn canonicalize_json_for_sig(args_json: str) -> str {
 
 /// Verified, attenuated filesystem and network capability witnesses minted by
 /// `check_tool_preconditions_witnessed` and passed directly to witnessed handlers (`SEC-10`).
+///
+/// The loop checks only the text of a path, because a library with `caps: []` has no disk. A handler
+/// opens `safe_path` with `heme.capabilities_fs.read_text_verified`, or calls
+/// `heme.capabilities_fs.verify_on_disk` right before it opens the file itself, so that a symlink
+/// cannot redirect it.
 pub struct ToolExecutionWitness {
     pub safe_path: Option<heme.capabilities.SafePath>
     pub safe_target: Option<heme.capabilities.SafeTarget>
-}
-
-/// The path to open for a tool that writes or opens its file itself, after checking on disk that
-/// no symlink or junction redirects it. Call it immediately before the open.
-///
-/// The loop only checks the path's text, because a library with `caps: []` has no disk. This
-/// method borrows the filesystem that the application root provides. Fails
-/// `AgentError.ToolCapabilityDenied` if the path is redirected or the call named no file, and
-/// `AgentError.ToolExecutionFailed` if the disk cannot be read. The limits of the check, notably the
-/// race between it and the open, are those of `heme.capabilities.SafePath.verify_on_disk`.
-pub fn ToolExecutionWitness.verified_path(
-    w: ToolExecutionWitness,
-) -> str needs { std.sys.Fs } fails { AgentError } {
-    let path = match w.safe_path {
-        .Some(p) => p
-        .None => fail AgentError.ToolCapabilityDenied
-    }
-    try {
-        path.verify_on_disk()?
-    } catch {
-        std.sys.IoError { .. } => fail AgentError.ToolExecutionFailed { class: .Internal }
-        _ => fail AgentError.ToolCapabilityDenied
-    }
-    path.as_str().to_owned()
-}
-
-/// Reads the call's file as UTF-8 text after the same check as `verified_path`, up to the
-/// `max_file_bytes` of the `FsScope`. A missing or unreadable file fails
-/// `AgentError.ToolExecutionFailed`, and a redirected or oversized one
-/// `AgentError.ToolCapabilityDenied`.
-pub fn ToolExecutionWitness.read_text(
-    w: ToolExecutionWitness,
-) -> str needs { std.sys.Fs } fails { AgentError } {
-    let path = match w.safe_path {
-        .Some(p) => p
-        .None => fail AgentError.ToolCapabilityDenied
-    }
-    try {
-        path.read_text_verified()?
-    } catch {
-        std.sys.IoError { .. } => fail AgentError.ToolExecutionFailed { class: .Internal }
-        std.Malformed { .. } => fail AgentError.ToolExecutionFailed { class: .InvalidInput }
-        _ => fail AgentError.ToolCapabilityDenied
-    }
 }
 
 priv fn spend_tokens(mut budget: heme.core.TokenBudget, tokens_used: u64) fails { AgentError } {
@@ -779,7 +740,10 @@ pub fn check_tool_preconditions_witnessed(
             | heme.capabilities.CapError.InvalidConfig { .. } => .None
         }
         match resolved {
-            .Some(st) => .Some(st)
+            .Some(st) => {
+                authorize_host(policy, sandbox, spec, net, raw_url)?
+                .Some(st)
+            }
             .None => fail AgentError.ToolCapabilityDenied
         }
     } else {
@@ -787,6 +751,29 @@ pub fn check_tool_preconditions_witnessed(
     }
 
     ToolExecutionWitness { safe_path, safe_target }
+}
+
+/// Applies `Deny` rules for the host of `raw_url` to the tool's own action. The `NetScope` is the
+/// allowlist, so no `Allow` for the host is needed.
+priv fn authorize_host(
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    spec: ToolSpec,
+    net: heme.capabilities.NetScope,
+    raw_url: str,
+) fails { AgentError } {
+    try {
+        let req = heme.immune.AuthzRequest.new(
+            sandbox.principal.clone(),
+            sandbox.roles.clone(),
+            spec.action,
+            spec.resource,
+            sandbox.target_tenant.clone(),
+        )?
+        let _ = heme.immune.authorize_net_url(policy, req, net, raw_url)?
+    } catch {
+        _ => fail AgentError.ToolAuthDenied
+    }
 }
 
 /// Validates a tool invocation's arguments, authorization policy, and attenuated filesystem/network

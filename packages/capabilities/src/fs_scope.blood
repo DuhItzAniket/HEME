@@ -7,7 +7,7 @@
 ///
 /// Security boundary: `FsScope` and `SafePath` are lexical. They do not touch the disk, so they do
 /// not know whether a component of the path is a symlink or junction. Code that opens a `SafePath`
-/// MUST check the resolved path first: `SafePath.read_text_verified` and `SafePath.verify_on_disk`
+/// MUST check the resolved path first: `heme.capabilities_fs.read_text_verified` and `verify_on_disk`
 /// (`fs_adapter.blood`) do this over a caller-provided `std.sys.Fs`. A check followed by an open is
 /// still a race (TOCTOU) if an attacker can rename entries inside the jail at the same time.
 namespace heme.capabilities

@@ -170,13 +170,15 @@ priv fn check_behind_proxy() -> HttpDemoReport
         std.sys.Clock.now(),
     )?
     defer ServiceState.release(move state)
+    let inventory = inventory_client(inventory_port, std.sys.Clock.now())?
+    defer { let _ = heme.vascular.VascularClient.close(move inventory) }
     let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
     defer heme.platelets.Bulkhead.close(move bulkhead)
     let stock = std.sync.Mutex.new<u64>(INITIAL_STOCK)
     defer { let _ = std.sync.Mutex.into_inner(move stock) }
     let arrived = std.sync.WaitFlag.new()
     let raised = std.sync.WaitFlag.new()
-    run_until_cue(inv_listener, listener, port, state, bulkhead.handle(), stock, arrived, raised)?
+    run_until_cue(inv_listener, listener, port, state, bulkhead.handle(), inventory.handle(), stock, arrived, raised)?
 }
 
 priv fn run_until_cue(
@@ -185,6 +187,7 @@ priv fn run_until_cue(
     port: u16,
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
     stock: std.sync.Mutex<u64>,
     arrived: std.sync.WaitFlag,
     raised: std.sync.WaitFlag,
@@ -204,7 +207,7 @@ priv fn run_until_cue(
                 }
             }
             let checks = fork { proxy_checks(port, arrived, raised) }
-            let ended = try run_api(listener, watcher, state, bh)
+            let ended = try run_api(listener, watcher, state, bh, inv)
             let report = std.tasks.Task.join_ok(move checks)
             inventory_stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move inventory)
@@ -310,10 +313,12 @@ priv fn check_open_port() -> (u16, u16)
         std.sys.Clock.now(),
     )?
     defer ServiceState.release(move state)
+    let inventory = inventory_client(port, std.sys.Clock.now())?
+    defer { let _ = heme.vascular.VascularClient.close(move inventory) }
     let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
     defer heme.platelets.Bulkhead.close(move bulkhead)
     let raised = std.sync.WaitFlag.new()
-    open_port_until_cue(listener, port, state, bulkhead.handle(), raised)?
+    open_port_until_cue(listener, port, state, bulkhead.handle(), inventory.handle(), raised)?
 }
 
 priv fn open_port_until_cue(
@@ -321,6 +326,7 @@ priv fn open_port_until_cue(
     port: u16,
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
     raised: std.sync.WaitFlag,
 ) -> (u16, u16)
     needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl, std.tasks.Tasks }
@@ -342,7 +348,7 @@ priv fn open_port_until_cue(
                 raised.notify_all()
                 (claimed, rotated)
             }
-            let ended = try run_api(listener, watcher, state, bh)
+            let ended = try run_api(listener, watcher, state, bh, inv)
             (std.tasks.Task.join_ok(move checks), ended)
         }
         let _ = ended?

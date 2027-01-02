@@ -78,15 +78,13 @@ pub struct ServiceConfig {
 pub struct ServiceState {
     pub gate: std.sync.Shared<std.sync.Mutex<heme.capillary.CapillaryGate>>
     pub drain: std.sync.Shared<heme.lifecycle.DrainCoordinator>
-    pub inventory: std.sync.Shared<std.sync.Mutex<heme.vascular.VascularClient>>
     /// Set by `ServiceState.stop`, for those who wait rather than ask.
     pub stopping: std.sync.Shared<std.sync.WaitFlag>
 }
 
-/// Builds the gate and the inventory client, and marks the service ready.
+/// Builds the gate and marks the service ready.
 pub fn ServiceState.open(cfg: ServiceConfig, now_ns: u64) -> ServiceState fails { ServiceError } {
     let gate = build_gate(cfg, now_ns)?
-    let inventory = inventory_client(cfg.inventory_port, now_ns)?
     let drain = heme.lifecycle.DrainCoordinator.new()
     try {
         drain.mark_starting()?
@@ -97,7 +95,6 @@ pub fn ServiceState.open(cfg: ServiceConfig, now_ns: u64) -> ServiceState fails 
     ServiceState {
         gate: std.sync.Shared.new_mutex<heme.capillary.CapillaryGate>(move gate),
         drain: std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain),
-        inventory: std.sync.Shared.new_mutex<heme.vascular.VascularClient>(move inventory),
         stopping: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
     }
 }
@@ -113,11 +110,10 @@ pub fn ServiceState.is_stopping(state: ServiceState) -> bool {
 }
 
 pub fn ServiceState.release(move state: ServiceState) {
-    let ServiceState { gate, drain, inventory, stopping } = move state
+    let ServiceState { gate, drain, stopping } = move state
     std.sync.Shared.release_with<std.sync.WaitFlag>(move stopping, |move f: std.sync.WaitFlag| { std.sync.WaitFlag.close(move f) })
     std.sync.Shared.release_mutex(move gate)
     std.sync.Shared.release(move drain)
-    std.sync.Shared.release_mutex(move inventory)
 }
 
 /// A fixed key keeps this example reproducible. A deployment must load a random secret: whoever
@@ -234,7 +230,7 @@ priv fn with_gate<T: ?Discard>(
 
 /// The API. One instance serves one connection: `peer` is the address on its other end. `bh` limits
 /// how many orders are in progress at once.
-pub layer HemeHttpApp(state: ServiceState, bh: heme.platelets.BulkheadHandle, peer: str): http.App needs { Dial, std.sys.Clock } {
+pub layer HemeHttpApp(state: ServiceState, bh: heme.platelets.BulkheadHandle, inv: heme.vascular.VascularHandle, peer: str): http.App needs { Dial, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
         b.add(http.Method.Get, "/readyz", ROUTE_READYZ)?
@@ -261,7 +257,7 @@ pub layer HemeHttpApp(state: ServiceState, bh: heme.platelets.BulkheadHandle, pe
                 .None => http.Response.error_json(503u16, "SVC_DRAINING", "service is draining")
                 .Some(guard) => {
                     defer d.finish_work(move guard)
-                    handle_work(state, bh, req, peer, rid)
+                    handle_work(state, bh, inv, req, peer, rid)
                 }
             }
         }
@@ -271,6 +267,7 @@ pub layer HemeHttpApp(state: ServiceState, bh: heme.platelets.BulkheadHandle, pe
 priv fn handle_work(
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
     req: http.Request,
     peer: str,
     rid: u32,
@@ -285,13 +282,14 @@ priv fn handle_work(
     }
     let cid = ext.ctx.correlation_id.as_str().to_owned()
     let trace = ext.traceparent_echo.clone()
-    let answer = if rid == ROUTE_ORDERS { place_order(state, bh, req, ext) } else { check_webhook(state, req, ext) }
+    let answer = if rid == ROUTE_ORDERS { place_order(state, bh, inv, req, ext) } else { check_webhook(state, req, ext) }
     heme.capillary.attach_trace_headers(move answer, cid, trace)
 }
 
 priv fn place_order(
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
     req: http.Request,
     ext: heme.capillary.ExtractedContext,
 ) -> http.Response needs { Dial, std.sys.Clock } {
@@ -330,7 +328,7 @@ priv fn place_order(
         .Err(err) => return heme.capillary.error_to_http_response(err)
     }
     let want = ReserveRequest { item: order.item.clone(), quantity: order.quantity }
-    let outcome = reserve(state.inventory, ext.ctx, want, ext.deadline_from_caller)
+    let outcome = reserve(inv, ext.ctx, want, ext.deadline_from_caller)
     let ended = std.sys.Clock.now()
     let upstream = guard.upstream_str().to_owned()
     let gave_up = match outcome {

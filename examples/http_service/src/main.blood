@@ -72,13 +72,15 @@ priv fn serve(port: u16, trust: bool) -> u8
     defer std.sys.Net.close_quiet(move listener)
     let state = ServiceState.open(ServiceConfig { inventory_port, trust_proxy_headers: trust }, std.sys.Clock.now())?
     defer ServiceState.release(move state)
+    let inventory = inventory_client(inventory_port, std.sys.Clock.now())?
+    defer { let _ = heme.vascular.VascularClient.close(move inventory) }
     let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
     defer heme.platelets.Bulkhead.close(move bulkhead)
     let stock = std.sync.Mutex.new<u64>(1_000u64)
     defer { let _ = std.sync.Mutex.into_inner(move stock) }
 
     std.sys.Stdio.write_out("listening on http://127.0.0.1:$api_port (inventory on $inventory_port), Ctrl+C to stop\n") ?? ()
-    let ended = run_both(inv_listener, listener, watcher, state, bulkhead.handle(), stock)?
+    let ended = run_both(inv_listener, listener, watcher, state, bulkhead.handle(), inventory.handle(), stock)?
     match ended {
         .Some(sig) => {
             std.sys.Stdio.write_out("$sig: drained\n") ?? ()
@@ -97,6 +99,7 @@ priv fn run_both(
     watcher: std.sys.SignalWatcher,
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
     stock: std.sync.Mutex<u64>,
 ) -> Option<std.sys.Signal>
     needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
@@ -107,7 +110,7 @@ priv fn run_both(
             let inventory = fork {
                 provide { InventoryApp(stock) } { try run_inventory(inv_listener, inventory_stop) }
             }
-            let ended = try run_api(listener, watcher, state, bh)
+            let ended = try run_api(listener, watcher, state, bh, inv)
             inventory_stop.store(true, .Release)
             let _ = std.tasks.Task.join_ok(move inventory)
             ended

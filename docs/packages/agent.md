@@ -53,14 +53,14 @@ Journals recorded by `heme.agent` 0.1.0 before directives were journaled cannot 
 
 A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII, or a path over 256 bytes) are refused.
 
-This covers files only. A `target_url` is checked against `NetScope`, but `Deny` rules for its host are **not** applied here (`heme.mcp` does apply them). List the permitted hosts in the `NetScope`, or call `heme.immune.authorize_net_url` in the handler.
+A `target_url` must be allowed by the `NetScope`, and `Deny` rules for its bare host apply to the tool's action. An `Allow` for the host is not required.
 
-That reads only the path's text. This library has no filesystem, so a symlink on disk is the handler's job, and one call does it. The application root provides the filesystem:
+That reads only the path's text. This library has no filesystem, so a symlink on disk is the handler's job. Pass `call.witness.safe_path` to [`heme.capabilities_fs`](./capabilities_fs.md):
 
-- `call.witness.read_text()` checks the path on disk and reads the file, up to the scope's `max_file_bytes`.
-- `call.witness.verified_path()` checks it and returns the path, for a handler that writes or opens the file itself.
+- `read_text_verified(path)` checks the path on disk and reads the file, up to the scope's `max_file_bytes`.
+- `verify_on_disk(path)` only checks it, for a handler that then writes or opens the file itself.
 
-Both need a loop that hands over the witness: `run_agent_loop_durable` or `run_agent_loop_witnessed`. They fail with `AgentError`, which implements `ClassifyError`, so a handler can use it as its own error type. A link swapped in between the check and the open is not caught ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
+This needs a loop that hands over the witness: `run_agent_loop_durable` or `run_agent_loop_witnessed`. A link swapped in between the check and the open is not caught ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
 
 **Naming rationale ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) §2):** Plain technical name `heme.agent` — hematology and immunology contain no honest equivalent for LLM inference or autonomous tool loops, so HEME mandates plain technical names for Domain F AI packages.
 
@@ -167,7 +167,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 - **`pub enum ToolFailureReason`**: `UnknownTool`, `InvalidArguments`, `Denied`, `ExecutionFailed`. Show it to the model so it can correct itself.
 - **`pub struct AgentConfig`** (`@derive(Eq, Show)`): `max_turns = 16`, `max_identical_calls = 2`, `max_calls_per_tool = 16`, `token_budget_capacity = 16_384`, `json_guard = JsonGuardConfig {}`, `compensate_on_fatal = true`, `max_tool_errors = 3`, `feed_back_denials = false`, `max_model_retries = 0`; `AgentConfig.validate(cfg) fails { AgentError }`.
 - **`pub struct AgentSandbox`**: `{ principal, roles, target_tenant, deadline_ns, fs_scope, net_scope, tool_budget, sip_key }`; `AgentSandbox.from_request_ctx(...) -> AgentSandbox fails { AgentError }`.
-- **`pub struct ToolExecutionWitness`**: `{ safe_path: Option<heme.capabilities.SafePath>, safe_target: Option<heme.capabilities.SafeTarget> }` — typed capability witnesses handed to witnessed tool executors, with `verified_path(w) -> str needs { std.sys.Fs } fails { AgentError }` and `read_text(w) -> str needs { std.sys.Fs } fails { AgentError }`.
+- **`pub struct ToolExecutionWitness`**: `{ safe_path: Option<heme.capabilities.SafePath>, safe_target: Option<heme.capabilities.SafeTarget> }` — typed capability witnesses handed to witnessed tool executors.
 - **`pub const TRUNCATED_OUTPUT_MARKER: str`**: ends a tool output that the `ToolBudget` could not cover.
 - **`pub struct ToolInvocation`**: `{ turn, call_id, tool_name, args_json, witness, idempotency_key, attempt }` — what `run_agent_loop_durable` hands to a tool handler.
 - **`pub struct AgentStepResult`** (`@derive(Eq, Show)`): `{ final_answer, turns_executed, tool_calls_executed, tool_calls_replayed, tool_errors, tokens_spent, tokens_remaining, transcript, workflow_status }`.

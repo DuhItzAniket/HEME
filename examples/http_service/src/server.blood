@@ -40,16 +40,17 @@ pub fn run_api(
     watcher: std.sys.SignalWatcher,
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
 ) -> Option<std.sys.Signal>
     needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
     fails { ServiceError } {
-    let router = match provide { HemeHttpApp(state, bh, "") } { try http.compile_app() } {
+    let router = match provide { HemeHttpApp(state, bh, inv, "") } { try http.compile_app() } {
         .Ok(r) => r
         .Err(err) => fail ServiceError { stage: "routes", detail: "$err" }
     }
     scope {
         let workers = fork {
-            std.tasks.for_n_unordered(WORKERS, WORKERS, |_i: u64| { api_worker(listener, router, state, bh) })
+            std.tasks.for_n_unordered(WORKERS, WORKERS, |_i: u64| { api_worker(listener, router, state, bh, inv) })
         }
         // Looks up regularly because the workers, too, can end the service.
         let ended: Result<Option<std.sys.Signal>, ServiceError> = loop {
@@ -79,11 +80,12 @@ priv fn api_worker(
     router: http.Router,
     state: ServiceState,
     bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
 ) needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     loop {
         match move (try heme.capillary.accept_next(listener, || state.is_stopping())) {
             .Ok(.Some(fd)) => match peer_of(fd) {
-                .Some(peer) => provide { HemeHttpApp(state, bh, peer) } {
+                .Some(peer) => provide { HemeHttpApp(state, bh, inv, peer) } {
                     heme.capillary.serve_connection(move fd, router, heme.capillary.ServeLimits {}, || state.is_stopping())
                 }
                 .None => std.sys.Net.close_quiet(move fd)

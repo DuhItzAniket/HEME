@@ -425,35 +425,3 @@ test "a Deny rule on a host stops the tool" {
     let res = try guard.authorize_and_validate(ctx, req, 1u64)
     assert match res { .Ok(_) => false, .Err(e) => e == .AccessDenied }
 }
-
-test "McpCapabilitiesWitness.read_text refuses a symlink that the path check cannot see" {
-    let guard = guard_with(.None, .None)?
-    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
-    let gov = heme.t_reg.QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
-    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
-    let budget = heme.capabilities.ToolBudget.new(8u64, 4_096u64, .None)
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/srv/tenant-sandbox")?
-        std.sys.Fs.make_dir_all("/etc")?
-        std.sys.Fs.write("/srv/tenant-sandbox/a.txt", std.bytes.of_str("hello"))?
-        std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root"))?
-        std.sys.Fs.symlink("/etc/passwd", "/srv/tenant-sandbox/link")?
-        let names: [str; 3] = ["a.txt", "link", "gone"]
-        for i in 0u64..3u64 {
-            let res = try guard.dispatch_tool_governed(ctx, file_request(names[i]), budget, mut gov, 1u64, |w| {
-                match try w.read_text() {
-                    .Ok(text) => Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text(text))
-                    .Err(e) => Result<mcp.Tool.Result, McpError>.Err(e)
-                }
-            })
-            assert match res {
-                .Ok(done) => i == 0u64 && done.result == mcp.Tool.Result.text("hello")
-                .Err(e) => if i == 1u64 { e == .CapabilityDenied } else { i == 2u64 && e == .ToolExecutionFailed }
-            }
-        }
-        let w = guard.authorize_and_validate(ctx, file_request("link"), 1u64)?
-        assert (try w.verified_path()) == .Err(.CapabilityDenied)
-        let fine = guard.authorize_and_validate(ctx, file_request("new.txt"), 1u64)?
-        assert fine.verified_path()? == "/srv/tenant-sandbox/new.txt"
-    }
-}

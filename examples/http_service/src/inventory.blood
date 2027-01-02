@@ -61,17 +61,21 @@ pub layer InventoryApp(stock: std.sync.Mutex<u64>): http.App {
 pub fn inventory_client(port: u16, now_ns: u64) -> heme.vascular.VascularClient fails { ServiceError } {
     let key = service_sip_key()
     try {
-        let client = heme.vascular.VascularClient.new(
-            key,
-            heme.vascular.VascularConfig { max_attempts: 1u64, default_timeout_ns: REQUEST_TIMEOUT_NS, max_response_bytes: 65_536u64 },
+        let endpoints = heme.chemokine.EndpointRegistry.with_defaults(key)
+        endpoints.register(heme.chemokine.EndpointConfig.new("inventory-1", "http://127.0.0.1:$port", "local", 100u64)?)?
+        heme.vascular.VascularClient.new(
+            heme.vascular.VascularConfig {
+                max_attempts: 1u64,
+                default_timeout_ns: REQUEST_TIMEOUT_NS,
+                attempt_timeout_ns: REQUEST_TIMEOUT_NS,
+                max_response_bytes: 65_536u64,
+            },
             heme.capabilities.NetScope.new_allow_private(["127.0.0.1"], [port], true)?,
-            heme.chemokine.EndpointRegistry.with_defaults(key),
+            move endpoints,
             heme.platelets.BreakerRegistry.new(key, upstream_breaker(), 16u64)?,
             heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(2u64, 16u64, 64u64, heme.core.BasisPoints.new(5_000u64)?, 250_000_000u64)?)?,
             heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
         )?
-        client.register_endpoint("inventory-1", "http://127.0.0.1:$port", "local", 100u64)?
-        client
     } catch {
         heme.vascular.VascularError.InvalidConfig { reason } => fail ServiceError { stage: "vascular", detail: reason }
         _ => fail ServiceError { stage: "vascular", detail: "invalid inventory client configuration" }
@@ -84,42 +88,34 @@ pub fn inventory_client(port: u16, now_ns: u64) -> heme.vascular.VascularClient 
 /// `impatient` says that the deadline of `ctx` is the caller's own and shorter than the service
 /// would give. Running out of it is reported as `.Cancelled`, which no breaker counts.
 ///
-/// The client is locked for the whole call because it takes the call mutably, so calls to the
-/// inventory go out one at a time, however many orders are in progress.
+/// Orders in progress at the same time call the inventory at the same time: the client holds its
+/// lock only to pick an endpoint and to record the result.
 pub fn reserve(
-    client: std.sync.Shared<std.sync.Mutex<heme.vascular.VascularClient>>,
+    client: heme.vascular.VascularHandle,
     ctx: heme.plasma.RequestContext,
     order: ReserveRequest,
     impatient: bool,
 ) -> Result<(u16, Vec<u8>), heme.core.HemeError> needs { Dial, std.sys.Clock } {
     let call = heme.vascular.OutboundRequest.post("/reserve", std.bytes.of_str(std.json.encode(order)))
         .with_header("Content-Type", "application/json")
-    std.sync.Shared.with_mutex<heme.vascular.VascularClient, Result<(u16, Vec<u8>), heme.core.HemeError>>(
-        client,
-        |mut c: heme.vascular.VascularClient| -> Result<(u16, Vec<u8>), heme.core.HemeError> {
-            let sent = try c.execute_with_transport(call, .Some(ctx.clone()), .None, .None, std.sys.Clock.now(), |_ep, url, headers, body, timeout_ns| {
-                let started = std.sys.Clock.now()
-                let lines = ""
-                for i in 0u64..headers.len() {
-                    let (name, value) = headers[i]
-                    lines = std.text.concat(lines, "$name: $value\r\n")
-                }
-                let reply = try Dial.send(http.Method.Post, url, lines, body.clone().into_str_lossy(), timeout_ns)
-                let latency_ns = std.sys.Clock.now() - started
-                match reply {
-                    .Ok(r) => .Ok(heme.vascular.TransportOutput { status: r.status, body: r.body.clone(), latency_ns })
-                    .Err(.TimedOut) => .Err(if impatient {
-                        heme.vascular.TransportError { class: .Cancelled, message: "caller's deadline passed", latency_ns }
-                    } else {
-                        heme.vascular.TransportError.timeout("inventory timed out", latency_ns)
-                    })
-                    .Err(e) => .Err(heme.vascular.TransportError.unavailable("$e", latency_ns))
-                }
+    let sent = try client.execute_with_transport(call, .Some(ctx.clone()), .None, .None, |_ep, url, headers, body, timeout_ns| {
+        let lines = ""
+        for i in 0u64..headers.len() {
+            let (name, value) = headers[i]
+            lines = std.text.concat(lines, "$name: $value\r\n")
+        }
+        match try Dial.send(http.Method.Post, url, lines, body.clone().into_str_lossy(), timeout_ns) {
+            .Ok(r) => .Ok(heme.vascular.TransportOutput { status: r.status, body: r.body.clone() })
+            .Err(.TimedOut) => .Err(if impatient {
+                heme.vascular.TransportError { class: .Cancelled, message: "caller's deadline passed" }
+            } else {
+                heme.vascular.TransportError.timeout("inventory timed out")
             })
-            match sent {
-                .Ok(res) => .Ok((res.status, res.body))
-                .Err(err) => .Err(err.to_heme_error())
-            }
-        },
-    )
+            .Err(e) => .Err(heme.vascular.TransportError.unavailable("$e"))
+        }
+    })
+    match sent {
+        .Ok(res) => .Ok((res.status, res.body))
+        .Err(err) => .Err(err.to_heme_error())
+    }
 }

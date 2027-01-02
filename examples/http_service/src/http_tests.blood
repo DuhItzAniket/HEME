@@ -140,9 +140,11 @@ test "callers with tiny deadlines cannot open the breaker for everyone else" {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         let state = ServiceState.open(behind_proxy(50u64), std.sys.Clock.now())?
         defer ServiceState.release(move state)
+        let inventory = inventory_client(9u16, std.sys.Clock.now())?
+        defer { let _ = heme.vascular.VascularClient.close(move inventory) }
         let bh = heme.platelets.Bulkhead.new(4u64)?
         defer heme.platelets.Bulkhead.close(move bh)
-        provide { FakeInventory(.Needs { timeout_ns: 100_000_000u64 }), HemeHttpApp(state, bh.handle(), PEER) } {
+        provide { FakeInventory(.Needs { timeout_ns: 100_000_000u64 }), HemeHttpApp(state, bh.handle(), inventory.handle(), PEER) } {
             for _ in 0u64..20u64 {
                 let hasty = http.call_req(alice_order("hasty").header("X-Timeout-Ms", "1"), http.Config {})
                 assert hasty.status == 504u16
@@ -157,10 +159,12 @@ priv fn one_order(script: Script, times: u64) -> (u16, str)
     needs { std.sys.Clock } fails { ServiceError, std.Malformed, heme.platelets.PlateletError } {
     let state = ServiceState.open(behind_proxy(50u64), std.sys.Clock.now())?
     defer ServiceState.release(move state)
+    let inventory = inventory_client(9u16, std.sys.Clock.now())?
+    defer { let _ = heme.vascular.VascularClient.close(move inventory) }
     let bh = heme.platelets.Bulkhead.new(4u64)?
     defer heme.platelets.Bulkhead.close(move bh)
     let handle = bh.handle()
-    provide { FakeInventory(script), HemeHttpApp(state, handle, PEER) } {
+    provide { FakeInventory(script), HemeHttpApp(state, handle, inventory.handle(), PEER) } {
         let last = http.call_req(alice_order("one"), http.Config {})
         for _ in 1u64..times {
             last = http.call_req(alice_order("one"), http.Config {})
@@ -175,13 +179,15 @@ test "HTTP 404, 413 payload ceiling, missing principal 403, IPv6-mapped SSRF 403
         std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
         let state = ServiceState.open(behind_proxy(1u64), std.sys.Clock.now())?
         defer ServiceState.release(move state)
+        let inventory = inventory_client(9u16, std.sys.Clock.now())?
+        defer { let _ = heme.vascular.VascularClient.close(move inventory) }
 
         let bh = heme.platelets.Bulkhead.new(4u64)?
         defer heme.platelets.Bulkhead.close(move bh)
         let bh_handle = bh.handle()
         let cfg = http.Config {}
 
-        provide { FakeInventory(.Answers { status: 200u16 }), HemeHttpApp(state, bh_handle, PEER) } {
+        provide { FakeInventory(.Answers { status: 200u16 }), HemeHttpApp(state, bh_handle, inventory.handle(), PEER) } {
             // Unknown route returns 404 from pkg/http router
             let res_404 = http.call_req(http.TestReq.get("/does-not-exist"), cfg)
             assert res_404.status == 404u16
@@ -274,6 +280,8 @@ test "coagulation priority shedding returns 503 for BestEffort while admitting C
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         let state = ServiceState.open(behind_proxy(10u64), std.sys.Clock.now())?
         defer ServiceState.release(move state)
+        let inventory = inventory_client(9u16, std.sys.Clock.now())?
+        defer { let _ = heme.vascular.VascularClient.close(move inventory) }
 
         let bh = heme.platelets.Bulkhead.new(4u64)?
         defer heme.platelets.Bulkhead.close(move bh)
@@ -286,7 +294,7 @@ test "coagulation priority shedding returns 503 for BestEffort while admitting C
             let _ = st.cascade.evaluate(sig, std.sys.Clock.now())
         })
 
-        provide { FakeInventory(.Answers { status: 200u16 }), HemeHttpApp(state, bh_handle, PEER) } {
+        provide { FakeInventory(.Answers { status: 200u16 }), HemeHttpApp(state, bh_handle, inventory.handle(), PEER) } {
             // During Shedding, /readyz flips 503 (Draining), BestEffort gets 503, Critical gets 200!
             let rz_shed = http.call_req(http.TestReq.get("/readyz"), cfg)
             assert rz_shed.status == 503u16

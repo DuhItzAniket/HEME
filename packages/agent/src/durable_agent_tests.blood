@@ -1032,23 +1032,21 @@ test "an Allow on a file holds through a narrowed scope, and a write gets a writ
     assert w.safe_path is .Some(p) && p.mode() == .ReadWrite && p.as_str() == "/srv/workspace/out/a.txt"
 }
 
-test "ToolExecutionWitness.read_text refuses a symlink that the path check cannot see" {
-    let spec = ToolSpec.new("read_doc", "docs:read", "docs/public", 64u64, ToolCapabilities { requires_fs_scope: true }, 8u64)?
-    let policy = file_policy()?
+test "a Deny rule on a host stops the tool, in any spelling of the host" {
+    let spec = ToolSpec.new("fetch", "docs:read", "docs/public", 64u64, ToolCapabilities { requires_net_scope: true }, 8u64)?
     let sb = file_sandbox()?
+    sb.net_scope = .Some(heme.capabilities.NetScope.https_only(["api.example.com", "ok.example.com"])?)
+    let policy = file_policy()?
+    policy.add_rule(heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+        rule_id: "deny-host", role: "agent-worker", action: "docs:read", resource: "api.example.com",
+    })?)?
     let guard = heme.neutrophil.JsonGuardConfig {}
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/srv/workspace/secrets")?
-        std.sys.Fs.write("/srv/workspace/a.txt", std.bytes.of_str("hello"))?
-        std.sys.Fs.write("/srv/workspace/secrets/key", std.bytes.of_str("TOPSECRET"))?
-        std.sys.Fs.symlink("/srv/workspace/secrets/key", "/srv/workspace/link")?
-
-        let good = check_tool_preconditions_witnessed(spec, "{}", .Some("a.txt"), .None, guard, policy, sb)?
-        assert good.read_text()? == "hello" && good.verified_path()? == "/srv/workspace/a.txt"
-        let link = check_tool_preconditions_witnessed(spec, "{}", .Some("link"), .None, guard, policy, sb)?
-        assert (try link.read_text()) == .Err(.ToolCapabilityDenied)
-        assert (try link.verified_path()) == .Err(.ToolCapabilityDenied)
-        let gone = check_tool_preconditions_witnessed(spec, "{}", .Some("gone"), .None, guard, policy, sb)?
-        assert (try gone.read_text()) is .Err(.ToolExecutionFailed { .. })
+    assert (try check_tool_preconditions(spec, "{}", .None, .Some("https://ok.example.com/v1"), guard, policy, sb)) is .Ok(_)
+    for url in ["https://api.example.com/v1", "https://API.example.com/v1", "https://api.example.com:443/"] {
+        let res = try check_tool_preconditions(spec, "{}", .None, .Some(url.clone()), guard, policy, sb)
+        assert res == .Err(.ToolAuthDenied)
     }
+    // A host outside the scope is a capability error, whatever the policy says.
+    let outside = try check_tool_preconditions(spec, "{}", .None, .Some("https://evil.example.com/"), guard, policy, sb)
+    assert outside == .Err(.ToolCapabilityDenied)
 }
