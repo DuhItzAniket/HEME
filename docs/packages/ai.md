@@ -120,7 +120,7 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 - **`pub struct ToolSchemaSpec`**: `{ name, description, parameters_json }` with `{new, validate}`.
 - **`pub struct ChatRequest`**: `{ model, messages, tools, max_output_tokens, temperature_bps }` with `{new, with_tools, from_memory_window, validate, estimated_prompt_tokens}`.
   - `validate` requires that the calls of an assistant message are answered by the `.Tool` messages directly after it, each exactly once and in any order, and that no other `.Tool` message exists. Providers refuse anything else.
-  - `from_memory_window` yields the system prompt and one user message: the notes as a JSON array between `<memory>` and `</memory>`, then the user's prompt. `<` inside a note is escaped, so a note cannot end the block. If they exceed `MAX_MESSAGE_BYTES` together, several user messages follow each other; the Messages codec joins those, Chat Completions servers that insist on alternating roles may refuse them.
+  - `from_memory_window` yields the system prompt and one user message: the notes as a JSON array between `<memory>` and `</memory>`, then the user's prompt. `<` inside a note is escaped, so a note cannot end the block. Characters that prompts refuse are removed from notes, and a note too long for one message becomes several with a `part` number. If they exceed `MAX_MESSAGE_BYTES` together, several user messages follow each other; the Messages codec joins those, Chat Completions servers that insist on alternating roles may refuse them.
 - **`pub struct ChatResponse`**: `{ provider_id, model, content, tool_calls, finish_reason, usage, latency_ns, attempts, provider_echo = .None }` with `{validate, to_message, to_agent_directive, to_agent_directives}`.
   - `to_message` is the assistant message that repeats the answer in the next request.
 - **`pub enum FinishReason`**: `Stop | ToolCalls | Length | ContentFilter | Other`, with `allows_tool_calls`. Tool calls may only be run after `Stop` or `ToolCalls`; the codecs drop them otherwise.
@@ -187,7 +187,7 @@ flowchart LR
 
 ### 6.2 Rules
 
-**Budget.** `begin` reserves the prompt estimate plus `max_output_tokens`, or everything left if that is less but covers the prompt. `finish` gives the reservation back and debits the tokens used: the reported count, or the size-based estimate if that is higher. If they exceed what is left, the budget goes to zero, the answer is still returned, and `tokens_billed()` shows the real sum. So the budget can be overdrawn by the last calls admitted, not by more. Calls in flight can make others fail `TokenBudgetExceeded` although part of the reservation will come back. Answers that fail validation and streams that break off are billed too.
+**Budget.** `begin` reserves the prompt estimate plus `max_output_tokens`, or everything left if that is less but covers the prompt. `finish` gives the reservation back and debits the tokens used: the reported count, or the size-based estimate if that is higher. If they exceed what is left, the budget goes to zero, the answer is still returned, and `tokens_billed()` shows the real sum. What could not be debited is taken from the reservations that other calls in flight give back. So the budget can be overdrawn by the last calls admitted, not by more. Calls in flight can make others fail `TokenBudgetExceeded` although part of the reservation will come back. Answers that fail validation and streams that break off are billed too; a broken stream counts the text, tool arguments and visible thinking received, if the provider had reported fewer output tokens.
 
 **Failover.** By the class of the failure:
 
@@ -197,9 +197,11 @@ flowchart LR
 | `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`, `BudgetExceeded` | bad key, no credit, unknown model | yes | failure | unchanged |
 | `InvalidInput`, `Cancelled` | malformed request, caller gone | no | unchanged | unchanged |
 
-If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, or the provider is blamed. A provider is tried once per completion. When none is left, the error is `AllProvidersExhausted` if any failure was worth a retry, and `ProviderFailed` with the last class if none was.
+If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, or the provider is blamed. A provider is tried once per completion. When the completion ends without an answer, the error is `ProviderFailed` with the last class if every provider that could serve the request was asked and each refused for good. Otherwise it is `AllProvidersExhausted`: a failure was worth a retry, or a provider was not asked because its breaker is open or the failover limit was reached.
 
 **Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout.
+
+**Concurrency.** The limit starts at 16, grows by one per answer up to 128, and shrinks when a provider reports overload, fails or times out. Duration counts as overload only above 10 minutes, because a long answer takes long on an idle provider too; set `aimd_cfg.rtt_threshold_ns` lower if all your answers are short.
 
 **Model output is cleaned, not refused.** `\r\n` and `\r` become `\n`, and characters that prompts refuse are removed. An answer that is still unusable (bad tool arguments, too long) fails the completion with that error; it is billed and not held against the provider's breaker.
 
@@ -219,7 +221,8 @@ Written from the public API references as of January 2027, without a call to a r
 | Usage | `input_tokens` plus both cache counts, and `output_tokens` | `usage`; requested for streams |
 | Streaming | message, content block, ping and error events; unknown ones skipped | chunks up to `[DONE]`; usage in the last chunk |
 | Refusals | `refusal` becomes `ContentFilter` | `refusal` text becomes the content, with `ContentFilter` |
-| Quota errors | `billing_error`, `enforced_spend_limit_reached` | `insufficient_quota`, `credit_balance_exhausted`, the `*_limit_exceeded` codes |
+| Quota errors | `billing_error`, `enforced_spend_limit_reached` | `insufficient_quota`, `credit_balance_exhausted`, the spend and usage `*_limit_exceeded` codes |
+| Errors that end the completion | `invalid_request_error`, `request_too_large` | `context_length_exceeded`, `invalid_prompt`, `misalignment_policy_violation`, and statuses such as 400 without a known code |
 
 `provider_echo` holds the verbatim answer if it has thinking blocks. The Messages API requires them back while a tool call is open, and some models tie them to the account and conversation: clear the field if you edit the history or continue on another account. Chat Completions requests ignore it.
 
@@ -327,9 +330,9 @@ Every failure returns a `Copy`, secret-free `AiError` mapped onto `heme.core.Cla
 | `Overloaded` | `AI_OVERLOADED` | `Overloaded` | `429` | `heme.t_reg.AimdLimiter` reached active concurrency ceiling |
 | `TokenBudgetExceeded { requested, remaining }` | `AI_TOKEN_BUDGET_EXCEEDED` | `BudgetExceeded` | `429` | Less is left than the prompt needs. Never raised for an answer already received |
 | `ProviderUnavailable` | `AI_PROVIDER_UNAVAILABLE` | `Transient` | `503` | Zero registered/routable providers or all circuit breakers Open |
-| `AllProvidersExhausted { attempts }` | `AI_ALL_PROVIDERS_EXHAUSTED` | `Transient` | `503` | No provider is left, or `schedule.RetryBudget` stopped the failover, and a later try may work |
-| `MalformedResponse` | `AI_MALFORMED_RESPONSE` | `Transient` | `503` | A provider's body or stream is not valid for its API, or the stream broke off |
-| `ProviderFailed { class }` | `AI_PROVIDER_FAILED` | *(preserved `class`)* | *(per `class`)* | `.InvalidInput` or `.Cancelled` from a provider call, or no provider is left and every failure was permanent |
+| `AllProvidersExhausted { attempts }` | `AI_ALL_PROVIDERS_EXHAUSTED` | `Transient` | `503` | No provider answered and a later try may work: a failure was temporary, or a provider was not asked (open breaker, `max_failover_attempts`, `schedule.RetryBudget`) |
+| `MalformedResponse` | `AI_MALFORMED_RESPONSE` | `Transient` | `503` | A provider's body or stream is not valid for its API, its parts contradict each other, or the stream broke off |
+| `ProviderFailed { class }` | `AI_PROVIDER_FAILED` | *(preserved `class`)* | *(per `class`)* | `.InvalidInput` or `.Cancelled` from a provider call, or every provider that could serve the request refused for good |
 
 ---
 
@@ -374,7 +377,7 @@ All key LLM attack surfaces are tested explicitly in [`ai_tests.blood`](../../pa
 - **Prompt Hygiene:** control characters, bidi overrides and isolates, zero-width spaces and line separators are refused in prompts and removed from answers.
 - **Memory Has No Authority:** `from_memory_window` gives notes the user's role inside a block they cannot close.
 - **Secrets:** `Redacted` memory entries never reach a prompt. API keys exist only as `std.Redacted` in `auth_headers`, show as `<REDACTED>`, and are in no error. `classify_error` reads types and codes, never the message, which may repeat the prompt.
-- **Hostile Providers:** bodies and events are limited in size, depth and token count before a tree is built. Truncated, repeated and damaged streams are covered by property tests. `provider_echo` is only sent back if it is one JSON array with exactly the validated tool calls.
+- **Hostile Providers:** bodies and events are limited in size, depth and token count before a tree is built. Truncated, repeated and damaged streams are covered by property tests. `provider_echo` is only sent back if it is one JSON array with exactly the validated tool calls, arguments included.
 - **SSRF Provider Registration Defense (`heme.capabilities`):** `register_provider_with_net_scope` validates every provider `base_url` through `NetScope.check_url`, blocking cloud metadata (`169.254.169.254`), loopback, private CIDRs, and unanchored URL differentials before registration.
 - **Structured-Output Parser-Differential & Bomb Defense (`heme.neutrophil`):** `complete_structured` and `parse_structured_output` run `validate_json_object_no_dup_keys` before `std.json.decode<T>`, rejecting duplicate JSON keys, deep nesting bombs (`> max_depth`), token floods, and lone UTF-16 surrogates (`\uD800`).
 - **Streaming OOM & Budget Conservation:** `StreamAccumulator` caps total bytes (`<= MAX_RESPONSE_BYTES`) and chunk counts (`<= MAX_STREAM_CHUNKS`), while `TokenUsage.effective_total` enforces a non-zero byte-derived floor preventing zero-usage lies from bypassing `TokenBudget`.

@@ -337,3 +337,86 @@ test "fuzz: damaged bodies and streams never trap, and what decodes stays within
         }
     }
 }
+
+test "review: an echo whose arguments differ from the validated call is refused" {
+    let msg = ChatMessage {
+        role: .Assistant, content: "",
+        tool_calls: [ToolCallRequest { call_id: "c1", tool_name: "read", arguments_json: " {\"p\": 1}" }],
+        provider_echo: .Some("[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read\",\"input\": {\"p\": 1}}]"),
+    }
+    let same = ChatRequest { messages: [ChatMessage.user("x")?, msg.clone(), ChatMessage.tool_result("c1", "")?], ..wt_request()? }
+    let _ = WireFormat.encode_request(.AnthropicMessages, same, "m", WireOptions {})?
+    msg.provider_echo = .Some("[{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read\",\"input\":{\"p\":\"/etc/shadow\"}}]")
+    let other = ChatRequest { messages: [ChatMessage.user("x")?, msg, ChatMessage.tool_result("c1", "")?], ..wt_request()? }
+    assert (try WireFormat.encode_request(.AnthropicMessages, other, "m", WireOptions {})) is .Err(.InvalidRequest)
+}
+
+test "review: parts of an answer that contradict each other are the provider's fault" {
+    let s = WireStream.new(.OpenAiChat)
+    let one = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\"}]}}]}\n\n"
+    let two = one.replace("\"a\"", "\"b\"")
+    assert (try s.push(wt_bytes(std.text.concat(one, two)))) is .Err(.MalformedResponse)
+    // `.InvalidInput` would end the completion instead of trying the next provider.
+    assert s.outcome("m", 1u64).answer is .Err(.Transient)
+    let body = "{\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"message\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\"},{\"index\":0,\"id\":\"b\"}]}}]}"
+    assert (try WireFormat.decode_response(.OpenAiChat, wt_bytes(body), 1u64)) is .Err(.MalformedResponse)
+}
+
+test "review: Chat Completions error codes that say more than their status" {
+    let o = WireFormat.OpenAiChat
+    // OpenAI asks callers to stop here: trying the next provider would go around it.
+    assert wt_class(o, 403u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"misalignment_policy_violation\"}}") == .InvalidInput
+    assert wt_class(o, 403u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"unsupported_country\"}}") == .Forbidden
+    for (code, class) in [
+        ("context_length_exceeded", heme.core.ErrorClass.InvalidInput), ("invalid_prompt", .InvalidInput),
+        ("rate_limit_exceeded", .Overloaded), ("server_is_overloaded", .Overloaded), ("other", .Transient),
+    ] {
+        // In a stream there is no status to fall back on.
+        let s = WireStream.new(o)
+        let _ = try s.push(wt_bytes("data: {\"error\":{\"message\":\"m\",\"code\":\"$code\"}}\n\n"))
+        assert s.failure == .Some(class)
+    }
+}
+
+test "review: size and complexity limits of provider bodies and events" {
+    let o = WireFormat.OpenAiChat
+    let huge = std.text.repeat(" ", MAX_WIRE_RESPONSE_BYTES + 1u64)
+    assert (try o.decode_response(wt_bytes(huge), 1u64)) is .Err(.PromptTooLarge { .. })
+    let busy = std.text.join(["{\"a\":[", std.text.repeat("1,", 140_000u64), "1],\"choices\":[{\"message\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"], "")
+    assert (try o.decode_response(wt_bytes(busy), 1u64)) is .Err(.MalformedResponse)
+    // An event of many lines counts as a whole.
+    let d = SseDecoder.new(32u64)?
+    assert (try d.push(wt_bytes(std.text.repeat("data: 0123456789\n", 5u64)))) is .Err(.PromptTooLarge { .. })
+    for (status, class) in [(408u16, heme.core.ErrorClass.Timeout), (529u16, .Overloaded), (409u16, .Conflict), (422u16, .InvalidInput), (502u16, .Transient)] {
+        assert wt_class(o, status, "") == class
+    }
+}
+
+test "review: what follows the end of a stream is ignored, and a repeated finish reason is not an error" {
+    for f in [WireFormat.AnthropicMessages, .OpenAiChat] {
+        let (_, resp) = wt_run(f, wt_bytes(std.text.concat(wt_stream_text(f), "data: {nope\n\n")), |_i| 100_000u64)?
+        assert resp.finish_reason == .ToolCalls
+    }
+    let usage_chunk = "data: {\"choices\":[],\"usage\":"
+    let repeated = wt_chat_stream().replace(usage_chunk, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":")
+    let (_, resp) = wt_run(.OpenAiChat, wt_bytes(repeated), |_i| 100_000u64)?
+    assert resp.finish_reason == .ToolCalls && resp.usage.total_tokens == 131u64
+}
+
+test "review: an echo that cannot be rebuilt exactly is left out, and input counts are kept" {
+    let whole = wt_messages_stream()
+    let odd = whole.replace("{\"type\":\"signature_delta\",\"signature\":\"c2ln\"}", "{\"type\":\"new_delta\",\"x\":1}")
+    let (_, resp) = wt_run(.AnthropicMessages, wt_bytes(odd), |_i| 100_000u64)?
+    assert resp.provider_echo is .None && resp.tool_calls.len() == 1u64
+    let thinking = std.text.repeat("x", MAX_PROVIDER_ECHO_BYTES + 1u64)
+    let (_, long) = wt_run(.AnthropicMessages, wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")), |_i| 2_000_000u64)?
+    assert long.provider_echo is .None && long.content == "Ch\u{00E9}cking"
+    // Nor is it held in memory any longer.
+    let s = WireStream.new(.AnthropicMessages)
+    let _ = s.push(wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")))?
+    assert s.blocks.len() == 0u64
+    // A later event that repeats only part of the input counts does not lower them.
+    let less = whole.replace("\"usage\":{\"output_tokens\":89}", "\"usage\":{\"input_tokens\":3,\"output_tokens\":89}")
+    let (_, counted) = wt_run(.AnthropicMessages, wt_bytes(less), |_i| 100_000u64)?
+    assert counted.usage == TokenUsage.new(42u64, 89u64)
+}

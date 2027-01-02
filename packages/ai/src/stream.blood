@@ -91,14 +91,22 @@ pub fn StreamAccumulator.bytes_len(acc: StreamAccumulator) -> u64 { acc.held_byt
 pub fn StreamAccumulator.chunks_received(acc: StreamAccumulator) -> u64 { acc.chunks_received }
 pub fn StreamAccumulator.is_finished(acc: StreamAccumulator) -> bool { acc.finish_reason is .Some(_) }
 
-/// Token counts so far: what the provider reported, or an estimate of the output from its size. If
-/// the stream breaks off, report `usage().total_tokens` as used (`AttemptOutcome.failed`).
-pub fn StreamAccumulator.usage(acc: StreamAccumulator) -> TokenUsage {
-    if acc.usage.completion_tokens > 0u64 || acc.usage.total_tokens > acc.usage.prompt_tokens || acc.held_bytes == 0u64 {
-        acc.usage
-    } else {
-        TokenUsage.new(acc.usage.prompt_tokens, estimate_min_tokens(acc.held_bytes))
+/// Token counts so far: what the provider reported, or an estimate of the output from its size. Until
+/// the stream has finished, the output is counted as at least that estimate, because counts
+/// reported early do not cover it. If the stream breaks off, report `usage().total_tokens` as used
+/// (`AttemptOutcome.failed`).
+pub fn StreamAccumulator.usage(acc: StreamAccumulator) -> TokenUsage { usage_with(acc, 0u64) }
+
+/// `usage` of a stream that also delivered `other_bytes` of output `acc` does not hold.
+priv fn usage_with(acc: StreamAccumulator, other_bytes: u64) -> TokenUsage {
+    let u = acc.usage
+    let bytes = heme.core.saturating_add_u64(acc.held_bytes, other_bytes)
+    let reported = u.completion_tokens > 0u64 || u.total_tokens > u.prompt_tokens
+    if bytes == 0u64 || (reported && acc.is_finished()) {
+        return u
     }
+    let grown = TokenUsage.new(u.prompt_tokens, max_u64(u.completion_tokens, estimate_min_tokens(bytes)))
+    TokenUsage { total_tokens: max_u64(grown.total_tokens, u.total_tokens), ..grown }
 }
 
 priv fn max_u64(a: u64, b: u64) -> u64 {
@@ -132,6 +140,7 @@ priv fn push_chunk(mut acc: StreamAccumulator, chunk: StreamChunk) -> str fails 
         fail AiError.PromptTooLarge { max_bytes: acc.max_bytes, actual_bytes: next_len }
     }
     acc.chunks_received = acc.chunks_received + 1u64
+    acc.held_bytes = next_len
     for i in 0u64..chunk.tool_deltas.len() {
         acc.push_tool_delta(chunk.tool_deltas[i])?
     }

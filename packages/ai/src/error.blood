@@ -78,8 +78,8 @@ pub enum AiError {
     DeadlineExceeded
     /// Model structured JSON output failed strict object, duplicate-key, complexity, or `std.Json` decoding.
     StructuredOutputInvalid
-    /// The request was refused as invalid or cancelled, or no provider could serve it and none of
-    /// the failures is worth a retry. `class` is the (last) provider's `ErrorClass`.
+    /// The request was refused as invalid or cancelled, or every provider that could serve it was
+    /// asked and none of the failures is worth a retry. `class` is the (last) provider's `ErrorClass`.
     ProviderFailed { class: heme.core.ErrorClass }
     /// The provider's answer or stream was not valid for its API. Another provider may do better.
     MalformedResponse

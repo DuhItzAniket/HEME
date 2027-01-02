@@ -610,12 +610,56 @@ priv fn push_note_str(mut out: std.bytes.Bytes, text: str) {
     }
 }
 
+/// Longest piece of a note that fits in a message however much of it has to be escaped (six bytes for
+/// one).
+priv const NOTE_PIECE_BYTES: u64 = 8_192u64
+
+/// `content` as JSON objects that each fit in a message: one, or several with a `part` number.
+priv fn encode_note(key: str, content: str) -> Vec<str> {
+    let whole = encode_note_piece(key, content, .None)
+    if whole.len() + MEMORY_INTRO.len() + MEMORY_OUTRO.len() <= MAX_MESSAGE_BYTES {
+        return [whole]
+    }
+    let out: Vec<str> = Vec.new()
+    let at = 0u64
+    while at < content.len() {
+        let end = at + NOTE_PIECE_BYTES
+        if end >= content.len() {
+            end = content.len()
+        } else {
+            // Not inside a character.
+            while (content.byte(end) & 0xC0u8) == 0x80u8 {
+                end = end - 1u64
+            }
+        }
+        out.push(encode_note_piece(key, content[at..end], .Some(out.len() + 1u64)))
+        at = end
+    }
+    out
+}
+
+priv fn encode_note_piece(key: str, content: str, part: Option<u64>) -> str {
+    let note = std.bytes.Bytes.new()
+    note.push_str("{\"key\":")
+    push_note_str(mut note, key)
+    if part is .Some(n) {
+        note.push_str(",\"part\":")
+        note.push_u64(n)
+    }
+    note.push_str(",\"content\":")
+    push_note_str(mut note, content)
+    note.push_str("}")
+    note.into_str_lossy()
+}
+
 /// Assembles a validated `ChatRequest` from a `heme.memory.ContextWindow`: `system_prompt`, then the
 /// notes of `window` and `user_prompt` with `.User` role.
 ///
 /// Notes may be web pages, tool output or earlier user text, so they never get `.System` role. They
 /// are written as a JSON array between `<memory>` and `</memory>`, which no note can close. That
-/// tells the model where data ends; it cannot force the model to ignore what a note says.
+/// tells the model where data ends; it cannot force the model to ignore what a note says. Characters
+/// that prompts refuse are removed from notes, so a stored page that has one does not spoil every
+/// request, and a note too long for one message is given in numbered parts.
 ///
 /// The notes and the prompt share one message when they fit in `MAX_MESSAGE_BYTES`; otherwise they
 /// become several `.User` messages in a row. Secrets never appear: `heme.memory` leaves
@@ -633,19 +677,17 @@ pub fn ChatRequest.from_memory_window(
 
     let block = std.bytes.Bytes.new()
     for i in 0u64..window.items.len() {
-        let note = std.bytes.Bytes.new()
-        note.push_str("{\"key\":")
-        push_note_str(mut note, window.items[i].key)
-        note.push_str(",\"content\":")
-        push_note_str(mut note, window.items[i].content)
-        note.push_str("}")
-        if block.len() > 0u64 && block.len() + note.len() + MEMORY_OUTRO.len() + 2u64 > MAX_MESSAGE_BYTES {
-            block.push_str(MEMORY_OUTRO)
-            msgs.push(ChatMessage.user(block.clone().into_str_lossy())?)
-            block.clear()
+        let after_cr = false
+        let content = clean_model_text(window.items[i].content, mut after_cr)
+        for note in encode_note(window.items[i].key, content) {
+            if block.len() > 0u64 && block.len() + note.len() + MEMORY_OUTRO.len() + 2u64 > MAX_MESSAGE_BYTES {
+                block.push_str(MEMORY_OUTRO)
+                msgs.push(ChatMessage.user(block.clone().into_str_lossy())?)
+                block.clear()
+            }
+            block.push_str(if block.len() == 0u64 { MEMORY_INTRO } else { ",\n" })
+            block.push_str(note)
         }
-        block.push_str(if block.len() == 0u64 { MEMORY_INTRO } else { ",\n" })
-        block.push_bytes(note.view_of())
     }
     if block.len() > 0u64 {
         block.push_str(MEMORY_OUTRO)

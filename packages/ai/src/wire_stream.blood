@@ -31,6 +31,7 @@ pub struct WireStream {
     priv output_tokens: u64
     priv blocks: Vec<EchoBlock>
     priv block_bytes: u64
+    priv thinking_bytes: u64
     /// There is a block that `ChatMessage` cannot express.
     priv needs_echo: bool
     /// The blocks cannot be rebuilt exactly.
@@ -49,6 +50,7 @@ pub fn WireStream.new(format: WireFormat) -> WireStream {
         output_tokens: 0u64,
         blocks: Vec.new(),
         block_bytes: 0u64,
+        thinking_bytes: 0u64,
         needs_echo: false,
         echo_lost: false,
     }
@@ -57,8 +59,9 @@ pub fn WireStream.new(format: WireFormat) -> WireStream {
 /// `true` once the provider said the stream is over. Stop reading then; later bytes are ignored.
 pub fn WireStream.is_done(s: WireStream) -> bool { s.done }
 
-/// Tokens used so far, estimated where the provider has not reported them.
-pub fn WireStream.usage(s: WireStream) -> TokenUsage { s.acc.usage() }
+/// Tokens used so far, estimated where the provider has not reported them yet. Visible thinking
+/// counts as output.
+pub fn WireStream.usage(s: WireStream) -> TokenUsage { usage_with(s.acc, s.thinking_bytes) }
 
 /// Takes the next `bytes` of the response body and returns what they add, in order. The text is
 /// safe to show (see `StreamAccumulator`). Tool call parts are only complete in `finish`.
@@ -103,7 +106,7 @@ priv fn push_bytes(mut s: WireStream, bytes: [u8]) -> Vec<StreamChunk> fails { A
         }
         if decoded is .Some(chunk) {
             let shown = chunk.clone()
-            shown.delta_text = push_chunk(mut s.acc, chunk)?
+            shown.delta_text = push_wire_chunk(mut s.acc, chunk)?
             out.push(shown)
         }
     }
@@ -301,7 +304,9 @@ priv fn anthropic_block_delta(mut s: WireStream, index: u64, delta: std.json.Doc
         keep_for_echo(mut s, index, part, false)
         .Some(StreamChunk { tool_deltas: [ToolCallDelta { index, arguments_fragment: part }] })
     } else if kind == "thinking_delta" {
-        keep_for_echo(mut s, index, node_str(delta, "thinking"), false)
+        let text = node_str(delta, "thinking")
+        s.thinking_bytes = heme.core.saturating_add_u64(s.thinking_bytes, text.len())
+        keep_for_echo(mut s, index, text, false)
         .None
     } else if kind == "signature_delta" {
         keep_for_echo(mut s, index, node_str(delta, "signature"), true)

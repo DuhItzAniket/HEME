@@ -260,7 +260,17 @@ priv fn known_error_class(f: WireFormat, root: std.json.DocNode) -> Option<heme.
                 .Some(.BudgetExceeded)
             } else if code == "model_not_found" {
                 .Some(.NotFound)
-            } else if kind == "rate_limit_error" || kind == "service_unavailable_error" {
+            } else if code == "context_length_exceeded"
+                || code == "invalid_prompt"
+                || code == "misalignment_policy_violation"
+            {
+                // The last one is a 403 that asks the caller to stop: no other provider may be tried.
+                .Some(.InvalidInput)
+            } else if kind == "rate_limit_error"
+                || kind == "service_unavailable_error"
+                || code == "rate_limit_exceeded"
+                || code == "server_is_overloaded"
+            {
                 .Some(.Overloaded)
             } else {
                 .None
@@ -343,6 +353,16 @@ priv fn check_wire_id(id: str) fails { AiError } {
         if !ok {
             fail AiError.InvalidRequest
         }
+    }
+}
+
+/// `push_chunk` for what a provider sent: parts that do not fit together are its mistake, not the
+/// caller's.
+priv fn push_wire_chunk(mut acc: StreamAccumulator, chunk: StreamChunk) -> str fails { AiError } {
+    let kept = try push_chunk(mut acc, chunk)
+    match move kept {
+        .Ok(text) => text
+        .Err(err) => fail if err == .InvalidRequest { AiError.MalformedResponse } else { err }
     }
 }
 
@@ -480,8 +500,8 @@ priv fn push_tool_use_block(mut out: std.bytes.Bytes, id: str, name: str, argume
     out.push_str("}")
 }
 
-/// Checks that `echo` is a JSON array whose `tool_use` blocks are exactly `calls`, so that what the
-/// provider is shown is what the rest of the request was validated against.
+/// Checks that `echo` is a JSON array whose `tool_use` blocks are exactly `calls`, arguments included,
+/// so that what the provider is shown is what the rest of the request was validated against.
 priv fn check_echo_matches(echo: str, calls: Vec<ToolCallRequest>) fails { AiError } {
     let wrapped = std.bytes.Bytes.with_capacity(echo.len() + 16u64)
     wrapped.push_str("{\"content\":")
@@ -500,9 +520,14 @@ priv fn check_echo_matches(echo: str, calls: Vec<ToolCallRequest>) fails { AiErr
     let it = blocks.elems()
     while it.next(blocks) is .Some(block) {
         if node_str(block, "type") == "tool_use" {
+            let input = match block.get("input") {
+                .Some(i) => bytes_to_str(i.raw_bytes())
+                .None => ""
+            }
             if seen >= calls.len()
                 || node_str(block, "id") != calls[seen].call_id
                 || node_str(block, "name") != calls[seen].tool_name
+                || arguments_or_empty(input).trim() != calls[seen].arguments_json.trim()
             {
                 fail AiError.InvalidRequest
             }
@@ -552,9 +577,9 @@ priv fn decode_anthropic(root: std.json.DocNode) -> ChatResponse fails { AiError
     while it.next(content) is .Some(block) {
         let kind = node_str(block, "type")
         if kind == "text" {
-            acc.push(StreamChunk { delta_text: node_str(block, "text") })?
+            let _ = push_wire_chunk(mut acc, StreamChunk { delta_text: node_str(block, "text") })?
         } else if kind == "tool_use" {
-            acc.push(StreamChunk { tool_deltas: [ToolCallDelta {
+            let _ = push_wire_chunk(mut acc, StreamChunk { tool_deltas: [ToolCallDelta {
                 index,
                 call_id: .Some(node_str(block, "id")),
                 tool_name: .Some(node_str(block, "name")),
@@ -576,7 +601,7 @@ priv fn decode_anthropic(root: std.json.DocNode) -> ChatResponse fails { AiError
     if stop_reason.len() == 0u64 {
         fail AiError.MalformedResponse
     }
-    acc.push(StreamChunk { finish_reason: .Some(anthropic_finish_reason(stop_reason)), usage })?
+    let _ = push_wire_chunk(mut acc, StreamChunk { finish_reason: .Some(anthropic_finish_reason(stop_reason)), usage })?
     let resp = assemble_response(acc)?
     let raw = content.raw_bytes()
     if has_other_blocks && resp.finish_reason.allows_tool_calls() && raw.len() <= MAX_PROVIDER_ECHO_BYTES {
@@ -750,6 +775,6 @@ priv fn decode_openai(root: std.json.DocNode) -> ChatResponse fails { AiError } 
     chunk.finish_reason = .Some(if refused { .ContentFilter } else { openai_finish_reason(reason) })
     chunk.usage = openai_usage(root)
     let acc = StreamAccumulator.with_defaults()
-    acc.push(chunk)?
+    let _ = push_wire_chunk(mut acc, chunk)?
     assemble_response(acc)?
 }

@@ -23,10 +23,12 @@ priv fn call_provider(
     ep: heme.ai.ProviderEndpoint,
     req: heme.ai.ChatRequest,
     key: std.Redacted<str>,
+    deadline_ns: u64,
 ) -> heme.ai.AttemptOutcome
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let started = std.sys.Clock.now()
-    let (format, hreq) = match try build_request(ep, req, key) {
+    let left_ms = heme.core.saturating_sub_u64(deadline_ns, started) / 1_000_000u64
+    let (format, hreq) = match try build_request(ep, req, key, left_ms) {
         .Ok(built) => built
         .Err(err) => return heme.ai.AttemptOutcome.failed(heme.core.ClassifyError.error_class(err), 0u64)
     }
@@ -70,10 +72,15 @@ priv fn build_request(
     ep: heme.ai.ProviderEndpoint,
     req: heme.ai.ChatRequest,
     key: std.Redacted<str>,
+    left_ms: u64,
 ) -> (heme.ai.WireFormat, http.ClientRequest) fails { heme.ai.AiError } {
     let format = heme.ai.WireFormat.from_provider_kind(ep.provider_kind)?
     let body = format.encode_request(req, ep.model, heme.ai.WireOptions { stream: true, single_tool_call: true })?
-    let hreq = http.ClientRequest.post(ep.base_url).with_json_body(body)
+    // The router does not interrupt a call, so the call must end itself. `0` would mean no limit.
+    let total_ms = if left_ms > 0u64 { left_ms } else { 1u64 }
+    let hreq = http.ClientRequest.post(ep.base_url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms, ..http.ClientTimeout.default() })
     for h in format.auth_headers(key)? {
         hreq = match try hreq.with_header(h.name, h.value.expose()) {
             .Ok(r) => r
@@ -88,13 +95,13 @@ priv fn ask(
     mut router: heme.ai.ProviderRouter,
     req: heme.ai.ChatRequest,
     key: std.Redacted<str>,
-) -> heme.ai.ChatResponse 
+) -> heme.ai.ChatResponse
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.ai.AiError } {
     let deadline = heme.core.deadline_at(std.sys.Clock.now(), TIMEOUT_NS)
     let c = heme.ai.Completion.new(req, .Some(deadline))?
     while true {
         let attempt = router.begin(mut c, std.sys.Clock.now())?
-        let outcome = call_provider(attempt.endpoint(), req, key)
+        let outcome = call_provider(attempt.endpoint(), req, key, deadline)
         match router.finish(mut c, move attempt, move outcome, std.sys.Clock.now())? {
             .Done { response } => return response
             .TryNext => ()
@@ -118,7 +125,7 @@ pub struct ChatReport {
     pub tokens: u64
 }
 
-priv fn chat(port: u16) -> ChatReport 
+priv fn chat(port: u16) -> ChatReport
     needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { heme.ai.AiError } {
     let config = heme.ai.RouterConfig.with_defaults()?
     config.preferred_zone = "first"

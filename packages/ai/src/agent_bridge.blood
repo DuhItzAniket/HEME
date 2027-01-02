@@ -50,7 +50,7 @@ priv fn push_tool_turn(
 ///
 /// Calls get new ids (`call_t<turn>`), so the result suits any provider. Text the model wrote next
 /// to a call and `provider_echo` are not in a transcript and therefore not here. Characters that
-/// prompts refuse are removed from tool output; output over `MAX_MESSAGE_BYTES` fails
+/// prompts refuse are removed from tool output and answers; output over `MAX_MESSAGE_BYTES` fails
 /// `PromptTooLarge`, so limit it in the tool.
 pub fn chat_messages_from_transcript(
     transcript: [heme.agent.TranscriptEntry],
@@ -62,9 +62,14 @@ pub fn chat_messages_from_transcript(
                 push_tool_turn(mut out, turn, tool_name, args_json, output, false)?
             }
             .ToolFailed { turn, tool_name, args_json, reason, class, .. } => {
-                push_tool_turn(mut out, turn, tool_name, args_json, failure_text(reason, class), true)?
+                // A name the model made up may be valid here and still not be one the APIs accept.
+                let made_up = reason == .UnknownTool && (try check_wire_id(tool_name)) is .Err(_)
+                push_tool_turn(mut out, turn, if made_up { UNUSABLE_TOOL_NAME } else { tool_name }, args_json, failure_text(reason, class), true)?
             }
-            .FinalResponse { text, .. } => out.push(ChatMessage.assistant(text)?)
+            .FinalResponse { text, .. } => {
+                let after_cr = false
+                out.push(ChatMessage.assistant(clean_model_text(text, mut after_cr))?)
+            }
         }
     }
     out

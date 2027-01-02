@@ -52,7 +52,9 @@ priv fn default_aimd_cfg() -> heme.t_reg.AimdConfig fails { AiError } {
         initial_limit: 16u64,
         max_limit: 128u64,
         backoff_bps: bps,
-        rtt_threshold_ns: 5_000_000_000u64,
+        // How long an answer takes depends on its length, so time says little about load: only a call
+        // that looks stuck counts. Providers report overload themselves (429, 503).
+        rtt_threshold_ns: 600_000_000_000u64,
         increase_step: 1u64,
         min_utilization_bps: 0u64,
     }
@@ -283,6 +285,8 @@ pub struct ProviderRouter {
     priv total_failovers: u64
     priv total_rejected: u64
     priv total_tokens_billed: u64
+    /// Tokens used beyond the budget while other calls held the rest of it reserved.
+    priv token_debt: u64
 }
 
 /// Constructs a validated `ProviderRouter` keyed by `sip_key`.
@@ -379,6 +383,7 @@ pub fn ProviderRouter.new(
         total_failovers: 0u64,
         total_rejected: 0u64,
         total_tokens_billed: 0u64,
+        token_debt: 0u64,
     }
 }
 
@@ -680,15 +685,29 @@ pub fn Completion.new(req: ChatRequest, deadline_ns: Option<u64>) -> Completion 
 pub fn Completion.attempts(c: Completion) -> u64 { c.attempts }
 pub fn Completion.deadline_ns(c: Completion) -> Option<u64> { c.deadline_ns }
 
-/// The error of a completion that no provider served: retryable if any of the failures was.
-priv fn Completion.exhausted(c: Completion) -> AiError {
+/// The error of a completion that no provider served: retryable if any of the failures was, or if a
+/// provider that could serve it was not asked (breaker open, or no failover left).
+priv fn ProviderRouter.exhausted(r: ProviderRouter, c: Completion) -> AiError {
     if c.attempts == 0u64 {
         .ProviderUnavailable
-    } else if c.saw_retryable {
+    } else if c.saw_retryable || r.has_untried(c) {
         .AllProvidersExhausted { attempts: c.attempts }
     } else {
         .ProviderFailed { class: c.last_class }
     }
+}
+
+priv fn ProviderRouter.has_untried(r: ProviderRouter, c: Completion) -> bool {
+    let eps = r.endpoints.endpoints_view()
+    for i in 0u64..eps.len() {
+        let id = eps[i].id.as_str()
+        if eps[i].is_routable() && !str_in_vec(c.tried, id) && r.metadata.get_view_str(id) is .Some(m) {
+            if m.max_tokens_per_req >= c.max_output_tokens {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// One admitted provider call, from `ProviderRouter.begin`. It borrows nothing, so the router is free
@@ -782,11 +801,15 @@ priv fn ProviderRouter.reject(mut r: ProviderRouter, err: AiError) -> AiError {
 }
 
 /// Takes `billed` tokens out of the budget after giving back `reserved`. If less is left, the budget
-/// goes to zero: the tokens are used either way, and a budget that forgot them would never end.
+/// goes to zero and the rest is taken from what calls in flight give back later: the tokens are
+/// used either way, and a budget that forgot them would never end.
 priv fn ProviderRouter.settle_tokens(mut r: ProviderRouter, reserved: u64, billed: u64) {
     r.token_budget.refund(reserved)
     let left = r.token_budget.remaining()
-    let _ = r.token_budget.try_spend(if billed < left { billed } else { left })
+    let owed = heme.core.saturating_add_u64(r.token_debt, billed)
+    let paid = if owed < left { owed } else { left }
+    let _ = r.token_budget.try_spend(paid)
+    r.token_debt = owed - paid
     r.total_tokens_billed = heme.core.saturating_add_u64(r.total_tokens_billed, billed)
 }
 
@@ -825,18 +848,18 @@ pub fn ProviderRouter.begin(
         c.rate_checked = true
     }
     if c.attempts >= r.cfg.max_failover_attempts {
-        fail r.reject(c.exhausted())
+        fail r.reject(r.exhausted(c))
     }
 
     let (ep, ticket) = match pick_next_provider(mut r, c.max_output_tokens, c.tried, now_ns) {
         .Some((ep_val, ticket_val)) => (ep_val, move ticket_val)
-        .None => fail r.reject(c.exhausted())
+        .None => fail r.reject(r.exhausted(c))
     }
     let id = ep.id.as_str().to_owned()
     // `schedule.RetryBudget` keeps a broad outage from multiplying the traffic.
     if !is_first && !r.failover_budget.try_spend(r.cfg.failover_cost) {
         r.breakers.record_ignored(id, move ticket)
-        fail r.reject(c.exhausted())
+        fail r.reject(r.exhausted(c))
     }
     let slot = match r.limiter.try_acquire() {
         .Ok(l) => l
@@ -850,7 +873,7 @@ pub fn ProviderRouter.begin(
         .Err(_) => {
             r.breakers.record_ignored(id, move ticket)
             r.limiter.cancel(move slot)
-            fail r.reject(c.exhausted())
+            fail r.reject(r.exhausted(c))
         }
     }
     let wanted = heme.core.saturating_add_u64(c.prompt_tokens, c.max_output_tokens)
@@ -925,8 +948,7 @@ pub fn ProviderRouter.finish(
             .Done { response: out }
         }
         .Err(class) => {
-            let used_nothing = reported_tokens == 0u64 && output_tokens == 0u64
-            r.settle_tokens(reserved_tokens, if used_nothing { 0u64 } else { billed })
+            r.settle_tokens(reserved_tokens, if reported_tokens == 0u64 { 0u64 } else { billed })
             let _ = r.endpoints.release_lease(move endpoint_lease)
             match class {
                 .InvalidInput | .Cancelled => {

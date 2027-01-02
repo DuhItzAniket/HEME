@@ -205,3 +205,72 @@ test "AI-22: tool calls of a cut-off answer are dropped, and it is no directive"
     let partial = ChatResponse { tool_calls: [msg_call("c1", "rm", "{}")], ..resp }
     assert (try partial.to_agent_directives()) is .Err(.InvalidRequest)
 }
+
+priv fn msg_note(key: str, content: str, importance_bps: heme.core.BasisPoints) -> heme.memory.ContextItem {
+    heme.memory.ContextItem {
+        key: key.clone(), kind: .Working, content: content.clone(), token_estimate: 1u64,
+        importance_bps, created_at_ns: 1u64, last_accessed_ns: 1u64,
+    }
+}
+
+test "review: a stored page with odd characters or many tags cannot spoil every later prompt" {
+    let zero = heme.core.BasisPoints.new(0u64)?
+    let store = heme.memory.MemoryStore.with_defaults(ai_test_key())
+    let empty = heme.memory.assemble_context_window(store, "acme", 0u64, 2u64)?
+    let odd = heme.memory.ContextWindow { items: [msg_note("page", "a\u{FEFF}b\u{202E}c\r\nd\u{200F}", zero)], ..empty.clone() }
+    let req = ChatRequest.from_memory_window("m", "policy", odd, "q", 10u64, zero)?
+    assert req.messages[1u64].content.contains("\"content\":\"abc\\nd\u{200F}\"")
+
+    // Escaped, this is six times as long as one message may be. It comes in parts, whole.
+    let tags = std.text.concat("x", std.text.repeat("<\u{00E9}", 20_000u64))
+    let long = heme.memory.ContextWindow { items: [msg_note("first", "1", zero), msg_note("html", tags, zero)], ..empty }
+    let parts = ChatRequest.from_memory_window("m", "policy", long, "q", 10u64, zero)?
+    let back = ""
+    for i in 1u64..parts.messages.len() {
+        let text = parts.messages[i].content
+        let doc = std.json.Doc.parse(text[text.find("<memory>\n")? + 9u64..text.find("</memory>")?])?
+        let notes = doc.root()
+        for n in 0u64..notes.len() {
+            if notes.at(n) is .Some(note) && node_str(note, "key") == "html" {
+                back.push(node_str(note, "content"))
+            }
+        }
+    }
+    assert back == tags
+}
+
+test "review: a refused chunk still counts toward the byte limit" {
+    let acc = StreamAccumulator.new(10u64, 100u64)?
+    acc.push(StreamChunk { tool_deltas: [ToolCallDelta { index: 0u64, call_id: .Some("a") }] })?
+    for _ in 0u64..3u64 {
+        let _ = try acc.push(StreamChunk { tool_deltas: [
+            ToolCallDelta { index: 0u64, arguments_fragment: "xxxx" }, ToolCallDelta { index: 0u64, call_id: .Some("b") },
+        ] })
+    }
+    assert acc.calls[0u64].arguments.len() <= 10u64 && acc.bytes_len() <= 10u64
+}
+
+test "review: a made-up tool name or an odd final answer does not stop the next request" {
+    let transcript: Vec<heme.agent.TranscriptEntry> = [
+        .ToolFailed { turn: 0u64, call_id: "x", tool_name: "fs.read", args_json: "{}", reason: .UnknownTool, class: .NotFound, replayed: false },
+        .ToolFailed { turn: 1u64, call_id: "y", tool_name: "fs.write", args_json: "{}", reason: .Denied, class: .Forbidden, replayed: false },
+        .FinalResponse { turn: 2u64, text: "a\rb\u{202E}" },
+    ]
+    let history = chat_messages_from_transcript(transcript.view_of())?
+    assert history[0u64].tool_calls[0u64].tool_name == "invalid_tool_name"
+    // A tool the program has keeps its name.
+    assert history[2u64].tool_calls[0u64].tool_name == "fs.write"
+    assert history[4u64].content == "a\nb"
+}
+
+test "review: stream counts never go down, and there are at most 32 tool calls" {
+    let acc = StreamAccumulator.with_defaults()
+    acc.push(StreamChunk { usage: .Some(TokenUsage.new(50u64, 7u64)) })?
+    acc.push(StreamChunk { usage: .Some(TokenUsage.new(0u64, 3u64)) })?
+    assert acc.usage() == TokenUsage.new(50u64, 7u64)
+    for i in 0u64..MAX_TOOL_CALLS_PER_RESPONSE {
+        acc.push(StreamChunk { tool_deltas: [ToolCallDelta { index: i }] })?
+    }
+    assert (try acc.push(StreamChunk { tool_deltas: [ToolCallDelta { index: 99u64 }] })) is .Err(.InvalidRequest)
+    assert (try ChatMessage.validate(ChatMessage { role: .User, content: "x", name: .Some("a\u{202E}") })) is .Err(.UnsafeInput)
+}
