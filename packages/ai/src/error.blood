@@ -48,6 +48,9 @@ pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: u64 = 3u64
 /// Hard ceiling on `RouterConfig.max_failover_attempts`.
 pub const MAX_FAILOVER_ATTEMPTS_CEILING: u64 = 16u64
 
+/// Default `RouterConfig.min_judged_timeout_ns` (half a second): no model answers reliably in less.
+pub const DEFAULT_MIN_JUDGED_TIMEOUT_NS: u64 = 500_000_000u64
+
 /// Maximum byte length of a provider's response body or of one server-sent event (`4 MiB`).
 pub const MAX_WIRE_RESPONSE_BYTES: u64 = 4_194_304u64
 
@@ -102,6 +105,15 @@ impl heme.core.ClassifyError for AiError {
             .ProviderFailed { class } => class
         }
     }
+
+    /// The router's own limits are `.Local`: no provider was asked.
+    fn fault_origin(e: AiError) -> heme.core.FaultOrigin {
+        if e is .RateLimited { .. } || e is .Overloaded {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
+        }
+    }
 }
 
 /// Returns a stable machine-readable error code for `e`.
@@ -126,5 +138,6 @@ pub fn AiError.code(e: AiError) -> str {
 /// Converts `e` into a secret-free cross-module `heme.core.HemeError`.
 pub fn AiError.to_heme_error(e: AiError, move detail: str) -> heme.core.HemeError {
     let code = AiError.code(e)
-    heme.core.HemeError.from_classified(e, move code, move detail)
+    let out = heme.core.HemeError.from_classified(e, move code, move detail)
+    if e is .RateLimited { retry_after_ns } { out.with_retry_after_ns(retry_after_ns) } else { out }
 }

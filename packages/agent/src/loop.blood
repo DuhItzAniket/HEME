@@ -199,7 +199,9 @@ pub fn start_agent_workflow_aimd(
     try {
         runner.start_with_aimd(mut limiter, workflow_id, started_at_ns)?
     } catch {
-        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.AdmissionRejected { cause } => {
+            fail AgentError.AdmissionRejected { class: heme.core.ClassifyError.error_class(cause) }
+        }
         heme.workflow.WorkflowError.InvalidConfig
         | heme.workflow.WorkflowError.InvalidWorkflowId
         | heme.workflow.WorkflowError.InvalidStepName
@@ -230,7 +232,9 @@ pub fn start_agent_workflow_quota(
     try {
         runner.start_with_quota(mut governor, tenant_id, cost, workflow_id, started_at_ns)?
     } catch {
-        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.AdmissionRejected { cause } => {
+            fail AgentError.AdmissionRejected { class: heme.core.ClassifyError.error_class(cause) }
+        }
         heme.workflow.WorkflowError.InvalidConfig
         | heme.workflow.WorkflowError.InvalidWorkflowId
         | heme.workflow.WorkflowError.InvalidStepName
@@ -288,9 +292,8 @@ priv fn map_workflow_error(err: heme.workflow.WorkflowError) -> AgentError {
         .JournalCorrupt { .. } | .JournalConflict { .. } | .JournalUnavailable { .. } | .JournalFull { .. } => {
             .JournalFailed { class: heme.core.ClassifyError.error_class(err) }
         }
-        .CompensationFailed { .. } | .AdmissionRejected { .. } => {
-            .JournalFailed { class: heme.core.ClassifyError.error_class(err) }
-        }
+        .CompensationFailed { .. } => .JournalFailed { class: heme.core.ClassifyError.error_class(err) }
+        .AdmissionRejected { .. } => .AdmissionRejected { class: heme.core.ClassifyError.error_class(err) }
         .InvalidConfig | .InvalidWorkflowId | .InvalidStepName | .DuplicateStepName => .InvalidConfig
     }
 }
@@ -300,7 +303,7 @@ priv fn map_workflow_error(err: heme.workflow.WorkflowError) -> AgentError {
 priv fn forbids_compensation(err: AgentError) -> bool {
     match err {
         .ReplayDiverged { .. } | .JournalFailed { .. } | .WorkflowNotRunnable { .. } => true
-        .InvalidConfig | .MaxTurnsExceeded { .. } | .TokenBudgetExceeded { .. } | .DeadlineExceeded
+        .InvalidConfig | .AdmissionRejected { .. } | .MaxTurnsExceeded { .. } | .TokenBudgetExceeded { .. } | .DeadlineExceeded
         | .ToolNotRegistered | .ToolAuthDenied | .ToolInputUnsafe | .ToolCapabilityDenied
         | .ToolExecutionFailed { .. } | .ModelFailed { .. } | .DirectiveTooLarge { .. }
         | .WorkflowStepLimit { .. } | .CompensatedAfterFailure { .. } | .CompensationFailed { .. }
@@ -913,7 +916,9 @@ priv fn run_tool_step<TE: heme.core.ClassifyError>(
 ///
 /// A fatal error rolls back committed `compensatable` tools (`compensate_on_fatal`), except when
 /// the run and its journal disagree (`ReplayDiverged`) or the journal cannot be written
-/// (`JournalFailed`): those are returned as they are, with nothing undone. A run resumed in the
+/// (`JournalFailed`): those are returned as they are, with nothing undone. Nor does a model callback
+/// that fails with class `.Cancelled` roll back a run with a durable journal: open it again to
+/// continue, or undo it with `heme.workflow.compensate_durable`. A run resumed in the
 /// middle of a rollback continues the rollback. A tool still in doubt when the run is given up is
 /// not undone, and the workflow ends `PartiallyCompensated`.
 ///
@@ -1240,7 +1245,11 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
         .Some(e) => e
         .None => AgentError.MaxTurnsExceeded { max_turns: cfg.max_turns }
     }
+    // Cancelled while waiting for the model, usually because the process is shutting down. No decision
+    // is open, so a stored run simply continues at this turn when it is opened again.
+    let resumable = err_to_return is .ModelFailed { class: .Cancelled } && heme.workflow.JournalWriter.is_durable()
     if !cfg.compensate_on_fatal
+        || resumable
         || forbids_compensation(err_to_return)
         || (workflow_run.completed_count() == 0u64 && workflow_run.in_doubt_step() is .None)
     {

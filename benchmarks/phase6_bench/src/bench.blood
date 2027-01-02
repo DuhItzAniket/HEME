@@ -401,6 +401,7 @@ priv fn build_bench_agent_env() -> Option<AgentBenchEnv> {
         | heme.agent.AgentError.DirectiveTooLarge { .. }
         | heme.agent.AgentError.ReplayDiverged { .. }
         | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.AdmissionRejected { .. }
         | heme.agent.AgentError.WorkflowStepLimit { .. }
         | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
@@ -515,6 +516,7 @@ priv fn step_agent_preconditions(env: AgentBenchEnv, url: str) -> u64 {
         | heme.agent.AgentError.DirectiveTooLarge { .. }
         | heme.agent.AgentError.ReplayDiverged { .. }
         | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.AdmissionRejected { .. }
         | heme.agent.AgentError.WorkflowStepLimit { .. }
         | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }

@@ -519,3 +519,46 @@ test "RESIL-14: a caller that leaves gets Cancelled, whatever permanent error th
         assert out == .Err(PlateletError.Cancelled) && budget.available() == 100u64
     }
 }
+
+@derive(Copy, Eq, Show)
+priv enum NestedErr {
+    /// A limit inside the body refused the call, so the downstream never saw it.
+    Inner(PlateletError)
+    Downstream503
+}
+
+impl heme.core.ClassifyError for NestedErr {
+    fn error_class(e: NestedErr) -> heme.core.ErrorClass {
+        match e {
+            .Inner(err) => heme.core.ClassifyError.error_class(err)
+            .Downstream503 => .Overloaded
+        }
+    }
+    fn fault_origin(e: NestedErr) -> heme.core.FaultOrigin {
+        match e {
+            .Inner(err) => heme.core.ClassifyError.fault_origin(err)
+            .Downstream503 => .Downstream
+        }
+    }
+}
+
+test "a limit of this process inside the body does not open the breaker of the downstream" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        for (err, state) in [
+            (NestedErr.Inner(.BulkheadFull { max_concurrent: 1u64 }), BreakerState.Closed),
+            (NestedErr.Inner(.CircuitOpen { retry_after_ns: 1u64 }), .Open),
+            (NestedErr.Downstream503, .Open),
+        ] {
+            let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+            defer std.sync.Shared.release_mutex(move cb)
+            let bh = Bulkhead.new(4u64)?
+            defer Bulkhead.close(move bh)
+            let budget = schedule.RetryBudget.new(100u64, 1u64)
+            for _ in 0u64..4u64 {
+                let out = execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(0u64), budget, 1u64) { Result<u64, NestedErr>.Err(err) }?
+                assert out == .Err(err)
+            }
+            assert breaker_stats(cb).state == state
+        }
+    }
+}

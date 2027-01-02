@@ -102,5 +102,10 @@ pub fn ComplementError.code(e: ComplementError) -> str {
 /// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
 pub fn ComplementError.to_heme_error(e: ComplementError, move detail: str) -> heme.core.HemeError {
     let cls = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.new(cls, ComplementError.code(e), move detail)
+    let out = heme.core.HemeError.new(cls, ComplementError.code(e), move detail)
+    match e {
+        // `0` means that the wait is not known, for example when the rate limiter's client table is full.
+        .RateLimited { retry_after_ns } if retry_after_ns > 0u64 => out.with_retry_after_ns(retry_after_ns)
+        _ => out
+    }
 }

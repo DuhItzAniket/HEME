@@ -268,6 +268,7 @@ Provide `std.sys.Clock.Test` and advance it inside the transport callback to sim
 - Nothing here interrupts a transport that ignores its timeout.
 - Responses are buffered, not streamed.
 - Without `attempt_timeout_ns`, callers that set deadlines far below what an upstream needs can open its breaker for everyone. Set it to prevent that.
+- `drain_opt` refuses calls once its coordinator drains. Pass `.None` for calls made while serving a request that already holds a `DrainGuard` of the same coordinator, or accepted requests fail during a graceful shutdown.
 - A 4xx answer to a half-open breaker probe neither closes nor reopens the breaker.
 - DNS resolution, resolved-address checks, and TLS verification belong to the `http.Client` layer. The layer refuses private addresses at connect time unless `allow_private_ips` is set; `NetScope` sees only the URL.
 

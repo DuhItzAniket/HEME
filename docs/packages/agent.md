@@ -160,7 +160,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 ### 5.2 Errors (`packages/agent/src/error.blood`)
 
 - **`pub enum AgentError`** (`@derive(Copy, Eq, Show)`, `impl heme.core.ClassifyError`):
-  - Variants: `InvalidConfig`, `MaxTurnsExceeded { max_turns: u64 }`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `ToolNotRegistered`, `ToolAuthDenied`, `ToolInputUnsafe`, `ToolCapabilityDenied`, `ToolExecutionFailed { class }`, `ModelFailed { class }`, `DirectiveTooLarge { bytes, max_bytes }`, `ReplayDiverged { seq }`, `JournalFailed { class }`, `WorkflowStepLimit { max_steps }`, `WorkflowNotRunnable { status }`, `CompensatedAfterFailure { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `CompensationFailed { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `LoopDetected { repeated_count: u64 }`.
+  - Variants: `InvalidConfig`, `AdmissionRejected { class }`, `MaxTurnsExceeded { max_turns: u64 }`, `TokenBudgetExceeded { requested: u64, remaining: u64 }`, `DeadlineExceeded`, `ToolNotRegistered`, `ToolAuthDenied`, `ToolInputUnsafe`, `ToolCapabilityDenied`, `ToolExecutionFailed { class }`, `ModelFailed { class }`, `DirectiveTooLarge { bytes, max_bytes }`, `ReplayDiverged { seq }`, `JournalFailed { class }`, `WorkflowStepLimit { max_steps }`, `WorkflowNotRunnable { status }`, `CompensatedAfterFailure { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `CompensationFailed { compensated_steps: u64, cause_class: heme.core.ErrorClass }`, `LoopDetected { repeated_count: u64 }`.
   - Methods: `AgentError.code(e) -> str`, `AgentError.to_heme_error(e, move detail: str) -> heme.core.HemeError`.
 
 ### 5.3 Tool Declarations & Registry (`packages/agent/src/tools.blood`)
@@ -208,6 +208,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 | Unknown tool, missing `call_id`, unsafe or oversized arguments, tool handler error | Journaled and reported back as `TranscriptEntry.ToolFailed`; the run goes on. After `max_tool_errors` of these, the next ends the run with its own error. |
 | Authorization, path or URL denial | Ends the run. With `feed_back_denials: true` it is reported back like the above. |
 | Model callback error | Ends the run with `ModelFailed { class }`. With `max_model_retries > 0`, retryable classes are tried again at once, until the deadline. |
+| Model callback error of class `Cancelled`, with a durable journal | Ends the run with `ModelFailed { class: .Cancelled }` and does **not** roll back, so a graceful shutdown loses no more than a crash. Open the workflow again to continue, or undo it with `heme.workflow.compensate_durable`. In-memory runs are rolled back. |
 | Exhausted `ToolBudget`, tokens, turns, deadline, or a detected loop | Ends the run. |
 | Tool output over what is left of `ToolBudget` | Cut, journaled and shown to the model; the run goes on, but the next tool call ends it. |
 | Tool output over the workflow's `max_output_bytes` | Ends the run. The tool counts as done: its budget stays spent and rollback undoes it. |
@@ -349,7 +350,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 | `InvalidConfig` | `AGENT_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `AgentConfig`, `ToolSpec`, or `ToolRegistry` limit/duplicate |
 | `ToolInputUnsafe` | `AGENT_TOOL_INPUT_UNSAFE` | `InvalidInput` | `400` | Invalid `call_id`, oversized `args_json`, or `heme.neutrophil` JSON complexity bomb rejection |
 | `ToolAuthDenied` | `AGENT_TOOL_AUTH_DENIED` | `Forbidden` | `403` | `heme.immune.PolicyEngine` denied `(principal, roles, action, resource, tenant)` for the tool or for the file it names, or missing principal |
-| `ToolCapabilityDenied` | `AGENT_TOOL_CAPABILITY_DENIED` | `Forbidden` | `403` | `FsScope` traversal/ADS, `NetScope` SSRF/scheme/host denial, `ToolBudget` exhaustion/revocation, or `heme.t_reg` admission refusal |
+| `ToolCapabilityDenied` | `AGENT_TOOL_CAPABILITY_DENIED` | `Forbidden` | `403` | `FsScope` traversal/ADS, `NetScope` SSRF/scheme/host denial, or `ToolBudget` exhaustion/revocation |
 | `ToolNotRegistered` | `AGENT_TOOL_NOT_REGISTERED` | `NotFound` | `404` | Model emitted an undeclared `tool_name` once more than `max_tool_errors` allows |
 | `DeadlineExceeded` | `AGENT_DEADLINE_EXCEEDED` | `Timeout` | `408` | `now_ns >= sandbox.deadline_ns` or workflow deadline elapsed |
 | `MaxTurnsExceeded { max_turns }` | `AGENT_MAX_TURNS_EXCEEDED` | `BudgetExceeded` | `429` | Agent reached `max_turns` without emitting `ModelDirective.FinalAnswer` |
@@ -360,6 +361,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 | `DirectiveTooLarge { bytes, max_bytes }` | `AGENT_DIRECTIVE_TOO_LARGE` | `BudgetExceeded` | `429` | The model's directive is over `heme.workflow.MAX_RECORDED_VALUE_BYTES` as JSON |
 | `ReplayDiverged { seq }` | `AGENT_REPLAY_DIVERGED` | `Internal` | `500` | The journal holds something else than this loop would do next. Nothing was executed or undone |
 | `JournalFailed { class }` | `AGENT_JOURNAL_FAILED` | *(per cause)* | *(per `class`)* | The journal is corrupt, full, unavailable, or another process owns it (`Conflict`). Nothing was undone |
+| `AdmissionRejected { class }` | `AGENT_ADMISSION_REJECTED` | *(per cause)* | *(per `class`)* | The limiter or quota given to `start_agent_workflow_aimd` / `_quota` refused the run. `Overloaded` is worth a retry |
 | `WorkflowStepLimit { max_steps }` | `AGENT_WORKFLOW_STEP_LIMIT` | `BudgetExceeded` | `429` | More tool calls than `WorkflowConfig.max_steps` |
 | `WorkflowNotRunnable { status }` | `AGENT_WORKFLOW_NOT_RUNNABLE` | `Conflict` | `409` | The workflow had already failed or been rolled back |
 | `CompensatedAfterFailure { compensated_steps, cause_class }` | `AGENT_COMPENSATED_AFTER_FAILURE` | *(preserved `cause_class`)* | *(per `cause_class`)* | A fatal error was followed by a rollback that undid `compensated_steps` tools. Check `workflow_run.status()`: `PartiallyCompensated` means other effects still stand |

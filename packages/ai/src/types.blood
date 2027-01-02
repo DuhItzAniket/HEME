@@ -175,6 +175,7 @@ priv fn check_tool_name_ai(name: str) fails { AiError } {
         | heme.agent.AgentError.DirectiveTooLarge { .. }
         | heme.agent.AgentError.ReplayDiverged { .. }
         | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.AdmissionRejected { .. }
         | heme.agent.AgentError.WorkflowStepLimit { .. }
         | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }

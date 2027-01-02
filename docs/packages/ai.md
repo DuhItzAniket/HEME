@@ -125,6 +125,7 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 | `MAX_WIRE_REQUEST_BYTES` | `u64` | `8_388_608` | Maximum encoded request body. |
 | `MAX_TOOL_CALLS_PER_RESPONSE` | `u64` | `32` | Maximum tool calls accepted in a single `ChatResponse`. |
 | `DEFAULT_MAX_FAILOVER_ATTEMPTS` | `u64` | `3` | Default maximum attempts (initial + failovers) per `complete_resilient` call. |
+| `DEFAULT_MIN_JUDGED_TIMEOUT_NS` | `u64` | `500_000_000` | Default `RouterConfig.min_judged_timeout_ns` (0.5 s). |
 | `MAX_FAILOVER_ATTEMPTS_CEILING` | `u64` | `16` | Hard ceiling on `RouterConfig.max_failover_attempts`. |
 
 ### 5.2 Errors (`packages/ai/src/error.blood`)
@@ -219,9 +220,18 @@ flowchart LR
 | `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`, `BudgetExceeded` | bad key, no credit, unknown model | yes | failure | unchanged |
 | `InvalidInput`, `Cancelled` | malformed request, caller gone | no | unchanged | unchanged |
 
+Two kinds of `Transient`, `Timeout` or `Overloaded` failure move on to the next provider but leave breaker and limit unchanged:
+
+- The call ran until the completion's deadline and had less than `RouterConfig.min_judged_timeout_ns` (default 0.5 s). Callers in a hurry must not take a healthy provider away from everyone. Raise it if callers with deadlines of a few seconds share the router with patient ones, but keep it well below your usual deadline: otherwise a provider that hangs is never noticed and may get most requests.
+- The callback's error has `FaultOrigin.Local`: a limit in this process refused the call, for example `heme.vascular.VascularError.ConcurrencyLimited`. `AiError.Overloaded` and `RateLimited`, the router's own limits, are `Local` too. This works with the wrappers below and with `AttemptOutcome.from_result`.
+
+Report a cancelled call as `Cancelled`, not as a broken connection. Otherwise the next provider is called for nobody, and `heme.agent` rolls back a run it could have continued.
+
 If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, or the provider is blamed. A provider is tried once per completion. When the completion ends without an answer, the error is `ProviderFailed` with the last class if every provider that could serve the request was asked and each refused for good. Otherwise it is `AllProvidersExhausted`: a failure was worth a retry, or a provider was not asked because its breaker is open or the failover limit was reached.
 
 **Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout.
+
+**Over `heme.vascular`.** Use one client per provider with `max_attempts: 1`, so that only the router fails over, and pass a `RequestContext` with the completion's deadline. Register the provider's origin as the endpoint and send its path as the request path. `heme.vascular` returns 429 and 5xx as errors without the body, so a provider that is out of credit (429 with `insufficient_quota`) looks overloaded. To tell them apart, call `classify_error` inside an `execute_with_transport` callback and return `TransportError.endpoint_fault(class, ...)`.
 
 **Concurrency.** The limit starts at 16, grows by one per answer up to 128, and shrinks when a provider reports overload, fails or times out. Duration counts as overload only above 10 minutes, because a long answer takes long on an idle provider too; set `aimd_cfg.rtt_threshold_ns` lower if all your answers are short.
 

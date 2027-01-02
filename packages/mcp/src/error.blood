@@ -113,7 +113,8 @@ pub fn McpError.code(e: McpError) -> str {
 /// Converts `e` into a secret-free cross-module `heme.core.HemeError`.
 pub fn McpError.to_heme_error(e: McpError, move detail: str) -> heme.core.HemeError {
     let code = McpError.code(e)
-    heme.core.HemeError.from_classified(e, move code, move detail)
+    let out = heme.core.HemeError.from_classified(e, move code, move detail)
+    if e is .RateLimited { retry_after_ns } { out.with_retry_after_ns(retry_after_ns) } else { out }
 }
 
 /// Converts `e` into a sanitized JSON-RPC 2.0 `jsonrpc.RpcError` suitable for `mcp.Session.reply_error`

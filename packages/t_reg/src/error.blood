@@ -52,6 +52,15 @@ impl heme.core.ClassifyError for TregError {
             .AttenuationWidening => .Forbidden
         }
     }
+
+    /// Limits of this process are `.Local`: hitting one says nothing about the service called.
+    fn fault_origin(e: TregError) -> heme.core.FaultOrigin {
+        if e is .LimitReached { .. } || e is .TenantRegistryFull { .. } {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
+        }
+    }
 }
 
 /// Stable machine-readable error code for `TregError`.
@@ -72,15 +81,7 @@ pub fn TregError.code(e: TregError) -> str {
 /// Converts a `TregError` into a canonical cross-module `heme.core.HemeError`.
 pub fn TregError.to_heme_error(e: TregError, move detail: str) -> heme.core.HemeError {
     let code = TregError.code(e)
-    let class = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.detailed(
-        class,
-        class.default_severity(),
-        class.default_origin(),
-        move code,
-        move detail,
-        .None,
-    )
+    heme.core.HemeError.from_classified(e, move code, move detail)
 }
 
 /// Compiler-enforced non-leakable concurrency lease minted by `AimdLimiter` or `VegasLimiter`.

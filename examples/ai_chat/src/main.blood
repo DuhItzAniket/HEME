@@ -40,8 +40,7 @@ priv fn call_provider(
     }
     let reply = match try http.HttpStream.open(hreq, transport) {
         .Ok(opened) => opened
-        // Another provider may be reachable.
-        .Err(_) => return heme.ai.AttemptOutcome.failed(.Transient, 0u64)
+        .Err(err) => return heme.ai.AttemptOutcome.failed(broken_call_class(err), 0u64)
     }
     defer http.HttpStream.close(move reply)
 
@@ -54,18 +53,36 @@ priv fn call_provider(
         return heme.ai.AttemptOutcome.failed(format.classify_error(status, body), 0u64)
     }
     let stream = heme.ai.WireStream.new(format)
+    let broken: Option<heme.core.ErrorClass> = .None
     while !stream.is_done() {
         let chunk = match try reply.next_chunk() {
             .Ok(.Some(bytes)) => bytes
-            // The body ended, or the connection broke: `outcome` knows if the answer is complete.
-            .Ok(.None) | .Err(_) => break
+            // `outcome` knows if the answer is complete.
+            .Ok(.None) => break
+            .Err(err) => {
+                broken = .Some(broken_call_class(err))
+                break
+            }
         }
         // A user interface would show the text of the parts this returns.
         if (try stream.push(chunk)) is .Err(_) {
             break
         }
     }
+    if broken == .Some(.Cancelled) {
+        return heme.ai.AttemptOutcome.failed(.Cancelled, stream.usage().total_tokens)
+    }
     stream.outcome(ep.model, heme.core.elapsed_ns(started, std.sys.Clock.now()))
+}
+
+/// Another provider may be reachable, unless nobody waits for the answer any more: a call that was
+/// cancelled says nothing about the provider and must not start the next one.
+priv fn broken_call_class(err: http.ClientError) -> heme.core.ErrorClass {
+    match err {
+        .Request { kind: .Cancelled, .. } => .Cancelled
+        .Request { kind: .Timeout { .. }, .. } => .Timeout
+        _ => .Transient
+    }
 }
 
 priv fn build_request(

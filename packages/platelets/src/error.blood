@@ -43,6 +43,16 @@ impl heme.core.ClassifyError for PlateletError {
             .CircuitOpen { .. } | .HalfOpenSaturated | .BulkheadFull { .. } | .RateLimited { .. } | .HedgeBudgetExhausted | .RegistryFull { .. } => .Overloaded
         }
     }
+
+    /// Limits of this process are `.Local`: hitting one says nothing about the service called.
+    fn fault_origin(e: PlateletError) -> heme.core.FaultOrigin {
+        match e {
+            .HalfOpenSaturated | .BulkheadFull { .. } | .RateLimited { .. } | .HedgeBudgetExhausted | .RegistryFull { .. } => .Local
+            .InvalidConfig | .Timeout { .. } | .Cancelled | .BulkheadClosed | .CircuitOpen { .. } => {
+                heme.core.ClassifyError.error_class(e).default_origin()
+            }
+        }
+    }
 }
 
 /// Stable machine-readable error code for `PlateletError`.
@@ -64,17 +74,9 @@ pub fn PlateletError.code(e: PlateletError) -> str {
 /// Converts a `PlateletError` into a cross-module `heme.core.HemeError`.
 pub fn PlateletError.to_heme_error(e: PlateletError, move detail: str) -> heme.core.HemeError {
     let code = PlateletError.code(e)
-    let retry_ms: Option<u64> = match e {
-        .CircuitOpen { retry_after_ns } | .RateLimited { retry_after_ns } => .Some(retry_after_ns / 1_000_000u64)
-        .InvalidConfig | .HalfOpenSaturated | .BulkheadFull { .. } | .BulkheadClosed | .Timeout { .. } | .Cancelled | .HedgeBudgetExhausted | .RegistryFull { .. } => .None
+    let out = heme.core.HemeError.from_classified(e, move code, move detail)
+    match e {
+        .CircuitOpen { retry_after_ns } | .RateLimited { retry_after_ns } => out.with_retry_after_ns(retry_after_ns)
+        .InvalidConfig | .HalfOpenSaturated | .BulkheadFull { .. } | .BulkheadClosed | .Timeout { .. } | .Cancelled | .HedgeBudgetExhausted | .RegistryFull { .. } => out
     }
-    let class = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.detailed(
-        class,
-        class.default_severity(),
-        class.default_origin(),
-        move code,
-        move detail,
-        retry_ms,
-    )
 }

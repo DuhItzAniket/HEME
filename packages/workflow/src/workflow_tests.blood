@@ -178,6 +178,8 @@ test "workflow_error ClassifyError mapping, codes, HemeError conversion, and con
     assert e_adm.code() == "WF_ADMISSION_REJECTED"
 
     let he = e_dl.to_heme_error("workflow exceeded deadline")
+    let full = WorkflowError.AdmissionRejected { cause: .LimitReached { limit: 1u64, in_flight: 1u64 } }
+    assert full.to_heme_error("limiter full").origin == .Local
     assert he.class == .Timeout && he.http_status() == 408u16 && he.code == "WF_DEADLINE_EXCEEDED"
 
     // Config validation rejections

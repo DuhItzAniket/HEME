@@ -221,6 +221,9 @@ test "capillary_error ClassifyError mapping, HTTP status codes, and Retry-After 
     assert rl_resp.header("Retry-After") == .Some("2")
     let rl_heme = rl_err.to_heme_error("slow down")
     assert rl_heme.retry_after_ms == .Some(1_500u64)
+    // More than the burst allows at once: waiting does not help.
+    let never = CapillaryError.RateLimited { code: "NEU_RATE_LIMITED", detail: "slow down", retry_after_ns: std.u64.MAX }
+    assert never.to_heme_error("slow down").retry_after_ms == .None
 
     let herr = CapillaryError.EgressDenied { code: "CAP_HOST_DENIED", detail: "blocked" }.to_heme_error("ssrf")
     assert herr.code == "CAP_HOST_DENIED" && herr.http_status() == 403u16
