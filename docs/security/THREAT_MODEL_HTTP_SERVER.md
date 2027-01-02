@@ -50,7 +50,7 @@ Headers a trusted proxy must remove from client requests before it sets its own:
 | **T-HTTP-09** | H3 acts on another tenant | E | `heme.immune` denies by default and compares tenants | end-to-end: `cross_tenant_status` |
 | **T-HTTP-10** | H3 makes the service call an internal address | S, I | `authorize_egress_in_ctx` checks the policy and the `NetScope` | end-to-end: `ssrf_blocked_status` |
 | **T-HTTP-11** | H4: one dead backend keeps being chosen because it fails fast, and its failures block the healthy ones | D | One breaker per endpoint; failing endpoints leave rotation and are probed; an empty endpoint set opens no breaker | `capillary`: "EDGE-01 ..." (two tests), "EDGE-16 ..." |
-| **T-HTTP-12** | H1 opens connections and sends nothing, one byte at a time, or a request now and then, to keep the workers from others | D | `ServeLimits` ends idle connections after 5 s, stalled requests after 2 s and every connection after 60 s by default. **Partial:** see section 5 | `capillary`: "serve_connection frees the task ...", "one client cannot keep a task ..." |
+| **T-HTTP-12** | H1 opens connections and sends nothing, one byte at a time, or a request now and then, to keep the workers from others | D | `ServeLimits` ends idle connections after 5 s, stalled requests after 2 s and every connection after the answer under way at 60 s by default. **Partial:** see section 5 | `capillary`: "serve_connection frees the task ...", "one client cannot keep a task ..." |
 | **T-HTTP-15** | H1 opens connections and aborts them at once, so that accepting fails until the service gives up | D | `accept_next` outlasts any number of failed accepts; only an unusable listener ends it | `capillary`: "accept_next survives clients that vanish ..." |
 | **T-HTTP-13** | A restart cuts off requests that are being worked on | D | On a signal: no new connections, requests under way are answered, `drain_ms` bounds the wait | `capillary`: "a stopping server ..."; end-to-end: `in_flight_status`, `unfinished` |
 
@@ -58,7 +58,7 @@ Headers a trusted proxy must remove from client requests before it sets its own:
 
 ## 5. What Is Not Covered
 
-- **Connection floods.** There is no limit on connections per address. With `n` workers, `n` connections occupy all of them: for up to `idle_ms` if they are silent, and for up to `max_conn_ms` if they send a request now and then. A client can connect again, but then it waits in the backlog behind the others. Put a reverse proxy that limits connections in front of a public service.
+- **Connection floods.** There is no limit on connections per address. With `n` workers, `n` connections occupy all of them: for up to `idle_ms` if they are silent, and for up to `max_conn_ms` plus one last exchange if they send a request now and then. A client can connect again, but then it waits in the backlog behind the others. Put a reverse proxy that limits connections in front of a public service.
 - **Many addresses.** A limit per address does little against an attacker with many of them. Once `max_clients` entries are in use and none has refilled, new clients get `429`.
 - **TLS and HTTP/2.** `serve_connection` speaks plain HTTP/1.1. Blood's own TLS is unaudited and not for production ([ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md)).
 - **Checking the proxy.** `trust_proxy_headers: true` trusts every connection. It does not compare the peer with a list of proxies; the network has to enforce that.
