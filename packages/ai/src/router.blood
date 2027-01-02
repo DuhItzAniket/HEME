@@ -179,6 +179,11 @@ pub struct RouterConfig {
     pub failover_budget_capacity: u64 = 100u64
     pub failover_cost: u64 = 10u64
     pub json_guard: heme.neutrophil.JsonGuardConfig = strict_ai_json_guard()
+    /// How long a healthy provider may need. If a caller's deadline leaves an attempt less than this,
+    /// running out of it is not held against the provider: otherwise a few callers with tiny
+    /// deadlines would open its breaker for everybody. Keep it below the deadline of an ordinary
+    /// request, or a provider that hangs is never taken out of rotation.
+    pub fair_attempt_ns: u64 = 10_000_000_000u64
 }
 
 /// Returns a validated default `RouterConfig`.
@@ -200,6 +205,7 @@ pub fn RouterConfig.validate(cfg: RouterConfig) fails { AiError } {
         || cfg.failover_budget_capacity == 0u64
         || cfg.failover_cost == 0u64
         || cfg.failover_cost > cfg.failover_budget_capacity
+        || cfg.fair_attempt_ns == 0u64
     {
         fail AiError.InvalidConfig
     }
@@ -895,12 +901,35 @@ pub fn ProviderRouter.begin(
     }
 }
 
+/// Whether an attempt that began at `started_ns` and failed at `now_ns` ended because the caller's
+/// deadline left it less time than `fair_ns`. Cutting off a stream shows as `.Transient`.
+priv fn cut_short_by_caller(
+    class: heme.core.ErrorClass,
+    deadline_ns: Option<u64>,
+    started_ns: u64,
+    now_ns: u64,
+    fair_ns: u64,
+) -> bool {
+    if class != .Timeout && class != .Transient {
+        return false
+    }
+    match deadline_ns {
+        .Some(dl) => {
+            let given = heme.core.remaining_ns(started_ns, dl)
+            // An HTTP timeout set from the time left may end slightly before the deadline itself.
+            given < fair_ns && heme.core.elapsed_ns(started_ns, now_ns) >= given - given / 10u64
+        }
+        .None => false
+    }
+}
+
 /// Accounts for `attempt` at `now_ns`: bills its tokens, gives back the rest of the reservation, the
 /// concurrency slot and the breaker ticket, and says whether the completion is done.
 ///
 /// An answer is billed whatever becomes of it, and returned even if the deadline has passed or the
 /// budget is overdrawn: it is paid for. One that fails `ChatResponse.validate` ends the completion
-/// with that error, without counting against the provider's breaker.
+/// with that error, without counting against the provider's breaker. Neither does a call that the
+/// caller's own deadline cut short (`RouterConfig.fair_attempt_ns`).
 ///
 /// Fails `InvalidRequest` without billing anything if another router made `attempt`.
 pub fn ProviderRouter.finish(
@@ -959,6 +988,10 @@ pub fn ProviderRouter.finish(
                 // This provider's key, quota or model is at fault, not its load.
                 .Unauthorized | .Forbidden | .NotFound | .Conflict | .BudgetExceeded => {
                     let _ = r.breakers.record_failure(id, move ticket, now_ns)
+                    r.limiter.cancel(move slot)
+                }
+                _ if cut_short_by_caller(class, c.deadline_ns, started_at_ns, now_ns, r.cfg.fair_attempt_ns) => {
+                    r.breakers.record_ignored(id, move ticket)
                     r.limiter.cancel(move slot)
                 }
                 .Transient | .Timeout | .Overloaded | .Internal => {

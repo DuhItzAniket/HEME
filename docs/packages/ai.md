@@ -221,7 +221,7 @@ flowchart LR
 
 If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, or the provider is blamed. A provider is tried once per completion. When the completion ends without an answer, the error is `ProviderFailed` with the last class if every provider that could serve the request was asked and each refused for good. Otherwise it is `AllProvidersExhausted`: a failure was worth a retry, or a provider was not asked because its breaker is open or the failover limit was reached.
 
-**Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout.
+**Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout. A call that ends in `Timeout` or `Transient` because the caller's deadline left it less than `RouterConfig.fair_attempt_ns` (10 s) counts neither against the breaker nor against the concurrency limit; otherwise a client that asks for 1 ms could take a healthy provider away from everybody. Set it below the deadline your requests normally have, or a provider that hangs stays in rotation.
 
 **Concurrency.** The limit starts at 16, grows by one per answer up to 128, and shrinks when a provider reports overload, fails or times out. Duration counts as overload only above 10 minutes, because a long answer takes long on an idle provider too; set `aimd_cfg.rtt_threshold_ns` lower if all your answers are short.
 
