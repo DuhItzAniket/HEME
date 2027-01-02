@@ -1,0 +1,17 @@
+/// A complete LLM call over HTTP with `heme.ai`, against fake providers on this machine: routing,
+/// failover, the Chat Completions and Messages codecs, streaming, and a tool call and its result.
+/// It opens a loopback port and never contacts anything else.
+Package {
+    name: "heme.ai_chat"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.ai_chat.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.ai", source: .Path { path: "../../packages/ai" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: []
+}

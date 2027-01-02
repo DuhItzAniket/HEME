@@ -1,0 +1,13 @@
+namespace heme.ai_chat
+
+test "the chat fails over, calls the tool and returns the streamed answer over real HTTP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert run_demo()? == ChatReport {
+            tool_called: "get_weather",
+            answer: "It is snowing in Oslo at -4 C.",
+            served_by: "fake-anthropic",
+            failovers: 2u64,
+            tokens: 150u64,
+        }
+    }
+}
