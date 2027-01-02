@@ -35,7 +35,7 @@ Project HEME enforces a strict **Four-Tier Build-vs-Integrate Governance Policy*
      - `heme.observability` wraps `std.Log` + `pkg/log` + `pkg/metrics` + `pkg/otel*` (+ `heme.plasma` auto-correlation, PII scrubbing, shutdown flush)
      - `heme.test` extends `std.test` + `std.tape` + `std.sim` + `pkg/verify` (reusable HEME test layers/fixtures only)
      - `heme.capillary` adapts `pkg/http`, `pkg/jsonrpc`, and `pkg/grpc` (+ unified middleware stack, JSON-RPC transports, gRPC interceptors)
-     - `heme.vascular` adapts `pkg/pool`, `pkg/http`, `pkg/grpc`, `pkg/redis`, and `pkg/tls/awslc` (+ pooled health-checked connections & graceful drain)
+     - `heme.vascular` adapts `pkg/http` (which pools its own sockets) and adds failover, deadlines, an outbound allowlist & graceful drain. gRPC and Redis adapters were planned and not built
      - `heme.mcp` hardens Blood's 10 official `pkg/mcp*` packages (+ `heme.capabilities` tool sandboxing, `heme.neutrophil` arg validation, `heme.t_reg` budgets, `heme.agent` bridge)
 3. **Tier 3 — Build Clean-Room in HEME Core & Ecosystem (`Build in HEME Phase 3/4`):**
    - HEME invests engineering effort exclusively in **verified ecosystem whitespace** absent from Blood `std/` and `pkg/`:

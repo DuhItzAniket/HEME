@@ -1,10 +1,18 @@
-# Project HEME — Phased Engineering Roadmap
+# HEME roadmap
 
-> **Baseline Date:** `2026-12-31`  
-> **Pinned Initial Toolchain:** `blood 0.0.28 (#905363dd, store vintage #b6a0044a)` (`anomalyco/blood` HEAD audited: `21d581434330118224b79965428f99f74b286491`)  
-> **Governance Principle:** Every phase has concrete, empirically verifiable **Exit Criteria**. No phase advances until all exit gates pass independent verification and CI checks.
+## Now
+
+HEME has 27 libraries and no release. The work ahead is depth, not more packages: port to Blood 0.0.30, run `heme.ai` against a real provider, tag a first version, and get an outside security review. [NEXT_TASKS.md](./docs/project/NEXT_TASKS.md) has the order and the details.
+
+## Later
+
+Ideas, none of them started: retrieval (`heme.rag`), anomaly detection (`heme.dendritic`), automatic tuning (`heme.homeostasis`), mTLS workload identity (`heme.nk`, needs client certificates in Blood's TLS package).
 
 ---
+
+# History
+
+What follows is the plan and log of the phases up to 2027-01-01, kept as written. Counts, benchmark figures and "complete" labels describe their date. "Independent" reviews were done by AI agents. An audit on 2027-01-02 found that several finished items did not work as described, among them external installs, durable workflows, the networked LLM client and the HTTP connection pool; [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) section 4 lists them.
 
 ## Phase Overview
 

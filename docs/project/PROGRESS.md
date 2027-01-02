@@ -1,8 +1,6 @@
 # Project HEME — Progress Log
 
-> **Last updated:** 2027-01-01
-> **Current Phase:** Wave 7 — **Complete 25/25 Architecture Ecosystem & Static Docs Site (`feat/wave7-complete-ecosystem`, PR #9 Gate Next)** — **25/25 pure-Blood library packages** (18 strictly `caps: []`), **5 runnable examples**, **3 E2E/integration/black-box suites** (extended 25-lib `tests/blackbox_audit`), **3 benchmark suites** (**43/43** published clean-Clang Linux benchmarks + **6** release binary sizes), Blood-themed static docs site (`site/` + `tools/build_docs_site.py`) = **36 workspace packages, `349/349` tests, `144/144` 12-pkg pure VM, `0` lint findings, `26` resolved bugs (`0` open)** (`main` merged at `b81a40c` PR #8)
-> **Repository Root:** `c:\Users\Luikz\Downloads\HEME` (Git branch: `feat/wave7-complete-ecosystem`; `main` merged & pushed to `origin/main` at `b81a40c` PR #8)
+> **This is a historical log** up to 2027-01-01, kept as written. Reviews it calls "independent" were done by AI agents. For the present, read [IMPLEMENTATION_STATUS.md](./IMPLEMENTATION_STATUS.md) and [NEXT_TASKS.md](./NEXT_TASKS.md).
 
 ---
 
@@ -24,17 +22,17 @@ All measurements were executed directly on the local Windows workstation on 2026
 | **Shell** | Windows PowerShell | Verified | `5.1.26100.10248` | ExecutionPolicy `Undefined` (default Restricted); `pwsh` (PowerShell 7) not installed |
 | **VCS** | Git | Verified | `git version 2.55.0.windows.3` | `C:\Program Files\Git\cmd\git.exe`; repo-local `core.autocrlf=false`, `core.eol=lf` configured in HEME |
 | **GitHub CLI** | `gh` | Verified | `gh version 2.102.0 (2026-09-30)` | `C:\Program Files\GitHub CLI\gh.exe`; authenticated to `github.com` (`repo`, `workflow`, `project`, `read:org`, `gist` scopes; HTTPS) |
-| **Blood Toolchain** | `blood` & `bdev` | **Verified (Installed)** | `blood 0.0.28 (#905363dd, store vintage #b6a0044a)` | `C:\Users\Luikz\AppData\Local\Programs\Blood\bin\blood.exe` (`bdev.exe` alongside); added `%LOCALAPPDATA%\Programs\Blood\bin` to `HKCU\Environment\Path` (`REG_EXPAND_SZ`) |
+| **Blood Toolchain** | `blood` & `bdev` | **Verified (Installed)** | `blood 0.0.28 (#905363dd, store vintage #b6a0044a)` | `%USERPROFILE%\AppData\Local\Programs\Blood\bin\blood.exe` (`bdev.exe` alongside); added `%LOCALAPPDATA%\Programs\Blood\bin` to `HKCU\Environment\Path` (`REG_EXPAND_SZ`) |
 | **LLVM / Clang** | `clang`, `lld-link`, `wasm-ld` | **Verified (Warning on `-O2`/`-O3`)** | `clang version 23.1.2`, `LLD 23.1.2` (`85ac56026243...`) | `C:\Program Files\LLVM\bin\` (not on `PATH`, auto-discovered by `blood.exe`). Triggers Blood warning on `-O2`/`-O3` loop vectorization — see [BLOCKERS.md](BLOCKERS.md) (`BLK-001`) |
 | **MSVC / Windows SDK** | Visual Studio Build Tools 2022 | Verified | `17.14.37710.0` (`VC.Tools.x86.x64` installed) + Windows SDK `10.0.26100.0` | `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` (provides UCRT/import libs; its `VC\Tools\Llvm` folder has `clang-format`/`clang-tidy` only, no `clang.exe`) |
-| **Rust** | `rustc`, `cargo`, `rustup` | Verified | `rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0`, `rustup 1.29.1` | `C:\Users\Luikz\.cargo\bin\` (active `stable-x86_64-pc-windows-msvc`, plus `nightly`, `1.88`, `1.89`) |
+| **Rust** | `rustc`, `cargo`, `rustup` | Verified | `rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0`, `rustup 1.29.1` | `%USERPROFILE%\.cargo\bin\` (active `stable-x86_64-pc-windows-msvc`, plus `nightly`, `1.88`, `1.89`) |
 | **Build Helpers** | CMake, Ninja | Verified | `cmake 4.4.3`, `ninja 1.13.2` | `C:\Program Files\CMake\bin\cmake.exe`, WinGet Ninja package |
 | **Scripting / Web** | Python, Node.js | Verified | `Python 3.11.9`, `Node v25.9.0` | `npm.ps1` blocked by PS5.1 execution policy (`npm.cmd` unaffected if needed) |
 | **Containers** | Docker Desktop | Verified (Running) | `Docker 29.8.2` (`ServerVersion=29.8.2`, `OSType=linux`) | Viable Linux container parity fallback for cross-platform CI testing |
 | **WSL2** | Ubuntu (WSL 2) | Degraded / Unhealthy | Registered (`Ubuntu`, WSL 2) | Startup fails with `Wsl/Service/WSAETIMEDOUT` & systemd user session error; unnecessary given native Windows `blood.exe` + Docker Linux |
 | **Absent Tools** | `go`, `gcc`/`mingw`, `make`, `pwsh`, `choco`, `scoop` | Not Installed | — | Not required for native Blood development on Windows (`winget` is available) |
 
-> **Session `PATH` Note:** `%LOCALAPPDATA%\Programs\Blood\bin` was written cleanly to `HKCU\Environment\Path` (preserving `REG_EXPAND_SZ`). New user shells inherit `blood` on `PATH` automatically; processes already running prior to installation should invoke `C:\Users\Luikz\AppData\Local\Programs\Blood\bin\blood.exe` directly until restarted.
+> **Session `PATH` Note:** `%LOCALAPPDATA%\Programs\Blood\bin` was written cleanly to `HKCU\Environment\Path` (preserving `REG_EXPAND_SZ`). New user shells inherit `blood` on `PATH` automatically; processes already running prior to installation should invoke `%USERPROFILE%\AppData\Local\Programs\Blood\bin\blood.exe` directly until restarted.
 
 ---
 
@@ -50,8 +48,8 @@ All measurements were executed directly on the local Windows workstation on 2026
     - Expected: `096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b`
     - Actual:   `096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b` (**MATCH**)
   - **Archive contents verified:** `bin\blood.exe` (49,338,288 bytes), `bin\bdev.exe` (7,275,440 bytes), `share\blood\std-store`, `share\blood\guide`, `share\blood\migrations`, `share\blood\skill`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, `UNICODE-LICENSE.txt`, `uninstall.ps1`.
-- **Installed location:** `C:\Users\Luikz\AppData\Local\Programs\Blood\` (official Windows per-user root documented in `docs/windows-bootstrap.md`).
-- **Scratch verification sandbox (kept completely outside `c:\Users\Luikz\Downloads\HEME`):** `C:\Users\Luikz\.gemini\antigravity\brain\08255727-afc2-48d0-8e95-efb274ca5e6a\scratch\toolchain-probe\`.
+- **Installed location:** `%USERPROFILE%\AppData\Local\Programs\Blood\` (official Windows per-user root documented in `docs/windows-bootstrap.md`).
+- **Scratch verification sandbox (kept completely outside `<repo>`):** `%USERPROFILE%\.gemini\antigravity\brain\08255727-afc2-48d0-8e95-efb274ca5e6a\scratch\toolchain-probe\`.
 
 ### 3.2 Verified Command Execution Matrix
 
@@ -85,7 +83,7 @@ All probe projects (`hello-probe`, `ws-probe`, `heme-smoke`) were created and ex
 
 | Date | Milestone | Outcome | Evidence / Notes |
 |---|---|---|---|
-| 2026-12-31 | Git repository initialized | Completed | `git init -b main` in `c:\Users\Luikz\Downloads\HEME`; repo-local `core.autocrlf=false`, `core.eol=lf` configured; no commits created yet pending Phase 0 approval |
+| 2026-12-31 | Git repository initialized | Completed | `git init -b main` in `<repo>`; repo-local `core.autocrlf=false`, `core.eol=lf` configured; no commits created yet pending Phase 0 approval |
 | 2026-12-31 | Root `.gitignore` created | Completed | Covers Blood artifacts (`.blood/`, `.blood-db/`, `target/`, `std-store/`, `*.db*`), native/WASM build outputs, OS/IDE junk, and secrets/env files |
 | 2026-12-31 | Host environment & GitHub auth audited | Completed | Recorded exact versions for Git, LLVM/Clang, VS 2022 Build Tools + Windows SDK, Rust, CMake, Ninja, Python, Node, Docker, WSL2, and authenticated `gh` CLI |
 | 2026-12-31 | Blood `v0.0.28` installed & verified natively on Windows | Completed | SHA-256 verified, installed to `%LOCALAPPDATA%\Programs\Blood`, verified end-to-end across native x86_64 (`--dev` and `--release`), `wasm32-wasip1`, testing/linting, and `blood pkg add` |

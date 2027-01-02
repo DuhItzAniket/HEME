@@ -136,7 +136,7 @@ flowchart TB
     end
 
     subgraph L3["Layer 3 — Intelligence & Hardened Agent Integrations (Phase 4)"]
-        ai["heme.ai\nUnified LLM SDK & JsonSchema"]
+        ai["heme.ai\nLLM routing & wire formats"]
         mcp["heme.mcp\nHardened Security Wrapper over pkg/mcp*"]
         agent["heme.agent\nSandboxed Agent Step Runtime"]
     end
@@ -152,10 +152,10 @@ flowchart TB
 | Domain | Phase 3 Core & Flagship | Phase 4 Build (New) | Phase 4 Integrate / Extend Blood `pkg/*` | Phase 6+ Deferred | Explicitly Excluded |
 |---|---|---|---|---|---|
 | **A. Core Foundation** | `heme.core`, `heme.capabilities`, `heme.lifecycle` | — | `heme.config` (`pkg/config`), `heme.observability` (`std.Log`/`pkg/log`/`metrics`/`otel*`), `heme.test` (`std.test`/`sim`/`verify`) | — | Upstream `blood fmt`/`doc`/`lsp` |
-| **B. Transport & Communication** | `heme.plasma` | `heme.rbc`, `heme.chemokine` | `heme.vascular` (`pkg/pool`/`http`/`grpc`/`redis`/`tls.awslc`), `heme.capillary` (`pkg/http`/`jsonrpc`/`grpc`) | `heme.endothelium`, `heme.lymph` | Compression (`std.compress`/`pkg/*`), raw JSON/serialization (`std.json`/`pkg/*`), `arteries`/`veins` |
+| **B. Transport & Communication** | `heme.plasma` | `heme.rbc`, `heme.chemokine` | `heme.vascular` (`pkg/http`), `heme.capillary` (`pkg/http`/`jsonrpc`/`grpc`) | `heme.endothelium`, `heme.lymph` | Compression (`std.compress`/`pkg/*`), raw JSON/serialization (`std.json`/`pkg/*`), `arteries`/`veins` |
 | **C. Immunity & Security** | — | `heme.immune`, `heme.neutrophil`, `heme.macrophage`, `heme.antibody`, `heme.complement` | — *(integrates `pkg/ratelimit`, `pkg/jwt`, `crypto.awslc`)* | `heme.dendritic`, `heme.nk` *(gated on mTLS)*, `heme.thymus` | `heme.wbc` (duplicate of `heme.immune`), bespoke crypto/TLS |
 | **D. Coordination & Governance** | — | `heme.t_reg`, `heme.workflow` | — *(persists via `pkg/kv`/`pkg/sql`)* | `heme.t_helper`, `heme.t_cytotoxic`, `heme.t_memory` | — |
-| **E. Resilience** | `heme.platelets` | `heme.coagulation` | — *(composes `pkg/schedule`, `pkg/ratelimit`, `pkg/pool`)* | `heme.homeostasis`, `heme.spleen` | `heme.hemostasis` (collision with `homeostasis`) |
+| **E. Resilience** | `heme.platelets` | `heme.coagulation` | — *(composes `pkg/schedule`, `pkg/ratelimit`)* | `heme.homeostasis`, `heme.spleen` | `heme.hemostasis` (collision with `homeostasis`) |
 | **F. Intelligence & Integrations** | — | `heme.ai`, `heme.agent` | `heme.mcp` *(security/budget wrapper over Blood's 10 `pkg/mcp*`)* | `heme.memory`, `heme.rag` | CLI/TUI/GUI (`std.cli`/`pkg/tui`/`pkg/ui`) |
 
 ---

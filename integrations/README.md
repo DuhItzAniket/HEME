@@ -17,7 +17,7 @@ All active `.Blood` integrations below are pinned with 64-hex BLAKE3 digests in 
 
 ### Verifying the Official `pkg/http` Reference Service
 
-Run the deterministic, zero-socket `heme.http_service` showcase (no listening sockets or wall-clock `sleep()`):
+`heme.http_service` opens real loopback sockets, checks its own answers and exits. `--serve` keeps it running:
 
 ```bash
 blood check examples/http_service
