@@ -11,8 +11,8 @@ namespace heme.mcp
 /// Maximum number of distinct MCP tools registered in a single `McpToolRegistry`.
 pub const MAX_MCP_TOOLS: u64 = 256u64
 
-/// Maximum UTF-8 byte length permitted for an MCP tool name.
-pub const MAX_MCP_TOOL_NAME_BYTES: u64 = 64u64
+/// Maximum byte length permitted for an MCP tool name, as the MCP specification recommends.
+pub const MAX_MCP_TOOL_NAME_BYTES: u64 = 128u64
 
 /// Maximum UTF-8 byte length permitted for an MCP call identifier.
 pub const MAX_MCP_CALL_ID_BYTES: u64 = 128u64
@@ -50,6 +50,8 @@ pub enum McpError {
     ToolNotRegistered
     /// Inbound tool arguments or call identifier failed JSON-bomb, size, or control-byte checks.
     InputUnsafe
+    /// The arguments are well-formed JSON but do not match the tool's registered input schema.
+    ArgumentsInvalid { fault: McpArgumentFault }
     /// Per-client token-bucket `BoundaryRateGuard` denied the request.
     RateLimited { retry_after_ns: u64 }
     /// Per-client rate-limiter registry reached its configured `max_clients` HashDoS ceiling.
@@ -68,14 +70,14 @@ pub enum McpError {
     BudgetExhausted
     /// `heme.t_reg.QuotaGovernor` rejected tenant concurrency or cost-unit admission.
     QuotaExceeded
-    /// Verified tool handler failed during execution (all acquired leases were refunded).
+    /// The tool handler ran and failed. Its call, argument bytes and tenant cost stay charged.
     ToolExecutionFailed
 }
 
 impl heme.core.ClassifyError for McpError {
     fn error_class(e: McpError) -> heme.core.ErrorClass {
         match e {
-            .InvalidConfig | .ProtocolError | .InputUnsafe => .InvalidInput
+            .InvalidConfig | .ProtocolError | .InputUnsafe | .ArgumentsInvalid { .. } => .InvalidInput
             .PrincipalMissing => .Unauthorized
             .AccessDenied | .TenantMismatch | .CapabilityDenied => .Forbidden
             .ToolNotRegistered => .NotFound
@@ -94,6 +96,7 @@ pub fn McpError.code(e: McpError) -> str {
         .ProtocolError => "MCP_PROTOCOL_ERROR"
         .ToolNotRegistered => "MCP_TOOL_NOT_REGISTERED"
         .InputUnsafe => "MCP_INPUT_UNSAFE"
+        .ArgumentsInvalid { .. } => "MCP_ARGUMENTS_INVALID"
         .RateLimited { .. } => "MCP_RATE_LIMITED"
         .ClientRegistryFull { .. } => "MCP_CLIENT_REGISTRY_FULL"
         .DeadlineExceeded => "MCP_DEADLINE_EXCEEDED"
@@ -115,16 +118,21 @@ pub fn McpError.to_heme_error(e: McpError, move detail: str) -> heme.core.HemeEr
 
 /// Converts `e` into a sanitized JSON-RPC 2.0 `jsonrpc.RpcError` suitable for `mcp.Session.reply_error`
 /// without leaking internal paths, secrets, or stack traces.
+///
+/// `reply_to_session` does not use this for `ToolExecutionFailed` and `ArgumentsInvalid`: see
+/// `McpError.to_tool_result`.
 pub fn McpError.to_rpc_error(e: McpError) -> jsonrpc.RpcError {
     match e {
-        .InvalidConfig | .ProtocolError | .InputUnsafe => jsonrpc.RpcError {
+        .InvalidConfig | .ProtocolError | .InputUnsafe | .ArgumentsInvalid { .. } => jsonrpc.RpcError {
             code: -32602i32,
             message: "invalid MCP tool request",
             data: .None,
         }
         .ToolNotRegistered => jsonrpc.RpcError {
-            code: -32601i32,
-            message: "MCP tool is not registered",
+            // The MCP specification and `pkg/mcp` report an unknown tool as invalid params. Method
+            // not found would say that the server has no `tools/call`.
+            code: -32602i32,
+            message: "unknown MCP tool",
             data: .None,
         }
         .PrincipalMissing => jsonrpc.RpcError {
@@ -152,5 +160,24 @@ pub fn McpError.to_rpc_error(e: McpError) -> jsonrpc.RpcError {
             message: "MCP tool execution failed",
             data: .None,
         }
+    }
+}
+
+/// The `isError: true` tool result for a failure the model can react to, or `.None` for errors
+/// that must stay protocol errors.
+///
+/// The MCP specification asks for tool failures and input validation errors inside the result, so
+/// that the model sees them and can correct itself. Security denials, limits and unknown tools are
+/// not the tool's own errors. The text is fixed and never holds handler or argument data; a handler
+/// with something useful to say returns `.Ok(mcp.Tool.Result.error(message))` itself.
+pub fn McpError.to_tool_result(e: McpError) -> Option<mcp.Tool.Result> {
+    match e {
+        .ToolExecutionFailed => .Some(mcp.Tool.Result.error("the tool failed"))
+        .ArgumentsInvalid { fault } => .Some(mcp.Tool.Result.error(
+            std.text.concat("invalid arguments: ", fault.message()),
+        ))
+        .InvalidConfig | .ProtocolError | .ToolNotRegistered | .InputUnsafe | .RateLimited { .. }
+        | .ClientRegistryFull { .. } | .DeadlineExceeded | .PrincipalMissing | .AccessDenied
+        | .TenantMismatch | .CapabilityDenied | .BudgetExhausted | .QuotaExceeded => .None
     }
 }

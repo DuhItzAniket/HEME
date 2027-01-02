@@ -8,12 +8,9 @@
 /// advertised or invoked (`INV-MCP-01`, `INV-MCP-02`).
 namespace heme.mcp
 
-priv fn is_tool_name_start(b: u8) -> bool {
-    b >= 'a' && b <= 'z'
-}
-
-priv fn is_tool_name_body(b: u8) -> bool {
+priv fn is_tool_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
         || (b >= '0' && b <= '9')
         || b == '.'
         || b == '_'
@@ -24,17 +21,15 @@ priv fn is_visible_ascii(b: u8) -> bool {
     b >= 0x21u8 && b <= 0x7Eu8
 }
 
-/// Validates an MCP tool name (`1..=64` lowercase ASCII `[a-z][a-z0-9._-]*`). Zero allocations.
+/// Validates an MCP tool name by the MCP specification's rule: `1..=128` bytes of
+/// `[A-Za-z0-9._-]`. Names are case-sensitive. Zero allocations.
 pub fn validate_mcp_tool_name(name: str) fails { McpError } {
     let n = name.len()
     if n == 0u64 || n > MAX_MCP_TOOL_NAME_BYTES {
         fail McpError.InvalidConfig
     }
-    if !is_tool_name_start(name.byte(0u64)) {
-        fail McpError.InvalidConfig
-    }
-    for i in 1u64..n {
-        if !is_tool_name_body(name.byte(i)) {
+    for i in 0u64..n {
+        if !is_tool_name_byte(name.byte(i)) {
             fail McpError.InvalidConfig
         }
     }
@@ -55,6 +50,9 @@ pub fn validate_call_id(call_id: str) fails { McpError } {
 
 /// Returns hardened official `mcp.InputLimits` strictly tighter than `pkg/mcp` defaults
 /// (`16` requests, `256` B keys, `8 KiB` request state, `2 KiB` elicitation URLs).
+///
+/// Pass them to the `pkg/mcp` functions that take limits, such as `mcp.decode_input_responses`.
+/// Neither `McpGuard` nor `mcp.Session` can be configured with them.
 pub fn strict_input_limits() -> mcp.InputLimits {
     mcp.InputLimits {
         max_requests: 16u64,
@@ -114,6 +112,34 @@ pub fn strict_line_framer(max_line_bytes: u64) -> mcp.LineFramer fails { McpErro
     }
 }
 
+/// What a tool does to its environment, as its author states it. It decides the `readOnlyHint` and
+/// `destructiveHint` that clients may use to skip asking the user, so nothing is ever inferred
+/// from the absence of other flags.
+@derive(Copy, Eq, Show)
+pub enum McpToolEffect {
+    /// Nobody said. The hints stay unset, and MCP clients then assume a destructive tool.
+    Undeclared
+    /// Changes nothing.
+    ReadOnly
+    /// Changes its environment by adding to it only.
+    Additive
+    /// May delete or overwrite.
+    Destructive
+}
+
+/// Who checks a tool's arguments against its advertised input schema. The MCP specification
+/// requires servers to do it, and `pkg/mcp` does not.
+@derive(Eq, Show)
+pub enum McpInputValidation {
+    /// Nobody said. Only a schema that constrains nothing (`mcp.Schema.empty_object()`) may be
+    /// advertised.
+    Undeclared
+    /// `McpGuard` refuses arguments that do not match `schema`, before the handler runs.
+    Guard { schema: mcp.Schema }
+    /// The handler checks them itself, for example with `std.json.decode`.
+    Handler
+}
+
 /// Named capability flags for an `McpToolPolicy` (prevents boolean-parameter transposition).
 @derive(Copy, Eq, Show)
 pub struct McpToolCapabilities {
@@ -121,6 +147,7 @@ pub struct McpToolCapabilities {
     pub fs_write: bool = false
     pub requires_net_scope: bool = false
     pub requires_tenant_quota: bool = false
+    pub effect: McpToolEffect = .Undeclared
 }
 
 /// Static authorization, input-size, capability-scope, and resource-cost policy for one MCP tool.
@@ -135,6 +162,8 @@ pub struct McpToolPolicy {
     pub requires_net_scope: bool
     pub requires_tenant_quota: bool
     pub estimated_cost_units: u64
+    pub effect: McpToolEffect = .Undeclared
+    pub input: McpInputValidation = .Undeclared
 }
 
 priv fn validate_policy_auth_fields(action: str, resource: str) -> bool {
@@ -156,7 +185,10 @@ priv fn validate_policy_auth_fields(action: str, resource: str) -> bool {
 
 /// Constructs a validated `McpToolPolicy`, checking `tool_name`, `heme.immune` `action`/`resource`
 /// syntax, `estimated_cost_units > 0`, and `1 <= max_arg_bytes <= MAX_MCP_ARG_BYTES`. Automatically
-/// forces `requires_fs_scope = true` whenever `caps.fs_write == true` (fail-closed defense).
+/// forces `requires_fs_scope = true` whenever `caps.fs_write == true` (fail-closed defense), and
+/// refuses a tool that writes files but claims to be `ReadOnly`.
+///
+/// Say who validates the arguments with `with_input_schema` or `with_handler_validation`.
 pub fn McpToolPolicy.new(
     tool_name: str,
     action: str,
@@ -172,7 +204,7 @@ pub fn McpToolPolicy.new(
     {
         fail McpError.InvalidConfig
     }
-    if !validate_policy_auth_fields(action, resource) {
+    if !validate_policy_auth_fields(action, resource) || (caps.fs_write && caps.effect == .ReadOnly) {
         fail McpError.InvalidConfig
     }
     McpToolPolicy {
@@ -185,34 +217,72 @@ pub fn McpToolPolicy.new(
         requires_net_scope: caps.requires_net_scope,
         requires_tenant_quota: caps.requires_tenant_quota,
         estimated_cost_units,
+        effect: caps.effect,
     }
 }
 
+/// Returns a copy of `policy` whose arguments `McpGuard` checks against `schema` before every call.
+///
+/// Fails `McpError.InvalidConfig` if `schema` uses a keyword the guard does not enforce. It enforces
+/// `type`, `properties`, `required`, `additionalProperties`, `items`, `enum` and `const` (scalars),
+/// `anyOf`, `oneOf`, `allOf`, and the numeric, string length and array length bounds: everything
+/// `std.JsonSchema` derives. Use `with_handler_validation` for `$ref`, `pattern` and the rest.
+/// `format` is accepted as the annotation it is, and not checked.
+pub fn McpToolPolicy.with_input_schema(
+    policy: McpToolPolicy,
+    move schema: mcp.Schema,
+) -> McpToolPolicy fails { McpError } {
+    let _ = parse_enforceable_schema(schema)?
+    let next = policy.clone()
+    next.input = .Guard { schema }
+    next
+}
+
+/// Returns a copy of `policy` that states that the tool's handler validates its own arguments.
+pub fn McpToolPolicy.with_handler_validation(policy: McpToolPolicy) -> McpToolPolicy {
+    let next = policy.clone()
+    next.input = .Handler
+    next
+}
+
 /// Returns a copy of `policy` with `fs_write` updated; enforces `requires_fs_scope = true`
-/// whenever `fs_write == true` so direct mutations cannot bypass `FsScope.resolve_write`.
+/// whenever `fs_write == true` so direct mutations cannot bypass `FsScope.resolve_write`. A tool
+/// declared `ReadOnly` that now writes becomes `Undeclared`.
 pub fn McpToolPolicy.with_fs_write(policy: McpToolPolicy, fs_write: bool) -> McpToolPolicy {
     let next = policy.clone()
     next.fs_write = fs_write
     if fs_write {
         next.requires_fs_scope = true
+        if next.effect == .ReadOnly {
+            next.effect = .Undeclared
+        }
     }
     next
 }
 
-/// Builds an official `mcp.Tool` advertisement whose MCP annotations accurately reflect the
-/// capability contract declared in `policy`.
+/// Builds an official `mcp.Tool` advertisement with the annotations `policy` can vouch for.
+///
+/// A hint is sent only if it was declared (`McpToolEffect`) or follows from a capability: `fs_write`
+/// means not read-only, and `requires_net_scope` means open-world. Everything else is left out, and
+/// the MCP defaults then apply: not read-only, destructive, not idempotent, open-world.
 pub fn McpToolPolicy.to_mcp_tool(
     policy: McpToolPolicy,
     move description: str,
     move input_schema: mcp.Schema,
 ) -> mcp.Tool {
     let base = mcp.Tool.new(policy.tool_name.clone(), move description, move input_schema)
+    let (read_only, destructive): (Option<bool>, Option<bool>) = match policy.effect {
+        .Undeclared => (if policy.fs_write { .Some(false) } else { .None }, .None)
+        .ReadOnly => (.Some(true), .Some(false))
+        .Additive => (.Some(false), .Some(false))
+        .Destructive => (.Some(false), .Some(true))
+    }
     let ann = mcp.Tool.Annotations {
         title: .None,
-        read_only_hint: .Some(!policy.fs_write && !policy.requires_net_scope),
-        destructive_hint: .Some(policy.fs_write),
+        read_only_hint: read_only,
+        destructive_hint: destructive,
         idempotent_hint: .None,
-        open_world_hint: .Some(policy.requires_net_scope),
+        open_world_hint: if policy.requires_net_scope { .Some(true) } else { .None },
     }
     base.with_annotations(move ann)
 }
@@ -220,6 +290,8 @@ pub fn McpToolPolicy.to_mcp_tool(
 /// HashDoS-safe, cardinality-bounded closed allowlist of MCP tool policies (`std.SecureMap`).
 pub struct McpToolRegistry {
     priv entries: std.SecureMap<str, McpToolPolicy>
+    /// Parsed schemas of the tools whose arguments the guard checks.
+    priv schemas: std.SecureMap<str, std.json.Value>
     priv max_tools: u64
 }
 
@@ -233,6 +305,7 @@ pub fn McpToolRegistry.new(
     }
     McpToolRegistry {
         entries: heme.core.secure_map_with_key<str, McpToolPolicy>(sip_key),
+        schemas: heme.core.secure_map_with_key<str, std.json.Value>(sip_key),
         max_tools,
     }
 }
@@ -241,6 +314,7 @@ pub fn McpToolRegistry.new(
 pub fn McpToolRegistry.with_defaults(sip_key: std.crypto.SipKey) -> McpToolRegistry {
     McpToolRegistry {
         entries: heme.core.secure_map_with_key<str, McpToolPolicy>(sip_key),
+        schemas: heme.core.secure_map_with_key<str, std.json.Value>(sip_key),
         max_tools: MAX_MCP_TOOLS,
     }
 }
@@ -263,7 +337,8 @@ pub fn McpToolRegistry.get_view(
 }
 
 /// Registers a validated `McpToolPolicy`, re-validating every security field (including
-/// `action`/`resource`, `estimated_cost_units > 0`, and `fs_write => requires_fs_scope`) so
+/// `action`/`resource`, `estimated_cost_units > 0`, `fs_write => requires_fs_scope`, no read-only
+/// claim on a tool that writes files, and an input schema the guard can enforce) so
 /// direct struct literals cannot bypass constructor checks (`SEC-24` / `BB-11`).
 pub fn McpToolRegistry.register(
     mut reg: McpToolRegistry,
@@ -276,7 +351,7 @@ pub fn McpToolRegistry.register(
     {
         fail McpError.InvalidConfig
     }
-    if policy.fs_write && !policy.requires_fs_scope {
+    if policy.fs_write && (!policy.requires_fs_scope || policy.effect == .ReadOnly) {
         fail McpError.InvalidConfig
     }
     if !validate_policy_auth_fields(policy.action, policy.resource) {
@@ -288,24 +363,39 @@ pub fn McpToolRegistry.register(
     if reg.entries.len() >= reg.max_tools {
         fail McpError.InvalidConfig
     }
+    if policy.input is .Guard { schema } {
+        reg.schemas.insert(policy.tool_name.clone(), parse_enforceable_schema(schema)?)
+    }
     let key_name = policy.tool_name.clone()
     reg.entries.insert(move key_name, move policy)
 }
 
 /// Removes and returns the `McpToolPolicy` for `tool_name`, or `.None` if absent.
 pub fn McpToolRegistry.deregister(mut reg: McpToolRegistry, tool_name: str) -> Option<McpToolPolicy> {
+    let _ = reg.schemas.remove(tool_name.clone())
     reg.entries.remove(tool_name.clone())
 }
 
-/// Builds an official `mcp.Catalog` from `tools` ONLY after verifying that every advertised tool
-/// has a matching security policy registered in `reg` (prevents advertising unguarded tools).
+/// Builds an official `mcp.Catalog` from `tools` after verifying that every advertised tool has a
+/// policy in `reg` (`McpError.ToolNotRegistered`) and that somebody enforces its input schema: it
+/// must be the schema given to `with_input_schema`, or the policy must say that the handler
+/// validates, or it must be `mcp.Schema.empty_object()`. Otherwise fails `McpError.InvalidConfig`.
 pub fn McpToolRegistry.build_catalog(
     reg: McpToolRegistry,
     move tools: Vec<mcp.Tool>,
 ) -> mcp.Catalog fails { McpError } {
     for i in 0u64..tools.len() {
-        if !reg.entries.contains_str(tools[i].name) {
-            fail McpError.ToolNotRegistered
+        let policy = match reg.entries.get_view_str(tools[i].name) {
+            .Some(p) => p
+            .None => fail McpError.ToolNotRegistered
+        }
+        let enforced = match policy.input {
+            .Guard { schema } => tools[i].input_schema == schema
+            .Handler => true
+            .Undeclared => tools[i].input_schema == mcp.Schema.empty_object()
+        }
+        if !enforced {
+            fail McpError.InvalidConfig
         }
     }
     try {
@@ -317,18 +407,16 @@ pub fn McpToolRegistry.build_catalog(
 
 /// Validated top-level security limits for `McpGuard`.
 /// Authentication (`PrincipalRef`) is ALWAYS mandatory (no unauthenticated bypass knob).
-@derive(Eq, Show)
+///
+/// The guard sees parsed arguments, never the raw frame, so it has no frame size limit: set that on
+/// the session and the framer with `strict_session_config` and `strict_line_framer`.
+@derive(Copy, Eq, Show)
 pub struct McpGuardConfig {
     pub json_guard: heme.neutrophil.JsonGuardConfig = strict_json_guard_config()
-    pub input_limits: mcp.InputLimits = strict_input_limits()
-    pub max_message_bytes: u64 = MAX_MCP_MESSAGE_BYTES
 }
 
-/// Validates every limit in `cfg`, delegating to `JsonGuardConfig.validate` and `mcp.InputLimits.validate`.
+/// Validates `cfg` with `JsonGuardConfig.validate`.
 pub fn McpGuardConfig.validate(cfg: McpGuardConfig) fails { McpError } {
-    if cfg.max_message_bytes == 0u64 || cfg.max_message_bytes > MAX_MCP_MESSAGE_BYTES {
-        fail McpError.InvalidConfig
-    }
     let jg_ok = try {
         cfg.json_guard.validate()?
         true
@@ -347,15 +435,6 @@ pub fn McpGuardConfig.validate(cfg: McpGuardConfig) fails { McpError } {
         | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
     }
     if !jg_ok {
-        fail McpError.InvalidConfig
-    }
-    let lim_ok = try {
-        cfg.input_limits.validate()?
-        true
-    } catch {
-        mcp.Error { .. } => false
-    }
-    if !lim_ok {
         fail McpError.InvalidConfig
     }
 }
