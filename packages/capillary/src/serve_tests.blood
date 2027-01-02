@@ -1,0 +1,188 @@
+/// `serve_connection` and `accept_next` over in-memory sockets and a virtual clock (`std.sim`).
+/// The client writes first, so one thread plays both sides and no test waits on real time.
+namespace heme.capillary
+
+priv layer HelloApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/hello", 0u32)?
+        b.add(http.Method.Get, "/big", 1u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        if req.route_id() == 1u32 {
+            return http.Response.ok(std.text.repeat("x", 4_096u64))
+        }
+        let n = req.body_bytes().len()
+        http.Response.ok("got $n")
+    }
+}
+
+priv struct Exchange {
+    /// Everything the server sent.
+    reply: str
+    /// The server closed its side.
+    closed: bool
+    /// Virtual time the server spent on the connection.
+    took_ms: u64
+}
+
+priv fn exchange(sent: str, client_ends: bool, limits: ServeLimits, stopping: || -> bool) -> Exchange
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_app()?
+    let (client, server) = std.sim.SimNet.pair()?
+    let wrote = try std.sys.Net.send(client, std.bytes.of_str(sent).view_of())
+    if client_ends {
+        let _ = try std.sys.Net.shutdown_write(client)
+    }
+    let t0 = std.sys.Clock.now()
+    serve_connection(move server, router, limits, stopping)
+    let took_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let got = std.bytes.Bytes.new()
+    let closed = loop {
+        match try std.sys.Net.recv_upto(client, mut got, 65_536u64) {
+            .Ok(0u64) => break true
+            .Ok(_) => continue
+            .Err(_) => break false
+        }
+    }
+    std.sys.Net.close_quiet(move client)
+    assert wrote is .Ok(_)
+    Exchange { reply: got.into_str_lossy(), closed, took_ms }
+}
+
+priv fn count(hay: str, needle: str) -> u64 {
+    std.text.split(hay, needle).len() - 1u64
+}
+
+priv const ONE: str = "POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi"
+
+test "serve_connection answers pipelined requests, closes with the client and refuses bad framing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, HelloApp } {
+        let limits = ServeLimits {}
+        let two = exchange(std.text.concat(ONE, ONE), true, limits, || false)?
+        assert count(two.reply, "HTTP/1.1 200") == 2u64 && count(two.reply, "got 2") == 2u64 && two.closed
+
+        let many = exchange(std.text.repeat(ONE, 3_000u64), true, limits, || false)?
+        assert count(many.reply, "HTTP/1.1 200") == 3_000u64 && many.closed
+
+        // One read of requests whose answers exceed what `http.Conn` buffers at once (256 KiB):
+        // the rest must still come, although nothing more arrives to announce it.
+        let big = exchange(std.text.repeat("GET /big HTTP/1.1\r\nHost: x\r\n\r\n", 300u64), true, limits, || false)?
+        assert count(big.reply, "HTTP/1.1 200") == 300u64 && big.closed
+
+        let bad = exchange("POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi", false, limits, || false)?
+        assert count(bad.reply, "HTTP/1.1 400") == 1u64 && bad.closed
+
+        let wait = exchange("POST /hello HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n", false, limits, || false)?
+        assert count(wait.reply, "HTTP/1.1 100") == 1u64 && count(wait.reply, "HTTP/1.1 408") == 1u64
+    }
+}
+
+test "serve_connection frees the task from idle and stalled clients" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, HelloApp } {
+        let limits = ServeLimits { http: http.Config { idle_ms: 3_000u64, linger_ms: 100u64 } }
+        let idle = exchange(ONE, false, limits, || false)?
+        assert count(idle.reply, "HTTP/1.1 200") == 1u64 && idle.closed
+        assert idle.took_ms >= 3_000u64 && idle.took_ms <= 3_100u64
+
+        let stalled = exchange("POST /hello HTTP/1.1\r\nHost:", false, limits, || false)?
+        assert count(stalled.reply, "HTTP/1.1 408") == 1u64 && stalled.closed && stalled.took_ms <= 3_200u64
+
+        // By default a started request that stalls gets 2 s, less than an idle connection.
+        let by_default = exchange("POST /hello HTTP/1.1\r\nHost:", false, ServeLimits {}, || false)?
+        assert count(by_default.reply, "HTTP/1.1 408") == 1u64
+        assert by_default.took_ms >= 2_000u64 && by_default.took_ms <= 4_200u64
+    }
+}
+
+test "a stopping server answers the request it has, closes, and does not wait longer than drain_ms" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, HelloApp } {
+        let limits = ServeLimits { http: http.Config { linger_ms: 100u64 }, drain_ms: 700u64 }
+        // Idle: closes at once.
+        let idle = exchange("", false, limits, || true)?
+        assert idle.reply == "" && idle.closed && idle.took_ms == 0u64
+
+        // Stops right after the first look: the request that was already sent is still answered.
+        let looks = std.sync.Atomic.new<u64>(0u64)
+        let busy = exchange(ONE, false, limits, || looks.fetch_add(1u64, .SeqCst) > 0u64)?
+        assert count(busy.reply, "HTTP/1.1 200") == 1u64 && count(busy.reply, "Connection: close") == 1u64
+        assert busy.closed && busy.took_ms <= 150u64
+
+        // Half a request during a drain gets `drain_ms`, not the whole idle limit.
+        let looks2 = std.sync.Atomic.new<u64>(0u64)
+        let half = exchange("POST /hello HTTP/1.1\r\n", false, limits, || looks2.fetch_add(1u64, .SeqCst) > 1u64)?
+        assert half.closed && half.took_ms >= 650u64 && half.took_ms <= 850u64
+    }
+}
+
+test "accept_next returns connections and stops when told" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7001u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let dialled = try std.sys.Net.connect(addr, .None)
+        let first = try accept_next(listener, || false)
+        let looks = std.sync.Atomic.new<u64>(0u64)
+        let after = try accept_next(listener, || looks.fetch_add(1u64, .SeqCst) > 3u64)
+        let got = match move first {
+            .Ok(.Some(fd)) => { std.sys.Net.close_quiet(move fd); true }
+            .Ok(.None) | .Err(_) => false
+        }
+        let stopped = match move after {
+            .Ok(.None) => true
+            .Ok(.Some(fd)) => { std.sys.Net.close_quiet(move fd); false }
+            .Err(_) => false
+        }
+        if move dialled is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.close_quiet(move listener)
+        assert got && stopped
+    }
+}
+
+/// Every accept fails with `code` until `times` are used up.
+priv layer FailingAccept(code: i32, times: u64, tried: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        if (tried.with { a => a.fetch_add(1u64, .SeqCst) }) < times {
+            fail std.sys.io_of(code, "")
+        }
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    ..
+}
+
+test "accept_next survives clients that vanish and fails at once on a dead listener" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7002u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let dialled = try std.sys.Net.connect(addr, .None)
+
+        // 1,000 aborted connections in a row once ended the accept loop, and with it the service.
+        let tried = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        let got = provide { FailingAccept(std.os.ECONNABORTED, 1_000u64, tried) } {
+            match move (try accept_next(listener, || false)) {
+                .Ok(.Some(fd)) => { std.sys.Net.close_quiet(move fd); true }
+                .Ok(.None) | .Err(_) => false
+            }
+        }
+        // A new client makes the listener ready again for the second part.
+        let dialled2 = try std.sys.Net.connect(addr, .None)
+        let tried_dead = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        let dead = provide { FailingAccept(std.os.EBADF, 1_000u64, tried_dead) } {
+            match move (try accept_next(listener, || false)) {
+                .Ok(.Some(fd)) => { std.sys.Net.close_quiet(move fd); false }
+                .Ok(.None) => false
+                .Err(_) => true
+            }
+        }
+        if move dialled is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        if move dialled2 is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.close_quiet(move listener)
+        let dead_tries = tried_dead.with { a => a.load(.SeqCst) }
+        std.sync.Shared.release(move tried)
+        std.sync.Shared.release(move tried_dead)
+        assert got && dead && dead_tries == 1u64
+    }
+}

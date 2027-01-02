@@ -38,6 +38,15 @@ priv fn baseline_scan_id_bytes(input: str) -> u64 {
     n
 }
 
+/// `baseline_scan_id_bytes`, then an owned copy of a valid input.
+priv fn baseline_scan_and_copy(input: str) -> u64 {
+    if baseline_scan_id_bytes(input) == 0u64 {
+        return 0u64
+    }
+    let owned = input.clone()
+    owned.len()
+}
+
 priv fn step_core_id_parse(input: str) -> u64 {
     try {
         let cid = heme.core.CorrelationId.parse(input)?
@@ -183,9 +192,20 @@ priv fn step_bulkhead_acquire_release(bh: heme.platelets.Bulkhead) -> u64 {
 // 1. heme.core: CorrelationId.parse vs plain ASCII byte scan baseline
 // ---------------------------------------------------------------------------
 
+/// A 30-byte header-safe token built at run time, as one read from a socket is.
+///
+/// Cloning a string literal costs no allocation in Blood, and `CorrelationId.parse` clones its
+/// input. Measured on a literal, parsing would look free of allocations, which it is not.
+priv fn owned_id_sample() -> str {
+    let buf = std.bytes.Bytes.with_capacity(30u64)
+    buf.push_str("req-2026_12.31:")
+    buf.push_str("trace-01-abcdef")
+    buf.into_str_lossy()
+}
+
 /// Benchmarks validated `heme.core.CorrelationId.parse` on a 30-byte header-safe token.
 pub fn bench_core_id_parse(mut b: std.perf.Bencher) -> u64 {
-    let sample = "req-2026_12.31:trace-01-abcdef"
+    let sample = owned_id_sample()
     let acc: u64 = 0u64
     while b.step() {
         acc = acc.wrapping_add(step_core_id_parse(sample).black_box())
@@ -193,12 +213,13 @@ pub fn bench_core_id_parse(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-/// Plain-Blood baseline: validates the same `[A-Za-z0-9._:-]` grammar without allocating an owned ID.
+/// Plain-Blood baseline: validates the same `[A-Za-z0-9._:-]` grammar and keeps an owned copy, so it
+/// does the same work as `CorrelationId.parse` without the type.
 pub fn bench_baseline_str_scan(mut b: std.perf.Bencher) -> u64 {
-    let sample = "req-2026_12.31:trace-01-abcdef"
+    let sample = owned_id_sample()
     let acc: u64 = 0u64
     while b.step() {
-        acc = acc.wrapping_add(baseline_scan_id_bytes(sample).black_box())
+        acc = acc.wrapping_add(baseline_scan_and_copy(sample).black_box())
     }
     acc
 }
@@ -207,10 +228,13 @@ pub fn bench_baseline_str_scan(mut b: std.perf.Bencher) -> u64 {
 // 2. heme.core: BasisPoints.ratio_meets_or_exceeds vs plain u64 division baseline
 // ---------------------------------------------------------------------------
 
+// Divisor and threshold are opaque to the compiler in both benchmarks. With a constant divisor of
+// 128 the baseline compiled to a shift and never divided.
+
 /// Benchmarks overflow-free integer `heme.core.BasisPoints.ratio_meets_or_exceeds`.
 pub fn bench_core_basis_points_ratio(mut b: std.perf.Bencher) -> u64 {
     let threshold_opt: Option<heme.core.BasisPoints> = try {
-        .Some(heme.core.BasisPoints.from_percent(50u64)?)
+        .Some(heme.core.BasisPoints.from_percent(50u64.black_box())?)
     } catch {
         heme.core.CoreError.Empty | heme.core.CoreError.TooLong { .. } | heme.core.CoreError.InvalidChar { .. } | heme.core.CoreError.ZeroLimit | heme.core.CoreError.InvalidBounds | heme.core.CoreError.Overflow | heme.core.CoreError.LimitExceeded { .. } | heme.core.CoreError.BudgetExhausted { .. } | heme.core.CoreError.InvalidRatio { .. } => .None
     }
@@ -219,7 +243,7 @@ pub fn bench_core_basis_points_ratio(mut b: std.perf.Bencher) -> u64 {
     let i: u64 = 0u64
     while b.step() {
         let failures = (i & 127u64).black_box()
-        acc = acc.wrapping_add(step_core_basis_points_ratio(threshold, failures, 128u64).black_box())
+        acc = acc.wrapping_add(step_core_basis_points_ratio(threshold, failures, 128u64.black_box()).black_box())
         i = i.wrapping_add(1u64)
     }
     acc
@@ -231,7 +255,7 @@ pub fn bench_baseline_u64_div(mut b: std.perf.Bencher) -> u64 {
     let i: u64 = 0u64
     while b.step() {
         let failures = (i & 127u64).black_box()
-        acc = acc.wrapping_add(baseline_u64_div_ratio(failures, 128u64, 5000u64).black_box())
+        acc = acc.wrapping_add(baseline_u64_div_ratio(failures, 128u64.black_box(), 5000u64.black_box()).black_box())
         i = i.wrapping_add(1u64)
     }
     acc

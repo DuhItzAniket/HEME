@@ -15,6 +15,8 @@ test "sandboxed_agent demo passes all 4 scenarios with 0 injection side effects,
     // 2. Prompt-injection gauntlet blocked fail-closed with 0 side effects
     assert r.ssrf_blocked
     assert r.traversal_blocked
+    // EDGE-20: the same call is allowed in the agent's own tenant, so the refusal is about the tenant.
+    assert r.own_tenant_allowed
     assert r.cross_tenant_blocked
     assert r.injection_side_effects == 0u64
 
@@ -29,6 +31,6 @@ test "sandboxed_agent demo passes all 4 scenarios with 0 injection side effects,
     assert r.rollback_lifo_second == "reserve_inventory:t0"
 
     let out = format_agent_report(r)
-    assert std.text.contains(out, "injection.blocked ssrf=true traversal=true cross_tenant=true side_effects=0")
+    assert std.text.contains(out, "injection.blocked ssrf=true traversal=true cross_tenant=true side_effects=0 own_tenant_allowed=true")
     assert std.text.contains(out, "order=[reserve_shipping:t1 -> reserve_inventory:t0]")
 }

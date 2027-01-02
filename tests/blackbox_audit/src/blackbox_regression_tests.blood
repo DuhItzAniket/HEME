@@ -308,6 +308,7 @@ priv layer ProxyPolicyAuditApp(key: std.crypto.SipKey, trust: bool): http.App {
     fn handle(mut req: http.Request) -> http.Response {
         let res = match try heme.capillary.extract_request_context_with_policy(
             req,
+            "192.0.2.1",
             key,
             1_000_000_000u64,
             2_000_000_000u64,
@@ -356,14 +357,14 @@ test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live
     eps.register(heme.chemokine.EndpointConfig.new("be-1", "10.0.0.1:443", "z1", 100u64)?)?
     let lcfg = heme.t_reg.AimdConfig.new(1u64, 8u64, 16u64, heme.core.BasisPoints.new(8_000u64)?, 50_000_000u64)?
     let lim = heme.t_reg.AimdLimiter.new(lcfg)?
-    let brk = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+    let brk = heme.platelets.BreakerConfig {
         window_size: 8u64,
         min_calls: 2u64,
         failure_rate_bps: 5_000u64,
         open_duration_ns: 10_000_000_000u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }
     let cascade = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
     // A fault, not force_isolate: an operator's isolation no longer ends by itself (RESIL-19).
     let _ = cascade.evaluate(heme.coagulation.CascadeSignal.from_metrics(10_000u64, 0u64, 0u64, 0u64)?, 1_000u64)
@@ -378,7 +379,7 @@ test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live
         move net,
         move eps,
         move lim,
-        move brk,
+        brk,
         move cascade,
     )?
 

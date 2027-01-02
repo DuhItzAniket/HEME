@@ -25,6 +25,8 @@ priv fn check_zero_alloc_bench_hot_paths(
 
 test "phase3_bench core ID parse and BasisPoints match plain-Blood baselines" {
     let valid = "req-2026_12.31:trace-01-abcdef"
+    assert owned_id_sample() == valid
+    assert baseline_scan_and_copy(valid) == 30u64 && baseline_scan_and_copy("bad\r\nid") == 0u64
     let invalid = "bad\r\nid"
     assert step_core_id_parse(valid) == 30u64
     assert baseline_scan_id_bytes(valid) == 30u64

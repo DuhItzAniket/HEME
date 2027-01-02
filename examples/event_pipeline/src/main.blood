@@ -1106,7 +1106,9 @@ pub fn format_pipeline_report(r: PipelineReport) -> str {
     let sa_s2 = r.saga_a_replay_step2_execs
     let sa_s3 = r.saga_a_step3_execs
     let sa_steps = r.saga_a_completed_steps
-    out.push_str("[heme.event_pipeline] saga.happy(workflow) status=$sa_st steps=$sa_steps exec_counts=[$sa_s1,$sa_s2,$sa_s3] crash_replay_duplicates=0\n")
+    // Runs of a step beyond its first are duplicates caused by the replay.
+    let sa_dup = heme.core.saturating_sub_u64(sa_s1, 1u64) + heme.core.saturating_sub_u64(sa_s2, 1u64)
+    out.push_str("[heme.event_pipeline] saga.happy(workflow) status=$sa_st steps=$sa_steps exec_counts=[$sa_s1,$sa_s2,$sa_s3] crash_replay_duplicates=$sa_dup\n")
 
     let sb_st = wf_status_label(r.saga_b_status)
     let sb_cnt = r.saga_b_compensated_count
