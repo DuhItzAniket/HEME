@@ -1,0 +1,176 @@
+/// Tests of what a failed call keeps of the upstream's last answer (BUG-0172), and of what a 4xx answer
+/// means to a circuit breaker (BUG-0173). Offline, on `std.sys.Clock.Test`.
+namespace heme.vascular
+
+const SEC: u64 = 1_000_000_000u64
+
+priv fn answer_with(status: u16, name: str, value: str, body: str) -> TransportOutput {
+    TransportOutput { status, headers: [(name.clone(), value.clone())], body: std.bytes.of_str(body) }
+}
+
+/// Calls a client whose first endpoint answers `first` and whose second answers `second`.
+priv fn fail_over(
+    first: Result<TransportOutput, TransportError>,
+    second: Result<TransportOutput, TransportError>,
+) -> VascularError needs { std.sys.Clock } fails { VascularError } {
+    let client_owner = two_endpoint_client(VascularConfig { max_attempts: 2u64, preferred_zone: "z1" })?
+    defer { let _ = client_owner.close() }
+    let res = try client_owner.handle().execute_with_transport(
+        OutboundRequest.get("/v1"), .None, .None, .None,
+        |ep, _url, _hs, _b, _t| if ep == "a" { first.clone() } else { second.clone() },
+    )
+    match move res {
+        .Ok(_) => fail VascularError.InvalidRequest { reason: "the call was meant to fail" }
+        .Err(err) => err
+    }
+}
+
+/// The retry hint for a 429 with this `Retry-After`.
+priv fn hint_for(retry_after: str) -> Option<u64> needs { std.sys.Clock } fails { VascularError } {
+    let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+    defer { let _ = client_owner.close() }
+    match try client_owner.handle().execute_with_transport(
+        OutboundRequest.get("/v1"), .None, .None, .None,
+        |_ep, _url, _hs, _b, _t| .Ok(answer_with(429u16, "retry-after", retry_after, "")),
+    ) {
+        .Ok(_) => .None
+        .Err(err) => err.to_heme_error().retry_after_ms
+    }
+}
+
+test "BUG-0172: a single failed attempt keeps status, headers, body and Retry-After" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Retry-After", "7")?
+        headers.append("Set-Cookie", "sid=top-secret")?
+        let page = std.bytes.of_str("{\"error\":{\"code\":\"insufficient_quota\"}}")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/v1" }, 429u16, move headers, page))
+        let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        match outcome(client_owner.handle(), OutboundRequest.get("/v1")) {
+            .Ok(_) => assert false
+            .Err(err) => {
+                assert err is .UpstreamFailed { status: 429u16, class: .Overloaded, .. }
+                match err.failed_answer() {
+                    .Some(a) => {
+                        assert a.endpoint_id == "a" && a.status == 429u16 && !a.body_truncated
+                        assert a.body.to_str()?.contains("insufficient_quota")
+                        assert a.header("SET-COOKIE") == .Some("sid=top-secret") && a.header("X-None") is .None
+                        assert a.retry_after_ns == .Some(7u64 * SEC)
+                    }
+                    .None => assert false
+                }
+                let heme_err = err.to_heme_error()
+                assert heme_err.retry_after_ms == .Some(7_000u64)
+                // Nothing the upstream sent may reach a log through the error.
+                for printed in ["$err", "$heme_err"] {
+                    assert !printed.contains("top-secret") && !printed.contains("insufficient_quota")
+                }
+            }
+        }
+    }
+}
+
+test "BUG-0172: after failover the error has the last answer, also if the last attempt got none" {
+    provide { std.sys.Clock.Test } {
+        let limited = answer_with(429u16, "Retry-After", "7", "from-a")
+        let both = fail_over(.Ok(limited.clone()), .Ok(answer_with(503u16, "Retry-After", "2", "from-b")))?
+        assert both is .AllAttemptsExhausted { attempts: 2u64, last_class: .Transient, .. }
+        assert both.failed_answer() is .Some(b) && b.endpoint_id == "b" && b.body.to_str()? == "from-b"
+        assert both.to_heme_error().retry_after_ms == .Some(2_000u64)
+
+        let silent = fail_over(.Ok(limited.clone()), .Err(TransportError.unavailable("refused")))?
+        assert silent is .AllAttemptsExhausted { last_class: .Transient, .. }
+        assert silent.failed_answer() is .Some(a) && a.endpoint_id == "a" && a.body.to_str()? == "from-a"
+        assert silent.retry_after_ns() == .Some(7u64 * SEC)
+
+        // Waiting does not cure a bad certificate.
+        let cert = fail_over(.Ok(limited), .Err(TransportError.endpoint_fault(.Forbidden, "cert")))?
+        assert cert.failed_answer() is .Some(_) && cert.to_heme_error().retry_after_ms is .None
+
+        let none = fail_over(.Err(TransportError.unavailable("x")), .Err(TransportError.unavailable("y")))?
+        assert none.failed_answer() is .None && none.retry_after_ns() is .None
+    }
+}
+
+test "BUG-0172: Retry-After is read as seconds or a date, and never believed beyond the limit" {
+    provide { std.sys.Clock.Test } {
+        let hour_ms = MAX_RETRY_AFTER_NS / MS
+        for (value, want) in [
+            ("0", Option<u64>.Some(0u64)),
+            ("120", .Some(120_000u64)),
+            (" 5 ", .Some(5_000u64)),
+            ("3601", .Some(hour_ms)),
+            ("18446744073709551615", .Some(hour_ms)),
+            ("999999999999999999999999999999", .None),
+            ("-1", .None),
+            ("1.5", .None),
+            ("1, 2", .None),
+            ("soon", .None),
+            ("", .None),
+            ("Thu, 01 Jan 1970 00:01:30 GMT", .Some(90_000u64)),
+            ("Fri, 31 Dec 2100 00:00:00 GMT", .Some(hour_ms)),
+            ("Fri, 32 Dec 2100 00:00:00 GMT", .None),
+        ] {
+            assert hint_for(value)? == want
+        }
+        advance_ms(3_600_000i64)
+        assert hint_for("Thu, 01 Jan 1970 00:01:30 GMT")? == .Some(0u64)
+    }
+}
+
+test "BUG-0172: the kept body is bounded, and an error page over the HTTP limit keeps its status" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let page = Vec.filled<u8>(MAX_FAILED_BODY_BYTES + 1u64, 0x61u8)
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/v1" }, 503u16, move page)
+        // The first limit lets the page through, so that it is cut here; the second stops it in `http`.
+        for max_response_bytes in [1_048_576u64, 1_000u64] {
+            let client_owner = one_endpoint_client(
+                VascularConfig { max_attempts: 1u64, max_response_bytes }, "https://a.orders.example",
+            )?
+            defer { let _ = client_owner.close() }
+            let res = outcome(client_owner.handle(), OutboundRequest.get("/v1"))
+            assert res is .Err(.UpstreamFailed { status: 503u16, class: .Transient, answer, .. })
+                && answer.body_truncated
+                && answer.body.len() == (if max_response_bytes == 1_000u64 { 0u64 } else { MAX_FAILED_BODY_BYTES })
+        }
+    }
+}
+
+test "BUG-0173: a 4xx answer closes a half-open breaker, a 5xx and a 429 reopen it" {
+    provide { std.sys.Clock.Test } {
+        for (status, want) in [
+            (404u16, heme.platelets.BreakerState.Closed), (401u16, .Closed), (200u16, .Closed),
+            (500u16, .Open), (429u16, .Open), (408u16, .Open),
+        ] {
+            let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            for _ in 0u64..2u64 {
+                let _ = call_with_status(client, 503u16, 1i64)
+            }
+            assert breaker_state(client, "a") == .Some(.Open)
+            advance_ms(10_000i64)
+            assert breaker_state(client, "a") == .Some(.HalfOpen)
+            let _ = call_with_status(client, status, 1i64)
+            assert breaker_state(client, "a") == .Some(want)
+            assert active_requests(client) == 0u64
+        }
+    }
+}
+
+test "BUG-0173: a stream of 4xx answers cannot hide real failures from a closed breaker" {
+    provide { std.sys.Clock.Test } {
+        let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let client = client_owner.handle()
+        for round in 0u64..2u64 {
+            for _ in 0u64..50u64 {
+                assert call_with_status(client, 404u16, 1i64) is .Ok(_)
+            }
+            assert breaker_state(client, "a") == .Some(.Closed)
+            let _ = call_with_status(client, 503u16, 1i64)
+            assert (breaker_state(client, "a") == .Some(.Open)) == (round == 1u64)
+        }
+    }
+}

@@ -292,6 +292,8 @@ pub struct ProviderRouter {
     priv total_failovers: u64
     priv total_rejected: u64
     priv total_tokens_billed: u64
+    priv total_clamped: u64
+    priv total_tokens_clamped: u64
     /// Tokens used beyond the budget while other calls held the rest of it reserved.
     priv token_debt: u64
 }
@@ -390,6 +392,8 @@ pub fn ProviderRouter.new(
         total_failovers: 0u64,
         total_rejected: 0u64,
         total_tokens_billed: 0u64,
+        total_clamped: 0u64,
+        total_tokens_clamped: 0u64,
         token_debt: 0u64,
     }
 }
@@ -403,6 +407,11 @@ pub fn ProviderRouter.tokens_remaining(r: ProviderRouter) -> u64 { r.token_budge
 pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.spent() }
 /// Tokens used by all finished calls, whatever `refill_tokens` gave back since.
 pub fn ProviderRouter.tokens_billed(r: ProviderRouter) -> u64 { r.total_tokens_billed }
+/// Tokens that providers reported but the router did not bill, because the calls cannot have used
+/// them (see `ProviderRouter.finish`). Anything above `0` means that a provider counts wrongly.
+pub fn ProviderRouter.tokens_clamped(r: ProviderRouter) -> u64 { r.total_tokens_clamped }
+/// Calls whose reported token count was lowered before billing.
+pub fn ProviderRouter.total_clamped(r: ProviderRouter) -> u64 { r.total_clamped }
 pub fn ProviderRouter.in_flight(r: ProviderRouter) -> u64 { r.limiter.in_flight() }
 pub fn ProviderRouter.total_requests(r: ProviderRouter) -> u64 { r.total_requests }
 pub fn ProviderRouter.total_succeeded(r: ProviderRouter) -> u64 { r.total_succeeded }
@@ -665,6 +674,7 @@ priv fn pick_next_provider(
 /// `ProviderRouter.begin` and `finish` of that request.
 pub struct Completion {
     priv prompt_tokens: u64
+    priv max_prompt_tokens: u64
     priv max_output_tokens: u64
     priv deadline_ns: Option<u64>
     priv tried: Vec<str>
@@ -679,6 +689,7 @@ pub fn Completion.new(req: ChatRequest, deadline_ns: Option<u64>) -> Completion 
     let prompt_bytes = ChatRequest.validate(req)?
     Completion {
         prompt_tokens: estimate_min_tokens(prompt_bytes),
+        max_prompt_tokens: max_prompt_tokens(req, prompt_bytes),
         max_output_tokens: req.max_output_tokens,
         deadline_ns,
         tried: Vec.new(),
@@ -727,6 +738,8 @@ pub linear struct ProviderAttempt {
     priv number: u64
     priv started_at_ns: u64
     priv reserved_tokens: u64
+    priv max_prompt_tokens: u64
+    priv max_output_tokens: u64
     priv ticket: heme.platelets.BreakerTicket
     priv slot: heme.t_reg.ConcurrencyLease
     priv endpoint_lease: heme.chemokine.EndpointLease
@@ -747,6 +760,8 @@ pub struct AttemptOutcome {
     /// Tokens used at least: what was reported, or the size of the output.
     priv output_tokens: u64
     priv reported_tokens: u64
+    /// Bytes of output received.
+    priv output_bytes: u64 = 0u64
     /// The call was refused on this side, for example by the HTTP client's own limits.
     priv refused_locally: bool = false
 }
@@ -760,9 +775,15 @@ pub fn AttemptOutcome.completed(move resp: ChatResponse) -> AttemptOutcome {
         .Ok(_) => .None
         .Err(err) => .Some(err)
     }
-    let output_tokens = estimate_min_tokens(output_bytes(answer))
+    let received = output_bytes(answer)
     let reported_tokens = TokenUsage.effective_total(answer.usage, 0u64)
-    AttemptOutcome { answer: .Ok(answer), unusable, output_tokens, reported_tokens }
+    AttemptOutcome {
+        answer: .Ok(answer),
+        unusable,
+        output_tokens: estimate_min_tokens(received),
+        reported_tokens,
+        output_bytes: received,
+    }
 }
 
 /// The call failed with `class` after using `tokens_used` tokens. Pass `0` if the provider refused
@@ -776,13 +797,15 @@ pub fn AttemptOutcome.failed(class: heme.core.ErrorClass, tokens_used: u64) -> A
     AttemptOutcome { answer: .Err(class), unusable: .None, output_tokens: 0u64, reported_tokens: tokens_used }
 }
 
-/// `failed` for a stream that had delivered `usage`. Its prompt count may still have been missing.
-priv fn failed_stream_outcome(class: heme.core.ErrorClass, usage: TokenUsage) -> AttemptOutcome {
+/// `failed` for a stream that had delivered `usage` and `output_bytes` of output. Its prompt count may
+/// still have been missing.
+priv fn failed_stream_outcome(class: heme.core.ErrorClass, usage: TokenUsage, output_bytes: u64) -> AttemptOutcome {
     AttemptOutcome {
         answer: .Err(class),
         unusable: .None,
         output_tokens: usage.completion_tokens,
         reported_tokens: usage.total_tokens,
+        output_bytes,
     }
 }
 
@@ -837,6 +860,17 @@ priv fn ProviderRouter.settle_tokens(mut r: ProviderRouter, reserved: u64, bille
     let _ = r.token_budget.try_spend(paid)
     r.token_debt = owed - paid
     r.total_tokens_billed = heme.core.saturating_add_u64(r.total_tokens_billed, billed)
+}
+
+/// `wanted` tokens as billed for a call that can have used `most` at the most. What is cut off is
+/// counted in `tokens_clamped`.
+priv fn ProviderRouter.clamp_bill(mut r: ProviderRouter, wanted: u64, most: u64) -> u64 {
+    if wanted <= most {
+        return wanted
+    }
+    r.total_clamped = heme.core.saturating_add_u64(r.total_clamped, 1u64)
+    r.total_tokens_clamped = heme.core.saturating_add_u64(r.total_tokens_clamped, wanted - most)
+    most
 }
 
 /// Puts `tokens` back into the token budget, up to `RouterConfig.token_budget_capacity`, after settling
@@ -924,6 +958,8 @@ pub fn ProviderRouter.begin(
         number: c.attempts,
         started_at_ns: now_ns,
         reserved_tokens,
+        max_prompt_tokens: c.max_prompt_tokens,
+        max_output_tokens: c.max_output_tokens,
         ticket: move ticket,
         slot: move slot,
         endpoint_lease: move endpoint_lease,
@@ -937,6 +973,11 @@ pub fn ProviderRouter.begin(
 /// budget is overdrawn: it is paid for. One that fails `ChatResponse.validate` ends the completion
 /// with that error, without counting against the provider's breaker.
 ///
+/// A provider's count is believed up to what the call can have used: one token per byte of the prompt
+/// and some overhead, plus the requested `max_output_tokens` or one token per byte of output
+/// received, whichever is more. The rest of a higher count is not billed but shows in
+/// `tokens_clamped`, so a provider that reports nonsense cannot use up the budget of everyone.
+///
 /// Fails `InvalidRequest` without billing anything if another router made `attempt`.
 pub fn ProviderRouter.finish(
     mut r: ProviderRouter,
@@ -946,15 +987,22 @@ pub fn ProviderRouter.finish(
     now_ns: u64,
 ) -> AttemptStep fails { AiError } {
     let ProviderAttempt {
-        endpoint, router_id, number, started_at_ns, reserved_tokens, ticket, slot, endpoint_lease,
+        endpoint, router_id, number, started_at_ns, reserved_tokens, max_prompt_tokens, max_output_tokens,
+        ticket, slot, endpoint_lease,
     } = move attempt
     let id = endpoint.id.as_str().to_owned()
     if router_id != r.limiter.limiter_id() {
         r.give_back(id, move ticket, move slot, move endpoint_lease)
         fail AiError.InvalidRequest
     }
-    let AttemptOutcome { answer, unusable, output_tokens, reported_tokens, refused_locally } = move outcome
-    let billed = max_u64(reported_tokens, heme.core.saturating_add_u64(c.prompt_tokens, output_tokens))
+    let AttemptOutcome { answer, unusable, output_tokens, reported_tokens, output_bytes, refused_locally } = move outcome
+    let used = if reported_tokens == 0u64 && answer is .Err(_) {
+        0u64
+    } else {
+        max_u64(reported_tokens, heme.core.saturating_add_u64(c.prompt_tokens, output_tokens))
+    }
+    let most = heme.core.saturating_add_u64(max_prompt_tokens, max_u64(max_output_tokens, output_bytes))
+    let billed = r.clamp_bill(used, most)
     match move answer {
         .Ok(resp) => {
             r.settle_tokens(reserved_tokens, billed)
@@ -983,7 +1031,7 @@ pub fn ProviderRouter.finish(
             .Done { response: out }
         }
         .Err(class) => {
-            r.settle_tokens(reserved_tokens, if reported_tokens == 0u64 { 0u64 } else { billed })
+            r.settle_tokens(reserved_tokens, billed)
             let _ = r.endpoints.release_lease(move endpoint_lease)
             let hurried = match c.deadline_ns {
                 .Some(dl) => cut_short(
@@ -1024,13 +1072,17 @@ pub fn ProviderRouter.finish(
 
 /// Gives `attempt` back without a result, when the caller stops waiting for it. Counts neither for
 /// nor against the provider. Bills `tokens_used`, which for a call that reached the provider should
-/// be at least the prompt: see `StreamAccumulator.usage`.
+/// be at least the prompt: see `StreamAccumulator.usage`. It is limited as in `finish`, but here the
+/// router does not know how much output came. If that may be more than `max_output_tokens`, use
+/// `finish` with `WireStream.outcome`.
 pub fn ProviderRouter.abandon(mut r: ProviderRouter, move attempt: ProviderAttempt, tokens_used: u64) {
     let ProviderAttempt {
-        endpoint, router_id, number: _, started_at_ns: _, reserved_tokens, ticket, slot, endpoint_lease,
+        endpoint, router_id, number: _, started_at_ns: _, reserved_tokens, max_prompt_tokens, max_output_tokens,
+        ticket, slot, endpoint_lease,
     } = move attempt
     if router_id == r.limiter.limiter_id() {
-        r.settle_tokens(reserved_tokens, tokens_used)
+        let billed = r.clamp_bill(tokens_used, heme.core.saturating_add_u64(max_prompt_tokens, max_output_tokens))
+        r.settle_tokens(reserved_tokens, billed)
     }
     r.give_back(endpoint.id.as_str(), move ticket, move slot, move endpoint_lease)
 }
