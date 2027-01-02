@@ -292,7 +292,7 @@ pub fn SecurityVectors.json_bombs(nest_depth: u64) -> Vec<str> {
 /// `heme.config` must all refuse or mask on plaintext paths. They share one classifier
 /// (`heme.core.is_sensitive_key`), and `heme.blackbox_audit` runs this table through all four.
 pub fn SecurityVectors.sensitive_keys() -> Vec<str> {
-    let v: Vec<str> = Vec.with_capacity<str>(31u64)
+    let v: Vec<str> = Vec.with_capacity<str>(33u64)
     v.push("authorization")
     v.push("bearer")
     v.push("jwt")
@@ -324,13 +324,15 @@ pub fn SecurityVectors.sensitive_keys() -> Vec<str> {
     v.push("redis.auth")
     v.push("user.pin")
     v.push("otp")
+    v.push("session_data")
+    v.push("token_summary")
     v
 }
 
 /// Ordinary setting names that resemble credentials and must stay readable in the same packages
 /// (`max_tokens`, `session_ttl`, `bypass`, ...).
 pub fn SecurityVectors.public_keys() -> Vec<str> {
-    let v: Vec<str> = Vec.with_capacity<str>(18u64)
+    let v: Vec<str> = Vec.with_capacity<str>(21u64)
     v.push("region")
     v.push("server.port")
     v.push("database.host")
@@ -349,5 +351,8 @@ pub fn SecurityVectors.public_keys() -> Vec<str> {
     v.push("author")
     v.push("routing_key")
     v.push("partition_key")
+    v.push("session_summary")
+    v.push("password_policy")
+    v.push("user.session.42.notes")
     v
 }

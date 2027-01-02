@@ -816,8 +816,8 @@ test "AI-26: ordinary agent keys are accepted and credential names are refused b
     for ordinary in [
         "session_summary", "token_usage", "tokens_used", "user.session.42.notes", "tokenizer_choice",
         "password_reset_ticket_status", "cookies_preference", "session.1.summary", "author_name",
-        "keyboard_layout", "sessionNotes", "api_docs", "key_findings", "notes", "2026", "secretary_contact",
-        "tokens", "max_tokens", "session_2_summary", "api_keynote", "password_policies", "secrete_rate", "v2", "1",
+        "keyboard_layout", "sessionNotes", "api_docs", "key_findings", "notes", "2026",
+        "max_tokens", "session_2_summary", "password_policies", "secrete_rate", "v2", "1",
     ] {
         assert !is_sensitive_memory_key(ordinary)
         store.put("t1", ordinary, "v", PutOptions.working()?, 1u64)?
@@ -828,6 +828,8 @@ test "AI-26: ordinary agent keys are accepted and credential names are refused b
         "authorization", "aws:credentials", "sessionId", "session_cookie", "privateKeyPem", "cookie", "bearer",
         "password1", "db_password2", "token2", "apiKey2", "secret_1", "api_keys", "accessTokens", "private-keys",
         "jwts", "AWSSecretText", "dbpassword", "githubtoken", "openaiapikey2", "myclientsecret",
+        // Too ambiguous to read as harmless; the caller says so with `allowing_sensitive_key`.
+        "tokens", "secretary_contact", "api_keynote", "session_data", "password_old", "token_summary",
     ] {
         assert is_sensitive_memory_key(credential)
         assert (try store.put("t1", credential, "v", PutOptions.working()?, 1u64)) == .Err(.SensitiveKey)

@@ -286,12 +286,12 @@ test "fixture_builder constructs valid contexts/scopes and SecurityVectors all f
     let bombs = SecurityVectors.json_bombs(64u64)
     assert bombs.len() == 5u64 && bombs[0].len() == 128u64
     let sensitive = SecurityVectors.sensitive_keys()
-    assert sensitive.len() == 31u64
+    assert sensitive.len() == 33u64
     for i in 0u64..sensitive.len() {
         assert heme.core.is_sensitive_key(sensitive[i])
     }
     let public = SecurityVectors.public_keys()
-    assert public.len() == 18u64
+    assert public.len() == 21u64
     for i in 0u64..public.len() {
         assert !heme.core.is_sensitive_key(public[i])
     }
