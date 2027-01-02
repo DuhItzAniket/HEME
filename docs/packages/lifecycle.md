@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/lifecycle`](../../packages/lifecycle/package.blood) | **Namespace:** `heme.lifecycle` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Clock, .Process, .Scheduler]`, `test_caps: [.Clock, .Process, .Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)
 
 ---
 
@@ -37,7 +37,7 @@ Production services routinely suffer four avoidable lifecycle failure modes:
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Process, .Scheduler]
     deps: [
         Dep { name: "heme.lifecycle", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
@@ -77,7 +77,7 @@ Blood has zero `import`/`use` statements. Reference public items via dot-qualifi
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Clock, .Process, .Scheduler]` (zero `.Fs`, `.Net`, `.Env`, `.Stdio`) |
 | **Workspace Dependencies** | `heme.core` (`caps: []`), `heme.plasma` (`caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |

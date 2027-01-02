@@ -79,7 +79,10 @@ pub fn HemeMetrics.new(cfg: MetricsConfig) -> HemeMetrics fails { ObsError } {
     const_labels.push(metrics.Label { name: "env", value: cfg.environment.clone() })
 
     let reg = try {
-        metrics.Registry.with_config(cfg.prefix, const_labels.view_of())?
+        metrics.Registry.with_config(metrics.Registry.Config {
+            prefix: .Some(cfg.prefix.clone()),
+            const_labels: move const_labels,
+        })?
     } catch {
         metrics.Error.InvalidMetricName | metrics.Error.InvalidLabelName | metrics.Error.ReservedLabelName | metrics.Error.DuplicateLabelName | metrics.Error.LabelCountMismatch | metrics.Error.DuplicateMetric | metrics.Error.MetricNotFound | metrics.Error.InvalidBuckets | metrics.Error.NegativeCounterDelta | metrics.Error.InvalidCounterDelta => {
             fail ObsError.MetricsBackendError

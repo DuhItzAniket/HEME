@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/antibody`](../../packages/antibody/package.blood) | **Namespace:** `heme.antibody` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` (strictly pure, sans-I/O, zero host capabilities) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`, zero `crypto.Unaudited` in production source)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.immune`](./immune.md), official Blood `jwt` (`caps: []`), official Blood `crypto` (`caps: []`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) (`INV-AB-01`–`06`, `ADV-AB-01`–`06`) · [ADR-0006](../decisions/ADR-0006-cryptography-tls-and-ffi-provenance.md) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (#31)
 
 ---
@@ -47,7 +47,7 @@ Raw JWT libraries leave critical production failure modes to every service autho
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.antibody", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/antibody" }, caps: [] }
@@ -88,7 +88,7 @@ At your **production application root**, wire an audited `crypto.Crypto` provide
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (strictly pure, zero host capabilities) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, `heme.immune`, locked official Blood `jwt` (`caps: []`), `crypto` (`caps: []`) |
 | **Test Dependencies** | None (`test_deps: []`) |

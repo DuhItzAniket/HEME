@@ -31,7 +31,7 @@ body:
     attributes:
       label: Environment & Toolchain
       description: Output of `blood --version`, host OS/arch, Clang version, and build mode (`--dev`, `--release`, `--engine vm`, `--target wasm32`).
-      placeholder: "blood 0.0.28 (#905363dd), Windows x86_64, --engine vm"
+      placeholder: "blood 0.0.30, Windows x86_64, --engine vm"
     validations:
       required: true
   - type: textarea

@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/ai`](../../packages/ai/package.blood) | **Namespace:** `heme.ai` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (sans-I/O, zero `.Net`/`.Fs`/`.Env`/`.Process`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.capabilities`](./capabilities.md), [`heme.platelets`](./platelets.md), [`heme.chemokine`](./chemokine.md), [`heme.t_reg`](./t_reg.md), [`heme.neutrophil`](./neutrophil.md), [`heme.memory`](./memory.md), [`heme.agent`](./agent.md), `schedule` (`.Blood`, `caps: [.Clock]`), `ratelimit` (`.Blood`, `caps: []`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [MODULE_SPECS.md](../architecture/MODULE_SPECS.md) · [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
 
 ---
@@ -44,7 +44,7 @@ Production LLM integrations fail in ways that standard HTTP clients cannot conta
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "heme.ai", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/ai" }, caps: [.Clock, .Scheduler] }
@@ -94,7 +94,7 @@ Package {
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (zero `.Net`, `.Fs`, `.Env`, `.Process`, `.Random`) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.platelets`, `heme.chemokine`, `heme.t_reg`, `heme.neutrophil`, `heme.memory`, `heme.agent`, `schedule`, `ratelimit` |
 | **Test Dependencies** | None (`test_deps: []`) |

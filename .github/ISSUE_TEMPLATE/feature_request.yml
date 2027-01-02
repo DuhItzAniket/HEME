@@ -24,7 +24,7 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed Idiomatic Blood `v0.0.28` Design
+      label: Proposed Idiomatic Blood `v0.0.30` Design
       description: Sketch APIs respecting Blood's constraints (no `dyn Trait`, pure traits, no Rule 15 stored closures, explicit `caps`, linear handles where appropriate).
     validations:
       required: true

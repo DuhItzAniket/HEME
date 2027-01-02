@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/workflow`](../../packages/workflow/package.blood) | **Namespace:** `heme.workflow` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` | **Runtime Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.t_reg`](./t_reg.md) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [MODULE_SPECS.md](../architecture/MODULE_SPECS.md) · [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md) · [ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)
 
 ---
@@ -62,7 +62,7 @@ Multi-step business transactions, agent tool plans (`heme.agent`), and distribut
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.workflow", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/workflow" }, caps: [] }
@@ -99,7 +99,7 @@ Reference symbols by dot-qualified path (`heme.workflow.WorkflowRun`, `heme.work
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (strictly within [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md)'s `[.Clock, .Fs, .Scheduler]` ceiling; zero ambient host I/O) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.t_reg`](./t_reg.md) (all `caps: []`) |
 | **External `.Blood` / `.Git` Deps** | None (`test_deps: []`) |

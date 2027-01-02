@@ -2,7 +2,7 @@
 
 > **Package Path:** [`packages/capabilities`](../../packages/capabilities/package.blood) | **Namespace:** `heme.capabilities` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Runtime Dependencies:** `heme.core` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Security Spec:** [THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) (`INV-CAP-01`–`18`, `ADV-CAP-01`–`10`)
 
 ---
@@ -39,7 +39,7 @@ Blood `v0.0.28` provides strong package-level manifest sandboxing (`caps: [.Fs, 
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.capabilities", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/capabilities" }, caps: [] }
@@ -78,7 +78,7 @@ Reference all symbols by dot-qualified path (`heme.capabilities.FsScope`, `heme.
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []` (zero host authority in library code); `test_caps: [.Scheduler]` (for concurrent `PoolTasks` stress tests) |
 | **Runtime Dependencies** | [`heme.core`](./core.md) (`caps: []`, `deps: []`) + Blood `std` (`std.url`, `std.sys.IpAddr`, `std.sync.Atomic`) |
 | **Native FFI / `std.Unsafe`** | None (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |

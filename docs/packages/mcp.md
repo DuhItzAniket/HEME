@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/mcp`](../../packages/mcp/package.blood) | **Namespace:** `heme.mcp` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []` (strictly pure, sans-I/O, zero host capabilities), `test_caps: [.Scheduler]` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.capabilities`](./capabilities.md), [`heme.immune`](./immune.md), [`heme.neutrophil`](./neutrophil.md), [`heme.t_reg`](./t_reg.md), official Blood `mcp` (`caps: []`), official Blood `jsonrpc` (`caps: []`)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) (`INV-MCP-01`–`08`, `ADV-MCP-01`–`06`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
 
 ---
@@ -83,7 +83,7 @@ MCP servers expose local filesystems, internal HTTP APIs, and business tools to 
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.mcp", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/mcp" }, caps: [] }
@@ -125,7 +125,7 @@ Package {
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []` (strictly pure, sans-I/O; zero `.Net`, `.Fs`, `.Stdio`); `test_caps: [.Scheduler]` (to run two tools at once) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.immune`, `heme.neutrophil`, `heme.t_reg`, locked official Blood `mcp` (`caps: []`), `jsonrpc` (`caps: []`) |
 | **Test Dependencies** | None (`test_deps: []`) |

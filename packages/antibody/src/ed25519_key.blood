@@ -82,20 +82,13 @@ priv fn is_strong_ed25519_public(key: [u8; 32]) -> bool {
     true
 }
 
-/// Reports on the key instead of verifying. It never leaves `is_strong_verifying_key`.
-priv layer KeyInspector: crypto.Crypto {
-    fn hmac_sha256(_key: [u8], _data: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
-    fn hmac_sha384(_key: [u8], _data: [u8]) -> [u8; 48] fails { crypto.Error } { fail .Unsupported }
-    fn hmac_sha512(_key: [u8], _data: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
-    fn pbkdf2_sha256_into(_password: [u8], _salt: [u8], _iterations: u32, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
-    fn argon2_hash_into(_password: [u8], _salt: [u8], _params: crypto.argon2.Params, mut _out: [u8]) fails { crypto.Error } { fail .Unsupported }
-    fn ed25519_public_key(_seed: [u8]) -> [u8; 32] fails { crypto.Error } { fail .Unsupported }
-    fn ed25519_sign(_seed: [u8], _message: [u8]) -> [u8; 64] fails { crypto.Error } { fail .Unsupported }
+/// Reports on the key instead of verifying. It never leaves `is_strong_verifying_key`, which puts it
+/// over `crypto.Disabled`, so every other operation fails.
+priv layer KeyInspector: crypto.Crypto needs { crypto.Crypto } {
     fn ed25519_verify(public_key: [u8; 32], _message: [u8], _signature: [u8; 64]) -> bool {
         is_strong_ed25519_public(public_key)
     }
-    fn aes_gcm_seal_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _plain: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
-    fn aes_gcm_open_into(_key: [u8], _nonce: [u8; 12], _aad: [u8], _sealed: [u8], mut _out: Vec<u8>) fails { crypto.Error } { fail .Unsupported }
+    ..
 }
 
 /// `true` for every non-EdDSA key, and for an Ed25519 key that passes `is_strong_ed25519_public`.
@@ -112,20 +105,21 @@ priv fn is_strong_verifying_key(key: jwt.VerifyingKey) -> bool {
         require_nbf: false,
         require_iat: false,
         require_iss: false,
-        require_aud: false,
         require_sub: false,
         require_jti: false,
         reject_future_iat: false,
         issuer: .None,
-        audience: .None,
+        audience: .Absent,
         subject: .None,
         required_typ: .None,
         limits: jwt.Limits {},
     }
-    provide { KeyInspector } {
-        match try jwt.verify(KEY_CHECK_TOKEN, key, validation) {
-            .Ok(_) => true
-            .Err(_) => false
+    provide { crypto.Disabled } {
+        provide { KeyInspector } {
+            match try jwt.verify(KEY_CHECK_TOKEN, key, validation) {
+                .Ok(_) => true
+                .Err(_) => false
+            }
         }
     }
 }

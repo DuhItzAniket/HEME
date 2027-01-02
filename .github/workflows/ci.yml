@@ -15,11 +15,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   linux:
-    name: Linux x86_64 (Blood v0.0.28)
+    name: Linux x86_64 (Blood v0.0.30)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -261,7 +261,7 @@ jobs:
         run: blood test --${{ matrix.sanitizer }}
 
   windows:
-    name: Windows x86_64 (Blood v0.0.28)
+    name: Windows x86_64 (Blood v0.0.30)
     runs-on: windows-latest
     steps:
       - name: Checkout repository

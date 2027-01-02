@@ -1,15 +1,15 @@
 # AGENTS.md — Contributor & Coding Agent Guide for Project HEME
 
-> **Target Compiler:** `anomalyco/blood` **`v0.0.28`** (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` **`v0.0.30`** (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Rule #1:** Never guess Blood syntax, manifest fields, or standard-library coverage. Verify every claim against this guide, [ARCHITECTURE.md](./ARCHITECTURE.md), [BLOOD_LANGUAGE_AUDIT.md](./docs/research/BLOOD_LANGUAGE_AUDIT.md), and the live `blood` compiler.
 
 ---
 
-## 1. Critical `anomalyco/blood` `v0.0.28` Syntax & Compiler Traps
+## 1. Critical `anomalyco/blood` `v0.0.30` Syntax & Compiler Traps
 
-Project HEME targets **`anomalyco/blood`** (NOT unrelated research languages sharing the name Blood). Violating any item below will fail `blood check`, `blood lint`, or `tools/verify_workspace.py`:
+Project HEME targets **`anomalyco/blood`** (NOT unrelated research languages sharing the name Blood). Most items were first verified on `0.0.28`; HEME builds on `0.0.30` with all of them followed, but not every refusal was tried again. Violating any item below will fail `blood check`, `blood lint`, or `tools/verify_workspace.py`:
 
-| Trap / Anti-Pattern | Verified `blood 0.0.28` Reality (Write This Instead) |
+| Trap / Anti-Pattern | Verified `blood 0.0.30` Reality (Write This Instead) |
 |---|---|
 | `Blood.toml` | **Does NOT exist.** Manifests are data-in-Blood: `workspace.blood`, `package.blood`, `package.lock`. |
 | `import` / `use` statements | **Zero imports in Blood.** Start files with `namespace heme.<leaf>` (no trailing `;`) and reference cross-package items by dot-qualified path (`heme.core.HemeError`, `std.sys.Fs.read_text`, **never `::`**). |
@@ -36,7 +36,7 @@ Project HEME targets **`anomalyco/blood`** (NOT unrelated research languages sha
 
 ## 2. Workspace Layout & Naming Conventions
 
-- Root manifest: `workspace.blood` (`toolchain: "0.0.28"`). Transitive `grants` belong strictly in `workspace.blood`.
+- Root manifest: `workspace.blood` (`toolchain: "0.0.30"`). Transitive `grants` belong strictly in `workspace.blood`.
 - Library packages live in `packages/<leaf>/` with `Package.name == "heme.<leaf>"` and root `namespace heme.<leaf>` (`ADR-0001`).
 - In `packages/*`, name sibling libraries without a source: `Dep { name: "heme.core" }`, plus `caps: [...]` when the sibling declares any (`heme.cytokine` needs `caps: [.Scheduler]`). Never use `.Path` there: Blood refuses `.Path` inside a fetched package, so the library could not be installed from another project. `verify_workspace.py` rejects it, and `tools/check_consumers.py` installs every library from outside. Examples, tests, and benchmarks may use `.Path`.
 - A package's `caps` must cover every `needs` in its public functions. `blood check` inside this workspace does not catch a missing one; an outside project's check does (`tools/check_consumers.py`).

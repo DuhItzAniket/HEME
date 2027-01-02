@@ -31,7 +31,7 @@ Raw configuration maps fail production services in three recurring ways:
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Env, .Fs]
     deps: [
         Dep { name: "heme.config", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/config" }, caps: [.Env, .Fs] }
@@ -58,7 +58,7 @@ Dep { name: "heme.config", caps: [.Env, .Fs] }
 
 | Requirement | Verified Value |
 |---|---|
-| Target Compiler | `anomalyco/blood` **`v0.0.28`** |
+| Target Compiler | `anomalyco/blood` **`v0.0.30`** |
 | Explicit `caps` Ceiling | `[.Env, .Fs]` (`test_caps: [.Env, .Fs]`) |
 | Native FFI / `std.Unsafe` | **`allow_ffi: false`**, zero `std.Unsafe` |
 | Workspace Dependencies | `heme.core` (`caps: []`) |

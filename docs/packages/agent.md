@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/agent`](../../packages/agent/package.blood) | **Namespace:** `heme.agent` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: []` (strictly pure, sans-I/O, zero host capabilities) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.capabilities`](./capabilities.md), [`heme.t_reg`](./t_reg.md), [`heme.immune`](./immune.md), [`heme.neutrophil`](./neutrophil.md), [`heme.workflow`](./workflow.md)  
-> **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
+> **Target Compiler:** `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`)  
 > **Normative Specs:** [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) (`INV-AGT-01`–`09`, `ADV-AGT-01`–`07`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
 
 ---
@@ -86,7 +86,7 @@ AI agents executing untrusted natural language face prompt injection, tool hallu
 Package {
     name: "my_app"
     src: "src"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: []
     deps: [
         Dep { name: "heme.agent", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/agent" }, caps: [] }
@@ -129,7 +129,7 @@ See the complete runnable showcase in [`examples/sandboxed_agent`](../../example
 
 | Requirement | Value |
 |---|---|
-| **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
+| **Blood Toolchain** | `anomalyco/blood` `v0.0.30` (`workspace.blood` `toolchain: "0.0.30"`) |
 | **Package Capabilities** | `caps: []`, `test_caps: []` (strictly pure, sans-I/O; zero `.Net`, `.Fs`, `.Clock`, `.Random`, `.Scheduler`) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.t_reg`, `heme.immune`, `heme.neutrophil`, `heme.workflow` |
 | **Test Dependencies** | None (`test_deps: []`) |
