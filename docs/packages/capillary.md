@@ -132,7 +132,7 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
 
 ### 5.4 Serving Connections (`packages/capillary/src/serve.blood`)
 
-- **`pub struct ServeLimits`**: `http: http.Config` (idle 5 s, stalled request 2 s, write 10 s), `drain_ms = 5_000`.
+- **`pub struct ServeLimits`**: `http: http.Config` (idle 5 s, stalled request 2 s, write 10 s), `drain_ms = 5_000`, `max_conn_ms = 60_000` (a connection this old is closed after its current answer).
 - **`accept_next(listener, stopping: || -> bool) -> Option<std.os.Fd> needs { Net, Poll, Clock } fails { std.sys.IoError }`**: the next connection of a non-blocking listener, or `.None` once `stopping()`. Connections that vanish before they are taken and shortages of descriptors are waited out, however long they last, because clients can cause both. It fails only if the listener itself is unusable or cannot be polled.
 - **`serve_connection(move fd, router, limits, stopping) needs { http.App, Net, Poll, Clock }`**: serves one connection on the calling task and closes it.
 
@@ -242,7 +242,7 @@ priv fn worker(listener: std.os.Fd, router: http.Router, state: AppState)
 - **Native Test Execution:** Because official `pkg/http` declares host effects (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`), `blood test` executes `packages/capillary` on `--engine native` and `--guard` rather than the pure `--engine vm` interpreter.
 - **Blood's own server loops cannot name the peer.** Under `http.serve`, `serve_on` and `BoundServer` an `http.App` does not learn who connected (Blood `0.0.28`). Use `accept_next` and `serve_connection`, or stand behind a trusted proxy.
 - **IPv4 peers only:** `std.os.peer_addr` fails for IPv6 connections in Blood `0.0.28`.
-- **One task per connection:** with `n` workers, `n` clients that keep their connections open are all that is served; the rest wait in the listen backlog for up to `idle_ms`. `std.tasks` runs at most 64 workers. There is no limit on connections per address. Put a reverse proxy in front of a public service.
+- **One task per connection:** with `n` workers, `n` clients that keep their connections open are all that is served; the rest wait in the listen backlog, for up to `idle_ms` if those clients are silent and up to `ServeLimits.max_conn_ms` if they keep sending requests. `std.tasks` runs at most 64 workers. There is no limit on connections per address. Put a reverse proxy in front of a public service.
 - **HTTP/1.1 without TLS:** `serve_connection` speaks neither HTTP/2 nor TLS, and ends upgraded and streamed-body connections.
 - **A full rate-limit table refuses new clients** (`NEU_CLIENT_REGISTRY_FULL`) until an entry has refilled. Filling it takes as many real addresses, or trusted keys, as `max_clients`.
 - **Requests with bad headers are not rate limited:** they are refused before the limiter runs.
