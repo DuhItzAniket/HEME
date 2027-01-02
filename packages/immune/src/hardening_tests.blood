@@ -164,7 +164,7 @@ test "every subject the engine accepts can be denied by name, and ambiguous ones
     assert match try SubjectMatcher.role("auth0|x") { .Ok(_) => false, .Err(_) => true }
 }
 
-test "evaluate_verdict accepts 64 roles and refuses 65 before looking at any rule" {
+test "64 roles are accepted and 65 refused before looking at any rule" {
     let eng = PolicyEngine.with_defaults(test_sip_key())
     eng.add_rule(PolicyRule.new("allow-all", .Allow, SubjectMatcher.any(), "*", "*", false)?)?
     let roles: Vec<str> = Vec.new()
@@ -174,8 +174,10 @@ test "evaluate_verdict accepts 64 roles and refuses 65 before looking at any rul
     let p = heme.plasma.PrincipalRef.new("svc", .None, "mtls")?
     let req = AuthzRequest { principal: move p, roles: move roles, action: "doc:read", resource: "docs/a" }
     assert eng.evaluate_verdict(req).is_allowed()
+    assert (try eng.authorize(req)) is .Ok(_)
     req.roles.push("one-too-many")
     assert eng.evaluate_verdict(req) == .InvalidRequest
+    assert (try eng.authorize(req)) == .Err(.RoleLimitExceeded { max: MAX_REQUEST_ROLES })
 }
 
 test "file and host Deny rules written for a role or a subject hold like those for everyone" {
