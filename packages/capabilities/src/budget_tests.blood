@@ -422,16 +422,21 @@ test "AI-07: charge_overrun debits past the reservation, stops at zero and reach
     }
     assert refused
 
-    // A shared-quota child charges both levels; the smaller balance decides.
+    // A shared-quota child charges both levels, but never takes more from its parent than its limit.
     let parent = ToolBudget.new(4u64, 100u64, .None)
     let child = parent.narrow_scoped(4u64, 40u64, .None)?
     assert child.charge_overrun(30u64) == 30u64
     assert child.remaining_bytes() == 10u64 && parent.remaining_bytes() == 70u64
     assert child.charge_overrun(50u64) == 10u64
-    assert child.remaining_bytes() == 0u64 && parent.remaining_bytes() == 20u64
+    assert child.remaining_bytes() == 0u64 && parent.remaining_bytes() == 60u64
+    let sibling = parent.narrow_scoped(1u64, 60u64, .None)?
+    assert parent.charge_overrun(40u64) == 40u64
+    assert sibling.charge_overrun(50u64) == 20u64
+    assert parent.remaining_bytes() == 0u64
 
     // A carved child paid its parent up front.
-    let carved = parent.carve_scoped(1u64, 15u64, .None)?
+    let other = ToolBudget.new(4u64, 20u64, .None)
+    let carved = other.carve_scoped(1u64, 15u64, .None)?
     assert carved.charge_overrun(50u64) == 15u64
-    assert parent.remaining_bytes() == 5u64
+    assert other.remaining_bytes() == 5u64
 }

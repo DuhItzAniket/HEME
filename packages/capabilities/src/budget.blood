@@ -453,15 +453,15 @@ pub fn ToolBudget.charge_overrun(b: ToolBudget, bytes: u64) -> u64 {
     atomic_debit_up_to(b.remaining_bytes, bytes)
 }
 
-/// Scoped counterpart of `ToolBudget.charge_overrun`. A `narrow_scoped` child also charges its
-/// parent, and the result is what both levels could cover.
+/// Scoped counterpart of `ToolBudget.charge_overrun`. A `narrow_scoped` child passes on to its
+/// parent only what its own balance covered, so an oversized result cannot cost the parent more
+/// than the child's limit. The result is what both levels could cover.
 pub fn ScopedToolBudget.charge_overrun(s: ScopedToolBudget, bytes: u64) -> u64 {
     let own = atomic_debit_up_to(s.remaining_bytes, bytes)
     if !s.debits_parent {
         return own
     }
-    let shared = atomic_debit_up_to(s.parent_bytes, bytes)
-    if own < shared { own } else { shared }
+    atomic_debit_up_to(s.parent_bytes, own)
 }
 
 /// Returns the unique identifier of the budget that minted `lease`.

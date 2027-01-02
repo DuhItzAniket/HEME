@@ -4,7 +4,7 @@
 > **Capability Ceiling:** `caps: []`, `test_caps: []` (strictly pure, sans-I/O, zero host capabilities) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.capabilities`](./capabilities.md), [`heme.immune`](./immune.md), [`heme.neutrophil`](./neutrophil.md), [`heme.t_reg`](./t_reg.md), official Blood `mcp` (`caps: []`), official Blood `jsonrpc` (`caps: []`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
-> **Normative Specs:** [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) (`INV-MCP-01`–`06`, `ADV-MCP-01`–`06`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
+> **Normative Specs:** [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) (`INV-MCP-01`–`08`, `ADV-MCP-01`–`06`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
 
 ---
 
@@ -39,7 +39,7 @@
 
 The MCP specification requires servers to validate tool inputs, and `pkg/mcp` leaves that to its caller. Say who does it on each policy:
 
-- `policy.with_input_schema(schema)`: the guard checks every call. It enforces `type`, `properties`, `required`, `additionalProperties`, `items`, `enum` and `const` (scalar values), `anyOf`, `oneOf`, `allOf`, `minimum`/`maximum` and their exclusive forms, `minLength`/`maxLength` and `minItems`/`maxItems`. That covers every schema `std.JsonSchema` derives. Any other keyword (`$ref`, `pattern`, `not`, ...) fails `InvalidConfig` at once instead of being ignored. `format` is accepted as an annotation and not checked.
+- `policy.with_input_schema(schema)`: the guard checks every call. It enforces `type`, `properties`, `required`, `additionalProperties`, `items`, `enum` and `const` (scalar values), `anyOf`, `oneOf`, `allOf`, `minimum`/`maximum` and their exclusive forms, `minLength`/`maxLength` and `minItems`/`maxItems`. That covers every schema `std.JsonSchema` derives. Any other keyword (`$ref`, `pattern`, `not`, ...) fails `InvalidConfig` at once instead of being ignored. `format` is accepted as an annotation and not checked. Numbers are compared as decimals, without rounding, so bounds hold beyond 2^53 and for `u64`.
 - `policy.with_handler_validation()`: the handler checks, for example with `std.json.decode`.
 - Neither: only `mcp.Schema.empty_object()` can be advertised.
 
@@ -51,7 +51,7 @@ MCP clients may skip asking the user when a tool says `readOnlyHint: true`. `to_
 
 ### Files: policy, then disk
 
-A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII) are refused. For `target_url`, `Deny` rules for the bare host apply; an `Allow` for the host is not required.
+A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII, or a path over 256 bytes) are refused. For `target_url`, `Deny` rules for the bare host apply; an `Allow` for the host is not required.
 
 These checks read only the path's text. This library has no filesystem, so a symlink on disk is the handler's job, and one call does it. The application root provides the filesystem:
 
@@ -69,8 +69,8 @@ A link that is swapped in between the check and the open is not caught ([THREAT_
 MCP servers expose local filesystems, internal HTTP APIs, and business tools to LLM clients driven by untrusted prompts ([THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md)):
 
 - **Defense against prompt-injected SSRF and path escapes:** A compromised prompt instructing a tool to fetch `http://169.254.169.254/latest/meta-data/` or read `../../etc/passwd` / `notes.txt:secret` is blocked before the tool handler ever executes.
-- **Zero-allocation JSON-RPC complexity defense:** 2,048-deep JSON nesting bombs in MCP `arguments` are rejected in O(n) with `0` heap allocations before touching rate limiters, authorization, or tool budgets.
-- **Compiler-enforced resource conservation:** Every admitted tool invocation acquires `linear CapabilityLease` (and `linear TenantLease` when tenant-governed), guaranteeing failed handlers never leak concurrency slots or quota units.
+- **Zero-allocation JSON-RPC complexity defense:** 2,048-deep JSON nesting bombs in MCP `arguments` are rejected in O(n) with `0` heap allocations before touching authorization or tool budgets. They still cost the client a rate-limit token.
+- **Compiler-enforced resource conservation:** Every admitted tool invocation acquires `linear CapabilityLease` (and `linear TenantLease` when tenant-governed), so a failed handler cannot leak a concurrency slot, and what it spent is accounted for.
 
 ---
 
@@ -250,7 +250,8 @@ Every failure returns a `Copy`, secret-free `McpError` mapped onto `heme.core.Cl
 ## 9. Performance Characteristics
 
 - **Frontline Zero-Allocation Shield:** `validate_call_id`, `heme.neutrophil.validate_json_complexity`, `BoundaryRateGuard` checks for existing clients, `McpToolRegistry.get_view` (O(1) keyed `std.SecureMap`), and `heme.immune.PolicyEngine.evaluate_verdict` avoid heap allocation on rejection paths so malicious JSON bombs and rate floods do minimal work.
-- **Bounded State Ceilings:** `McpToolRegistry` caps declared tools at `<= 256`, `McpGuardConfig` caps inbound frames at `<= 128 KiB` and argument JSON at `<= 64 KiB` / depth `32`.
+- **Bounded State Ceilings:** `McpToolRegistry` caps declared tools at `<= 256`, `McpGuardConfig` caps argument JSON at `<= 64 KiB` / depth `32` by default. Inbound frames are capped (`<= 128 KiB`) only by `strict_session_config` and `strict_line_framer`.
+- The figures below were measured before output accounting, file authorization and host `Deny` checks were added, and have not been repeated.
 - **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
   - `bench_mcp_guard_allow` (end-to-end `McpGuard` tool admission: JSON guard + rate limit + tenant AuthZ + `NetScope`/`FsScope` + `QuotaGovernor` + `linear CapabilityLease`): **724.55 ns** median (`733.50 ns` p95, `6.0` allocs/iter, `224.0` heap B/iter, `3.0` buffer copies/iter).
 
@@ -270,7 +271,7 @@ Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `27/27` tests on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `31/31` tests on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
 - **MCP:** behaviour checked against the `2025-11-25` specification (tools, annotations, error handling, tool names).
 - **Since 0.1.0**, callers must account for:
   - `McpGuardConfig.input_limits` and `max_message_bytes` are gone; nothing ever read them.

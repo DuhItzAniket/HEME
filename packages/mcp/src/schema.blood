@@ -37,26 +37,107 @@ pub fn McpArgumentFault.message(f: McpArgumentFault) -> str {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum NumberOrder {
     Less
     Equal
     Greater
 }
 
-/// Compares two JSON numbers: exactly when both fit `i64` or `u64`, otherwise as `f64`.
-/// `.None` if either is not a finite number.
+/// A JSON number as `0.digits * 10^point`. `digits` neither starts nor ends with `0`, so equal
+/// numbers have equal parts, and zero is the empty string.
+priv struct Decimal {
+    pub negative: bool
+    pub digits: str
+    pub point: i64
+}
+
+priv const MAX_EXPONENT: i64 = 1_000_000_000i64
+
+/// Splits a JSON number without rounding it, or `.None` if `v` is not a number or its exponent is
+/// beyond a thousand million.
+priv fn to_decimal(v: std.json.Value) -> Option<Decimal> {
+    let text = match v {
+        .Number { value } => value.text
+        _ => return .None
+    }
+    let digits = std.bytes.Bytes.new()
+    let point = 0i64
+    let in_fraction = false
+    let in_exponent = false
+    let exponent = 0i64
+    let exponent_negative = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            in_fraction = true
+        } else if b == 'e' || b == 'E' {
+            in_exponent = true
+        } else if in_exponent {
+            if b == '-' {
+                exponent_negative = true
+            } else if b != '+' {
+                exponent = exponent * 10i64 + (b - '0').to_i64()
+                if exponent > MAX_EXPONENT {
+                    return .None
+                }
+            }
+        } else if b != '-' {
+            if b == '0' && digits.len() == 0u64 {
+                // A leading zero only counts after the decimal point.
+                if in_fraction {
+                    point = point - 1i64
+                }
+            } else {
+                digits.push_byte(b)
+                if !in_fraction {
+                    point = point + 1i64
+                }
+            }
+        }
+    }
+    let raw = digits.into_str_lossy()
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '0' {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return .Some(Decimal { negative: false, digits: "", point: 0i64 })
+    }
+    .Some(Decimal {
+        negative: text.byte(0u64) == '-',
+        digits: raw[0u64..end].clone(),
+        point: if exponent_negative { point - exponent } else { point + exponent },
+    })
+}
+
+priv fn compare_magnitudes(a: Decimal, b: Decimal) -> NumberOrder {
+    if a.digits.is_empty() || b.digits.is_empty() {
+        return if a.digits.len() == b.digits.len() { .Equal } else if a.digits.is_empty() { .Less } else { .Greater }
+    }
+    if a.point != b.point {
+        return if a.point < b.point { .Less } else { .Greater }
+    }
+    let shared = if a.digits.len() < b.digits.len() { a.digits.len() } else { b.digits.len() }
+    for i in 0u64..shared {
+        let (x, y) = (a.digits.byte(i), b.digits.byte(i))
+        if x != y {
+            return if x < y { .Less } else { .Greater }
+        }
+    }
+    if a.digits.len() == b.digits.len() { .Equal } else if a.digits.len() < b.digits.len() { .Less } else { .Greater }
+}
+
+/// Compares two JSON numbers exactly, whatever their size. `.None` if `to_decimal` refuses one.
 priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> Option<NumberOrder> {
-    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
-        return .Some(if x < y { .Less } else if x == y { .Equal } else { .Greater })
+    let (x, y) = match (to_decimal(a), to_decimal(b)) {
+        (.Some(x), .Some(y)) => (x, y)
+        _ => return .None
     }
-    if a.as_u64() is .Some(x) && b.as_u64() is .Some(y) {
-        return .Some(if x < y { .Less } else if x == y { .Equal } else { .Greater })
+    if x.negative != y.negative {
+        return .Some(if x.negative { .Less } else { .Greater })
     }
-    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
-        return .Some(if x < y { .Less } else if x == y { .Equal } else { .Greater })
-    }
-    .None
+    .Some(if x.negative { compare_magnitudes(y, x) } else { compare_magnitudes(x, y) })
 }
 
 priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
@@ -68,11 +149,8 @@ priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
 
 /// JSON Schema counts a number without a fractional part, such as `1.0`, as an integer.
 priv fn is_integer(v: std.json.Value) -> bool {
-    if v.as_i64() is .Some(_) || v.as_u64() is .Some(_) {
-        return true
-    }
-    match v.as_f64() {
-        .Some(f) => f.floor() == f
+    match to_decimal(v) {
+        .Some(d) => d.digits.is_empty() || (d.point > 0i64 && d.digits.len() <= d.point.to_u64())
         .None => false
     }
 }
@@ -172,7 +250,7 @@ priv fn is_supported_keyword(key: str, arg: std.json.Value) -> bool {
         }
         "additionalProperties" | "items" => is_supported_schema(arg)
         "anyOf" | "oneOf" | "allOf" => all_supported(arg)
-        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => arg.as_f64() is .Some(_)
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => to_decimal(arg) is .Some(_)
         "minLength" | "maxLength" | "minItems" | "maxItems" => arg.as_u64() is .Some(_)
         _ => false
     }

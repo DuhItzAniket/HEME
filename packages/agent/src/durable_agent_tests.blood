@@ -916,6 +916,24 @@ test "AI-07: output over the budget is cut, and a resume replays the cut text wi
     assert seen == [expected].to_vec()
 }
 
+test "AI-07: a cut output with its marker still fits the workflow's output limit" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    // 62 of the 64 output bytes are covered: with the marker that would be over the limit of 64.
+    let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 8u64, 64u64)?
+    let cfg = heme.workflow.WorkflowConfig.new(16u64, 64u64, .None)?
+    let run = heme.workflow.WorkflowRun.new("wf-cut-limit", cfg, agent_test_key(), 1u64)?
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, sb, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 { call("a", "charge", "{}") } else { answer("ok") },
+        |_tool, _args| Result<str, FakeErr>.Ok(std.text.repeat("x", 64u64)),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res is .Ok(_)
+    let kept = std.text.repeat("x", 64u64 - TRUNCATED_OUTPUT_MARKER.len())
+    assert run.output_of("charge:t0") is .Some(out) && out == std.text.concat(kept, TRUNCATED_OUTPUT_MARKER)
+}
+
 test "AI-07: after a cut output the next tool call ends the run and the first can still be undone" {
     let tools = dagent_tools()?
     let policy = build_standard_policy(agent_test_key())?
@@ -995,6 +1013,22 @@ test "a Deny rule on a file stops the tool, also through a narrowed scope" {
     })?)?
     let other = file_sandbox()?
     assert (try check_tool_preconditions(spec, "{}", .Some("public/a.txt"), .None, guard, tool_only, other)) == .Err(.ToolAuthDenied)
+}
+
+test "an Allow on a file holds through a narrowed scope, and a write gets a writable witness" {
+    let spec = ToolSpec.new("put_doc", "docs:read", "docs/public", 64u64, ToolCapabilities { fs_write: true }, 8u64)?
+    let policy = heme.immune.PolicyEngine.with_defaults(agent_test_key())
+    for (id, resource) in [("tool", "docs/public"), ("files", "out/*")] {
+        policy.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: id.clone(), role: "agent-worker", action: "docs:read", resource: resource.clone(),
+        })?)?
+    }
+    let sb = file_sandbox()?
+    sb.fs_scope = .Some(heme.capabilities.FsScope.read_write("/srv/workspace", 64u64)?.subscope("out")?)
+    let w = check_tool_preconditions_witnessed(
+        spec, "{}", .Some("a.txt"), .None, heme.neutrophil.JsonGuardConfig {}, policy, sb,
+    )?
+    assert w.safe_path is .Some(p) && p.mode() == .ReadWrite && p.as_str() == "/srv/workspace/out/a.txt"
 }
 
 test "ToolExecutionWitness.read_text refuses a symlink that the path check cannot see" {

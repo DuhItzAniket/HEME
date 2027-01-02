@@ -93,6 +93,30 @@ test "AI-07: output is charged by its real size, structured content included" {
     assert out2.bytes_charged == 13u64
 }
 
+priv fn of(n: u64) -> str {
+    std.text.repeat("x", n)
+}
+
+test "AI-07: every field of a result is counted once" {
+    // Each field has its own power of two, so a missing or doubled one changes the sum.
+    let meta = mcp.JsonObject.parse("{\"k\":1}")?
+    let text_item = mcp.Resource.Contents.Text { uri: of(64u64), text: of(128u64), mime_type: .Some(of(256u64)), meta: .Some(meta.clone()) }
+    let blob_item = mcp.Resource.Contents.Blob { uri: of(512u64), blob_base64: of(1_024u64), mime_type: .Some(of(2_048u64)), meta: .Some(meta.clone()) }
+    let res = mcp.Tool.Result {
+        content: [
+            .Image { data_base64: of(1u64), mime_type: of(2u64) },
+            .Audio { data_base64: of(4u64), mime_type: of(8u64) },
+            .Resource { resource: text_item },
+            .Resource { resource: blob_item },
+            .ResourceLink { uri: of(4_096u64), name: of(8_192u64), description: .Some(of(16_384u64)), mime_type: .Some(of(32_768u64)) },
+            .Text { text: of(16u64) },
+        ],
+        meta: .Some(meta.clone()),
+    }
+    // All powers of two up to 32_768 except 32, and three times the 7 bytes of `meta`.
+    assert tool_result_output_bytes(res) == 65_535u64 - 32u64 + 3u64 * 7u64
+}
+
 test "AI-07: output over the budget is withheld, reported as done, and empties the budget" {
     let guard = guard_with(.None, .None)?
     let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
@@ -143,12 +167,37 @@ test "AI-23: the schema subset accepts and refuses what JSON Schema does" {
     for bad in ["{\"a\":0}", "{\"a\":10}", "{\"a\":1,\"t\":\"abc\"}", "{\"a\":1,\"l\":[]}"] {
         assert fault_of(s, bad)? == .Some(.OutOfRange)
     }
+    let t = "{\"type\":\"object\",\"properties\":{\"x\":{\"exclusiveMinimum\":1},\"s\":{\"minLength\":2},\"l\":{\"maxItems\":1}}}"
+    assert fault_of(t, "{\"x\":2,\"s\":\"ab\",\"l\":[1]}")? == .None
+    for bad in ["{\"x\":1}", "{\"s\":\"é\"}", "{\"l\":[1,2]}"] {
+        assert fault_of(t, bad)? == .Some(.OutOfRange)
+    }
 }
 
 test "AI-23: integers beyond f64 precision are compared exactly" {
     let s = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"maximum\":9007199254740992}}}"
     assert fault_of(s, "{\"n\":9007199254740992}")? == .None
     assert fault_of(s, "{\"n\":9007199254740993}")? == .Some(.OutOfRange)
+}
+
+test "AI-23: numbers are compared exactly at any size and precision" {
+    let u64s = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":18446744073709551615}}}"
+    for good in ["18446744073709551615", "1.8446744073709551615e19", "0", "-0", "-0.0", "0e5", "1e2", "120e-1", "100"] {
+        assert fault_of(u64s, "{\"n\":$good}")? == .None
+    }
+    for bad in ["18446744073709551616", "1e400", "-1", "-1e-0"] {
+        assert fault_of(u64s, "{\"n\":$bad}")? == .Some(.OutOfRange)
+    }
+    for bad in ["9007199254740993.5", "1.00000000000000000001", "0.5", "5e-1", "1e-2", "1e9999999999"] {
+        assert fault_of(u64s, "{\"n\":$bad}")? == .Some(.WrongType)
+    }
+    let band = "{\"type\":\"object\",\"properties\":{\"n\":{\"minimum\":-2.5,\"exclusiveMaximum\":0.01}}}"
+    for good in ["-2.5", "-25e-1", "-2.49", "-0.001", "0", "0.009", "0.00999999999999999999999"] {
+        assert fault_of(band, "{\"n\":$good}")? == .None
+    }
+    for bad in ["-2.51", "-10", "-2.50000000000000000000001", "0.01", "0.010", "0.011", "0.1", "1"] {
+        assert fault_of(band, "{\"n\":$bad}")? == .Some(.OutOfRange)
+    }
 }
 
 test "AI-23: alternatives and typed additional properties" {
@@ -188,6 +237,10 @@ test "AI-23: a schema the guard cannot enforce is refused, not ignored" {
         "{\"type\":\"object\",\"properties\":{\"q\":{\"$$ref\":\"#/$$defs/x\"}}}",
         "{\"type\":\"object\",\"properties\":{\"q\":{\"enum\":[{}]}}}",
         "{\"type\":\"object\",\"dependentRequired\":{}}",
+        "{\"type\":\"object\",\"additionalProperties\":{\"pattern\":\"^a\"}}",
+        "{\"type\":\"object\",\"properties\":{\"l\":{\"items\":{\"pattern\":\"^a\"}}}}",
+        "{\"type\":\"object\",\"anyOf\":[{},{\"pattern\":\"^a\"}]}",
+        "{\"type\":\"object\",\"properties\":{\"c\":{\"const\":[1]}}}",
     ] {
         assert (try p.with_input_schema(mcp.Schema.parse(schema)?)) is .Err(.InvalidConfig)
     }
@@ -195,6 +248,24 @@ test "AI-23: a schema the guard cannot enforce is refused, not ignored" {
     p.input = .Guard { schema: mcp.Schema.parse("{\"type\":\"object\",\"not\":{}}")? }
     let reg = McpToolRegistry.with_defaults(test_sip_key())
     assert (try reg.register(p.clone())) is .Err(.InvalidConfig)
+}
+
+test "AI-23: a tool registered again is not held to its old schema" {
+    let guard_reg = McpToolRegistry.with_defaults(test_sip_key())
+    let p = McpToolPolicy.new("again", "tool.compute", "compute/one", 64u64, McpToolCapabilities {}, 1u64)?
+    guard_reg.register(p.with_input_schema(mcp.Schema.parse("{\"type\":\"object\",\"required\":[\"a\"]}")?)?)?
+    assert guard_reg.deregister("again") is .Some(_)
+    guard_reg.register(p.with_handler_validation())?
+    let rate = heme.neutrophil.BoundaryRateGuard.per_second(test_sip_key(), 10u64, 100u64, 16u64)?
+    let guard = McpGuard.new(McpGuardConfig {}, move guard_reg, move rate, build_standard_policy(test_sip_key())?)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    // Exactly `max_arg_bytes` is allowed, one more is not.
+    for pad in [56u64, 57u64] {
+        let args = "{\"b\":\"${std.text.repeat("x", pad)}\"}"
+        let req = McpDispatchRequest { call_id: "r", tool_name: "again", arguments_json: args }
+        let res = try guard.authorize_and_validate(ctx, req, 1u64)
+        assert match res { .Ok(_) => pad == 56u64, .Err(e) => pad == 57u64 && e == .InputUnsafe }
+    }
 }
 
 test "AI-23: the catalog refuses a schema that nobody enforces" {
@@ -331,6 +402,18 @@ test "a Deny rule on a file stops the tool, also through a narrowed scope" {
     ctx.fs_scope = .Some(heme.capabilities.FsScope.read_only("/srv/tenant-sandbox", 64u64)?.subscope("secrets")?)
     let narrowed = try guard.authorize_and_validate(ctx, file_request("key"), 1u64)
     assert match narrowed { .Ok(_) => false, .Err(e) => e == .AccessDenied }
+}
+
+test "an Allow on a file holds through a narrowed scope, and a write gets a writable witness" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", true)?
+    ctx.fs_scope = .Some(heme.capabilities.FsScope.read_write("/srv/tenant-sandbox", 64u64)?.subscope("out")?)
+    let req = McpDispatchRequest {
+        call_id: "w", tool_name: "fs.write", arguments_json: "{}", target_path: .Some("a.txt"),
+    }
+    let w = guard.authorize_and_validate(ctx, req, 1u64)?
+    assert w.safe_path is .Some(p) && p.mode() == .ReadWrite && p.as_str() == "/srv/tenant-sandbox/out/a.txt"
+    assert w.file_audit is .Some(a) && a.resource == "out/a.txt"
 }
 
 test "a Deny rule on a host stops the tool" {

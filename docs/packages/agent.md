@@ -45,13 +45,15 @@ Journals recorded by `heme.agent` 0.1.0 before directives were journaled cannot 
 
 - A live call that reaches its handler spends one call of `sandbox.tool_budget`, also when the handler fails: it may have had its effect. A call refused before that costs nothing, and replayed calls never pay again.
 - Bytes are charged by real size: arguments plus output, or arguments alone after a failure. `estimated_cost_units` is only the minimum that must be available to start.
-- If the output is larger than what is left, the budget drops to zero and the output is cut to what was left, ending with `TRUNCATED_OUTPUT_MARKER`. The cut text is what is journaled, so a resume replays exactly what the model saw, without running the tool again, and a compensator receives the same text. Put an id that `compensate_tool` needs at the start of the output. The marker itself is not charged.
+- If the output is larger than what is left, the budget drops to zero and the output is cut to what was left, ending with `TRUNCATED_OUTPUT_MARKER`. The cut text is what is journaled, so a resume replays exactly what the model saw, without running the tool again, and a compensator receives the same text. Put an id that `compensate_tool` needs at the start of the output. The marker itself is not charged. With it, the text is kept within the workflow's `max_output_bytes`; only a limit smaller than the marker (37 bytes) still ends the run.
 - After that the model can still give its answer. Its next tool call finds the budget empty and ends the run with `ToolCapabilityDenied`, and rolls back if `compensate_on_fatal` is set.
 - `ToolBudget` lives in memory. After a crash, the process that resumes decides what budget the rest of the run gets.
 
 ### Files: policy, then disk
 
-A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII) are refused.
+A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII, or a path over 256 bytes) are refused.
+
+This covers files only. A `target_url` is checked against `NetScope`, but `Deny` rules for its host are **not** applied here (`heme.mcp` does apply them). List the permitted hosts in the `NetScope`, or call `heme.immune.authorize_net_url` in the handler.
 
 That reads only the path's text. This library has no filesystem, so a symlink on disk is the handler's job, and one call does it. The application root provides the filesystem:
 
@@ -374,7 +376,7 @@ Per [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `40/40` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `42/42` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
 - **Since 0.1.0:** a tool that opens files needs an `Allow` for those files as well as for the tool, a handler that fails spends its call, and output is charged by its size. `ToolExecutionFailed` and `ModelFailed` carry a `class`, `AgentError` and `TranscriptEntry` have new variants, steps are named `<tool>:t<turn>` instead of `<tool>:<call_id>`, and tool mistakes are fed back to the model unless `max_tool_errors` is `0`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.agent` is `0.1.0`; signatures may evolve prior to `1.0`.
 

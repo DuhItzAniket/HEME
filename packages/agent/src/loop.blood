@@ -855,9 +855,11 @@ priv fn ask_model<ME: heme.core.ClassifyError>(
 /// but the call took effect.
 pub const TRUNCATED_OUTPUT_MARKER: str = "[truncated: tool byte budget used up]"
 
-/// The first `granted` bytes of `out`, or fewer to end on a character, and the marker.
-priv fn truncate_output(out: str, granted: u64) -> str {
-    let kept = out[0u64..out.floor_char_boundary(granted)]
+/// The first `granted` bytes of `out`, or fewer to end on a character, and the marker. The result
+/// stays within `max_output_bytes`, which the workflow would otherwise fail the step for.
+priv fn truncate_output(out: str, granted: u64, max_output_bytes: u64) -> str {
+    let room = heme.core.saturating_sub_u64(max_output_bytes, TRUNCATED_OUTPUT_MARKER.len())
+    let kept = out[0u64..out.floor_char_boundary(if granted < room { granted } else { room })]
     std.text.concat(kept, TRUNCATED_OUTPUT_MARKER)
 }
 
@@ -877,6 +879,7 @@ priv fn run_tool_step<TE: heme.core.ClassifyError>(
     mut used: Option<u64>,
     exec_tool: (ToolInvocation) -> Result<str, TE>,
 ) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    let max_output_bytes = run.config().max_output_bytes
     heme.workflow.execute_step_durable(mut run, step_name, now_ns, opts, |at| {
         invocation.idempotency_key = at.idempotency_key.clone()
         invocation.attempt = at.attempt
@@ -888,7 +891,7 @@ priv fn run_tool_step<TE: heme.core.ClassifyError>(
                 let overrun = heme.core.saturating_sub_u64(total, reserved_bytes)
                 let uncovered = overrun - budget.charge_overrun(overrun)
                 if uncovered > 0u64 {
-                    Result<str, TE>.Ok(truncate_output(out, out.len() - uncovered))
+                    Result<str, TE>.Ok(truncate_output(out, out.len() - uncovered, max_output_bytes))
                 } else {
                     Result<str, TE>.Ok(out)
                 }
