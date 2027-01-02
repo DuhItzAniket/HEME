@@ -132,8 +132,8 @@ All exported symbols live in `namespace heme.test`.
   - `SecurityVectors.hostile_headers() -> Vec<str>` (9 hostile headers: CRLF, bare CR/LF, leading/trailing OWS, NUL, non-ASCII, `U+2028`, `U+202E`)
   - `SecurityVectors.sql_injections() -> Vec<str>` (6 hostile SQL identifier strings)
   - `SecurityVectors.json_bombs(nest_depth: u64) -> Vec<str>` (5 hostile JSON payloads: clamped nesting bomb, top-level & nested duplicate keys, lone UTF-16 surrogate, trailing garbage)
-  - `SecurityVectors.sensitive_keys() -> Vec<str>` (31 credential names that `heme.plasma`, `heme.observability`, `heme.memory`, and `heme.config` must refuse or mask)
-  - `SecurityVectors.public_keys() -> Vec<str>` (18 look-alikes such as `max_tokens` and `session_ttl` that must stay readable)
+  - `SecurityVectors.sensitive_keys() -> Vec<str>` (33 credential names that `heme.plasma`, `heme.observability`, `heme.memory`, and `heme.config` must refuse or mask)
+  - `SecurityVectors.public_keys() -> Vec<str>` (21 look-alikes such as `max_tokens` and `session_ttl` that must stay readable)
 
 ---
 
@@ -207,8 +207,8 @@ test "verify SSRF policy and deterministic retry schedule without sleep" {
 ## 10. Performance & Resource Budgets
 
 - `DeterministicRng`, `TestClock`, `FaultScript`, `LatencyScript`, and `FixtureBuilder` are small stack-allocated `Copy` structs with zero heap allocations on steady-state hot paths (verified via `@budget(max_heap_allocs: 0)` in `test_tests.blood`).
-- `SecurityVectors.*` allocates bounded small `Vec<str>` fixtures (`<= 16` items) intended for test setup.
-- **Benchmarks:** Pending dedicated microbenchmark integration — no fabricated latency numbers are reported here (see [docs/performance/RESULTS.md](../performance/RESULTS.md)).
+- `SecurityVectors.*` allocates small `Vec<str>` fixtures intended for test setup.
+- No benchmark has been run for this package.
 
 ---
 
@@ -225,7 +225,7 @@ blood test --engine native packages/test
 blood test --guard packages/test
 ```
 
-Suite coverage (`packages/test/src/test_tests.blood`, **10 tests** across all 4 engines):
+Suite coverage (`packages/test/src/test_tests.blood`, on all 4 engines):
 - `TestError` `ClassifyError` mapping & `InjectedFault` class preservation.
 - `DeterministicRng` cross-instance determinism (`0`, `u64.MAX`, `from_label`), bounds validation, `BasisPoints` probabilities, `fork`, and `deterministic_sip_key`.
 - `TestClock` monotonicity, `ClockBackwards` rejection, `u64.MAX` saturation, and deadline expiry.

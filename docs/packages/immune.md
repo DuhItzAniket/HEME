@@ -279,9 +279,7 @@ pub fn gated_tool_call(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3`, 5-rule policy engine — full report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_immune_evaluate_verdict_allow` (`PolicyEngine.evaluate_verdict`, allowed tenant-scoped request): **62.51 ns** median (`64.53 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_immune_evaluate_verdict_deny` (`PolicyEngine.evaluate_verdict`, explicit-deny-wins request): **70.46 ns** median (`71.53 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 - **Verified Zero-Allocation Hot Path:** `PolicyEngine.evaluate_verdict` and `PolicyEngine.rule_id_at` are verified under `@budget(max_heap_allocs: 0)` in `packages/immune/src/immune_tests.blood` across `Allow`, `Deny`, and `ImplicitDeny` paths.
 - **Complexity:** `O(R_req + C_matched)` where `R_req <= 64` is the number of roles on the request (each looked up in `O(1)` via keyed `std.SecureMap.get_view_str`) and `C_matched` is the number of rules attached to those roles, the principal's subject, and global wildcards.
 

@@ -369,8 +369,7 @@ try {
 - **Zero-Copy Inspection:** `WorkflowRun.{workflow_id, output_of, journal, completed_steps}` and `WorkflowJournal.{workflow_id, events}` return borrowed views (`view str`, `[CompletedStep]`, `[JournalEvent]`) without copying.
 - **Cost of Durability:** a durable step makes two commits, one before the effect and one after. With `heme.workflow_fs` each commit is a flush to disk, which will usually cost far more than everything else in this package.
 - **O(1) Keyed Step Deduplication:** `WorkflowRun` indexes committed outputs in `std.SecureMap` bounded by `MAX_STEPS = 256`, bounding both lookup time and memory per workflow.
-- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_workflow_replay_cached_step` (measured before the replay history was added, so not current; `WorkflowRun.resume` cloning & folding a 4-step `WorkflowJournal` + replaying all 4 cached `execute_step` calls with `0` side-effect executions): **257.61 ns** median (`261.59 ns` p95, `5.0` allocs/iter, `1,064.0` heap B/iter, `1.0` buffer copy/iter — `~64.4 ns` amortized per replayed step including full journal resume).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -389,7 +388,7 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `40/40` tests in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, plus `5/5` in `tests/workflow_crash` and its 25 separate-process crash scenarios.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, and in `tests/workflow_crash` with its separate-process crash scenarios.
 - **Journals From 0.1.0:** load and resume unchanged. Code written against 0.1.0 needs the new `WorkflowError`, `WorkflowStatus` and `JournalEvent` variants in any exhaustive `match` or `catch`.
 - **WebAssembly:** Pure `caps: []`, zero FFI, zero `std.Unsafe`, zero OS syscalls — ready for freestanding `wasm32-unknown-unknown` builds.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.workflow` is `0.1.0`; APIs may evolve before `1.0`.

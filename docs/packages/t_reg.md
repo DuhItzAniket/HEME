@@ -322,10 +322,7 @@ try {
 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** [`packages/t_reg/src/t_reg_tests.blood`](../../packages/t_reg/src/t_reg_tests.blood) verifies `@budget(max_heap_allocs: 0)` on `AimdLimiter.{try_acquire, complete_ok, complete_dropped, cancel, limit, in_flight, available, stats}`, `VegasLimiter.{try_acquire, complete_ok, complete_dropped, cancel, limit, in_flight, available, min_rtt_ns, last_queue_estimate, stats}`, `TregError` classification, `QuotaGovernor.{try_admit, complete, complete_with_actual, cancel, stats, contains_tenant}` (for SSO tenant IDs `<= 23` bytes), and invalid/unknown tenant rejection paths (even for `> 23`-byte attacker strings).
 - **O(1) Fast-Path Integer Math:** `AimdLimiter` and `VegasLimiter` use zero floating-point operations and O(1) integer division on all realistic RTT/in-flight products (`a * b <= std.u64.MAX`), falling back to bounded `<= 64`-iteration modular accumulation only for synthetic products exceeding `2^64 - 1`.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_treg_vegas_acquire_complete` (`VegasLimiter.try_acquire` + `complete_ok` + `linear ConcurrencyLease`): **1.84 ns** median (`1.90 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_treg_aimd_acquire_complete` (`AimdLimiter.try_acquire` + `complete_ok` + `linear ConcurrencyLease`): **1.97 ns** median (`2.12 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_treg_quota_admit_complete` (`QuotaGovernor.try_admit` + `complete_with_actual` across 4 SSO tenants): **19.65 ns** median (`20.38 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -342,11 +339,11 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check packages/t_reg`), `0` lint findings (`blood lint packages/t_reg`), and **30/30** tests passing across **all four** test engines:
-  - `blood test packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
-  - `blood test --engine vm packages/t_reg`: `30/30` passed (`0` failed, `0` refused — including the closed-loop queueing simulations; plain tests that call `new()` instead of `with_id()` are refused by the VM because `std.sync.next_unique_id` counts as a host effect)
-  - `blood test --engine native packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
-  - `blood test --guard packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check packages/t_reg`), `0` lint findings (`blood lint packages/t_reg`), and all tests passing on all four test engines:
+  - `blood test packages/t_reg`
+  - `blood test --engine vm packages/t_reg`, including the closed-loop queueing simulations. Your own plain tests must use `with_id()` instead of `new()` there, because the VM refuses `std.sync.next_unique_id` as a host effect.
+  - `blood test --engine native packages/t_reg`
+  - `blood test --guard packages/t_reg`
 - **WebAssembly:** Pure `caps: []`, zero FFI, zero `std.Unsafe`, zero OS syscalls — ready for freestanding `wasm32-unknown-unknown` builds.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.t_reg` is `0.1.0`; APIs may evolve before `1.0`.
 

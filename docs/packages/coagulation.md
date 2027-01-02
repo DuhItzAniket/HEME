@@ -246,8 +246,9 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 | `InvalidSignal` | `COAG_INVALID_SIGNAL` | `InvalidInput` | `400` | Signal basis-point reading `> 10_000` or `sample_slot_bps >= 10_000` |
 | `ShedByPriority { stage, priority }` | `COAG_SHED_BY_PRIORITY` | `Overloaded` | `429` | Request tier shed during `Degraded`, `Shedding`, or outside `Recovering` canary window |
 | `Isolated` | `COAG_ISOLATED` | `Overloaded` | `429` | Coordinator is in `ContainmentStage.Isolated` |
-| `FallbackFailed` | `COAG_FALLBACK_FAILED` | `Transient` | `503` | Fallback returned `.Err`, or admitted primary failed with a non-retryable error inside `execute_with_fallback` |
-| `StageTransitionBlocked` | `COAG_STAGE_TRANSITION_BLOCKED` | `Conflict` | `409` | Explicit transition-blocked taxonomy variant for caller-level state guards |
+| `FallbackFailed` | `COAG_FALLBACK_FAILED` | `Transient` | `503` | The fallback of `execute_with_fallback` returned `.Err` |
+| `PrimaryRejected { class }` | `COAG_PRIMARY_REJECTED` | *(the primary's `class`)* | *(per `class`)* | The admitted primary of `execute_with_fallback` failed with an error that is not retryable; the fallback was not run |
+| `StageTransitionBlocked` | `COAG_STAGE_TRANSITION_BLOCKED` | `Conflict` | `409` | Not returned by this library; for state guards of your own |
 
 ---
 
@@ -256,8 +257,7 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 - **Verified Zero-Allocation Hot Path (`@budget(max_heap_allocs: 0)`):** [`cascade_tests.blood`](../../packages/coagulation/src/cascade_tests.blood) enforces `@budget(max_heap_allocs: 0)` across `CascadeCoordinator.admit` (all 5 containment stages, all 4 priority tiers, canary slot gating, and invalid-slot rejection), `CascadeSignal.pressure_bps`, `ContainmentStage.{severity_rank, health_status, readiness}`, and `PriorityTier.is_at_least`.
 - **Float-Free Saturating Integer Math:** All basis-point ratios, canary ramp increments, dwell elapsed times (`heme.core.elapsed_ns`), and incident sequence numbers use pure saturating `u64` math with zero floating-point drift and zero overflow traps.
 - **Bounded Incident History:** `CascadeCoordinator` caps stored `IncidentEvent` entries strictly at `max_incident_history <= 4_096` via FIFO eviction, preventing unbounded memory growth during prolonged incidents.
-- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503), `main` @ `cfc1f8c`, `AMD EPYC 9V45 96-Core Processor`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 31-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_coagulation_admit_hot` (`CascadeCoordinator.admit` in `Recovering` across all 4 priority tiers & canary slots): **1.18 ns** median (`1.45 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter, `0.0` buffer copies/iter, peak RSS `2,592,768` B). *(Note: `CascadeCoordinator.evaluate` has not yet been separately microbenchmarked.)*
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -265,18 +265,18 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 
 - **Single-Owner Synchronization:** `CascadeCoordinator` is a value/mutable coordinator; sharing one live coordinator across concurrent tasks requires wrapping in `std.sync.Shared<std.sync.Mutex<CascadeCoordinator>>` at the application/service boundary.
 - **Process-Local State:** `heme.coagulation` coordinates containment within a single service instance; fleet-wide synchronized quarantine requires propagating `IncidentEvent` / `CascadeSignal` over a control plane (`heme.cytokine` or distributed store).
-- **Non-Retryable Primary Errors in `execute_with_fallback`:** `execute_with_fallback` deliberately skips `fallback()` when `primary()` returns a non-retryable caller fault (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`) so client validation errors are not masked by stale fallback data. Callers that need to preserve exact `E` payloads on non-retryable faults should call `coord.admit(...)` directly before dispatching `primary()`/`fallback()`.
-- **Deterministic Sampling Slot:** `admit` accepts an explicit `sample_slot_bps: u64` (`0..=9_999`) so it remains 100% pure and deterministic (`0` RNG dependency); callers should derive `sample_slot_bps` from a request hash or monotonic counter modulo `10_000`.
+- **Non-Retryable Primary Errors in `execute_with_fallback`:** `execute_with_fallback` skips `fallback()` and returns `PrimaryRejected { class }` when the error of `primary()` is not retryable. That keeps client faults (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`) from being masked by stale fallback data, but it also covers `Internal`, `BudgetExceeded` and `Cancelled`. Classify a downstream failure as `Transient`, `Timeout` or `Overloaded` if the fallback should serve it. Callers that need to preserve exact `E` payloads on non-retryable faults should call `coord.admit(...)` directly before dispatching `primary()`/`fallback()`.
+- **Deterministic Sampling Slot:** `admit` accepts an explicit `sample_slot_bps: u64` (`0..=9_999`) so it remains pure and deterministic; callers should derive `sample_slot_bps` from a request hash or monotonic counter modulo `10_000`.
 
 ---
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and full test pass (`0` failed, `0` skipped, `0` refused):
-  - `blood test packages/coagulation` (`20/20`)
-  - `blood test --engine native packages/coagulation` (`20/20`)
-  - `blood test --guard packages/coagulation` (`20/20`)
-  - `blood test --engine vm packages/coagulation` (`18/20`: all pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and all tests passing:
+  - `blood test packages/coagulation`
+  - `blood test --engine native packages/coagulation`
+  - `blood test --guard packages/coagulation`
+  - `blood test --engine vm packages/coagulation` (all but two: the pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.coagulation` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---

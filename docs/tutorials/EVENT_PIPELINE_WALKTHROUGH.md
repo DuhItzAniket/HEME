@@ -4,7 +4,7 @@
 > **Example Package:** `heme.event_pipeline` ([examples/event_pipeline/package.blood](../../examples/event_pipeline/package.blood))  
 > **Capabilities:** `caps: [.Clock, .Process, .Scheduler, .Stdio]` — zero `Fs`, zero `Net`, zero FFI, zero `std.Unsafe`.
 
-This walkthrough explains how [examples/event_pipeline](../../examples/event_pipeline/src/main.blood) composes all **13 Project HEME library packages** into a single deterministic, runnable order-fulfillment and event-ingestion service. Everything runs instantaneously with zero wall-clock `sleep()` calls, zero open sockets, and strict compile-time capability and linear-resource enforcement.
+This walkthrough explains how [examples/event_pipeline](../../examples/event_pipeline/src/main.blood) composes **13 of HEME's libraries** into a single deterministic, runnable order-fulfillment and event-ingestion service. Everything runs instantaneously with zero wall-clock `sleep()` calls, zero open sockets, and strict compile-time capability and linear-resource enforcement.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TD
 | 7 | `heme.rbc` | Context-correlated binary framing (`encode_ctx_frame`), split-chunk incremental `FrameDecoder`, `decode_correlated_frame`, and 1-bit IEEE CRC-32 tamper detection. | [rbc.md](../packages/rbc.md) |
 | 8 | `heme.cytokine` | Bounded `linear TopicBus<OrderEvent>` + `linear Subscription<OrderEvent>` with `publish_from_ctx` correlation propagation and fail-fast backpressure. | [cytokine.md](../packages/cytokine.md) |
 | 9 | `heme.chemokine` | `EndpointRegistry` + `select_p2c_ewma` choosing the lowest-RTT zone-local payment gateway (`pay-east-1` over `pay-east-2`). | [chemokine.md](../packages/chemokine.md) |
-| 10 | `heme.t_reg` | `AimdLimiter` issuing `linear ConcurrencyLease` tokens, growing the concurrency ceiling on healthy completions and guaranteeing cancellation on errors. | [t_reg.md](../packages/t_reg.md) |
+| 10 | `heme.t_reg` | `AimdLimiter` issuing `linear ConcurrencyLease` tokens, each completed or cancelled. Sequential calls use too little of the limit to grow it, so it stays at its initial `8`. | [t_reg.md](../packages/t_reg.md) |
 | 11 | `heme.platelets` | `CircuitBreaker` + `linear Bulkhead` + `schedule.recurs` retry via `execute_resilient_in_ctx`, recovering cleanly from a transient payment error on attempt 2. | [platelets.md](../packages/platelets.md) |
 | 12 | `heme.coagulation` | `CascadeSignal.from_breaker_and_limiter` + `CascadeCoordinator.evaluate_in_ctx`, escalating to `Shedding` under the 50% window error spike while admitting `.High` checkout orders and shedding `.BestEffort` traffic. | [coagulation.md](../packages/coagulation.md) |
 | 13 | `heme.workflow` | `SagaRunner` executing (A) a 3-step happy path with simulated crash-resume replay (`0` duplicate step executions) and (B) a payment decline triggering strict LIFO compensation (`reserve_shipping -> reserve_inventory`). | [workflow.md](../packages/workflow.md) |
@@ -48,8 +48,8 @@ flowchart TD
 
 Open [examples/event_pipeline/package.blood](../../examples/event_pipeline/package.blood). Blood `v0.0.28` enforces capability monotonicity statically across every dependency edge:
 
-- **10 pure HEME packages** (`core`, `plasma`, `capabilities`, `cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`) declare `caps: []`.
-- **3 effectful HEME packages** (`lifecycle`, `platelets`, `coagulation`) declare only the capabilities they require (`[.Clock, .Process, .Scheduler]` or `[.Clock, .Scheduler]`), which `heme.event_pipeline` explicitly grants on each `Dep` edge.
+- **9 pure HEME packages** (`core`, `plasma`, `capabilities`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`) declare `caps: []`.
+- **4 effectful HEME packages** (`lifecycle`, `platelets`, `coagulation`, `cytokine`) declare only the capabilities they require (`[.Clock, .Process, .Scheduler]`, `[.Clock, .Scheduler]` or `[.Scheduler]`), which `heme.event_pipeline` explicitly grants on each `Dep` edge.
 - Official Blood packages `schedule` (`caps: [.Clock]`) and `ratelimit` (`caps: []`) come straight from the workspace lockfile (`package.lock`).
 - Because `heme.event_pipeline` declares `caps: [.Clock, .Process, .Scheduler, .Stdio]` and omits `.Fs` and `.Net`, the compiler statically guarantees that no code in the example can touch host files or open network sockets — even while demonstrating `FsScope` and `NetScope` path/URL/IP policy checks!
 
@@ -121,9 +121,7 @@ blood test --guard examples/event_pipeline
 Expected verification results:
 - `blood check examples/event_pipeline` -> `ok: check`
 - `blood lint examples/event_pipeline` -> `ok: 0 lint findings`
-- `blood test examples/event_pipeline` -> `4/4` passed (`failed=0 skipped=0 refused=0`)
-- `blood test --engine native examples/event_pipeline` -> `4/4` passed
-- `blood test --guard examples/event_pipeline` -> `4/4` passed
+- each `blood test` run -> `failed=0 skipped=0 refused=0`
 
 Build and execute the runnable binary (writing into gitignored `target/` so the repo stays clean):
 
@@ -149,7 +147,7 @@ blood build heme.event_pipeline.main --dev -o target\event_pipeline.exe
 [heme.event_pipeline] context(plasma) correlation=corr-order-1001 tenant=acme zone=us-east-1 secret_redacted=true
 [heme.event_pipeline] security(immune+capabilities) rule=allow-orders-write cross_tenant_blocked=true deny_override_blocked=true ssrf_blocked=true committed_bytes=70 rem_calls=3
 [heme.event_pipeline] wire+bus(rbc+cytokine) wire_bytes=108 decoded_corr=corr-order-1001 crc_tamper_blocked=true published=1 seq=1 order=1001
-[heme.event_pipeline] dispatch(chemokine+t_reg+platelets+coagulation) endpoint=pay-east-1 aimd_limit=10 breaker=Closed attempts=2 bulkhead_avail=4 cascade=Shedding high_admitted=true best_effort_shed=true
+[heme.event_pipeline] dispatch(chemokine+t_reg+platelets+coagulation) endpoint=pay-east-1 aimd_limit=8 breaker=Closed attempts=2 bulkhead_avail=4 cascade=Shedding high_admitted=true best_effort_shed=true
 [heme.event_pipeline] saga.happy(workflow) status=Completed steps=3 exec_counts=[1,1,1] crash_replay_duplicates=0
 [heme.event_pipeline] saga.rollback(workflow) status=Compensated compensated=2 lifo=[reserve_shipping -> reserve_inventory]
 [heme.event_pipeline] lifecycle drain_rejected_new=true drained=true phase=Stopped shutdown=[pipeline -> resilience -> bus -> transport -> security -> ingress]

@@ -363,16 +363,14 @@ try {
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/core/src/core_tests.blood` enforces Blood's `@budget(max_heap_allocs: 0)` gate on `ErrorClass` checks, `HealthStatus` inspection/combination, saturating/deadline math, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, `BasisPoints`, and **all** `CorrelationId`/`RequestId`/`ComponentId` rejection paths (including strings exceeding Blood's 23-byte SSO threshold, proving no heap clone occurs before validation succeeds).
 - **Zero-Copy Views:** `CorrelationId.as_str`, `RequestId.as_str`, and `ComponentId.as_str` return `view str from { id }` without copying.
 - **Value Semantics:** `ErrorClass`, `ErrorSeverity`, `FaultOrigin`, `CoreError`, `HealthStatus`, `ReadinessState`, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, and `BasisPoints` are `@derive(Copy)` stack values with zero heap indirection.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_core_basis_points_ratio`: **0.57 ns** median / **0.58 ns** p95 (`0.0` allocs, `0.0` heap B) vs. plain `u64` division baseline `bench_baseline_u64_div` (**1.02 ns** median / **1.03 ns** p95, `0.0` allocs) — ~1.77x faster by avoiding hardware division.
-  - `bench_core_id_parse`: **14.52 ns** median / **14.85 ns** p95 (`0.0` allocs, `0.0` heap B) vs. raw ASCII scan baseline `bench_baseline_str_scan` (**14.35 ns** median / **14.64 ns** p95, `0.0` allocs) — `+0.17 ns` (+1.2%) overhead for full header-safe validation.
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
 ## 10. Limitations
 
 - **Single-Threaded Value Types:** `TokenBudget` and `BoundedCounter` are pure `@derive(Copy)` value types (`mut` borrow semantics) with no internal locks or atomics. Cross-thread shared quotas belong in `heme.capabilities.ToolBudget` (atomic CAS + linear leases) or caller-owned `std.sync.Mutex<T>`.
-- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.version` and `ServiceMeta.environment` are `pub str` fields for ergonomics. While `ServiceMeta.new` validates both fields and `ServiceMeta.name` (`ComponentId`) validates automatically during `std.json.decode<ServiceMeta>`, callers decoding untrusted `ServiceMeta` JSON MUST call `meta.validate()?` before forwarding `version`/`environment` into headers or logs.
+- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.new` and `std.json.decode<ServiceMeta>` validate `version` and `environment`, but both are `pub str` fields, so a struct literal is not checked. Call `meta.validate()?` on one before forwarding it into headers or logs.
 - **Basis-Point Denominator Ceiling:** `BasisPoints.ratio_meets_or_exceeds` and `ratio_bps_floor` intentionally cap `denominator <= 10^12` (`MAX_SAFE_RATE_DENOM`) so exact `u64` cross-multiplication never overflows. Ratios with denominators exceeding `10^12` fail closed with `CoreError.InvalidRatio`.
 - **No Wall-Clock or Random ID Generation:** Because `heme.core` is strictly `caps: []`, it validates and stores IDs rather than generating random UUIDs or reading system clocks (`std.sys.Clock` / `std.sys.Random` belong in higher layers).
 

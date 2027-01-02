@@ -243,7 +243,7 @@ No benchmark has been run for this package, so there are no numbers here.
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `12/12` tests natively. The tests use `std.sys.MemFs` and the real file system, which need the native engine; `--engine vm` refuses them.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, all tests passing natively. The tests use `std.sys.MemFs` and the real file system, which need the native engine; `--engine vm` refuses them.
 - **Format:** version 1. Files of another version are refused, not guessed at.
 - **WebAssembly:** not supported; there is no file system.
 
@@ -270,7 +270,7 @@ No benchmark has been run for this package, so there are no numbers here.
 | Commits hang | Another process holds the file's lock, and is stopped or stuck. Find and end it. |
 | `host effects require native execution` | These tests need the native engine. |
 
-To see recovery work, run the crash test, which kills real processes at 25 points of a saga and restarts them:
+To see recovery work, run the crash test, which kills real processes at every point of a saga and restarts them:
 
 ```sh
 blood build --dev heme.workflow_crash.main -o target/workflow_crash && target/workflow_crash

@@ -147,9 +147,9 @@ All public symbols below match live `blood map --docs packages/platelets` output
   - `@inline Bulkhead.run_result<T, E>(b: Bulkhead, body: () -> Result<T, E>) -> Result<T, E> fails { PlateletError }`
   - `@inline Bulkhead.run_result_timeout<T, E>(b: Bulkhead, timeout_ns: u64, body: () -> Result<T, E>) -> Result<T, E> needs { std.tasks.Tasks } fails { PlateletError }`
 - **`pub struct BulkheadHandle`** (`@derive(Copy)`, `Shareable` borrowed handle for `scope`/`fork`):
-  - `shutdown`, `is_closed`, `max_concurrent`, `available`, `in_flight`, `rejected`, `try_acquire`, `acquire_timeout`, `acquire_timeout_detached`, `release`.
+  - `bulkhead_id`, `shutdown`, `is_closed`, `max_concurrent`, `available`, `in_flight`, `rejected`, `try_acquire`, `acquire_timeout`, `acquire_timeout_detached`, `release`.
 - **`pub linear struct BulkheadPermit`**:
-  - `BulkheadPermit.weight(p: BulkheadPermit) -> u64`
+  - `BulkheadPermit.weight(p: BulkheadPermit) -> u64`, `BulkheadPermit.bulkhead_id(p: BulkheadPermit) -> u64`
   - `BulkheadPermit.release(move permit: BulkheadPermit, b: Bulkhead)`.
 
 ### 5.5 Hedging & Canonical Resilience Pipeline (`packages/platelets/src/pipeline.blood`)
@@ -190,7 +190,7 @@ The breaker is shared, so only evidence about the *downstream* may open it:
 | `.Err` with a caller-fault class, `.Cancelled`, or `.BudgetExceeded` | ignored | the error, no retry |
 | `.Err` of class `.Timeout` from an attempt that had less than 90% of `per_attempt_timeout_ns` (a body that honors the caller's deadline itself) | ignored | retried if time is left, else the error |
 | `.Err` of a retryable class with `FaultOrigin.Local` (a limit of this process inside the body, such as `BulkheadFull` or `heme.vascular`'s `ConcurrencyLimited`) | ignored | retried if time is left, else the error |
-| Any other `.Err` | failure | retried if its class is retryable, else the error |
+| Any other `.Err` | failure | retried if its class is retryable and time is left, else the error |
 | Timeout of an attempt that had at least 90% of `per_attempt_timeout_ns` | failure | retried, else `Timeout` |
 | Timeout of an attempt cut shorter than that by the caller's deadline or by `total_timeout_ns` | ignored | retried if time is left, else `Timeout` |
 | The caller's scope was cancelled during the attempt, whatever the body reported | ignored | `PlateletError.Cancelled` |
@@ -324,7 +324,7 @@ Every resilience rejection fails closed via `fails { heme.platelets.PlateletErro
 | `RateLimited { retry_after_ns }` | `PLT_RATE_LIMITED` | `Overloaded` | `429` | Outer `ratelimit.AtomicLimiter` denied admission |
 | `Timeout { limit_ns }` | `PLT_TIMEOUT` | `Timeout` | `408` | Total deadline (`PipelineConfig` / `heme.plasma.Ctx`) or per-attempt timeout elapsed |
 | `Cancelled` | `PLT_CANCELLED` | `Cancelled` | `499` | Enclosing scope `CancelToken` cancelled wait or retry |
-| `HedgeBudgetExhausted` | `PLT_HEDGE_BUDGET_EXHAUSTED` | `Overloaded` | `429` | Explicit hedge budget refusal variant |
+| `HedgeBudgetExhausted` | `PLT_HEDGE_BUDGET_EXHAUSTED` | `Overloaded` | `429` | Not returned by this library: an empty hedge budget only means that no backup is launched |
 | `RegistryFull { max_entries }` | `PLT_REGISTRY_FULL` | `Overloaded` | `429` | `BreakerRegistry` reached its `max_entries` HashDoS cardinality ceiling |
 
 ---
@@ -334,16 +334,13 @@ Every resilience rejection fails closed via `fails { heme.platelets.PlateletErro
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** Both [`breaker_tests.blood`](../../packages/platelets/src/breaker_tests.blood) and [`platelets_tests.blood`](../../packages/platelets/src/platelets_tests.blood) enforce `@budget(max_heap_allocs: 0)` on `CircuitBreaker.{allow, record_success, record_failure, record_ignored, state, stats}` and `Bulkhead.{try_acquire, release, available, in_flight}`.
 - **Pre-Allocated Ring Buffer:** `CircuitBreaker.new` allocates one `Vec<u8>` of `window_size` bytes (max `1 MiB` at `MAX_WINDOW_SIZE`); steady-state transitions perform O(1) array indexing with zero allocation and zero floating-point instructions.
 - **Lock-Free Rate Limiting & Retry Budgeting:** Delegates directly to `ratelimit.AtomicLimiter` and `schedule.RetryBudget` (zero-allocation atomic token buckets).
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_platelets_breaker_allow_record_closed`: **2.50 ns** median / **2.55 ns** p95 (`0.0` allocs, `0.0` heap B, `0.0` buffer copies) — `14x` below the `< 35 ns` budget.
-  - `bench_platelets_bulkhead_try_acquire_release`: **10.06 ns** median / **10.13 ns** p95 (`0.0` allocs, `0.0` heap B, `0.0` buffer copies) — `3x` below the `< 30 ns` budget.
-  - Multi-threaded `Shared<Mutex<CircuitBreaker>>` and multi-core `Bulkhead` contention benchmarks remain planned for Phase 4/5 (see [RESULTS.md](../performance/RESULTS.md) §4).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
 ## 10. Limitations
 
-- **Idempotency Requirement for `execute_hedged`:** `execute_hedged` cannot statically prove a remote network or database call is idempotent. Restrict speculative hedging strictly to idempotent reads or operations guarded by idempotency keys (`heme.coagulation`).
+- **Idempotency Requirement for `execute_hedged`:** `execute_hedged` cannot statically prove a remote network or database call is idempotent. Restrict speculative hedging strictly to idempotent reads or operations guarded by idempotency keys.
 - **Runtime Traps Inside Caller Callbacks:** In Blood `v0.0.28`, unrecoverable runtime traps (`bounds_check`, `integer_overflow`) skip `defer`. Downstream callbacks passed to `Bulkhead.try_run`, `Bulkhead.run_result`, `execute_hedged`, or `execute_resilient` MUST return typed `Result<T, E>` errors rather than trapping.
 - **One Bulkhead per Downstream, Shared by Handle:** A bulkhead only limits what goes through it. Creating one per task compiles and limits nothing; share one through `BulkheadHandle`. Because `Bulkhead` is `linear` (owning a `std.sync.Channel<()>`), Blood prevents capturing `Bulkhead` directly across `fork` tasks (`worker_violation`). Borrow `let h = bh.handle()` (`BulkheadHandle`, `@derive(Copy)` + `Shareable`, statically tied via `from { bh }`) before entering `scope { fork { ... } }`, pass it to `execute_resilient_with_handle`, and dispose `bh` with `Bulkhead.close(move bh)` after the scope joins.
 - **Caller-Fault Classification Convention:** Inside `execute_resilient`, domain errors whose `ErrorClass.is_caller_fault()` is `true` (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`) record `record_ignored` (not tripping the downstream breaker) and abort immediately without retrying. Ensure downstream `ClassifyError` implementations classify transient transport/server failures as `.Transient`, `.Timeout`, `.Overloaded`, or `.Internal`.
@@ -352,8 +349,8 @@ Every resilience rejection fails closed via `fails { heme.platelets.PlateletErro
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings, **32/32** tests passing under `blood test packages/platelets`, **32/32** under `blood test --engine native packages/platelets`, **32/32** under `blood test --guard packages/platelets`, and **13/13** pure/model-check/property tests passing under `blood test --engine vm packages/platelets/src/breaker_tests.blood`.
-- **External Dependencies:** Locked with 64-hex BLAKE3 digests in root [`package.lock`](../../package.lock) (`ratelimit`, `schedule`, `verify` at `refs/tags/v0.0.28`, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`, zero root `grants` required).
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings, and all tests passing under `blood test packages/platelets`, `--engine native` and `--guard`. The pure, model-check and property tests also pass under `blood test --engine vm packages/platelets/src/breaker_tests.blood`.
+- **External Dependencies:** Locked with 64-hex BLAKE3 digests in root [`package.lock`](../../package.lock) (`ratelimit`, `schedule`, `verify` at `refs/tags/v0.0.28`, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`).
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha (`BLK-002`) and `heme.platelets` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---

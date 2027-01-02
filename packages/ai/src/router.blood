@@ -175,6 +175,7 @@ pub struct RouterConfig {
     pub aimd_cfg: heme.t_reg.AimdConfig
     pub rate_per_sec: u64 = 100u64
     pub rate_burst: u64 = 100u64
+    /// Tokens the router may use in its whole life, unless `ProviderRouter.refill_tokens` adds more.
     pub token_budget_capacity: u64 = 100_000u64
     pub failover_budget_capacity: u64 = 100u64
     pub failover_cost: u64 = 10u64
@@ -397,9 +398,10 @@ pub fn ProviderRouter.config(r: ProviderRouter) -> view RouterConfig from { r } 
 pub fn ProviderRouter.provider_count(r: ProviderRouter) -> u64 { r.metadata.len() }
 pub fn ProviderRouter.healthy_provider_count(r: ProviderRouter) -> u64 { r.endpoints.healthy_count() }
 pub fn ProviderRouter.tokens_remaining(r: ProviderRouter) -> u64 { r.token_budget.remaining() }
-/// Tokens taken from the budget, including those reserved for calls in flight.
+/// Tokens missing from the full budget, including those reserved for calls in flight. `refill_tokens`
+/// lowers it; `tokens_billed` only grows.
 pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.spent() }
-/// Tokens used by all finished calls. Exceeds the budget's capacity if the last calls overdrew it.
+/// Tokens used by all finished calls, whatever `refill_tokens` gave back since.
 pub fn ProviderRouter.tokens_billed(r: ProviderRouter) -> u64 { r.total_tokens_billed }
 pub fn ProviderRouter.in_flight(r: ProviderRouter) -> u64 { r.limiter.in_flight() }
 pub fn ProviderRouter.total_requests(r: ProviderRouter) -> u64 { r.total_requests }
@@ -835,6 +837,15 @@ priv fn ProviderRouter.settle_tokens(mut r: ProviderRouter, reserved: u64, bille
     let _ = r.token_budget.try_spend(paid)
     r.token_debt = owed - paid
     r.total_tokens_billed = heme.core.saturating_add_u64(r.total_tokens_billed, billed)
+}
+
+/// Puts `tokens` back into the token budget, up to `RouterConfig.token_budget_capacity`, after settling
+/// what the last calls overdrew. Nothing else refills it: a router that serves longer than one budget
+/// needs this on a timer, or every call fails `TokenBudgetExceeded` once the capacity is used up.
+pub fn ProviderRouter.refill_tokens(mut r: ProviderRouter, tokens: u64) {
+    let settled = if tokens < r.token_debt { tokens } else { r.token_debt }
+    r.token_debt = r.token_debt - settled
+    r.token_budget.refund(tokens - settled)
 }
 
 /// Admits the next provider attempt of `c` at `now_ns`: checks the deadline, the token budget and the

@@ -326,6 +326,27 @@ test "callers with very short deadlines cannot open the breaker when attempt_tim
     }
 }
 
+test "with default settings, hurried callers cannot open the breaker, and a hung endpoint still does" {
+    provide { std.sys.Clock.Test } {
+        for (budget_ms, opens) in [(1u64, false), (400u64, false), (500u64, true), (3_000u64, true)] {
+            let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            for _ in 0u64..6u64 {
+                let ctx = ctx_with_deadline(std.sys.Clock.now() + budget_ms * MS)?
+                let _ = try client.execute_with_transport(
+                    OutboundRequest.get("/v1"), .Some(ctx), .None, .None,
+                    |_ep, _url, _hs, _b, timeout_ns| {
+                        advance_ms((timeout_ns / MS).to_i64())
+                        .Err(TransportError.timeout("slow"))
+                    },
+                )
+            }
+            assert (breaker_state(client, "a") == .Some(.Open)) == opens
+        }
+    }
+}
+
 test "a deadline of u64.MAX and a huge timeout do not overflow" {
     provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_get("/v1", 200u16, "ok")

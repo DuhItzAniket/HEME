@@ -22,6 +22,10 @@ pub const DEFAULT_MAX_IN_FLIGHT_PER_ENDPOINT: u64 = 16u64
 /// Default total time for one call, including every failover attempt (10 seconds).
 pub const DEFAULT_TIMEOUT_NS: u64 = 10_000_000_000u64
 
+/// Without `VascularConfig.attempt_timeout_ns`, a call that had less time than this (0.5 s, or
+/// `default_timeout_ns` if that is shorter) cannot count as a timeout on a circuit breaker.
+pub const MIN_JUDGED_TIMEOUT_NS: u64 = 500_000_000u64
+
 /// Longest timeout the client accepts or hands to the HTTP layer (24 hours).
 pub const MAX_TIMEOUT_NS: u64 = 86_400_000_000_000u64
 
@@ -1159,7 +1163,8 @@ priv fn attempt_budget(cfg: VascularConfig, now_ns: u64, deadline_ns: u64) -> u6
 }
 
 /// Judges a failed attempt. A timeout counts against the endpoint only if the attempt had at least
-/// 90% of `full_budget_ns`: `attempt_timeout_ns`, or without it the whole time of this call.
+/// 90% of `full_budget_ns`: `attempt_timeout_ns`, or without it the whole time of this call, but at
+/// least `MIN_JUDGED_TIMEOUT_NS`.
 /// Otherwise a healthy standby would be blamed for the time a slow primary used up, and a caller in a
 /// hurry could open a breaker for everyone.
 priv fn judge_error(err: TransportError, budget_ns: u64, full_budget_ns: u64) -> AttemptVerdict {
@@ -1296,7 +1301,13 @@ priv fn run_attempts(
         fail VascularError.DeadlineExceeded
     }
     let deadline_ns = heme.core.deadline_at(start_ns, allowed_ns)
-    let full_budget_ns = if client.cfg.attempt_timeout_ns > 0u64 { client.cfg.attempt_timeout_ns } else { allowed_ns }
+    let full_budget_ns = if client.cfg.attempt_timeout_ns > 0u64 {
+        client.cfg.attempt_timeout_ns
+    } else {
+        // A caller that allows less than an ordinary answer takes proves nothing about the endpoint.
+        let fair_ns = std.num.min(MIN_JUDGED_TIMEOUT_NS, client.cfg.default_timeout_ns)
+        std.num.max(allowed_ns, fair_ns)
+    }
 
     let call_res = client.with_state { mut st => begin_call(mut st, req.priority) }
     let call_lease = match move call_res {

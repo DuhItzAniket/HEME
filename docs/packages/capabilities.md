@@ -3,7 +3,7 @@
 > **Package Path:** [`packages/capabilities`](../../packages/capabilities/package.blood) | **Namespace:** `heme.capabilities` | **Version:** `0.1.0`  
 > **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Runtime Dependencies:** `heme.core` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
-> **Normative Security Spec:** [THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) (`INV-CAP-01`–`16`, `ADV-CAP-01`–`09`)
+> **Normative Security Spec:** [THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) (`INV-CAP-01`–`18`, `ADV-CAP-01`–`10`)
 
 ---
 
@@ -214,7 +214,7 @@ flowchart LR
     bud --> tool["Tool / Handler Execution\n(commit_and_refund or release)"]
 ```
 
-### Core Security Invariants (`INV-CAP-01`–`16`)
+### Core Security Invariants (`INV-CAP-01`–`18`)
 
 - **Exact Segment-Boundary Containment (`INV-CAP-01`–`03`, `INV-CAP-06`):** `FsScope` rejects `..`, `/`, `\`, `:`, NUL/control bytes, trailing space/dot segments, Windows DOS device names (`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, case-insensitive, stem before first `.`), and paths exceeding `4096` bytes or `64` segments on all OS targets. Containment checks verify an exact `/` boundary so `/srv/app` never matches `/srv/app2`.
 - **Monotonic Attenuation & Unforgeable Witnesses (`INV-CAP-04`–`05`):** `FsScope.attenuate`, `NetScope.attenuate`, and `ToolBudget.narrow` fail with `CapError.AttenuationWidening` on any privilege upgrade. `SafePath` and `SafeTarget` have `priv` fields constructible solely inside `namespace heme.capabilities`.
@@ -340,13 +340,7 @@ try {
 - **Zero-Copy Witness Accessors:** `SafePath.{as_str, root, relative}`, `FsScope.root`, and `SafeTarget.{scheme, host, path}` return `view str` without copying.
 - **Lock-Free Atomic Accounting:** `ToolBudget` uses inline `std.sync.Atomic` CAS loops with zero mutex allocation or lock contention overhead.
 - **Bounded Policy Tables:** `NetScope` caps allowlists at `MAX_ALLOWED_HOSTS` (`256`) and `MAX_ALLOWED_PORTS` (`32`), bounding lookup cost linearly in a tiny pre-normalized vector.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_caps_net_scope_check_ip_hot`: **4.33 ns** median / **4.40 ns** p95 (`0.0` allocs, `0.0` heap B) — well under the `< 30 ns` target.
-  - `bench_caps_fs_scope_reject_traversal`: **50.48 ns** median / **52.15 ns** p95 (`1.0` alloc, `32.0` heap B for diagnostic `CapError.PathTraversal { attempted }`).
-  - `bench_caps_fs_scope_resolve_safe`: **138.31 ns** median / **140.21 ns** p95 (`2.0` allocs, `128.0` heap B for owned `SafePath` witness) — well under the `< 250 ns` target.
-  - `bench_caps_net_scope_ssrf_block_metadata`: **148.15 ns** median / **150.64 ns** p95 (`2.0` allocs, `96.0` heap B).
-  - `bench_caps_net_scope_ssrf_allow`: **221.14 ns** median / **225.62 ns** p95 (`3.0` allocs, `128.0` heap B for full `std.url` parse + allowlist + owned `SafeTarget` witness).
-  - Multi-threaded `ToolBudget` CAS contention benchmarks remain planned for Phase 4/5 (see [RESULTS.md](../performance/RESULTS.md) §4).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -357,7 +351,7 @@ try {
 > [!WARNING]
 > `FsScope.resolve_read` and `FsScope.resolve_write` perform **lexical canonicalization and policy enforcement only**. They **cannot** prevent OS-level **Time-of-Check-to-Time-of-Use (TOCTOU) symlink races** if a local attacker with write access inside `root` swaps a directory component for a symlink pointing outside `root` between `resolve_*` and the OS `open()` syscall.
 
-**Mandatory Defense-in-Depth Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, application roots):**
+**Mandatory Defense-in-Depth Contract for Code That Opens Files:**
 1. Read with `heme.capabilities_fs.read_text_verified`, or call `heme.capabilities_fs.verify_on_disk` right before opening or creating a file. It resolves the policy root (the root given to the `FsScope` constructor) and the target with `std.sys.Fs.resolve`, which also works for a file that does not exist yet, and requires the target to be exactly `policy_root/policy_relative`. Every symlink and junction below the policy root is refused, including a directory that `subscope` or `attenuate` narrowed into, and including one that stays inside the jail, because `public/link -> ../secrets/key` would read a file that was authorized under another name. If an adapter gets resolved paths some other way, use `SafePath.verify_resolved` with the resolved `SafePath.policy_root()`, not the resolved `root()`. `FsScope.verify_canonical` proves only that a path is somewhere inside the root.
    - There is no option to allow links. The former `FsScope.allow_symlinks()` was always `false`, had no setter and changed nothing, so it was removed.
    - The check and the open are separate steps, so the race above remains. Closing it takes descriptor-by-descriptor traversal (`std.os.DirFd` + `O_NOFOLLOW`) on POSIX, which needs a package that is allowed to use the OS directly.
@@ -385,7 +379,7 @@ try {
 
 ## 12. Security Considerations
 
-All 16 normative invariants (`INV-CAP-01`–`16`) and all 9 mandatory adversarial test suites (`ADV-CAP-01`–`09`) from [THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) are implemented and verified in [`capabilities_tests.blood`](../../packages/capabilities/src/capabilities_tests.blood) and [`budget_tests.blood`](../../packages/capabilities/src/budget_tests.blood):
+The normative invariants (`INV-CAP-01`–`18`) and adversarial test suites (`ADV-CAP-01`–`10`) from [THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) are implemented and verified in [`capabilities_tests.blood`](../../packages/capabilities/src/capabilities_tests.blood), [`budget_tests.blood`](../../packages/capabilities/src/budget_tests.blood), and `hardening_tests.blood`:
 
 | Suite | Invariants Covered | Threat Class Defeated |
 |---|---|---|

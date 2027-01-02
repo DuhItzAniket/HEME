@@ -271,8 +271,7 @@ Every failure returns a `Copy`, secret-free `McpError` mapped onto `heme.core.Cl
 - **Frontline Zero-Allocation Shield:** `validate_call_id`, `heme.neutrophil.validate_json_complexity`, `BoundaryRateGuard` checks for existing clients, `McpToolRegistry.get_view` (O(1) keyed `std.SecureMap`), and `heme.immune.PolicyEngine.evaluate_verdict` avoid heap allocation on rejection paths so malicious JSON bombs and rate floods do minimal work.
 - **Bounded State Ceilings:** `McpToolRegistry` caps declared tools at `<= 256`, `McpGuardConfig` caps argument JSON at `<= 64 KiB` / depth `32` by default. Inbound frames are capped (`<= 128 KiB`) only by `strict_session_config` and `strict_line_framer`.
 - The figures below were measured before output accounting, file authorization and host `Deny` checks were added, and have not been repeated.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_mcp_guard_allow` (end-to-end `McpGuard` tool admission: JSON guard + rate limit + tenant AuthZ + `NetScope`/`FsScope` + `QuotaGovernor` + `linear CapabilityLease`): **724.55 ns** median (`733.50 ns` p95, `6.0` allocs/iter, `224.0` heap B/iter, `3.0` buffer copies/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -290,7 +289,7 @@ Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `31/31` tests on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
 - **A guard runs one call at a time.** `dispatch_tool` and `dispatch_tool_governed` borrow the guard until the handler returns. Behind one lock for several clients, a client that calls a slow tool makes all others wait. Give every session its own `McpGuard`, or hold the lock for `authorize_and_validate` only, run the handler outside it, and account for the call with `ToolBudget.acquire_lease`, `commit_and_refund` and `charge_overrun` yourself.
 - **MCP:** behaviour checked against the `2025-11-25` specification (tools, annotations, error handling, tool names).
 - **Since 0.1.0**, callers must account for:
@@ -322,7 +321,7 @@ All normative invariants (`INV-MCP-01`–`08`) and all 6 mandatory adversarial t
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| `McpError.CapabilityDenied` on a write tool | Confirm `McpToolPolicy` has `fs_write: true`, `call_ctx.fs_scope` is `.Some(FsScope.read_write(...))`, and `req.target_path` is `.Some(relative_path)` (never `.None` or containing `..`/`:`). From `read_text`/`verified_path` it means the path runs through a symlink or junction, or the file is over `max_file_bytes`. |
+| `McpError.CapabilityDenied` on a write tool | Confirm `McpToolPolicy` has `fs_write: true`, `call_ctx.fs_scope` is `.Some(FsScope.read_write(...))`, and `req.target_path` is `.Some(relative_path)` (never `.None` or containing `..`/`:`). A symlink, a junction or an oversized file is found by `heme.capabilities_fs` inside the handler and fails there with a `CapError`. |
 | `McpError.AccessDenied` on a file the tool should open | The policy needs an `Allow` for the tool's action on the file too. Its resource is the path below the `FsScope`'s constructor root, e.g. `reports/*`. |
 | `McpError.InvalidConfig` from `build_catalog` | The advertised schema constrains the input, but the policy does not say who checks it. Use `with_input_schema` with the same schema, or `with_handler_validation`. |
 | `McpError.ToolNotRegistered` from `McpToolRegistry.build_catalog` | Every `mcp.Tool` advertised to clients MUST have a matching `McpToolPolicy` registered in `McpToolRegistry` first (`McpToolPolicy.to_mcp_tool` guarantees exact name parity). |

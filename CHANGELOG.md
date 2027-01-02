@@ -19,6 +19,8 @@ Details per defect are in [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) sect
   - `heme.capillary`: a connection older than `ServeLimits.max_conn_ms` (60 s) is closed after its current answer. Before, one request every few seconds kept a worker for good.
   - `heme.capabilities_fs.read_text_verified` opens without following a link that replaced the checked file, refuses anything but regular files, and never reads past the scope's limit.
   - `heme.core.is_sensitive_key` and `value_has_credentials` take linear time on names made of digit words.
+- **Added:** `heme.ai.ProviderRouter.refill_tokens`. Nothing refilled a router's token budget, so it refused every call once the budget was used up.
+- **Fixed:** `heme.platelets.execute_resilient*` returns the downstream's error, not `Timeout`, when the next retry would not fit the deadline.
 - **Removed:** `.Path` dependencies in libraries, `FsScope.allow_symlinks`, and the integer "connection pool" in `heme.vascular`.
 
 ### Added — Wave 7: Complete 25/25 Architecture Libraries & Blood-Themed Static Docs Site (`feat/wave7-complete-ecosystem`)

@@ -11,9 +11,9 @@ This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning
 
 | Platform | Requirements |
 |---|---|
-| **Linux x86-64 / ARM64** | glibc 2.27+, Clang 16+ (avoid Clang `23.1.0..=23.1.6` for `--release`; see [BLOCKERS.md](../project/BLOCKERS.md) `BLK-001`), Python 3.9+, Git |
-| **macOS ARM64 (15+)** | Xcode Command Line Tools, Python 3.9+, Git |
-| **Windows 10/11 x86-64** | Clang 16+ (`clang.exe` + `lld-link.exe`), Visual Studio Build Tools (C++ workload + Windows SDK), Python 3.9+, Git *(Blood Windows support is experimental in `0.x`)* |
+| **Linux x86-64 / ARM64** | glibc 2.27+, Clang 16+ (avoid Clang `23.1.0..=23.1.6` for `--release`; see [BLOCKERS.md](../project/BLOCKERS.md) `BLK-001`), Python 3.10+, Git |
+| **macOS ARM64 (15+)** | Xcode Command Line Tools, Python 3.10+, Git |
+| **Windows 10/11 x86-64** | Clang 16+ (`clang.exe` + `lld-link.exe`), Visual Studio Build Tools (C++ workload + Windows SDK), Python 3.10+, Git *(Blood Windows support is experimental in `0.x`)* |
 
 ---
 

@@ -169,7 +169,7 @@ What an attempt's result does:
 
 "Next endpoint" applies to idempotent methods and to requests with `with_retry_non_idempotent(true)`. One call holds one adaptive-concurrency lease for all of its attempts; its final result decides whether the limit grows, shrinks, or stays.
 
-An attempt counts as cut short if it got less than 90% of `attempt_timeout_ns`, or, when that is `0`, less than 90% of the time the call started with. So a standby that got only the leftover time is not blamed for it.
+An attempt counts as cut short if it got less than 90% of `attempt_timeout_ns`, or, when that is `0`, less than 90% of the time the call started with or of 0.5 s, whichever is more. So a standby that got only the leftover time is not blamed for it.
 
 ---
 
@@ -267,7 +267,7 @@ Provide `std.sys.Clock.Test` and advance it inside the transport callback to sim
 - Endpoint choice and bookkeeping share one mutex. It is never held during I/O, but choosing scans all endpoints, so very large endpoint sets are better split over several clients.
 - Nothing here interrupts a transport that ignores its timeout.
 - Responses are buffered, not streamed.
-- Without `attempt_timeout_ns`, callers that set deadlines far below what an upstream needs can open its breaker for everyone. Set it to prevent that.
+- Without `attempt_timeout_ns`, callers whose deadlines are over 0.5 s but still below what an upstream needs can open its breaker for everyone. Set it to prevent that.
 - `drain_opt` refuses calls once its coordinator drains. Pass `.None` for calls made while serving a request that already holds a `DrainGuard` of the same coordinator, or accepted requests fail during a graceful shutdown.
 - A 4xx answer to a half-open breaker probe neither closes nor reopens the breaker.
 - DNS resolution, resolved-address checks, and TLS verification belong to the `http.Client` layer. The layer refuses private addresses at connect time unless `allow_private_ips` is set; `NetScope` sees only the URL.

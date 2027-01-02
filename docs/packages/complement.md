@@ -199,9 +199,7 @@ pub fn enforce_order_request(
 
 - **Stage-1 Short-Circuit (`@budget(max_heap_allocs: 0)` verified in `complement_tests.blood`):** `SecurityGate.is_quarantined(key, now_ns)`, `quarantine_status`, and `stats()` perform **0 heap allocations**. The first two search the tracked principals linearly; `evaluate` does not use them and does one keyed lookup per table. Quarantined clients abort without allocating; checking the principal builds one key string per request. Both abort at Stage 1 before header parsing, JSON scanning, token-bucket updates, or RBAC matching.
 - **The figures below predate the separate principal tables.** An allowed request now also builds one key string and debits a second bucket, so expect `bench_complement_security_gate_allow` to be slower. It has not been measured again on that machine.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_complement_security_gate_quarantined` (Stage-1 quarantine short-circuit abort): **15.53 ns** median (`15.67 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_complement_security_gate_allow` (full 5-stage `SecurityGate` allow across quarantine, header, JSON, rate, and RBAC): **350.09 ns** median (`355.78 ns` p95, `1.0` alloc/iter, `32.0` heap B/iter, `1.0` buffer copy/iter) — Stage-1 quarantine rejects **22.5× faster** with zero heap allocations.
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 

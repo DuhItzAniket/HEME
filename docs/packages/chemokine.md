@@ -266,10 +266,7 @@ All validation and routing failures return typed `ChemokineError` values mapped 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** [`chemokine_tests.blood`](../../packages/chemokine/src/chemokine_tests.blood) enforces `@budget(max_heap_allocs: 0)` across all five selectors (`select_p2c_ewma`, `select_weighted_round_robin` with pre-sized `WrrCursor.with_capacity`, `select_weighted_round_robin_in_zone`, `select_rendezvous_hash`, `select_rendezvous_hash_in_zone`), `Endpoint.load_score`, `Endpoint.is_routable`, AND all O(1) registry probes/mutators (`contains`, `get_view`, `acquire_request`, `release_request`, `record_rtt`, `eject`, `restore`, `set_health`).
 - **O(1) Live Telemetry & Health Updates:** `EndpointRegistry` keys its internal `std.SecureMap<str, Endpoint>` by validated `ComponentId` string and probes via `index_of_str_opt` / `get_view_str` / `contains_str` without string cloning or linear ID scans.
 - **Float-Free Deterministic Math:** Both EWMA updates (`(alpha * sample + (10_000 - alpha) * prev) / 10_000`) and weighted Rendezvous scores (17-point linear-interpolated Q16 `ln(1 + f)` lookup table) execute in pure integer arithmetic with zero floating-point rounding drift across platforms.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3`, 8 weighted endpoints across 2 zones — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_chemokine_wrr_select` (smooth WRR with pre-sized `WrrCursor`): **14.59 ns** median (`14.77 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_chemokine_p2c_ewma_select` (zone-preferring P2C + fixed-point EWMA): **33.56 ns** median (`35.45 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_chemokine_rendezvous_hash` (keyed SipHash-1-3 Q16 integer HRW across 8 endpoints): **177.15 ns** median (`179.23 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -284,11 +281,11 @@ All validation and routing failures return typed `ChemokineError` values mapped 
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and **23/23** tests passing (0 skipped, 0 refused) across ALL four test engines:
-  - `blood test packages/chemokine` (`23/23`, incl. 3 `std.Tape` property tests, the closed-loop balancing simulations in [`closed_loop_tests.blood`](../../packages/chemokine/src/closed_loop_tests.blood), and `@budget(max_heap_allocs: 0)`)
-  - `blood test --engine vm packages/chemokine` (`23/23`)
-  - `blood test --engine native packages/chemokine` (`23/23`)
-  - `blood test --guard packages/chemokine` (`23/23`)
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and all tests passing on all four test engines:
+  - `blood test packages/chemokine` (incl. 3 `std.Tape` property tests, the closed-loop balancing simulations in [`closed_loop_tests.blood`](../../packages/chemokine/src/closed_loop_tests.blood), and `@budget(max_heap_allocs: 0)`)
+  - `blood test --engine vm packages/chemokine`
+  - `blood test --engine native packages/chemokine`
+  - `blood test --guard packages/chemokine`
 - **Workspace Security Gate:** Passes `python tools/verify_workspace.py --strict-security` with zero violations.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.chemokine` is `0.1.0`; signatures may evolve prior to `1.0`.
 

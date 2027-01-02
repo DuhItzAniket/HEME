@@ -355,7 +355,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 | `DeadlineExceeded` | `AGENT_DEADLINE_EXCEEDED` | `Timeout` | `408` | `now_ns >= sandbox.deadline_ns` or workflow deadline elapsed |
 | `MaxTurnsExceeded { max_turns }` | `AGENT_MAX_TURNS_EXCEEDED` | `BudgetExceeded` | `429` | Agent reached `max_turns` without emitting `ModelDirective.FinalAnswer` |
 | `TokenBudgetExceeded { requested, remaining }` | `AGENT_TOKEN_BUDGET_EXCEEDED` | `BudgetExceeded` | `429` | Turn `tokens_used` exceeded remaining `heme.core.TokenBudget` |
-| `LoopDetected { repeated_count }` | `AGENT_LOOP_DETECTED` | `BudgetExceeded` | `429` | Identical `(tool_name, args_json)` exceeded `max_identical_calls` |
+| `LoopDetected { repeated_count }` | `AGENT_LOOP_DETECTED` | `BudgetExceeded` | `429` | Identical `(tool_name, args_json)` exceeded `max_identical_calls`, or one tool was called more than `max_calls_per_tool` times |
 | `ToolExecutionFailed { class }` | `AGENT_TOOL_EXECUTION_FAILED` | *(the handler's `class`)* | *(per `class`)* | `exec_tool` failed once more than `max_tool_errors` allows, or its output was too large (`BudgetExceeded`), and nothing was rolled back |
 | `ModelFailed { class }` | `AGENT_MODEL_FAILED` | *(the callback's `class`)* | *(per `class`)* | `next_directive` returned `.Err` |
 | `DirectiveTooLarge { bytes, max_bytes }` | `AGENT_DIRECTIVE_TOO_LARGE` | `BudgetExceeded` | `429` | The model's directive is over `heme.workflow.MAX_RECORDED_VALUE_BYTES` as JSON |
@@ -373,9 +373,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 
 - **Zero-Allocation Precondition Checks:** `validate_tool_name`, `ToolRegistry.get_view` (O(1) SipHash-1-3 `std.SecureMap`), `heme.neutrophil.validate_json_complexity`, `heme.capabilities.is_global_ip`, and `heme.core.TokenBudget.try_spend` execute without heap allocations; per-turn overhead is dominated strictly by bounded transcript & workflow journal appends.
 - **Bounded Memory Ceilings:** `ToolRegistry` caps declared tools at `MAX_TOOLS <= 256`, `AgentConfig` caps turns at `MAX_TURNS_CEILING <= 128`, and `ToolSpec` caps tool argument sizes at `MAX_TOOL_ARG_BYTES <= 65_536`.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_agent_tool_preconditions_ssrf_block` (full JSON + AuthZ + `NetScope` IMDS SSRF rejection): **619.96 ns** median (`708.09 ns` p95, `5.0` allocs/iter, `192.0` heap B/iter, `3.0` buffer copies/iter).
-  - `bench_agent_tool_preconditions_allow` (full tool precondition allow + `linear CapabilityLease` acquisition & commit): **736.93 ns** median (`763.39 ns` p95, `6.0` allocs/iter, `224.0` heap B/iter, `3.0` buffer copies/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -395,7 +393,7 @@ Per [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `42/42` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
 - **Since 0.1.0:** a tool that opens files needs an `Allow` for those files as well as for the tool, a handler that fails spends its call, and output is charged by its size. `ToolExecutionFailed` and `ModelFailed` carry a `class`, `AgentError` and `TranscriptEntry` have new variants, steps are named `<tool>:t<turn>` instead of `<tool>:<call_id>`, and tool mistakes are fed back to the model unless `max_tool_errors` is `0`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.agent` is `0.1.0`; signatures may evolve prior to `1.0`.
 
@@ -423,7 +421,7 @@ The normative invariants (`INV-AGT-01`–`09`) and all 6 mandatory adversarial t
 |---|---|
 | `AgentError.ToolCapabilityDenied` on a valid tool call | Verify `target_path` / `target_url` is supplied when `requires_fs_scope` / `requires_net_scope` is `true`, the corresponding `FsScope`/`NetScope` is `.Some(...)` on `AgentSandbox`, and `tool_budget` has remaining calls and bytes. |
 | `AgentError.ToolAuthDenied` on an authorized role | Confirm `sandbox.principal.tenant` matches `sandbox.target_tenant` (both non-empty `.Some`) for tenant-isolated `Allow` rules in `PolicyEngine`. If the call has a `target_path`, the policy also needs an `Allow` for the tool's action on that file, e.g. `guides/*`. |
-| `AgentError.LoopDetected` during intentional retries | `run_agent_loop` caps identical `(tool_name, args_json)` signatures at `max_identical_calls` (default `2`). Raise `max_identical_calls` (up to `16`) or vary tool arguments when polling. |
+| `AgentError.LoopDetected` during intentional retries | `run_agent_loop` caps identical `(tool_name, args_json)` signatures at `max_identical_calls` (default `2`, up to `16`) and all calls of one tool at `max_calls_per_tool` (default `16`, up to `128`). Raise the limit that was hit. |
 | `AgentError.ReplayDiverged` on resume | The journal was written by an older `heme.agent`, or with other tools or settings in the middle of a run. Nothing was undone. Resume with the version and configuration that started the run, or settle it by hand. |
 | `AgentError.JournalFailed { class: Conflict }` | Another process is running this workflow. Stop one of them, then open the workflow again. |
 | The model keeps repeating a failing call | `max_tool_errors` and `max_identical_calls` bound it. Show `ToolFailed.reason` and `class` in the prompt so the model can react. |

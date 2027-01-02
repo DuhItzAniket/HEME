@@ -266,9 +266,7 @@ pub fn read_working_tokens(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_memory_store_get_view` (keyed per-tenant SipHash-1-3 `get_view`): **20.09 ns** median (`20.27 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_memory_assemble_window` (budget-bounded plaintext prompt context window assembly excluding `MemoryValue.Redacted`): **72.72 ns** median (`73.41 ns` p95, `2.0` allocs/iter, `584.0` heap B/iter, `0.0` buffer copies/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 Verified structural and allocation properties (enforced by tests in `packages/memory/src/memory_tests.blood`):
 
@@ -291,7 +289,7 @@ Verified structural and allocation properties (enforced by tests in `packages/me
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard` (`21/21` on the default, `--engine vm` and `--engine native` lanes on Windows x86-64, including VM `std.Tape` property tests).
+- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard`: all tests pass on every lane, including the VM `std.Tape` property tests.
 - **Wasm32 Freestanding:** Fully compatible (`caps: []`, zero OS syscalls, zero FFI).
 - **SemVer Stability:** Pre-1.0 (`0.1.0`); public types and method signatures follow Project HEME workspace versioning.
 

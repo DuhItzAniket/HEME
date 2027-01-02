@@ -431,7 +431,8 @@ pub fn CascadeCoordinator.admit(
 /// 2. If shed or isolated, skips `primary` and invokes `fallback()` directly.
 /// 3. If admitted, invokes `primary()`; on a retryable (`ClassifyError.is_retryable`) transient
 ///    primary failure, seamlessly invokes `fallback()`.
-/// 4. On a non-retryable caller fault from `primary()`, returns
+/// 4. On any error from `primary()` that is not retryable (caller faults, but also `Internal`,
+///    `BudgetExceeded` and `Cancelled`), does not run `fallback()` and returns
 ///    `.Err(CoagulationError.PrimaryRejected { class })` preserving the exact `ErrorClass`
 ///    (never misclassifying `400`/`401`/`403`/`404` as retryable `.Transient`, `CORE-08`).
 @inline

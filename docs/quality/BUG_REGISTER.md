@@ -1,7 +1,7 @@
 # Project HEME — Bug & Defect Register
 
 > **Last Updated:** `2027-01-02`  
-> **Open:** `6` of the 136 defects an AI audit confirmed on 2027-01-02 (section 4).  
+> **Open:** `10` (sections 4 and 5).  
 > **Upstream Toolchain / Platform Risks:** Tracked separately in [docs/project/BLOCKERS.md](../project/BLOCKERS.md) (`BLK-001`–`BLK-005`).
 
 ---
@@ -206,3 +206,30 @@ An audit by AI agents confirmed 136 defects in commit `d106b5e`. It also found e
 | `BUG-0160` | SPEC-13 | Low | `docs/packages/plasma.md` | The first example in the plasma guide does not compile | Fixed the sample; `tools/check_doc_snippets.py` type-checks complete samples in CI. | **Resolved** |
 | `BUG-0161` | SPEC-14 | Low | `CHANGELOG.md` | No release, tag, milestone, issue or project board; main is unprotected | Releases and branch protection are the maintainer's decision. | Open |
 | `BUG-0162` | SPEC-15 | Low | `docs/performance/RESULTS.md` | The explanation for core's ratio check beating plain division is not supported by the benchmark | Both benchmarks hide divisor and threshold from the compiler; the explanation was removed. | **Resolved** |
+
+## 5. Final review of the audit branch (2027-01-02)
+
+Three AI reviewers tested the merged libraries together, and a second one tried to refute each finding. Repairs that were themselves wrong were corrected before merging.
+
+| Bug | Severity | File | Defect | Fix or remaining work | Status |
+|---|---|---|---|---|---|
+| `BUG-0163` | Medium | `packages/t_reg/src/error.blood` | heme.t_reg, heme.workflow, heme.agent and heme.ai reported their own admission limits as downstream faults | Each type now has a fault_origin that reports Local for its own limits. | **Resolved** |
+| `BUG-0164` | High | `packages/ai/src/router.blood` | heme.ai blames a healthy provider when the HTTP client under it refuses a call itself | retryable errors of FaultOrigin.Local move on to the next provider and leave the breaker and concurrency limit alone. | **Resolved** |
+| `BUG-0165` | High | `packages/agent/src/loop.blood` | A graceful shutdown during a model call rolls back a durable agent run and makes it impossible to resume | ModelFailed{Cancelled} with a durable journal leaves the run Running. | **Resolved** |
+| `BUG-0166` | Medium | `packages/platelets/src/pipeline.blood` | A local limit inside the body of execute_resilient opens the downstream's breaker | retryable errors of FaultOrigin.Local are ignored by the breaker. | **Resolved** |
+| `BUG-0167` | Medium | `examples/http_service/src/service.blood` | The http_service example counts refusals by its own outbound client as inventory failures | such calls use cancel_shared_dispatch and answer 503. | **Resolved** |
+| `BUG-0168` | Medium | `examples/ai_chat/src/main.blood` | The ai_chat example reports a cancelled call as Transient, so the next provider is called for nobody | broken_call_class maps http.ClientError to Cancelled, Timeout or Transient. | **Resolved** |
+| `BUG-0169` | Medium | `packages/agent/src/loop.blood` | Starting an agent on a full limiter or spent quota reports Forbidden instead of the real cause | The reviewer's variant AgentError.AdmissionRejected { class } is kept, because no existing variant fits. | **Resolved** |
+| `BUG-0170` | Low | `packages/core/src/error.blood` | Retry hints are lost, rounded to 0 or meaningless when converting to HemeError, and HTTP 529 is classed as Internal | Reviewer's with_retry_after_ns kept. | **Resolved** |
+| `BUG-0171` | Low | `packages/vascular/src/client.blood` | Using one DrainCoordinator for both incoming requests and heme.vascular makes accepted requests fail during a drain | Documentation only, kept as the reviewer wrote it: pass .None for calls made while serving a request that already holds a guard. | **Resolved** |
+| `BUG-0172` | Medium | `packages/vascular/src/client.blood` | heme.vascular drops the body and headers of 429 and 5xx answers | By reading: UpstreamFailed carries only the status, class and a message, so Retry-After and bodies such as insufficient_quota are lost. | Open |
+| `BUG-0173` | Low | `packages/vascular/src/client.blood` | A 4xx answer neither closes nor reopens a half-open heme.vascular breaker | Listed as a limitation in docs/packages/vascular.md. | Open |
+| `BUG-0174` | Medium | `packages/capillary/src/serve.blood` | One client can keep a server worker for good by sending a request every few seconds | ServeLimits.max_conn_ms (60 s): an older connection closes when idle, and the request under way is answered with 'Connection: close'. | **Resolved** |
+| `BUG-0175` | High | `packages/ai/src/router.blood` | Callers with tiny deadlines open a healthy LLM provider's breaker for everybody | ProviderRouter.finish ignores a Timeout or Transient failure when the caller left less than RouterConfig.fair_attempt_ns (10 s) and at least 90% of that time was used. | **Resolved** |
+| `BUG-0176` | Medium | `packages/capabilities_fs/src/disk.blood` | read_text_verified follows a link that replaces the file right after the check | The file is opened with ReadNonBlockNoFollow, only a regular file is accepted, and reading stops one byte past the limit. | **Resolved** |
+| `BUG-0177` | Medium | `packages/core/src/secrets.blood` | The secret classifier takes quadratic time on names made of digit words | The scan of the remaining name runs only for the words that need it (pin, otp, totp, auth, private). | **Resolved** |
+| `BUG-0178` | Medium | `packages/mcp/src/guard.blood` | An McpGuard shared behind one lock is blocked while any tool runs | The reviewer found this by reading the code; I did not probe it. | Open |
+| `BUG-0179` | Low | `packages/ai/src/router.blood` | A provider that reports an absurd token count ends the router's budget for all users | By reading the code: settle_tokens bills the reported total without an upper bound. | Open |
+| `BUG-0180` | Medium | `packages/ai/src/router.blood` | heme.ai router refuses every call for good once its token budget is used up, with no refill and no word in the guide | Kept ProviderRouter.refill_tokens (additive API, no caller changes) and its guide text. | **Resolved** |
+| `BUG-0181` | Medium | `packages/platelets/src/pipeline.blood` | execute_resilient* replaces the downstream's error with Timeout when the next retry does not fit the deadline | Kept. Timeout is still returned when the attempt itself timed out, and the same test checks that. | **Resolved** |
+| `BUG-0182` | Medium | `packages/vascular/src/client.blood` | With default settings, callers with very short deadlines open the breaker of a healthy endpoint | A call that had under 0.5 s no longer counts as a timeout on the breaker. | **Resolved** |

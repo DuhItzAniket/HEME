@@ -245,6 +245,7 @@ pub fn send_correlated(
 | `TruncatedHeader { needed, actual }` | `RBC_TRUNCATED_HEADER` | `.InvalidInput` | `false` | `400` |
 | `TruncatedPayload { needed, actual }` | `RBC_TRUNCATED_PAYLOAD` | `.InvalidInput` | `false` | `400` |
 | `ChecksumMismatch { expected, actual }` | `RBC_CHECKSUM_MISMATCH` | `.InvalidInput` | `false` | `400` |
+| `StreamIdMismatch { expected, actual }` | `RBC_STREAM_ID_MISMATCH` | `.InvalidInput` | `false` | `400` |
 | `EmptyPayload` | `RBC_EMPTY_PAYLOAD` | `.InvalidInput` | `false` | `400` |
 | `InvalidCorrelation` | `RBC_INVALID_CORRELATION` | `.InvalidInput` | `false` | `400` |
 | `FrameTooLarge { max, actual }` | `RBC_FRAME_TOO_LARGE` | `.BudgetExceeded` | `false` | `429` |
@@ -256,10 +257,7 @@ pub fn send_correlated(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74 80-Core Processor`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_rbc_peek_header` (22-byte `HME1` header validation): **9.00 ns** median (`9.28 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter; `5.46 ns` on `AMD EPYC 9V45` in Run `52951840503`).
-  - `bench_rbc_encode_decode_frame` (64-byte payload `encode_frame` + `decode_frame` round-trip incl. 2× CRC-32, measured with the former table-driven CRC): **393.40 ns** median (`402.67 ns` p95, `2.0` allocs/iter, `176.0` heap B/iter, `0.0` buffer copies/iter) — **2.27× faster** wall-clock than pre-LUT `891.53 ns` (Run `52951840503`).
-  - `bench_rbc_crc32_ieee_1kb` (former 256-entry table implementation over 1,024 bytes; **out of date**): **2,204.26 ns** median (`2,207.75 ns` p95, `0.0` allocs/iter, **`~443.0 MiB/s`** / `2.15 ns/byte`) — **2.50× faster** wall-clock than pre-LUT bitwise `5,516.36 ns` (`~177.0 MiB/s`, Run `52951840503`), even on slower `EPYC 9V74`.
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 - **CRC-32 since those runs:** the table was replaced by `std.hash.crc32_from`, which folds 16 bytes at a time with carry-less multiplication where the CPU has it. The two CRC figures above describe the removed code and must be re-measured; no new figure is claimed here.
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `crc32_ieee` and `peek_header` (both valid headers and `FrameTooLarge` rejections) are verified at `0` heap allocations in `packages/rbc/src/rbc_tests.blood`.
 - **Fail-Before-Allocate Decoding:** `decode_frame` and `FrameDecoder.next_frame` validate magic, version, flags, `max_frame_bytes`, payload length, and IEEE CRC-32 **before** allocating any decoded payload `Vec<u8>`.
@@ -298,5 +296,5 @@ pub fn send_correlated(
 | `RbcError.InvalidConfig` on `FrameConfig.new` | `max_frame_bytes == 0`, exceeds `16 MiB`, or `max_buffer_bytes < HEADER_BYTES + max_frame_bytes`. | Ensure `max_buffer_bytes >= 22 + max_frame_bytes` (and `<= 32 MiB`). With `push_bytes`, add the largest read size; `push_some` works at the minimum. |
 | `RbcError.ChecksumMismatch` | Corrupted header/payload bit or misaligned stream offset. | Close/reset the untrusted transport stream; inspect upstream framing boundaries. |
 | `RbcError.BufferLimitExceeded` in `FrameDecoder.push_bytes` | Unread bytes plus incoming chunk exceeded `cfg.max_buffer_bytes`. This can happen with a well-behaved peer when one read straddles two frames. | Use `push_some` (see section 7), or size the buffer for the largest read, and drain `next_frame()` after every push. |
-| `RbcError.ChunkSequenceInvalid` | Out-of-order, duplicated, mismatched `stream_id`, or post-`END_STREAM` frame fed to `ChunkAssembler`. | Deliver chunks strictly in `seq = 0, 1, 2, ...` order per `stream_id`. |
+| `RbcError.ChunkSequenceInvalid` | Out-of-order, duplicated, or post-`END_STREAM` frame fed to `ChunkAssembler`. | Deliver chunks strictly in `seq = 0, 1, 2, ...` order per `stream_id`. |
 | `RbcError.InvalidCorrelation` | `FLAG_HAS_CORRELATION` payload had invalid `cid_len`, non-UTF-8 bytes, or forbidden characters. | Encode correlation IDs exclusively via `encode_correlated_frame` / `encode_context_frame`. |
