@@ -500,3 +500,20 @@ test "review: the provider's own latency counts if it is known, and a foreign at
     other.abandon(move foreign, 400u64)
     assert other.tokens_billed() == 0u64 && other.tokens_remaining() == 10_000u64
 }
+
+/// Here and not with the codec tests because bodies of this size are too much for the VM.
+test "review: very large provider bodies and thinking are bounded" {
+    let o = WireFormat.OpenAiChat
+    let huge = std.text.repeat(" ", MAX_WIRE_RESPONSE_BYTES + 1u64)
+    assert (try o.decode_response(wt_bytes(huge), 1u64)) is .Err(.PromptTooLarge { .. })
+    let busy = std.text.join(["{\"a\":[", std.text.repeat("1,", 140_000u64), "1],\"choices\":[{\"message\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"], "")
+    assert (try o.decode_response(wt_bytes(busy), 1u64)) is .Err(.MalformedResponse)
+    let whole = wt_messages_stream()
+    let thinking = std.text.repeat("x", MAX_PROVIDER_ECHO_BYTES + 1u64)
+    let (_, long) = wt_run(.AnthropicMessages, wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")), |_i| 2_000_000u64)?
+    assert long.provider_echo is .None && long.content == "Ch\u{00E9}cking"
+    // Nor is it held in memory any longer.
+    let s = WireStream.new(.AnthropicMessages)
+    let _ = s.push(wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")))?
+    assert s.blocks.len() == 0u64
+}

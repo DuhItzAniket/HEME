@@ -380,10 +380,6 @@ test "review: Chat Completions error codes that say more than their status" {
 
 test "review: size and complexity limits of provider bodies and events" {
     let o = WireFormat.OpenAiChat
-    let huge = std.text.repeat(" ", MAX_WIRE_RESPONSE_BYTES + 1u64)
-    assert (try o.decode_response(wt_bytes(huge), 1u64)) is .Err(.PromptTooLarge { .. })
-    let busy = std.text.join(["{\"a\":[", std.text.repeat("1,", 140_000u64), "1],\"choices\":[{\"message\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"], "")
-    assert (try o.decode_response(wt_bytes(busy), 1u64)) is .Err(.MalformedResponse)
     // An event of many lines counts as a whole.
     let d = SseDecoder.new(32u64)?
     assert (try d.push(wt_bytes(std.text.repeat("data: 0123456789\n", 5u64)))) is .Err(.PromptTooLarge { .. })
@@ -408,13 +404,6 @@ test "review: an echo that cannot be rebuilt exactly is left out, and input coun
     let odd = whole.replace("{\"type\":\"signature_delta\",\"signature\":\"c2ln\"}", "{\"type\":\"new_delta\",\"x\":1}")
     let (_, resp) = wt_run(.AnthropicMessages, wt_bytes(odd), |_i| 100_000u64)?
     assert resp.provider_echo is .None && resp.tool_calls.len() == 1u64
-    let thinking = std.text.repeat("x", MAX_PROVIDER_ECHO_BYTES + 1u64)
-    let (_, long) = wt_run(.AnthropicMessages, wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")), |_i| 2_000_000u64)?
-    assert long.provider_echo is .None && long.content == "Ch\u{00E9}cking"
-    // Nor is it held in memory any longer.
-    let s = WireStream.new(.AnthropicMessages)
-    let _ = s.push(wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")))?
-    assert s.blocks.len() == 0u64
     // A later event that repeats only part of the input counts does not lower them.
     let less = whole.replace("\"usage\":{\"output_tokens\":89}", "\"usage\":{\"input_tokens\":3,\"output_tokens\":89}")
     let (_, counted) = wt_run(.AnthropicMessages, wt_bytes(less), |_i| 100_000u64)?
