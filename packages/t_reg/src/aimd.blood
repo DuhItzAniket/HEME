@@ -4,8 +4,13 @@
 /// `[min_limit, max_limit]` using strictly integer `u64` math (`BasisPoints` backoff, zero floats).
 /// Healthy completions (`rtt_ns <= rtt_threshold_ns`) additively expand the limit; latency spikes
 /// (`rtt_ns > rtt_threshold_ns`) or drops (`complete_dropped`) trigger immediate multiplicative
-/// contraction. Every admitted call receives a compiler-enforced `linear ConcurrencyLease`.
+/// contraction, at most once per congestion event: every lease carries the limiter's contraction
+/// generation, and completions of leases admitted before the latest contraction no longer move the
+/// limit. Every admitted call receives a compiler-enforced `linear ConcurrencyLease`.
 namespace heme.t_reg
+
+/// Default utilization (`50%`) an `AimdLimiter` must observe before it grows its limit.
+pub const DEFAULT_MIN_UTILIZATION_BPS: u64 = 5_000u64
 
 /// Validated configuration for `AimdLimiter`.
 @derive(Copy, Eq, Show)
@@ -22,13 +27,14 @@ pub struct AimdConfig {
     pub rtt_threshold_ns: u64 = 100_000_000u64
     /// Additive increment applied on healthy completion (`1 <= increase_step <= max_limit`).
     pub increase_step: u64 = 1u64
-    /// Optional minimum utilization ratio in basis points (`0..=10_000`) required before growing
-    /// the limit on healthy completions (`0` disables utilization gating).
-    pub min_utilization_bps: u64 = 0u64
+    /// Minimum utilization ratio in basis points (`0..=10_000`) required before growing the limit on
+    /// healthy completions. The default (`50%`) keeps the limit within about twice the concurrency
+    /// that was really exercised; `0` opts out and lets sequential traffic grow the limit.
+    pub min_utilization_bps: u64 = DEFAULT_MIN_UTILIZATION_BPS
 }
 
 /// Constructs and validates an `AimdConfig` with default `increase_step = 1` and
-/// `min_utilization_bps = 0`.
+/// `min_utilization_bps = DEFAULT_MIN_UTILIZATION_BPS`.
 pub fn AimdConfig.new(
     min_limit: u64,
     initial_limit: u64,
@@ -43,7 +49,7 @@ pub fn AimdConfig.new(
         backoff_bps,
         rtt_threshold_ns,
         increase_step: 1u64,
-        min_utilization_bps: 0u64,
+        min_utilization_bps: DEFAULT_MIN_UTILIZATION_BPS,
     }
     AimdConfig.validate(cfg)?
     cfg
@@ -81,6 +87,7 @@ pub struct AimdLimiter {
     priv in_flight: u64
     priv peak_in_flight: u64
     priv epoch: u64
+    priv generation: u64
     priv total_admitted: u64
     priv total_rejected: u64
     priv total_succeeded: u64
@@ -91,23 +98,14 @@ pub struct AimdLimiter {
     priv last_rtt_ns: u64
 }
 
-priv fn default_aimd_id(cfg: AimdConfig) -> u64 {
-    let s = 0x4149_4d44_0000_0001u64
-        ^ cfg.min_limit.wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
-        ^ cfg.initial_limit.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
-        ^ cfg.max_limit.wrapping_mul(0x94d0_49bb_1331_11ebu64)
-        ^ cfg.rtt_threshold_ns
-        ^ cfg.backoff_bps.raw()
-    mix_limiter_id(s)
-}
-
-/// Constructs an `AimdLimiter` after validating `cfg`.
+/// Constructs an `AimdLimiter` after validating `cfg`. Every call mints a process-unique
+/// `limiter_id`, so limiters sharing one configuration still reject each other's leases.
 pub fn AimdLimiter.new(cfg: AimdConfig) -> AimdLimiter fails { TregError } {
-    AimdLimiter.with_id(cfg, default_aimd_id(cfg))?
+    AimdLimiter.with_id(cfg, fresh_limiter_id())?
 }
 
-/// Constructs an `AimdLimiter` with an explicit caller-assigned `limiter_id` so leases minted
-/// by distinct limiter instances can never be cross-returned.
+/// Constructs an `AimdLimiter` with an explicit caller-assigned `limiter_id` (for reproducible
+/// snapshots). The caller is responsible for choosing IDs that differ between instances.
 pub fn AimdLimiter.with_id(cfg: AimdConfig, limiter_id: u64) -> AimdLimiter fails { TregError } {
     AimdConfig.validate(cfg)?
     AimdLimiter {
@@ -117,6 +115,7 @@ pub fn AimdLimiter.with_id(cfg: AimdConfig, limiter_id: u64) -> AimdLimiter fail
         in_flight: 0u64,
         peak_in_flight: 0u64,
         epoch: 1u64,
+        generation: 0u64,
         total_admitted: 0u64,
         total_rejected: 0u64,
         total_succeeded: 0u64,
@@ -190,7 +189,20 @@ pub fn AimdLimiter.try_acquire(mut l: AimdLimiter) -> Result<ConcurrencyLease, T
         epoch: l.epoch,
         in_flight_at_acquire: l.in_flight,
         limit_at_acquire: l.limit,
+        generation: l.generation,
     })
+}
+
+/// Applies one multiplicative contraction for the congestion event observed by a lease of
+/// `lease_generation`. Leases admitted before the latest contraction describe the same event (they
+/// were all in flight together), so they are ignored instead of multiplying the limit again.
+priv fn aimd_contract_once(mut l: AimdLimiter, lease_generation: u64) {
+    if lease_generation != l.generation {
+        return
+    }
+    l.limit = apply_backoff_u64(l.limit, l.cfg.min_limit, l.cfg.backoff_bps)
+    l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
+    l.generation = l.generation.wrapping_add(1u64)
 }
 
 /// Effect-style admission helper failing `TregError.LimitReached` when saturated.
@@ -205,15 +217,19 @@ pub fn AimdLimiter.acquire(mut l: AimdLimiter) -> ConcurrencyLease fails { TregE
 ///
 /// Always consumes `lease` and releases its `in_flight` slot (even if `rtt_ns == 0`, which fails
 /// `TregError.InvalidSample` without altering `limit` or leaking `in_flight`).
-/// - If `rtt_ns > rtt_threshold_ns`: triggers multiplicative backoff (clamped to `min_limit`).
+/// - If `rtt_ns > rtt_threshold_ns`: triggers multiplicative backoff (clamped to `min_limit`), once
+///   per congestion event.
 /// - Otherwise (if utilization meets `min_utilization_bps`): additively increases `limit` by
 ///   `increase_step` (clamped to `max_limit`).
+///
+/// A lease admitted before the latest contraction only releases its slot and updates the counters;
+/// it neither contracts nor expands `limit`.
 pub fn AimdLimiter.complete_ok(
     mut l: AimdLimiter,
     move lease: ConcurrencyLease,
     rtt_ns: u64,
 ) fails { TregError } {
-    let ConcurrencyLease { kind, limiter_id, epoch, .. } = move lease
+    let ConcurrencyLease { kind, limiter_id, epoch, generation, .. } = move lease
     if kind != LEASE_KIND_AIMD || limiter_id != l.limiter_id {
         fail TregError.InvalidSample
     }
@@ -236,9 +252,8 @@ pub fn AimdLimiter.complete_ok(
     }
 
     if rtt_ns > l.cfg.rtt_threshold_ns {
-        l.limit = apply_backoff_u64(l.limit, l.cfg.min_limit, l.cfg.backoff_bps)
-        l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
-    } else {
+        aimd_contract_once(mut l, generation)
+    } else if generation == l.generation {
         // Utilization gate: `in_flight_sample * 10_000 >= limit * min_utilization_bps`.
         // Safe without overflow because both `in_flight_sample` and `limit` are `<= 1_000_000`.
         let util_lhs = in_flight_sample * heme.core.BPS_SCALE
@@ -251,17 +266,16 @@ pub fn AimdLimiter.complete_ok(
 }
 
 /// Completes `lease` after a congestion drop or timeout, decrementing `in_flight` and triggering
-/// multiplicative backoff (clamped to `min_limit`). Stale-epoch or mismatched leases are consumed
-/// harmlessly without corrupting limiter state.
+/// multiplicative backoff (clamped to `min_limit`) once per congestion event. Stale-epoch or
+/// mismatched leases are consumed harmlessly without corrupting limiter state.
 pub fn AimdLimiter.complete_dropped(mut l: AimdLimiter, move lease: ConcurrencyLease) {
-    let ConcurrencyLease { kind, limiter_id, epoch, .. } = move lease
+    let ConcurrencyLease { kind, limiter_id, epoch, generation, .. } = move lease
     if kind != LEASE_KIND_AIMD || limiter_id != l.limiter_id || epoch != l.epoch {
         return
     }
     l.in_flight = heme.core.saturating_sub_u64(l.in_flight, 1u64)
     l.total_dropped = heme.core.saturating_add_u64(l.total_dropped, 1u64)
-    l.limit = apply_backoff_u64(l.limit, l.cfg.min_limit, l.cfg.backoff_bps)
-    l.total_backoffs = heme.core.saturating_add_u64(l.total_backoffs, 1u64)
+    aimd_contract_once(mut l, generation)
 }
 
 /// Cancels `lease` without updating `limit` (e.g. caller cancellation or non-congestion client

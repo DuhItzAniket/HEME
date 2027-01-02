@@ -608,12 +608,15 @@ pub fn bench_rbc_encode_decode_frame(mut b: std.perf.Bencher) -> u64 {
 
 priv fn build_bench_coagulation_recovering() -> heme.coagulation.CascadeCoordinator {
     let coord = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
-    let _ = coord.force_isolate(1_000u64, .None)
-    let sig_ok = try {
-        heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    let (sig_fault, sig_ok) = try {
+        (
+            heme.coagulation.CascadeSignal.from_metrics(10_000u64, 0u64, 0u64, 0u64)?,
+            heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?,
+        )
     } catch {
         heme.coagulation.CoagulationError.InvalidConfig | heme.coagulation.CoagulationError.ShedByPriority { .. } | heme.coagulation.CoagulationError.Isolated | heme.coagulation.CoagulationError.FallbackFailed | heme.coagulation.CoagulationError.PrimaryRejected { .. } | heme.coagulation.CoagulationError.StageTransitionBlocked | heme.coagulation.CoagulationError.InvalidSignal => return coord
     }
+    let _ = coord.evaluate(sig_fault, 1_000u64)
     // Advance past DEFAULT_MIN_DWELL_NS (5s) into Recovering (2_500 bps canary)
     let _ = coord.evaluate(sig_ok, 10_000_000_000u64)
     coord

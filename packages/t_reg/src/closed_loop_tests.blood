@@ -1,0 +1,485 @@
+/// Closed-loop simulations of the adaptive limiters against a queueing server, plus regression tests
+/// for the feedback defects that single-transition tests cannot see. Time is a plain counter that the
+/// simulation advances itself: no clock capability, no `sleep()`, fully deterministic.
+namespace heme.t_reg
+
+priv const MS: u64 = 1_000_000u64
+
+/// FIFO server with a fixed number of parallel workers; queueing emerges once all are busy.
+priv struct SimServer {
+    free_at: Vec<u64>
+    service_ns: u64
+}
+
+priv fn SimServer.new(workers: u64, service_ns: u64) -> SimServer {
+    let free_at: Vec<u64> = Vec.new()
+    for _ in 0u64..workers {
+        free_at.push(0u64)
+    }
+    SimServer { free_at, service_ns }
+}
+
+/// Queues one request at `now_ns`, returning its completion time.
+priv fn SimServer.submit(mut srv: SimServer, now_ns: u64) -> u64 {
+    let best = 0u64
+    for i in 1u64..srv.free_at.len() {
+        if srv.free_at[i] < srv.free_at[best] {
+            best = i
+        }
+    }
+    let start = if srv.free_at[best] > now_ns { srv.free_at[best] } else { now_ns }
+    let done = start + srv.service_ns
+    srv.free_at[best] = done
+    done
+}
+
+/// What one simulated phase observed.
+@derive(Copy)
+priv struct PhaseReport {
+    completed: u64
+    mean_limit: u64
+    min_limit_seen: u64
+    max_limit_seen: u64
+}
+
+priv linear struct InFlight {
+    lease: ConcurrencyLease
+    sent_ns: u64
+    done_ns: u64
+}
+
+/// Runs `clients` greedy clients against `srv` for `ticks` milliseconds starting at `now_ns`.
+/// Only the second half of the phase is reported, after the limiter had time to adapt.
+priv fn run_vegas(
+    mut lim: VegasLimiter,
+    mut srv: SimServer,
+    mut now_ns: u64,
+    clients: u64,
+    ticks: u64,
+) -> PhaseReport {
+    let flying = Vec.new_linear<InFlight>()
+    let rep = PhaseReport { completed: 0u64, mean_limit: 0u64, min_limit_seen: std.u64.MAX, max_limit_seen: 0u64 }
+    let limit_sum = 0u64
+    let settled = ticks / 2u64
+    for tick in 0u64..ticks {
+        now_ns = now_ns + MS
+        let i = 0u64
+        while i < flying.len() {
+            if flying[i].done_ns <= now_ns {
+                try {
+                    let InFlight { lease, sent_ns, done_ns } = flying.swap_remove(i)?
+                    expect_vegas_complete_ok(mut lim, move lease, done_ns - sent_ns)
+                    if tick >= settled { rep.completed = rep.completed + 1u64 }
+                } catch {
+                    std.NotFound => assert false
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+        let admitting = true
+        while admitting && flying.len() < clients {
+            match lim.try_acquire() {
+                .Ok(lease) => {
+                    let done = srv.submit(now_ns)
+                    flying.push_linear(InFlight { lease: move lease, sent_ns: now_ns, done_ns: done })
+                }
+                .Err(_) => admitting = false
+            }
+        }
+        if tick >= settled {
+            let cur = lim.limit()
+            limit_sum = limit_sum + cur
+            if cur < rep.min_limit_seen { rep.min_limit_seen = cur }
+            if cur > rep.max_limit_seen { rep.max_limit_seen = cur }
+        }
+    }
+    rep.mean_limit = limit_sum / (ticks - settled)
+    Vec.drain_with(move flying) { move f =>
+        let InFlight { lease, .. } = move f
+        lim.cancel(move lease)
+    }
+    rep
+}
+
+/// `run_vegas` for an `AimdLimiter`.
+priv fn run_aimd(
+    mut lim: AimdLimiter,
+    mut srv: SimServer,
+    mut now_ns: u64,
+    clients: u64,
+    ticks: u64,
+) -> PhaseReport {
+    let flying = Vec.new_linear<InFlight>()
+    let rep = PhaseReport { completed: 0u64, mean_limit: 0u64, min_limit_seen: std.u64.MAX, max_limit_seen: 0u64 }
+    let limit_sum = 0u64
+    let settled = ticks / 2u64
+    for tick in 0u64..ticks {
+        now_ns = now_ns + MS
+        let i = 0u64
+        while i < flying.len() {
+            if flying[i].done_ns <= now_ns {
+                try {
+                    let InFlight { lease, sent_ns, done_ns } = flying.swap_remove(i)?
+                    expect_aimd_complete_ok(mut lim, move lease, done_ns - sent_ns)
+                    if tick >= settled { rep.completed = rep.completed + 1u64 }
+                } catch {
+                    std.NotFound => assert false
+                }
+            } else {
+                i = i + 1u64
+            }
+        }
+        let admitting = true
+        while admitting && flying.len() < clients {
+            match lim.try_acquire() {
+                .Ok(lease) => {
+                    let done = srv.submit(now_ns)
+                    flying.push_linear(InFlight { lease: move lease, sent_ns: now_ns, done_ns: done })
+                }
+                .Err(_) => admitting = false
+            }
+        }
+        if tick >= settled {
+            let cur = lim.limit()
+            limit_sum = limit_sum + cur
+            if cur < rep.min_limit_seen { rep.min_limit_seen = cur }
+            if cur > rep.max_limit_seen { rep.max_limit_seen = cur }
+        }
+    }
+    rep.mean_limit = limit_sum / (ticks - settled)
+    Vec.drain_with(move flying) { move f =>
+        let InFlight { lease, .. } = move f
+        lim.cancel(move lease)
+    }
+    rep
+}
+
+/// At least `percent` of the `capacity_per_s` requests the server could complete in `half_ms`.
+priv fn keeps_server_busy(rep: PhaseReport, workers: u64, service_ms: u64, half_ms: u64, percent: u64) -> bool {
+    rep.completed * 100u64 >= workers * half_ms / service_ms * percent
+}
+
+test "RESIL-04: VegasLimiter re-converges after the path RTT steps up and down, and never drifts under sustained load" {
+    let cfg = VegasConfig.new(1u64, 16u64, 256u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let lim = VegasLimiter.with_id(cfg, 2000u64)?
+    let srv = SimServer.new(10u64, 20u64 * MS)
+    let now = MS
+
+    // 60 s of overload (64 greedy clients, 10 workers): the baseline must stay at the true 20 ms and
+    // the limit near the 10 requests the server can really work on (BUG-0010: no upward drift).
+    let steady = run_vegas(mut lim, mut srv, mut now, 64u64, 60_000u64)
+    assert lim.min_rtt_ns() == 20u64 * MS
+    assert keeps_server_busy(steady, 10u64, 20u64, 30_000u64, 99u64)
+    assert steady.mean_limit >= 10u64 && steady.max_limit_seen <= 22u64
+
+    // Every step is beyond the 2x ratio that used to freeze the baseline for good.
+    for (service_ms, phase_ms) in [(45u64, 20_000u64), (200u64, 60_000u64), (20u64, 20_000u64)] {
+        srv.service_ns = service_ms * MS
+        let rep = run_vegas(mut lim, mut srv, mut now, 64u64, phase_ms)
+        assert keeps_server_busy(rep, 10u64, service_ms, phase_ms / 2u64, 95u64)
+        assert rep.min_limit_seen >= 10u64 && rep.max_limit_seen <= 32u64
+        // The baseline followed the path, and is never above what the path can really do.
+        assert lim.min_rtt_ns() <= service_ms * MS
+        assert lim.min_rtt_ns() * 4u64 >= service_ms * MS * 3u64
+    }
+    assert lim.total_probe_decays() > 0u64
+}
+
+test "RESIL-04: one cached reply cannot collapse VegasLimiter, neither as first sample nor later" {
+    let cfg = VegasConfig.new(1u64, 16u64, 256u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let srv = SimServer.new(10u64, 20u64 * MS)
+    let now = MS
+
+    // First sample ever is a 100 us reply: the baseline starts out 200x too low.
+    let cold = VegasLimiter.with_id(cfg, 2001u64)?
+    vegas_call(mut cold, 100_000u64)
+    assert cold.min_rtt_ns() == 100_000u64
+    let recovered = run_vegas(mut cold, mut srv, mut now, 64u64, 40_000u64)
+    assert keeps_server_busy(recovered, 10u64, 20u64, 20_000u64, 95u64)
+
+    // On a warmed-up limiter a single outlier is not believed at all ...
+    let warm = VegasLimiter.with_id(cfg, 2002u64)?
+    let _ = run_vegas(mut warm, mut srv, mut now, 64u64, 2_000u64)
+    assert warm.min_rtt_ns() == 20u64 * MS
+    vegas_call(mut warm, 100_000u64)
+    vegas_call(mut warm, 100_000u64)
+    vegas_call(mut warm, 20u64 * MS)
+    assert warm.min_rtt_ns() == 20u64 * MS
+    // ... while three in a row are a faster path (the slowest of them becomes the baseline).
+    vegas_call(mut warm, 2u64 * MS)
+    vegas_call(mut warm, 3u64 * MS)
+    vegas_call(mut warm, 2u64 * MS)
+    assert warm.min_rtt_ns() == 3u64 * MS
+}
+
+test "RESIL-04: a drop aborts a running re-measurement and probe_decay_bps = 0 disables it" {
+    let cfg = VegasConfig.new(1u64, 16u64, 256u64, 2u64, 6u64, 8u64, bp_or_trap(5_000u64)?, bp_or_trap(5_000u64)?)?
+    let lim = VegasLimiter.with_id(cfg, 2003u64)?
+    vegas_call(mut lim, MS)
+    let calls = 0u64
+    while !lim.is_probing() {
+        vegas_call(mut lim, 50u64 * MS)
+        calls = calls + 1u64
+        assert calls < 200u64
+    }
+    assert calls >= 4u64 * 8u64
+    match lim.try_acquire() {
+        .Ok(lease) => lim.complete_dropped(move lease)
+        .Err(_) => assert false
+    }
+    assert !lim.is_probing() && lim.min_rtt_ns() == MS && lim.in_flight() == 0u64
+
+    let off_cfg = VegasConfig.new(1u64, 16u64, 256u64, 2u64, 6u64, 8u64, bp_or_trap(5_000u64)?, bp_or_trap(0u64)?)?
+    let off = VegasLimiter.with_id(off_cfg, 2004u64)?
+    vegas_call(mut off, MS)
+    for _ in 0u64..400u64 {
+        vegas_call(mut off, 50u64 * MS)
+        assert !off.is_probing()
+    }
+    assert off.min_rtt_ns() == MS && off.limit() == 1u64
+}
+
+test "RESIL-16: AimdLimiter keeps a queueing server busy and re-converges after RTT steps in both directions" {
+    // Latency exceeds the 50 ms threshold once more than 25 (20 ms) or 12 (40 ms) requests are queued.
+    let cfg = AimdConfig.new(1u64, 16u64, 256u64, bp_or_trap(9_000u64)?, 50u64 * MS)?
+    let lim = AimdLimiter.with_id(cfg, 2005u64)?
+    let srv = SimServer.new(10u64, 20u64 * MS)
+    let now = MS
+    for (service_ms, ceiling) in [(20u64, 60u64), (40u64, 40u64), (20u64, 60u64)] {
+        srv.service_ns = service_ms * MS
+        let rep = run_aimd(mut lim, mut srv, mut now, 64u64, 20_000u64)
+        assert keeps_server_busy(rep, 10u64, service_ms, 10_000u64, 90u64)
+        assert rep.mean_limit >= 10u64 && rep.max_limit_seen <= ceiling
+    }
+}
+
+test "RESIL-16: one congestion event contracts AimdLimiter and VegasLimiter once, however many leases report it" {
+    let acfg = AimdConfig.new(1u64, 256u64, 256u64, bp_or_trap(9_000u64)?, 1_000u64)?
+    let lim = AimdLimiter.with_id(acfg, 2006u64)?
+    let burst = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..256u64 {
+        expect_aimd_push(mut lim, mut burst)
+    }
+    let n = 0u64
+    Vec.drain_with(move burst) { move lease =>
+        if n % 2u64 == 0u64 {
+            expect_aimd_complete_ok(mut lim, move lease, 1_001u64)
+        } else {
+            lim.complete_dropped(move lease)
+        }
+        n = n + 1u64
+    }
+    assert lim.limit() == 230u64 && lim.stats().total_backoffs == 1u64 && lim.in_flight() == 0u64
+    assert lim.stats().total_dropped == 128u64
+    // A lease admitted after the contraction reports a new event.
+    aimd_call(mut lim, 1_001u64)
+    assert lim.limit() == 207u64 && lim.stats().total_backoffs == 2u64
+
+    // Fast completions of leases admitted before the contraction say nothing about the new limit.
+    let mixed = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..207u64 {
+        expect_aimd_push(mut lim, mut mixed)
+    }
+    let first = true
+    Vec.drain_with(move mixed) { move lease =>
+        expect_aimd_complete_ok(mut lim, move lease, if first { 1_001u64 } else { 10u64 })
+        first = false
+    }
+    assert lim.limit() == 186u64
+
+    let vcfg = VegasConfig.new(1u64, 100u64, 256u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let veg = VegasLimiter.with_id(vcfg, 2007u64)?
+    let drops = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..100u64 {
+        expect_vegas_push(mut veg, mut drops)
+    }
+    Vec.drain_with(move drops) { move lease =>
+        veg.complete_dropped(move lease)
+    }
+    assert veg.limit() == 90u64 && veg.stats().total_backoffs == 1u64 && veg.stats().total_dropped == 100u64
+    assert veg.in_flight() == 0u64
+}
+
+test "SPEC-04: AimdLimiter treats an RTT equal to the threshold as healthy and one nanosecond more as congestion" {
+    let cfg = AimdConfig {
+        initial_limit: 10u64,
+        backoff_bps: bp_or_trap(5_000u64)?,
+        rtt_threshold_ns: 1_000u64,
+        min_utilization_bps: 0u64,
+    }
+    let lim = AimdLimiter.with_id(cfg, 2008u64)?
+    aimd_call(mut lim, 1_000u64)
+    assert lim.limit() == 11u64 && lim.stats().total_backoffs == 0u64
+    aimd_call(mut lim, 1_001u64)
+    assert lim.limit() == 5u64 && lim.stats().total_backoffs == 1u64
+}
+
+test "RESIL-17: the default AimdConfig does not grow the limit under sequential traffic" {
+    let by_field = AimdConfig { backoff_bps: bp_or_trap(9_000u64)? }
+    let by_new = AimdConfig.new(1u64, 16u64, 256u64, bp_or_trap(9_000u64)?, 100_000_000u64)?
+    assert by_field.min_utilization_bps == 5_000u64 && by_field == by_new
+    let lim = AimdLimiter.with_id(by_field, 2009u64)?
+    for _ in 0u64..1_000u64 {
+        aimd_call(mut lim, 1_000u64)
+    }
+    assert lim.limit() == 16u64
+    // Real concurrency still grows it.
+    let held = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..8u64 {
+        expect_aimd_push(mut lim, mut held)
+    }
+    Vec.drain_with(move held) { move lease => expect_aimd_complete_ok(mut lim, move lease, 1_000u64) }
+    assert lim.limit() == 17u64
+}
+
+test "RESIL-11: limiters built by new() from one configuration reject each other's leases" (seed: u64, mut tape: std.Tape) {
+    // Tape parameters keep this test on the VM lane, which refuses plain tests that reach
+    // `std.sync.next_unique_id`; every other test here pins its IDs through `with_id`.
+    let _ = (seed, tape.pick(2u64))
+    let acfg = AimdConfig.new(1u64, 4u64, 8u64, bp_or_trap(8_000u64)?, 1_000u64)?
+    let a = AimdLimiter.new(acfg)?
+    let b = AimdLimiter.new(acfg)?
+    assert a.limiter_id() != b.limiter_id()
+    let own = Vec.new_linear<ConcurrencyLease>()
+    expect_aimd_push(mut a, mut own)
+    expect_aimd_push(mut b, mut own)
+    // Hand a's lease (pushed first) to b: b must keep its own live slot.
+    Vec.drain_with(move own) { move lease => b.cancel(move lease) }
+    assert a.in_flight() == 1u64 && b.in_flight() == 0u64 && b.stats().total_cancelled == 1u64
+
+    let vcfg = VegasConfig.new(1u64, 4u64, 8u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let v1 = VegasLimiter.new(vcfg)?
+    let v2 = VegasLimiter.new(vcfg)?
+    assert v1.limiter_id() != v2.limiter_id()
+    let veg = Vec.new_linear<ConcurrencyLease>()
+    expect_vegas_push(mut v1, mut veg)
+    Vec.drain_with(move veg) { move lease => v2.cancel(move lease) }
+    assert v1.in_flight() == 1u64 && v2.stats().total_cancelled == 0u64
+
+    let g1 = QuotaGovernor.new(test_sip_key(), 4u64, 4u64)?
+    let g2 = QuotaGovernor.new(test_sip_key(), 4u64, 4u64)?
+    assert g1.limiter_id() != g2.limiter_id()
+}
+
+/// `true` iff a call declaring cost 0 is refused with `QuotaExceeded` (an admitted one is cancelled).
+priv fn free_call_refused(mut gov: QuotaGovernor, tenant_id: str) -> bool {
+    match gov.try_admit(tenant_id, 0u64) {
+        .Ok(lease) => {
+            gov.cancel(move lease)
+            false
+        }
+        .Err(e) => e == TregError.QuotaExceeded { requested: 0u64, available: 0u64 }
+    }
+}
+
+test "RESIL-20: cost overruns are charged, and a tenant in overrun debt is refused until refills settle it" {
+    let gov = QuotaGovernor.with_id(test_sip_key(), 4u64, 16u64, 2010u64)?
+    gov.register_tenant("t", TenantPolicy.new(8u64, 100u64)?)?
+
+    // Overrun within the remaining budget is charged: 10 reserved, 60 used.
+    let l1 = gov.admit("t", 10u64)?
+    assert gov.complete_with_actual(move l1, 60u64) == 10u64
+    match gov.tenant_stats("t") {
+        .Some(st) => assert st.budget_spent == 60u64 && st.total_overrun == 50u64 && st.overrun_debt == 0u64
+        .None => assert false
+    }
+
+    // Declaring cost 0 no longer buys an unlimited budget.
+    let l2 = gov.admit("t", 0u64)?
+    assert gov.complete_with_actual(move l2, 1_000_000u64) == 0u64
+    match gov.tenant_stats("t") {
+        .Some(st) => assert st.budget_remaining == 0u64 && st.total_overrun == 1_000_050u64 && st.overrun_debt == 100u64
+        .None => assert false
+    }
+    assert free_call_refused(mut gov, "t")
+
+    // Debt is capped at one capacity, refills settle it first, then the tenant is admitted again.
+    gov.refill_tenant("t", 99u64)?
+    assert free_call_refused(mut gov, "t")
+    gov.refill_tenant("t", 6u64)?
+    let l3 = gov.admit("t", 5u64)?
+    gov.cancel(move l3)
+    match gov.tenant_stats("t") {
+        .Some(st) => assert st.budget_remaining == 5u64 && st.overrun_debt == 0u64 && st.in_flight == 0u64
+        .None => assert false
+    }
+
+    // Concurrency-only tenants (cost 0 and plain complete) are unaffected by an exhausted budget.
+    gov.register_tenant("c", TenantPolicy.new(2u64, 1u64)?)?
+    let spend = gov.admit("c", 1u64)?
+    gov.complete(move spend)
+    for _ in 0u64..10u64 {
+        let l = gov.admit("c", 0u64)?
+        gov.complete(move l)
+    }
+}
+
+test "RESIL-16: a sustained 50 percent drop rate shrinks VegasLimiter even if the other half completes fast" {
+    // Contracting once per event is only safe if the fast completions of the same event cannot undo it.
+    let cfg = VegasConfig.new(1u64, 100u64, 1_000u64, 2u64, 6u64, 100u64, bp_or_trap(9_000u64)?, bp_or_trap(5_000u64)?)?
+    let lim = VegasLimiter.with_id(cfg, 2011u64)?
+    for _ in 0u64..40u64 {
+        let round = Vec.new_linear<ConcurrencyLease>()
+        while lim.available() > 0u64 {
+            expect_vegas_push(mut lim, mut round)
+        }
+        let n = 0u64
+        Vec.drain_with(move round) { move lease =>
+            if n % 2u64 == 0u64 {
+                expect_vegas_complete_ok(mut lim, move lease, 20u64 * MS)
+            } else {
+                lim.complete_dropped(move lease)
+            }
+            n = n + 1u64
+        }
+    }
+    assert lim.limit() <= 20u64 && lim.in_flight() == 0u64
+}
+
+test "RESIL-04: a re-measurement only counts its own leases, resumes drops from the full limit, and backs off when confirmed" {
+    let cfg = VegasConfig.new(1u64, 40u64, 256u64, 2u64, 6u64, 100u64, bp_or_trap(5_000u64)?, bp_or_trap(5_000u64)?)?
+    let lim = VegasLimiter.with_id(cfg, 2012u64)?
+    vegas_call(mut lim, 20u64 * MS)
+    let old = Vec.new_linear<ConcurrencyLease>()
+    for _ in 0u64..10u64 { expect_vegas_push(mut lim, mut old) }
+    vegas_enter_level(mut lim, 40u64, 50u64 * MS)
+    assert lim.is_probing() && lim.limit() == 20u64
+    // Admitted before the limit was lowered: these ran among 40 others and would end the level early.
+    Vec.drain_with(move old) { move lease => expect_vegas_complete_ok(mut lim, move lease, 50u64 * MS) }
+    assert lim.is_probing() && lim.probe_level_samples == 0u64 && lim.min_rtt_ns() == 20u64 * MS
+    vegas_call(mut lim, 50u64 * MS)
+    assert lim.probe_level_samples == 1u64
+
+    // A drop halves the limit that was in force before the probe (40), not the probe's own 20.
+    let dropped = Vec.new_linear<ConcurrencyLease>()
+    expect_vegas_push(mut lim, mut dropped)
+    Vec.drain_with(move dropped) { move lease => lim.complete_dropped(move lease) }
+    assert !lim.is_probing() && lim.limit() == 20u64
+
+    // Every confirmed baseline doubles the pause up to 64 windows, a moved one resets it to 4.
+    for pause in [8u64, 16u64, 32u64, 64u64, 64u64] {
+        vegas_enter_level(mut lim, lim.limit(), 40u64 * MS)
+        vegas_settle_probe(mut lim, lim.min_rtt_ns(), 20u64)
+        assert lim.probe_after_windows == pause && lim.limit() == 20u64
+    }
+    vegas_enter_level(mut lim, lim.limit(), 40u64 * MS)
+    vegas_settle_probe(mut lim, 40u64 * MS, 20u64)
+    assert lim.probe_after_windows == 4u64 && lim.min_rtt_ns() == 30u64 * MS
+}
+
+test "RESIL-20: a cancelled reservation settles overrun debt before it becomes budget again" {
+    let gov = QuotaGovernor.with_id(test_sip_key(), 4u64, 16u64, 2013u64)?
+    gov.register_tenant("t", TenantPolicy.new(8u64, 100u64)?)?
+    let idle = gov.admit("t", 30u64)?
+    let busy = try gov.admit("t", 70u64)
+    match move busy {
+        .Ok(lease) => { let _ = gov.complete_with_actual(move lease, 120u64) }
+        .Err(_) => assert false
+    }
+    let before = match gov.tenant_stats("t") { .Some(st) => (st.budget_remaining, st.overrun_debt), .None => (9u64, 9u64) }
+    gov.cancel(move idle)
+    let after = match gov.tenant_stats("t") { .Some(st) => (st.budget_remaining, st.overrun_debt), .None => (9u64, 9u64) }
+    assert before == (0u64, 50u64) && after == (0u64, 20u64)
+    assert free_call_refused(mut gov, "t")
+}

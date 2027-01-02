@@ -78,7 +78,7 @@ test "ADV-PLT-01: CircuitBreaker.new rejects all invalid configs with InvalidCon
     ]
     for i in 0u64..9u64 {
         let rejected = try {
-            let _ = CircuitBreaker.new(bad_cfgs[i])?
+            let _ = CircuitBreaker.with_id(bad_cfgs[i], 1u64)?
             false
         } catch {
             PlateletError.InvalidConfig => true
@@ -88,14 +88,14 @@ test "ADV-PLT-01: CircuitBreaker.new rejects all invalid configs with InvalidCon
     }
 
     // Valid minimal boundary config succeeds
-    let min_ok = CircuitBreaker.new(BreakerConfig {
+    let min_ok = CircuitBreaker.with_id(BreakerConfig {
         window_size: 1u64,
         min_calls: 1u64,
         failure_rate_bps: 10_000u64,
         open_duration_ns: 1u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }, 2u64)?
     assert min_ok.state(0u64) == .Closed
     assert min_ok.config().window_size == 1u64
 }
@@ -113,7 +113,7 @@ test "ADV-PLT-02: CircuitBreaker handles u64::MAX timestamps, backward clock ske
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
     }
-    let cb = CircuitBreaker.new(cfg)?
+    let cb = CircuitBreaker.with_id(cfg, 3u64)?
 
     // Trip right near `std.u64.MAX` -> `open_until_ns` saturates at `std.u64.MAX` (zero overflow trap!)
     let (t1, _) = cb.allow(std.u64.MAX - 10u64)?
@@ -143,14 +143,14 @@ test "ADV-PLT-02: CircuitBreaker handles u64::MAX timestamps, backward clock ske
     assert tr_cl is .Some(BreakerTransition { from: .HalfOpen, to: .Closed, .. })
 
     // Ring buffer wrap-around evicts old failures cleanly (window_size = 4, min_calls = 4, 50% threshold)
-    let cb_ring = CircuitBreaker.new(BreakerConfig {
+    let cb_ring = CircuitBreaker.with_id(BreakerConfig {
         window_size: 4u64,
         min_calls: 4u64,
         failure_rate_bps: 5000u64,
         open_duration_ns: 100u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }, 4u64)?
     // 1 fail + 3 successes -> [1, 0, 0, 0] (25%, stays Closed)
     let (a1, _) = cb_ring.allow(10u64)?
     assert cb_ring.record_failure(move a1, 10u64) == .None
@@ -165,14 +165,14 @@ test "ADV-PLT-02: CircuitBreaker handles u64::MAX timestamps, backward clock ske
     assert cb_ring.stats().window_total == 4u64 && cb_ring.stats().window_failures == 0u64
 
     // Large valid window (100_000) at 100% failures computes exact basis-point math with zero u64 overflow
-    let cb_big = CircuitBreaker.new(BreakerConfig {
+    let cb_big = CircuitBreaker.with_id(BreakerConfig {
         window_size: 100_000u64,
         min_calls: 100_000u64,
         failure_rate_bps: 10_000u64,
         open_duration_ns: 1000u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }, 5u64)?
     for i in 0u64..99_999u64 {
         let (tk, _) = cb_big.allow(i)?
         assert cb_big.record_failure(move tk, i) == .None
@@ -187,14 +187,14 @@ test "ADV-PLT-02: CircuitBreaker handles u64::MAX timestamps, backward clock ske
 // ---------------------------------------------------------------------------
 
 test "ADV-PLT-03: CircuitBreaker bounds HalfOpen probes, frees ignored slots, and ignores stale-epoch tickets" {
-    let cb = CircuitBreaker.new(BreakerConfig {
+    let cb = CircuitBreaker.with_id(BreakerConfig {
         window_size: 4u64,
         min_calls: 2u64,
         failure_rate_bps: 5000u64,
         open_duration_ns: 1000u64,
         half_open_max_probes: 2u64,
         half_open_successes_to_close: 2u64,
-    })?
+    }, 6u64)?
 
     // Force open at t = 100 (open_until = 1100)
     let tr_force = cb.force_open(100u64)
@@ -294,7 +294,9 @@ test "ADV-PLT-03: CircuitBreaker bounds HalfOpen probes, frees ignored slots, an
 // INV-PLT-08: HashDoS-safe BreakerRegistry with strict cardinality ceiling
 // ---------------------------------------------------------------------------
 
-test "breaker_registry isolates endpoints via SecureMap and enforces strict max_entries ceiling" {
+// The registry mints unique breaker IDs, which the VM lane only runs in tests that take a tape.
+test "breaker_registry isolates endpoints via SecureMap and enforces strict max_entries ceiling" (seed: u64, mut tape: std.Tape) {
+    let _ = (seed, tape.pick(2u64))
     let key = std.crypto.SipKey.from_bytes([
         0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
         0xefu8, 0xcdu8, 0xabu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8,
@@ -726,13 +728,153 @@ test "ADV-PLT-08 property: live CircuitBreaker preserves all invariants across r
 // ---------------------------------------------------------------------------
 
 test "ADV-PLT-09: CircuitBreaker allow and record paths perform zero heap allocations" {
-    let cb = CircuitBreaker.new(BreakerConfig {
+    let cb = CircuitBreaker.with_id(BreakerConfig {
         window_size: 16u64,
         min_calls: 8u64,
         failure_rate_bps: 5000u64,
         open_duration_ns: 10_000u64,
         half_open_max_probes: 2u64,
         half_open_successes_to_close: 2u64,
-    })?
+    }, 7u64)?
     assert check_zero_alloc_breaker_hot_path(mut cb)
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-12: tickets only count on the breaker that minted them
+// ---------------------------------------------------------------------------
+
+test "RESIL-12: a ticket cannot open another breaker, nor the re-created breaker of a removed name" (seed: u64, mut tape: std.Tape) {
+    let _ = (seed, tape.pick(2u64))
+    let cfg = BreakerConfig {
+        window_size: 4u64,
+        min_calls: 1u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 100u64,
+        half_open_max_probes: 1u64,
+        half_open_successes_to_close: 1u64,
+    }
+    let a = CircuitBreaker.new(cfg)?
+    let b = CircuitBreaker.new(cfg)?
+    assert a.breaker_id() != b.breaker_id() && a.epoch() == b.epoch()
+    let (ticket, _) = a.allow(1u64)?
+    assert ticket.breaker_id() == a.breaker_id()
+    assert b.record_failure(move ticket, 2u64) == .None
+    assert b.state(2u64) == .Closed && b.stats().window_total == 0u64
+
+    let reg = BreakerRegistry.new(
+        std.crypto.SipKey.from_bytes([
+            0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+            0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+        ]),
+        cfg,
+        8u64,
+    )?
+    // "svc" trips and recovers, advancing its own epoch to 4, and leaves one call in flight.
+    let (t1, _) = reg.allow("svc", 1u64)?
+    let _ = reg.record_failure("svc", move t1, 1u64)
+    let (t2, _) = reg.allow("svc", 200u64)?
+    let _ = reg.record_success("svc", move t2, 201u64)
+    // The breaker that will replace it has already reached the same epoch on its own.
+    let fresh = CircuitBreaker.new(cfg)?
+    for _ in 0u64..3u64 {
+        let _ = fresh.reset(201u64)
+    }
+    let fresh_epoch = fresh.epoch()
+    let (stale, _) = reg.allow("svc", 202u64)?
+    let same_epoch = stale.epoch() == fresh_epoch
+    let removed = reg.remove("svc")
+    reg.entries.insert("svc", move fresh)
+    assert reg.record_failure("svc", move stale, 204u64) == .None
+    assert removed && same_epoch
+    assert reg.state("svc", 204u64) == .Some(.Closed)
+}
+
+// ---------------------------------------------------------------------------
+// SPEC-04: failures that displace successes from a full window must trip the breaker
+// ---------------------------------------------------------------------------
+
+/// One admitted call at `now_ns` with the given outcome.
+priv fn breaker_call(mut cb: CircuitBreaker, ok: bool, now_ns: u64) fails { PlateletError } {
+    let (ticket, _) = cb.allow(now_ns)?
+    let _ = if ok { cb.record_success(move ticket, now_ns) } else { cb.record_failure(move ticket, now_ns) }
+}
+
+test "SPEC-04: a full window of successes trips as soon as failures displace half of it" {
+    let cb = CircuitBreaker.with_id(BreakerConfig { window_size: 8u64, min_calls: 8u64 }, 77u64)?
+    for i in 0u64..20u64 {
+        breaker_call(mut cb, true, i)?
+    }
+    for want in 1u64..4u64 {
+        breaker_call(mut cb, false, 100u64 + want)?
+        assert cb.stats().window_failures == want && cb.stats().window_total == 8u64
+        assert cb.stats().state == .Closed
+    }
+    // Successes displacing successes change nothing, and the 4th failure of 8 trips it.
+    breaker_call(mut cb, true, 110u64)?
+    assert cb.stats().window_failures == 3u64
+    breaker_call(mut cb, false, 111u64)?
+    assert cb.stats().window_failures == 4u64 && cb.stats().state == .Open
+}
+
+test "RESIL-02: BreakerStats reports effective state and only current failure evidence" {
+    let cb = CircuitBreaker.with_id(BreakerConfig { window_size: 8u64, min_calls: 4u64, open_duration_ns: 100u64 }, 78u64)?
+    assert cb.stats().recent_failure_rate_bps(0u64) == .None
+    for (i, ok) in [(1u64, true), (2u64, true), (3u64, false)] {
+        breaker_call(mut cb, ok, i)?
+        assert cb.stats().recent_failure_rate_bps(i) == .None
+    }
+    breaker_call(mut cb, true, 4u64)?
+    assert cb.stats().recent_failure_rate_bps(4u64) == .Some(2_500u64)
+    // Stale exactly one cool-down after the last sample.
+    assert cb.stats().recent_failure_rate_bps(103u64) == .Some(2_500u64)
+    assert cb.stats().recent_failure_rate_bps(104u64) == .None
+    // After the gap only new samples count here, while the breaker still trips on its whole window.
+    for i in 200u64..203u64 {
+        breaker_call(mut cb, true, i)?
+        assert cb.stats().recent_failure_rate_bps(i) == .None
+    }
+    breaker_call(mut cb, true, 203u64)?
+    assert cb.stats().recent_failure_rate_bps(203u64) == .Some(0u64) && cb.stats().window_failures == 1u64
+
+    let _ = cb.force_open(300u64)
+    assert cb.stats().effective_state(399u64) == .Open && cb.stats().effective_state(400u64) == .HalfOpen
+    assert cb.stats().state == .Open && cb.state(400u64) == .HalfOpen
+}
+
+test "RESIL-12: a foreign ticket neither closes a probing breaker nor frees its probe slot" {
+    let cfg = BreakerConfig { half_open_max_probes: 1u64, half_open_successes_to_close: 1u64, open_duration_ns: 100u64 }
+    let a = CircuitBreaker.with_id(cfg, 1u64)?
+    let b = CircuitBreaker.with_id(cfg, 2u64)?
+    for use_success in [true, false] {
+        // Both breakers reach HalfOpen with the same epoch and one probe in flight.
+        let _ = a.reset(0u64)
+        let _ = b.reset(0u64)
+        let _ = a.force_open(0u64)
+        let _ = b.force_open(0u64)
+        let (foreign, _) = a.allow(200u64)?
+        let own = try b.allow(200u64)
+        let same_epoch = foreign.epoch() == b.epoch()
+        if use_success {
+            let _ = b.record_success(move foreign, 201u64)
+        } else {
+            b.record_ignored(move foreign)
+        }
+        let seen = b.stats()
+        match move own {
+            .Ok((ticket, _)) => b.cancel(move ticket)
+            .Err(_) => assert false
+        }
+        assert same_epoch && seen.state == .HalfOpen && seen.half_open_in_flight == 1u64
+        assert b.stats().half_open_in_flight == 0u64
+    }
+}
+
+test "RESIL-02: the recent failure rate never counts failures the window has already forgotten" {
+    let cb = CircuitBreaker.with_id(BreakerConfig { window_size: 10u64, min_calls: 4u64 }, 78u64)?
+    for i in 0u64..4u64 { breaker_call(mut cb, true, i)? }
+    for i in 4u64..7u64 { breaker_call(mut cb, false, i)? }
+    assert cb.stats().recent_failure_rate_bps(7u64) == .Some(4_285u64)
+    for i in 7u64..17u64 { breaker_call(mut cb, true, i)? }
+    assert cb.stats().window_failures == 0u64
+    assert cb.stats().recent_failure_rate_bps(17u64) == .Some(0u64)
 }

@@ -183,47 +183,54 @@ test "progressive escalation Normal -> Degraded -> Shedding -> Isolated driven b
     let coord = CascadeCoordinator.new(make_fast_cfg(false), 0u64)?
 
     // Real heme.platelets.CircuitBreaker (4-call window, trips Open at >= 75% failure)
-    let cb = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+    let cb = heme.platelets.CircuitBreaker.with_id(heme.platelets.BreakerConfig {
         window_size: 4u64,
         min_calls: 4u64,
         failure_rate_bps: 7_500u64,
         open_duration_ns: 10_000_000u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }, 1u64)?
 
     // Real heme.t_reg.AimdLimiter (min 2, initial limit 10, max 20)
     let lim_cfg = heme.t_reg.AimdConfig.new(2u64, 10u64, 20u64, heme.core.BasisPoints.new(5_000u64)?, 50_000_000u64)?
-    let lim = heme.t_reg.AimdLimiter.new(lim_cfg)?
+    let lim = heme.t_reg.AimdLimiter.with_id(lim_cfg, 2u64)?
 
-    // Stage 1 -> Degraded: 3 in-flight out of limit 10 => 30% utilization (3_000 bps >= 2_000 degraded_bps)
-    let st1 = acquire_n_and_snapshot(mut lim, 3u64)
-    let sig1 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st1, 0u64)?
-    assert sig1.concurrency_utilization_bps.raw() == 3_000u64
+    // A busy limiter is not a fault: 8 of 10 slots in use (8_000 bps) changes nothing.
+    let busy = acquire_n_and_snapshot(mut lim, 8u64)
+    let sig0 = CascadeSignal.from_breaker_and_limiter(cb.stats(), busy, 0u64, 500u64)?
+    assert sig0.concurrency_utilization_bps.raw() == 8_000u64 && sig0.pressure_bps() == 0u64
+    assert coord.evaluate(sig0, 500u64) == .None && coord.stage() == .Normal
+
+    // Stage 1 -> Degraded: all 10 slots in use (10_000 bps >= 9_000 saturation_bps)
+    let st1 = acquire_n_and_snapshot(mut lim, 10u64)
+    let sig1 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st1, 0u64, 1_000u64)?
+    assert sig1.concurrency_utilization_bps.raw() == 10_000u64
     let ev1 = coord.evaluate(sig1, 1_000u64)
     let ok1 = match ev1 { .Some(e) => e.from_stage == .Normal && e.to_stage == .Degraded && e.reason_code == "ESCALATE_DEGRADED", .None => false }
     assert ok1 && coord.stage() == .Degraded
 
-    // Stage 2 -> Shedding: 6 in-flight out of limit 10 => 60% utilization (6_000 bps >= 5_000 shedding_bps)
-    let st2 = acquire_n_and_snapshot(mut lim, 6u64)
-    let sig2 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st2, 0u64)?
-    assert sig2.concurrency_utilization_bps.raw() == 6_000u64
+    // Stage 2 -> Shedding: 2 of 4 calls failed (5_000 bps >= 5_000 shedding_bps)
+    let (t1, _) = cb.allow(2_000u64)?
+    let _ = cb.record_success(move t1, 2_000u64)
+    let (t2, _) = cb.allow(2_000u64)?
+    let _ = cb.record_success(move t2, 2_000u64)
+    let (t3, _) = cb.allow(2_000u64)?
+    let _ = cb.record_failure(move t3, 2_000u64)
+    let (t4, _) = cb.allow(2_000u64)?
+    let _ = cb.record_failure(move t4, 2_000u64)
+    let sig2 = CascadeSignal.from_breaker_and_limiter(cb.stats(), st1, 0u64, 2_000u64)?
+    assert sig2.error_rate_bps.raw() == 5_000u64
     let ev2 = coord.evaluate(sig2, 2_000u64)
     let ok2 = match ev2 { .Some(e) => e.from_stage == .Degraded && e.to_stage == .Shedding && e.reason_code == "ESCALATE_SHEDDING", .None => false }
     assert ok2 && coord.stage() == .Shedding
 
-    // Stage 3 -> Isolated: 3/4 failures trip CircuitBreaker -> Open (open_breaker_ratio_bps = 10_000 >= 8_000!)
-    let (t1, _) = cb.allow(3_000u64)?
-    let _ = cb.record_success(move t1, 3_000u64)
-    let (t2, _) = cb.allow(3_000u64)?
-    let _ = cb.record_failure(move t2, 3_000u64)
-    let (t3, _) = cb.allow(3_000u64)?
-    let _ = cb.record_failure(move t3, 3_000u64)
-    let (t4, _) = cb.allow(3_000u64)?
-    let _ = cb.record_failure(move t4, 3_000u64)
+    // Stage 3 -> Isolated: the third failure (3/4) trips CircuitBreaker -> Open (open_breaker_ratio_bps = 10_000 >= 8_000!)
+    let (t5, _) = cb.allow(3_000u64)?
+    let _ = cb.record_failure(move t5, 3_000u64)
     assert cb.stats().state == .Open
 
-    let sig3 = CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64)?
+    let sig3 = CascadeSignal.from_breaker_and_limiter(cb.stats(), lim.stats(), 0u64, 3_000u64)?
     assert sig3.open_breaker_ratio_bps.raw() == 10_000u64
     assert sig3.error_rate_bps.raw() == 7_500u64
     let ev3 = coord.evaluate(sig3, 3_000u64)
@@ -306,7 +313,7 @@ test "hysteresis prevents flapping, fibrinolysis ramps 25%->50%->75%->Normal, an
     let _ = c2.reset(20u64, .None)
     assert c2.stage() == .Normal
     assert c2.reset(25u64, .None) == .None
-    let _ = c2.force_isolate(30u64, .None)
+    let _ = c2.evaluate(fault, 30u64)
     // Single-step full recovery when recovery_step_bps == 10_000
     let _ = c2.evaluate(healthy2, 40u64)
     assert c2.stage() == .Normal
@@ -437,7 +444,7 @@ test "zero-allocation hot paths for CascadeCoordinator.admit and signal pressure
     let c_iso = CascadeCoordinator.new(cfg, 0u64)?
     let _ = c_iso.force_isolate(100u64, .None)
     let c_rec = CascadeCoordinator.new(cfg, 0u64)?
-    let _ = c_rec.force_isolate(100u64, .None)
+    let _ = c_rec.evaluate(CascadeSignal.from_metrics(9_000u64, 0u64, 0u64, 0u64)?, 100u64)
     let _ = c_rec.evaluate(CascadeSignal.from_metrics(0u64, 0u64, 0u64, 2u64)?, 2_000_000u64)
     let sig = CascadeSignal.from_metrics(1_200u64, 3_400u64, 2_100u64, 1u64)?
 
@@ -473,7 +480,7 @@ test "property (std.Tape): priority monotonicity holds across all stages, config
     } else if stage_pick == 3u64 {
         let _ = coord.force_isolate(10u64, .None)
     } else if stage_pick == 4u64 {
-        let _ = coord.force_isolate(10u64, .None)
+        let _ = coord.evaluate(CascadeSignal.from_metrics(9_000u64, 0u64, 0u64, 0u64)?, 10u64)
         let _ = coord.evaluate(CascadeSignal.from_metrics(0u64, 0u64, 0u64, 1u64)?, 20u64)
     }
 

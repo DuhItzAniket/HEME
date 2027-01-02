@@ -1,0 +1,431 @@
+/// Concurrency tests of `publish_timeout` next to other publishes on the same topic: nobody is
+/// blocked by a slow subscriber except its own timed publish, every other subscriber is served, and
+/// `event_seq` stays strictly increasing per subscriber. No test depends on how long anything takes:
+/// tasks wait for bus state, and `LONG_NS` only bounds a failing run.
+namespace heme.cytokine
+
+priv const LONG_NS: u64 = 20_000_000_000u64
+
+priv fn topic_cfg(capacity: u64, policy: BackpressurePolicy) -> TopicConfig {
+    TopicConfig { subscriber_capacity: capacity, max_subscribers: 8u64, policy }
+}
+
+/// Parks the calling task briefly while it waits for another task's progress.
+priv fn pause() {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(20_000u64)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Waits until `bus` has published at least `n` events. A timed publish registers its waiters in the
+/// same critical section that counts the event, so from then on it is waiting.
+priv fn await_published(h: TopicBusHandle<u64>, n: u64) {
+    while h.stats().total_published < n {
+        pause()
+    }
+}
+
+/// Non-blocking publish that must not fail; returns its report, or an impossible one on error.
+priv fn publish_ok(h: TopicBusHandle<u64>, payload: u64) -> PublishReport {
+    match try h.publish(payload, payload) {
+        .Ok(rep) => rep
+        .Err(_) => PublishReport { event_seq: 0u64, delivered: 99u64, dropped: 99u64, evicted: 99u64, closed_removed: 99u64 }
+    }
+}
+
+/// Payload of the next buffered event (`0`: none, or closed).
+priv fn take(h: SubscriptionHandle<u64>) -> u64 {
+    match try h.try_recv() {
+        .Ok(.Some(env)) => env.payload
+        _ => 0u64
+    }
+}
+
+test "RESIL-05: while a publish_timeout waits, DropNewest publishes return at once and keep the order" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.free", topic_cfg(1u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let slow = bus.subscribe()?
+        defer Subscription.close(move slow)
+        let fast = bus.subscribe()?
+        defer Subscription.close(move fast)
+        let _ = bus.publish(1u64, 1u64)?
+        assert take(fast.handle()) == 1u64
+
+        let h = bus.handle()
+        let hs = slow.handle()
+        let hf = fast.handle()
+        let timed_delivered = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let timed = fork {
+                match try h.publish_timeout(2u64, .None, 2u64, LONG_NS) {
+                    .Ok(rep) => timed_delivered.store(rep.delivered, .Release)
+                    .Err(_) => ()
+                }
+            }
+            await_published(h, 2u64)
+            // `fast` already has the timed event, although `slow` comes first and is full.
+            assert take(hf) == 2u64
+            // This returns although the timed publish is still waiting for `slow`.
+            let rep = publish_ok(h, 3u64)
+            assert rep.delivered == 1u64 && rep.dropped == 1u64
+            assert take(hf) == 3u64
+            // Only now does `slow` make room, and it gets the older, waiting event.
+            assert take(hs) == 1u64
+            std.tasks.Task.join_ok(move timed)
+        }
+        assert timed_delivered.load(.Acquire) == 2u64
+        assert take(hs) == 2u64 && take(hs) == 0u64
+        let st = bus.stats()
+        assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+        assert st.total_delivered == 5u64 && st.total_dropped == 1u64
+    }
+}
+
+test "RESIL-05: a subscriber that publishes from its handler does not deadlock with a waiting publish" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.handler", topic_cfg(1u64, .FailFast))?
+        defer TopicBus.close(move bus)
+        let sub = bus.subscribe()?
+        defer Subscription.close(move sub)
+        let _ = bus.publish(1u64, 1u64)?
+        let h = bus.handle()
+        let hs = sub.handle()
+        let timed_ok = std.sync.Atomic.new<bool>(false)
+        scope {
+            let timed = fork {
+                timed_ok.store((try h.publish_timeout(2u64, .None, 2u64, LONG_NS)) is .Ok(_), .Release)
+            }
+            await_published(h, 2u64)
+            // The handler of event 1 republishes before it takes the next event. The queue still holds
+            // event 1, and its next room is promised to event 2: a typed refusal, not a wait.
+            let follow_up = try h.publish(3u64, 3u64)
+            assert follow_up == .Err(CytokineError.TopicFull { subscriber_id: hs.id(), capacity: 1u64 })
+            assert take(hs) == 1u64
+            std.tasks.Task.join_ok(move timed)
+        }
+        assert timed_ok.load(.Acquire) && take(hs) == 2u64
+        // Refused publishes consumed no sequence number.
+        assert bus.stats().next_seq == 3u64
+    }
+}
+
+test "RESIL-05: on a DropOldest topic a newer publish replaces a waiting one instead of blocking or reordering" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.oldest", topic_cfg(1u64, .DropOldest))?
+        defer TopicBus.close(move bus)
+        let sub = bus.subscribe()?
+        defer Subscription.close(move sub)
+        let _ = bus.publish(1u64, 1u64)?
+        let h = bus.handle()
+        let overtaken = std.sync.Atomic.new<bool>(false)
+        scope {
+            let timed = fork {
+                // No time limit: if the overtaken publish were not released, this test would hang.
+                let out = try h.publish_timeout_report(2u64, .None, 2u64, std.u64.MAX)
+                overtaken.store(match out {
+                    .Ok(rep) => rep.undelivered.len() == 1u64 && rep.report.dropped == 1u64 && rep.cause is .Some(CytokineError.SendTimedOut { .. })
+                    .Err(_) => false
+                }, .Release)
+            }
+            await_published(h, 2u64)
+            let rep = publish_ok(h, 3u64)
+            assert rep.delivered == 1u64 && rep.evicted == 1u64
+            std.tasks.Task.join_ok(move timed)
+        }
+        assert overtaken.load(.Acquire)
+        assert take(sub.handle()) == 3u64 && take(sub.handle()) == 0u64
+    }
+}
+
+test "RESIL-10: publish_timeout serves every healthy subscriber and reports exactly who was left out" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("fan.report", topic_cfg(1u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let stuck_a = bus.subscribe()?
+        defer Subscription.close(move stuck_a)
+        let healthy = bus.subscribe()?
+        defer Subscription.close(move healthy)
+        let stuck_b = bus.subscribe()?
+        defer Subscription.close(move stuck_b)
+        let hh = healthy.handle()
+        let _ = bus.publish(100u64, 1u64)?
+        assert take(hh) == 100u64
+
+        for i in 1u64..21u64 {
+            let out = bus.publish_timeout_report(i, .None, i, if i == 20u64 { 1_000_000u64 } else { 0u64 })?
+            assert take(hh) == i
+            assert out.report.delivered == 1u64 && out.report.dropped == 2u64
+            assert out.undelivered.len() == 2u64
+            assert out.undelivered[0u64] == stuck_a.id() && out.undelivered[1u64] == stuck_b.id()
+            assert out.cause is .Some(CytokineError.SendTimedOut { .. })
+        }
+        // The plain form fails with the first one left out, after serving the others just the same.
+        let plain = try bus.publish_timeout(21u64, .None, 21u64, 0u64)
+        assert plain == .Err(CytokineError.SendTimedOut { subscriber_id: stuck_a.id(), timeout_ns: 0u64 })
+        assert take(hh) == 21u64
+        // Nobody waits any more, so the next publish may use the room as soon as it is there.
+        assert take(stuck_a.handle()) == 100u64
+        assert bus.publish(22u64, 22u64)?.delivered == 2u64
+        let st = bus.stats()
+        assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+    }
+}
+
+test "RESIL-10: one timeout covers all full subscribers, and each is served as soon as it has room" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("fan.shared", topic_cfg(1u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let a = bus.subscribe()?
+        defer Subscription.close(move a)
+        let b = bus.subscribe()?
+        defer Subscription.close(move b)
+        let c = bus.subscribe()?
+        let _ = publish_ok(bus.handle(), 1u64)
+        let h = bus.handle()
+        let result = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let timed = fork {
+                match try h.publish_timeout_report(2u64, .None, 2u64, LONG_NS) {
+                    .Ok(rep) => result.store(rep.report.delivered * 100u64 + rep.report.closed_removed * 10u64 + rep.undelivered.len(), .Release)
+                    .Err(_) => ()
+                }
+            }
+            await_published(h, 2u64)
+            // `b` is served while `a`, registered earlier, is still full.
+            assert take(b.handle()) == 1u64
+            while b.buffered() == 0u64 { pause() }
+            assert a.buffered() == 1u64 && take(a.handle()) == 1u64
+            // `c` goes away instead of making room.
+            assert bus.unsubscribe(move c)
+            std.tasks.Task.join_ok(move timed)
+        }
+        assert result.load(.Acquire) == 210u64
+        assert take(a.handle()) == 2u64 && take(b.handle()) == 2u64
+    }
+}
+
+test "RESIL-05 stress: mixed timed and plain publishers never reorder, lose or duplicate an accepted event" {
+    provide { std.tasks.PoolTasks } {
+        for policy in [BackpressurePolicy.DropNewest, .DropOldest, .FailFast] {
+            let bus = TopicBus.new<u64>("stress.mixed", topic_cfg(2u64, policy))?
+            defer TopicBus.close(move bus)
+            let s1 = bus.subscribe()?
+            defer Subscription.close(move s1)
+            let s2 = bus.subscribe()?
+            defer Subscription.close(move s2)
+            let h = bus.handle()
+            let h1 = s1.handle()
+            let h2 = s2.handle()
+            let timed_failures = std.sync.Atomic.new<u64>(0u64)
+            let out_of_order = std.sync.Atomic.new<u64>(0u64)
+            let received = std.sync.Atomic.new<u64>(0u64)
+            let producers_left = std.sync.Atomic.new<u64>(4u64)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for p in 0u64..4u64 {
+                    let t = fork {
+                        for i in 0u64..150u64 {
+                            if p < 2u64 {
+                                if (try h.publish_timeout(i, .None, i, LONG_NS)) is .Err(_) {
+                                    let _ = timed_failures.fetch_add(1u64, .AcqRel)
+                                }
+                            } else {
+                                let _ = try h.publish(i, i)
+                            }
+                        }
+                        let _ = producers_left.fetch_sub(1u64, .AcqRel)
+                    }
+                    tasks.push_linear(move t)
+                }
+                for c in 0u64..2u64 {
+                    let t = fork {
+                        let hc = if c == 0u64 { h1 } else { h2 }
+                        let last = 0u64
+                        let open = true
+                        while open {
+                            let finished = producers_left.load(.Acquire) == 0u64
+                            // Woken by the event itself; the limit only lets it notice the end.
+                            match try hc.recv_timeout(1_000_000u64) {
+                                .Ok(.Some(env)) => {
+                                    if env.event_seq <= last { let _ = out_of_order.fetch_add(1u64, .AcqRel) }
+                                    last = env.event_seq
+                                    let _ = received.fetch_add(1u64, .AcqRel)
+                                }
+                                .Ok(.None) => {
+                                    if finished { open = false }
+                                }
+                                .Err(_) => open = false
+                            }
+                        }
+                    }
+                    tasks.push_linear(move t)
+                }
+                Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            let st = bus.stats()
+            assert out_of_order.load(.Acquire) == 0u64
+            assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+            assert received.load(.Acquire) == st.total_delivered - st.total_evicted
+            // Timed events are only ever given up on a DropOldest topic.
+            if policy != .DropOldest {
+                assert timed_failures.load(.Acquire) == 0u64
+            }
+        }
+    }
+}
+
+test "RESIL-05 stress: timed publishes finish while subscribers come and go, time out, and the bus shuts down" {
+    provide { std.tasks.PoolTasks } {
+        for policy in [BackpressurePolicy.DropNewest, .DropOldest] {
+            let bus = TopicBus.new<u64>("stress.churn", topic_cfg(1u64, policy))?
+            defer TopicBus.close(move bus)
+            let h = bus.handle()
+            let bad = std.sync.Atomic.new<u64>(0u64)
+            let publishers_left = std.sync.Atomic.new<u64>(3u64)
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for p in 0u64..3u64 {
+                    let t = fork {
+                        for i in 0u64..200u64 {
+                            // Some give up early, the others only return because a queue drains or closes.
+                            let limit_ns = if (i + p) % 3u64 == 0u64 { 50_000u64 } else { LONG_NS }
+                            match try h.publish_timeout_report(i, .None, i, limit_ns) {
+                                .Ok(rep) => {
+                                    if limit_ns == LONG_NS && policy == .DropNewest && rep.undelivered.len() != 0u64 {
+                                        let _ = bad.fetch_add(1u64, .AcqRel)
+                                    }
+                                }
+                                .Err(_) => { let _ = bad.fetch_add(1u64, .AcqRel) }
+                            }
+                        }
+                        let _ = publishers_left.fetch_sub(1u64, .AcqRel)
+                    }
+                    tasks.push_linear(move t)
+                }
+                // Only the task that owns the linear bus can subscribe, so the churn happens here.
+                let round = 0u64
+                while publishers_left.load(.Acquire) > 0u64 {
+                    round = round + 1u64
+                    match try bus.subscribe() {
+                        .Ok(sub) => {
+                            let last = 0u64
+                            for _ in 0u64..5u64 {
+                                match try sub.recv_timeout(200_000u64) {
+                                    .Ok(.Some(env)) => {
+                                        if env.event_seq <= last { let _ = bad.fetch_add(1u64, .AcqRel) }
+                                        last = env.event_seq
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            // Leaves with waiters possibly registered; half the time without telling the bus.
+                            if round % 2u64 == 0u64 { Subscription.close(move sub) } else { let _ = bus.unsubscribe(move sub) }
+                        }
+                        .Err(_) => { let _ = bad.fetch_add(1u64, .AcqRel) }
+                    }
+                }
+                Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert bad.load(.Acquire) == 0u64
+            let st = bus.stats()
+            assert st.total_fanout_attempts == st.total_delivered + st.total_dropped
+
+            // Shutdown releases every publish that still waits.
+            let stuck = bus.subscribe()?
+            defer Subscription.close(move stuck)
+            let _ = bus.publish(1u64, 1u64)?
+            let before = bus.stats().total_published
+            let closed = std.sync.Atomic.new<u64>(0u64)
+            scope {
+                let waiting = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0u64..3u64 {
+                    let t = fork {
+                        if (try h.publish_timeout(2u64, .None, 2u64, LONG_NS)) is .Err(CytokineError.BusClosed) {
+                            let _ = closed.fetch_add(1u64, .AcqRel)
+                        }
+                    }
+                    waiting.push_linear(move t)
+                }
+                await_published(h, before + 3u64)
+                h.shutdown()
+                Vec.drain_with(move waiting) { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert closed.load(.Acquire) == 3u64
+        }
+    }
+}
+
+test "RESIL-05: a subscriber that closes its handle releases the publish waiting for it at once" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.close", topic_cfg(1u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let sub = bus.subscribe()?
+        let _ = publish_ok(bus.handle(), 1u64)
+        let h = bus.handle()
+        let result = std.sync.Atomic.new<u64>(99u64)
+        scope {
+            let timed = fork {
+                match try h.publish_timeout_report(2u64, .None, 2u64, LONG_NS) {
+                    .Ok(rep) => result.store(rep.report.closed_removed * 10u64 + rep.undelivered.len(), .Release)
+                    .Err(_) => ()
+                }
+            }
+            await_published(h, 2u64)
+            // No `unsubscribe`: the bus still lists the slot, and nothing else touches the topic.
+            Subscription.close(move sub)
+            std.tasks.Task.join_ok(move timed)
+        }
+        // Gone, not timed out: `SendTimedOut` after LONG_NS would count as undelivered.
+        assert result.load(.Acquire) == 10u64
+    }
+}
+
+test "RESIL-05: draining the queue once wakes every publish that then has room, oldest first" {
+    provide { std.tasks.PoolTasks } {
+        let bus = TopicBus.new<u64>("gate.drain", topic_cfg(2u64, .DropNewest))?
+        defer TopicBus.close(move bus)
+        let sub = bus.subscribe()?
+        defer Subscription.close(move sub)
+        let h = bus.handle()
+        let _ = publish_ok(h, 1u64)
+        let _ = publish_ok(h, 2u64)
+        let delivered = std.sync.Atomic.new<u64>(0u64)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for payload in 3u64..5u64 {
+                let t = fork {
+                    // No time limit: a missed wake-up hangs the test, where a limit would hide it
+                    // behind the final attempt.
+                    match try h.publish_timeout(payload, .None, payload, std.u64.MAX) {
+                        .Ok(rep) => { let _ = delivered.fetch_add(rep.delivered, .AcqRel) }
+                        .Err(_) => ()
+                    }
+                }
+                tasks.push_linear(move t)
+                await_published(h, payload)
+            }
+            // One notification for two free places: the first waiter has to wake the second.
+            assert sub.drain_buffered().len() == 2u64
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert delivered.load(.Acquire) == 2u64
+        assert take(sub.handle()) == 3u64 && take(sub.handle()) == 4u64
+    }
+}
+
+test "RESIL-05: room promised to a waiting event fails a FailFast publish as a whole" {
+    let bus = TopicBus.new<u64>("gate.promise", topic_cfg(2u64, .FailFast))?
+    defer TopicBus.close(move bus)
+    let free = bus.subscribe()?
+    defer Subscription.close(move free)
+    let promised = bus.subscribe()?
+    defer Subscription.close(move promised)
+    // The moment between "the receiver made room" and "the waiting publish was scheduled".
+    bus.inner.with_mutex { mut st => st.slots[1u64].room.waiting.with { n => n.store(1u64, .Release) } }
+    let out = try bus.publish(2u64, 2u64)
+    assert out == .Err(CytokineError.TopicFull { subscriber_id: promised.id(), capacity: 2u64 })
+    assert free.buffered() == 0u64 && bus.stats().next_seq == 1u64 && bus.stats().total_published == 0u64
+    bus.inner.with_mutex { mut st => st.slots[1u64].room.waiting.with { n => n.store(0u64, .Release) } }
+    assert bus.publish(2u64, 2u64)?.delivered == 2u64
+}

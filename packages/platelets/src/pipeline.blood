@@ -1,6 +1,7 @@
 /// Speculative request hedging (`HedgeConfig`, `execute_hedged`), rate-limit bridge
 /// (`check_rate_limit`), and canonically ordered resilience pipeline (`PipelineConfig`,
-/// `execute_resilient`, `execute_resilient_with_limiter`, `execute_resilient_in_ctx`).
+/// `execute_resilient`, `execute_resilient_with_limiter`, `execute_resilient_in_ctx`, and their
+/// `*_with_handle` variants for concurrent callers sharing one `Bulkhead`).
 ///
 /// Plain-English summary: composes `ratelimit.AtomicLimiter`, `Bulkhead`, `CircuitBreaker`,
 /// per-attempt/total timeouts (integrating `heme.plasma.Ctx` deadlines), `schedule.Schedule`
@@ -72,9 +73,14 @@ pub fn check_rate_limit(limiter: ratelimit.AtomicLimiter, now_ns: u64) fails { P
 /// to prevent amplification storms (`INV-PLT-02`) and immediately cancelling losing tasks upon
 /// the first `.Ok` completion.
 ///
+/// A retryable primary error releases the backups early. A non-retryable error
+/// (`heme.core.ClassifyError.is_retryable() == false`, e.g. `401`) from any attempt ends the call:
+/// the same request would fail the same way again, so no further backup is launched or paid for and
+/// that error is returned, unless another attempt already succeeded.
+///
 /// Callers MUST restrict `execute_hedged` strictly to idempotent operations.
 @inline
-pub fn execute_hedged<T: std.Portable, E: std.Portable>(
+pub fn execute_hedged<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
     cfg: HedgeConfig,
     budget: schedule.RetryBudget,
     attempt: u64 -> Result<T, E> from {},
@@ -82,8 +88,10 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
     HedgeConfig.validate(cfg)?
     let total_attempts = cfg.max_extra_attempts + 1u64
     let out_ch = std.sync.Channel.new<Result<T, E>>(total_attempts + 1u64)
+    let permanent_ch = std.sync.Channel.new<E>(total_attempts + 1u64)
     let done_ch = std.sync.Channel.new<bool>(total_attempts + 1u64)
     let primary_failed = std.sync.WaitFlag.new()
+    // Set once the call is decided, by a winner or by a permanent error.
     let won = std.sync.Atomic.new<bool>(false)
     let cancelled_without_winner = false
 
@@ -123,17 +131,29 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
                         }
                         if should_run && !won.load(.Acquire) && !child_tok.is_cancelled() {
                             let r = attempt(idx)
-                            if r is .Ok(_) {
-                                won.store(true, .Release)
-                                let _ = budget.record_success()
-                                let _ = out_ch.try_send(move r)
-                                let _ = done_ch.try_send(true)
-                            } else {
-                                if idx == 0u64 {
-                                    let _ = out_ch.try_send(move r)
-                                    primary_failed.notify_all()
+                            match move r {
+                                .Ok(v) => {
+                                    won.store(true, .Release)
+                                    let _ = budget.record_success()
+                                    let _ = out_ch.try_send(.Ok(move v))
+                                    let _ = done_ch.try_send(true)
                                 }
-                                let _ = done_ch.try_send(false)
+                                .Err(e) => {
+                                    // An attempt cancelled because the call is already decided (or the
+                                    // caller left) reports its own cancellation, not a verdict.
+                                    let undecided = !won.load(.Acquire) && !child_tok.is_cancelled()
+                                    if undecided && !heme.core.ClassifyError.is_retryable(e) {
+                                        won.store(true, .Release)
+                                        let _ = permanent_ch.try_send(move e)
+                                        let _ = done_ch.try_send(true)
+                                    } else {
+                                        if idx == 0u64 {
+                                            let _ = out_ch.try_send(.Err(move e))
+                                            primary_failed.notify_all()
+                                        }
+                                        let _ = done_ch.try_send(false)
+                                    }
+                                }
                             }
                         } else {
                             let _ = done_ch.try_send(false)
@@ -143,8 +163,8 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
                 tasks.push_linear(move t)
             }
 
-            // Wait for either the first `.Ok` winner, outer cancellation, or all attempts completing;
-            // immediately cancel the scope on first winner so slow losing tasks abort cleanly.
+            // Wait for the first `.Ok` winner or permanent error, outer cancellation, or all attempts
+            // completing; cancel the scope as soon as the call is decided so losers abort cleanly.
             let finished = 0u64
             while finished < total_attempts {
                 if tok.is_cancelled() && !won.load(.Acquire) {
@@ -188,12 +208,13 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
     std.sync.WaitFlag.close(move primary_failed)
     std.sync.Channel.release(move done_ch)
     let results = std.sync.Channel.into_vec(move out_ch)
+    let permanent = std.sync.Channel.into_vec(move permanent_ch)
 
     if cancelled_without_winner {
         fail PlateletError.Cancelled
     }
 
-    // Prefer any `.Ok` winner over a losing `.Err`.
+    // Prefer any `.Ok` winner, then a permanent error, then the primary's retryable `.Err`.
     let first_err: Option<E> = .None
     for item in move results {
         match item {
@@ -204,6 +225,9 @@ pub fn execute_hedged<T: std.Portable, E: std.Portable>(
                 }
             }
         }
+    }
+    for e in move permanent {
+        return .Err(e)
     }
     match first_err {
         .Some(e) => .Err(e)
@@ -250,8 +274,34 @@ priv fn record_breaker_ignored(
     }
 }
 
-/// Internal canonical pipeline runner shared by `execute_resilient`, `execute_resilient_with_limiter`,
-/// and `execute_resilient_in_ctx`.
+/// Runs one attempt of `body` under `limit_ns`, leaving its result (if it produced one) in `out`.
+/// Returns `true` iff the limit expired first.
+@inline
+priv fn run_attempt<T: std.Portable, E: std.Portable>(
+    limit_ns: u64,
+    out: std.sync.Channel<Result<T, E>>,
+    body: () -> Result<T, E> from {},
+) -> bool needs { std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.Duration { ns: limit_ns.to_i64() }) {
+            let r = body()
+            let _ = out.try_send(move r)
+        }
+        false
+    } catch {
+        std.tasks.Timeout {} => true
+    }
+}
+
+/// Returns `true` iff an attempt that got `limit_ns` is evidence about the downstream when it times
+/// out: it must have had (at least 90% of) the configured per-attempt time. An attempt cut short by
+/// the caller's own deadline says nothing about the downstream. The 10% margin keeps a caller whose
+/// deadline equals the per-attempt timeout counting, although a little of it is spent before the call.
+priv fn is_full_length_attempt(cfg: PipelineConfig, limit_ns: u64) -> bool {
+    limit_ns >= cfg.per_attempt_timeout_ns - cfg.per_attempt_timeout_ns / 10u64
+}
+
+/// Internal canonical pipeline runner shared by every `execute_resilient*` entry point.
 @inline
 priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
     cfg: PipelineConfig,
@@ -259,7 +309,7 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
     ambient_deadline_ns: Option<u64>,
     cancel_detached: bool,
     breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>,
-    bulkhead: Bulkhead,
+    bulkhead: BulkheadHandle,
     sched: schedule.Schedule,
     budget: schedule.RetryBudget,
     seed: u64,
@@ -288,19 +338,20 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
             fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
         }
 
-        // 2. Bulkhead (acquire linear permit; guaranteed release on every exit path;
+        // 2. Bulkhead (acquire linear permit, released by `defer` on every exit path;
         // honors `cancel_detached == true` via uncancelled clock wait per `CORE-07`)
         let permit = if cfg.bulkhead_wait_ns > 0u64 {
             let rem_for_wait = heme.core.remaining_ns(start_ns, total_deadline)
             let wait_ns = if cfg.bulkhead_wait_ns < rem_for_wait { cfg.bulkhead_wait_ns } else { rem_for_wait }
             if cancel_detached {
-                Bulkhead.acquire_timeout_detached(bulkhead, wait_ns)?
+                BulkheadHandle.acquire_timeout_detached(bulkhead, wait_ns)?
             } else {
-                Bulkhead.acquire_timeout(bulkhead, wait_ns)?
+                BulkheadHandle.acquire_timeout(bulkhead, wait_ns)?
             }
         } else {
-            Bulkhead.try_acquire(bulkhead)?
+            BulkheadHandle.try_acquire(bulkhead)?
         }
+        defer BulkheadHandle.release(bulkhead, move permit)
 
         // 3..5. Circuit Breaker -> Per-Attempt/Total Timeout -> Retry Loop
         let driver = schedule.Schedule.start_at(sched, start_ns)
@@ -308,26 +359,17 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
 
         loop {
             if !cancel_detached && tok.is_cancelled() {
-                Bulkhead.release(bulkhead, move permit)
                 fail PlateletError.Cancelled
             }
 
             let now_ns = std.sys.Clock.now()
             let rem_total = heme.core.remaining_ns(now_ns, total_deadline)
             if rem_total == 0u64 {
-                Bulkhead.release(bulkhead, move permit)
                 fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
             }
 
             // 3. Circuit Breaker admission (re-checked on every attempt so retries NEVER hammer an Open breaker)
-            let ticket = try {
-                acquire_breaker_ticket(breaker, now_ns)?
-            } catch {
-                e => {
-                    Bulkhead.release(bulkhead, move permit)
-                    fail e
-                }
-            }
+            let ticket = acquire_breaker_ticket(breaker, now_ns)?
 
             // 4. Per-attempt bounded timeout
             let attempt_limit_ns = if cfg.per_attempt_timeout_ns < rem_total {
@@ -337,123 +379,116 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
             }
 
             let attempt_ch = std.sync.Channel.new<Result<T, E>>(1u64)
-            let timed_out = try {
-                with_timeout(std.time.Duration { ns: attempt_limit_ns.to_i64() }) {
-                    let r = body()
-                    let _ = attempt_ch.try_send(move r)
+            let timed_out = false
+            if cancel_detached {
+                // Detached work must outlive the cancelled caller scope, including its own waits and
+                // I/O. Blood masks enclosing cancellation inside a native `defer`, and a scope opened
+                // there gets no cancelled parent, while the attempt's own timeout still applies.
+                defer {
+                    timed_out = run_attempt(attempt_limit_ns, attempt_ch, body)
                 }
-                false
-            } catch {
-                std.tasks.Timeout {} => true
-            }
-            let items = std.sync.Channel.into_vec(move attempt_ch)
-            let attempt_outcome: Option<Result<T, E>> = if timed_out {
-                .None
             } else {
-                let found: Option<Result<T, E>> = .None
-                for item in move items {
-                    if found is .None {
-                        found = .Some(item)
-                    }
-                }
-                found
+                timed_out = run_attempt(attempt_limit_ns, attempt_ch, body)
+            }
+            // A body may still finish while the expired attempt is being joined: a result that
+            // exists is used, so a committed side effect is never repeated.
+            let items = std.sync.Channel.into_vec(move attempt_ch)
+            let attempt_outcome: Option<Result<T, E>> = .None
+            for item in move items {
+                attempt_outcome = .Some(item)
             }
 
             let after_ns = std.sys.Clock.now()
+            let caller_left = !cancel_detached && tok.is_cancelled()
+            let downstream_too_slow = timed_out && is_full_length_attempt(cfg, attempt_limit_ns)
+            // The error to return if this attempt turns out to be the last one (`.None`: timeout).
+            let last_err: Option<E> = .None
             match move attempt_outcome {
                 .Some(.Ok(val)) => {
-                    record_breaker_success(breaker, move ticket, after_ns)
+                    // A late success is returned, but still counts as a slow call.
+                    if downstream_too_slow {
+                        record_breaker_failure(breaker, move ticket, after_ns)
+                    } else {
+                        record_breaker_success(breaker, move ticket, after_ns)
+                    }
                     let _ = budget.record_success()
-                    Bulkhead.release(bulkhead, move permit)
                     break .Ok(val)
                 }
                 .Some(.Err(err)) => {
-                    let err_class = heme.core.ClassifyError.error_class(err)
-                    let retryable = err_class.is_retryable()
-                    if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded {
-                        // Caller faults, client cancellations, and local budget caps MUST NOT
-                        // trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
+                    if caller_left {
+                        // Whatever the body reports for an interrupted wait, the caller caused it.
                         record_breaker_ignored(breaker, move ticket)
+                        fail PlateletError.Cancelled
+                    }
+                    let err_class = heme.core.ClassifyError.error_class(err)
+                    if timed_out && !err_class.is_caller_fault() {
+                        // Most likely the body's view of its own expired attempt: handle as timeout.
+                        if downstream_too_slow {
+                            record_breaker_failure(breaker, move ticket, after_ns)
+                        } else {
+                            record_breaker_ignored(breaker, move ticket)
+                        }
                     } else {
-                        record_breaker_failure(breaker, move ticket, after_ns)
-                    }
-
-                    if !retryable {
-                        Bulkhead.release(bulkhead, move permit)
-                        break .Err(err)
-                    }
-
-                    // 5. Retry step (gated by schedule, total deadline, and shared RetryBudget)
-                    let word = rng.next()
-                    match driver.step(after_ns, word, .None) {
-                        schedule.Step.Done => {
-                            Bulkhead.release(bulkhead, move permit)
+                        // A body that honors the caller's deadline reports it as its own timeout.
+                        let callers_deadline = err_class == .Timeout && !is_full_length_attempt(cfg, attempt_limit_ns)
+                        if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded || callers_deadline {
+                            // Caller faults, client cancellations and deadlines, and local budget caps
+                            // MUST NOT trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
+                            record_breaker_ignored(breaker, move ticket)
+                        } else {
+                            record_breaker_failure(breaker, move ticket, after_ns)
+                        }
+                        if !err_class.is_retryable() {
                             break .Err(err)
                         }
-                        schedule.Step.Continue { delay_ns, .. } => {
-                            let rem_after = heme.core.remaining_ns(after_ns, total_deadline)
-                            if rem_after == 0u64 || delay_ns >= rem_after {
-                                Bulkhead.release(bulkhead, move permit)
-                                fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
-                            }
-                            if !budget.try_spend(cfg.retry_cost) {
-                                Bulkhead.release(bulkhead, move permit)
-                                break .Err(err)
-                            }
-                            if delay_ns > 0u64 {
-                                if cancel_detached {
-                                    // Avoid 0ns tight-loop when outer task scope is cancelled (`CORE-07`).
-                                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
-                                } else {
-                                    let slept = try {
-                                        std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
-                                        true
-                                    } catch {
-                                        std.tasks.Cancelled {} => false
-                                    }
-                                    if !slept {
-                                        Bulkhead.release(bulkhead, move permit)
-                                        fail PlateletError.Cancelled
-                                    }
-                                }
-                            }
-                        }
+                        last_err = .Some(err)
                     }
                 }
                 .None => {
-                    // Per-attempt timeout elapsed -> counts as downstream failure and is retryable if budget/time allow
-                    record_breaker_failure(breaker, move ticket, after_ns)
-                    let word = rng.next()
-                    match driver.step(after_ns, word, .None) {
-                        schedule.Step.Done => {
-                            Bulkhead.release(bulkhead, move permit)
-                            fail PlateletError.Timeout { limit_ns: attempt_limit_ns }
-                        }
-                        schedule.Step.Continue { delay_ns, .. } => {
-                            let rem_after = heme.core.remaining_ns(after_ns, total_deadline)
-                            if rem_after == 0u64 || delay_ns >= rem_after {
-                                Bulkhead.release(bulkhead, move permit)
-                                fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
+                    if downstream_too_slow && !caller_left {
+                        record_breaker_failure(breaker, move ticket, after_ns)
+                    } else {
+                        record_breaker_ignored(breaker, move ticket)
+                    }
+                    if caller_left {
+                        fail PlateletError.Cancelled
+                    }
+                }
+            }
+
+            // 5. Retry step (gated by schedule, total deadline, and shared RetryBudget)
+            let word = rng.next()
+            let next_delay: Option<u64> = match driver.step(after_ns, word, .None) {
+                schedule.Step.Done => .None
+                schedule.Step.Continue { delay_ns, .. } => {
+                    let rem_after = heme.core.remaining_ns(after_ns, total_deadline)
+                    if rem_after == 0u64 || delay_ns >= rem_after {
+                        fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
+                    }
+                    if budget.try_spend(cfg.retry_cost) { .Some(delay_ns) } else { .None }
+                }
+            }
+            match next_delay {
+                .None => {
+                    match last_err {
+                        .Some(err) => break .Err(err)
+                        .None => fail PlateletError.Timeout { limit_ns: attempt_limit_ns }
+                    }
+                }
+                .Some(delay_ns) => {
+                    if delay_ns > 0u64 {
+                        if cancel_detached {
+                            // Avoid 0ns tight-loop when outer task scope is cancelled (`CORE-07`).
+                            std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                        } else {
+                            let slept = try {
+                                std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
+                                true
+                            } catch {
+                                std.tasks.Cancelled {} => false
                             }
-                            if !budget.try_spend(cfg.retry_cost) {
-                                Bulkhead.release(bulkhead, move permit)
-                                fail PlateletError.Timeout { limit_ns: attempt_limit_ns }
-                            }
-                            if delay_ns > 0u64 {
-                                if cancel_detached {
-                                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
-                                } else {
-                                    let slept = try {
-                                        std.tasks.sleep(std.time.Duration { ns: delay_ns.to_i64() })?
-                                        true
-                                    } catch {
-                                        std.tasks.Cancelled {} => false
-                                    }
-                                    if !slept {
-                                        Bulkhead.release(bulkhead, move permit)
-                                        fail PlateletError.Cancelled
-                                    }
-                                }
+                            if !slept {
+                                fail PlateletError.Cancelled
                             }
                         }
                     }
@@ -476,7 +511,7 @@ pub fn execute_resilient<T: std.Portable, E: heme.core.ClassifyError + std.Porta
     body: () -> Result<T, E> from {},
 ) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError } {
     let unlimited = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
-    execute_pipeline_core(cfg, unlimited, .None, false, breaker, bulkhead, sched, budget, seed, body)?
+    execute_pipeline_core(cfg, unlimited, .None, false, breaker, bulkhead.handle(), sched, budget, seed, body)?
 }
 
 /// Executes `body` through the full canonically ordered resilience pipeline including an
@@ -492,17 +527,70 @@ pub fn execute_resilient_with_limiter<T: std.Portable, E: heme.core.ClassifyErro
     seed: u64,
     body: () -> Result<T, E> from {},
 ) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError } {
-    execute_pipeline_core(cfg, limiter, .None, false, breaker, bulkhead, sched, budget, seed, body)?
+    execute_pipeline_core(cfg, limiter, .None, false, breaker, bulkhead.handle(), sched, budget, seed, body)?
 }
 
 /// Context-aware resilience pipeline integrating `heme.plasma.Ctx`: automatically tightens
 /// `total_timeout_ns` against `Ctx.deadline_ns()` and respects `Ctx.is_cancel_detached()`.
+///
+/// With a detached context the whole call, including waits and I/O inside `body`, keeps running after
+/// the enclosing scope is cancelled; only the timeouts bound it. The enclosing scope still joins it.
 @inline
 pub fn execute_resilient_in_ctx<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
     cfg: PipelineConfig,
     limiter: ratelimit.AtomicLimiter,
     breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>,
     bulkhead: Bulkhead,
+    sched: schedule.Schedule,
+    budget: schedule.RetryBudget,
+    seed: u64,
+    body: () -> Result<T, E> from {},
+) -> Result<T, E> needs { heme.plasma.Ctx, std.tasks.Tasks, std.sys.Clock } fails { PlateletError } {
+    let ambient_dl = heme.plasma.Ctx.deadline_ns()
+    let detached = heme.plasma.Ctx.is_cancel_detached()
+    execute_pipeline_core(cfg, limiter, ambient_dl, detached, breaker, bulkhead.handle(), sched, budget, seed, body)?
+}
+
+/// `execute_resilient` for concurrent callers: takes a `Copy` + `Shareable` `BulkheadHandle`
+/// (`bulkhead.handle()`), so any number of `fork`ed tasks can share one bulkhead.
+@inline
+pub fn execute_resilient_with_handle<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
+    cfg: PipelineConfig,
+    breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>,
+    bulkhead: BulkheadHandle,
+    sched: schedule.Schedule,
+    budget: schedule.RetryBudget,
+    seed: u64,
+    body: () -> Result<T, E> from {},
+) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError } {
+    let unlimited = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+    execute_pipeline_core(cfg, unlimited, .None, false, breaker, bulkhead, sched, budget, seed, body)?
+}
+
+/// `execute_resilient_with_limiter` for concurrent callers: takes a `Copy` + `Shareable` `BulkheadHandle`
+/// (`bulkhead.handle()`), so any number of `fork`ed tasks can share one bulkhead.
+@inline
+pub fn execute_resilient_with_limiter_and_handle<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
+    cfg: PipelineConfig,
+    limiter: ratelimit.AtomicLimiter,
+    breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>,
+    bulkhead: BulkheadHandle,
+    sched: schedule.Schedule,
+    budget: schedule.RetryBudget,
+    seed: u64,
+    body: () -> Result<T, E> from {},
+) -> Result<T, E> needs { std.tasks.Tasks, std.sys.Clock } fails { PlateletError } {
+    execute_pipeline_core(cfg, limiter, .None, false, breaker, bulkhead, sched, budget, seed, body)?
+}
+
+/// `execute_resilient_in_ctx` for concurrent callers: takes a `Copy` + `Shareable` `BulkheadHandle`
+/// (`bulkhead.handle()`), so any number of `fork`ed tasks can share one bulkhead.
+@inline
+pub fn execute_resilient_in_ctx_with_handle<T: std.Portable, E: heme.core.ClassifyError + std.Portable>(
+    cfg: PipelineConfig,
+    limiter: ratelimit.AtomicLimiter,
+    breaker: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>,
+    bulkhead: BulkheadHandle,
     sched: schedule.Schedule,
     budget: schedule.RetryBudget,
     seed: u64,

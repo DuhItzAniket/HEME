@@ -20,7 +20,7 @@ In-process event buses in backend services frequently fail in four preventable w
 
 - **Unbounded memory growth from slow consumers or leaked listeners:** Registering callbacks or unbounded queues without hard subscriber caps allows a stalled consumer or leaked handler to exhaust process memory. `heme.cytokine` caps both `max_subscribers` (`<= 1_024`) and `subscriber_capacity` (`<= 65_536`), makes `Subscription<E>` a compiler-checked `linear struct`, and automatically prunes closed channels on `publish` and `subscribe`.
 - **Closure-registry incompatibility with Blood `v0.0.28`:** Blood `v0.0.28` does not store capturing closures in long-lived structs (Ownership Rule 15) and forbids `dyn Trait` ([ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)). Delivering events via bounded `std.sync.Channel<EventEnvelope<E>>` handles fits Blood's native ownership model while providing built-in backpressure and structured concurrency cancellation.
-- **Publish/shutdown deadlocks:** Blocking a publisher while holding the topic's subscriber-registry mutex deadlocks concurrent `unsubscribe` and `shutdown` calls. `TopicBus.publish_timeout` snapshots refcounted subscriber channel handles under the mutex and releases the mutex *before* waiting, so `unsubscribe` and `shutdown` never deadlock.
+- **Publish/shutdown deadlocks:** Blocking a publisher while holding the topic's subscriber-registry mutex deadlocks concurrent `unsubscribe` and `shutdown` calls. `TopicBus.publish_timeout` never waits while holding a lock, so other publishes, `unsubscribe` and `shutdown` proceed while it waits.
 - **Lost observability correlation across asynchronous boundaries:** `EventEnvelope.from_ctx` and `TopicBus.publish_from_ctx` automatically attach the ambient `heme.core.CorrelationId` from `heme.plasma.Ctx`, preserving distributed trace/request linkage across decoupled subscribers.
 
 ---
@@ -96,6 +96,8 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - Methods: `TopicConfig.validate(cfg: TopicConfig) fails { CytokineError }`.
 - **`pub struct PublishReport`** (`@derive(Copy, Eq, Show)`):
   - Fields: `event_seq: u64`, `delivered: u64`, `dropped: u64`, `evicted: u64`, `closed_removed: u64`.
+- **`pub struct TimedPublishReport`** (`@derive(Eq, Show)`):
+  - Fields: `report: PublishReport`, `undelivered: Vec<u64>` (IDs of live subscribers that did not get the event), `cause: Option<CytokineError>` (`SendTimedOut`, `Cancelled` or `BusClosed`, set iff `undelivered` is not empty).
 - **`pub struct BusStats`** (`@derive(Eq, Show)`):
   - Fields: `active_subscribers: u64`, `total_published: u64`, `total_fanout_attempts: u64`, `total_delivered: u64`, `total_dropped: u64`, `total_evicted: u64`, `total_closed_removed: u64`, `next_seq: u64`, `closed: bool`.
 
@@ -127,6 +129,7 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - `TopicBus.publish_from_ctx<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, published_at_ns: u64) -> PublishReport needs { heme.plasma.Ctx } fails { CytokineError }`
   - `TopicBus.publish_envelope<E: std.Clone + std.Portable>(bus: TopicBus<E>, move env: EventEnvelope<E>) -> PublishReport fails { CytokineError }`
   - `TopicBus.publish_timeout<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, move correlation_id: Option<heme.core.CorrelationId>, published_at_ns: u64, timeout_ns: u64) -> PublishReport needs { std.tasks.Tasks } fails { CytokineError }`
+  - `TopicBus.publish_timeout_report<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, move correlation_id: Option<heme.core.CorrelationId>, published_at_ns: u64, timeout_ns: u64) -> TimedPublishReport needs { std.tasks.Tasks } fails { CytokineError }` *(fails only if nothing was published)*
   - `TopicBus.shutdown<E: std.Portable>(bus: TopicBus<E>)`
   - `TopicBus.close<E: std.Portable>(move bus: TopicBus<E>)`
   - `TopicBus.release<E: std.Portable>(move bus: TopicBus<E>)`
@@ -142,7 +145,7 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - `Subscription.drain_buffered<E: std.Portable>(sub: Subscription<E>) -> Vec<EventEnvelope<E>>`
   - `Subscription.close<E: std.Portable>(move sub: Subscription<E>)`
 - **`pub struct TopicBusHandle<E: std.Portable>`** (`@derive(Copy)`, `Shareable` for `scope`/`fork`):
-  - `is_closed`, `stats`, `publish`, `publish_from_ctx`, `publish_timeout`, `shutdown`.
+  - `is_closed`, `stats`, `publish`, `publish_from_ctx`, `publish_timeout`, `publish_timeout_report`, `shutdown`.
 - **`pub struct SubscriptionHandle<E: std.Portable>`** (`@derive(Copy)`, `Shareable` for `scope`/`fork`):
   - `id`, `capacity`, `buffered`, `is_closed`, `try_recv`, `recv_timeout`, `drain_buffered`.
 
@@ -167,11 +170,23 @@ flowchart LR
 | `BackpressurePolicy.FailFast` (`publish*`) | Pre-checks all active subscribers under the bus lock before fan-out. If any subscriber queue is at capacity, fails `CytokineError.TopicFull` with zero partial delivery and no `event_seq` gap. | `delivered == active_subscribers * total_published`, `dropped == 0`, `evicted == 0`. |
 | `BackpressurePolicy.DropNewest` (`publish*`) | Non-blocking; drops the incoming event for full subscribers (`dropped += 1`) while still delivering to healthy subscribers (`delivered += 1`). | `total_fanout_attempts == total_delivered + total_dropped`. |
 | `BackpressurePolicy.DropOldest` (`publish*`) | Non-blocking; evicts one oldest queued item via `Channel.try_recv` (`evicted += 1`) and enqueues the newest event (`delivered += 1`). | `total_fanout_attempts == total_delivered + total_dropped` AND `received + buffered + total_evicted == total_delivered`. |
-| `TopicBus.publish_timeout` | Snapshots `Shared<Channel>` handles under the mutex, **releases the mutex before waiting**, and awaits room per subscriber via `with_timeout` over `Channel.send`. Wakes immediately on `CancelToken` (`Cancelled`) or `TopicBus.shutdown` (`BusClosed`), or fails `SendTimedOut`. | Zero lock-hold during blocking wait (deadlock-free with `unsubscribe` / `shutdown`). |
+| `TopicBus.publish_timeout` / `publish_timeout_report` | Hands the event to every subscriber with room at once, then waits for all full ones together, for at most `timeout_ns` in total. Wakes when a subscriber takes an event or goes away (counted in `closed_removed`, not as undelivered), on `CancelToken` (`Cancelled`) or on `TopicBus.shutdown` (`BusClosed`). | No lock is held while waiting. `total_fanout_attempts == total_delivered + total_dropped`. |
 
 ### Scoped Concurrency Handles (`TopicBusHandle` / `SubscriptionHandle`)
 
 Because `TopicBus<E>` and `Subscription<E>` are `linear` structs (guaranteeing explicit `close`/`release`/`unsubscribe`), Blood forbids sharing a `linear` value directly across `fork` tasks (`worker_violation`). Call `let h_bus = bus.handle()` and `let h_sub = sub.handle()` before `scope { fork { ... } }`: these `@derive(Copy)` borrowed handles are `Shareable` and statically prevent closing `bus` or `sub` until every `fork` task inside the `scope` has joined.
+
+### Ordering While a Timed Publish Waits
+
+Every queue insertion happens under the bus mutex together with the assignment of `event_seq`, so a subscriber always sees increasing sequence numbers. While a `publish_timeout` waits for a full queue, the next room in *that queue* is promised to its older event. Other subscribers are not affected. A non-blocking publish that arrives in the meantime does not wait; for that queue it behaves as follows:
+
+| Policy | Newer non-blocking publish | Waiting timed event |
+|---|---|---|
+| `DropNewest` | dropped for that subscriber | keeps waiting |
+| `FailFast` | fails `TopicFull`, for all subscribers as usual | keeps waiting |
+| `DropOldest` | delivered, evicting the oldest buffered event if needed | given up, reported as undelivered |
+
+`publish_timeout` is not all-or-nothing. When it fails with `SendTimedOut` or `Cancelled`, every subscriber except those left out already has the event, and its sequence number is used. `SendTimedOut` is classified as `.Timeout` and therefore retryable, but repeating the call delivers the event a second time to everybody who got it. Use `publish_timeout_report` to see who is missing, and do not put `publish_timeout` under an automatic retry unless consumers tolerate duplicates.
 
 ---
 
@@ -301,7 +316,7 @@ pub fn wait_one_event(
 - **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
 - **Test Engines:**
   - `blood test packages/cytokine` (auto): pure `TopicConfig`/`EventEnvelope` `std.Tape` property tests route to the Blood **VM**, while `Channel`/`Mutex`/`PoolTasks` tests route to **native**.
-  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all tests execute cleanly with `0` failures and `0` leaks.
+  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all 23 tests execute cleanly with `0` failures, including the mixed timed/plain publisher stress test in [`timed_publish_tests.blood`](../../packages/cytokine/src/timed_publish_tests.blood).
 - **Operating Systems:** Pure Blood `std.sync` primitives—portable across Linux x86-64/ARM64, macOS ARM64, and Windows x86-64.
 
 ---
@@ -321,6 +336,6 @@ pub fn wait_one_event(
 |---|---|---|
 | `linear_not_consumed` on `TopicBus` or `Subscription` | Early `?` return skipped `TopicBus.close` / `Subscription.close` / `unsubscribe`. | Immediately attach `defer heme.cytokine.TopicBus.close(move bus)` or `defer heme.cytokine.Subscription.close(move sub)` right after binding. |
 | `worker_violation` capturing `TopicBus` or `Subscription` inside `fork { ... }` | `linear` structs cannot be shared directly across concurrent tasks. | Borrow a `Copy + Shareable` handle before `scope`: `let h_bus = bus.handle()` / `let h_sub = sub.handle()`. |
-| `CytokineError.TopicFull` on `publish` | At least one active subscriber reached `subscriber_capacity` under `BackpressurePolicy.FailFast`. | Drain slow consumers faster, increase `subscriber_capacity`, switch to `DropNewest`/`DropOldest`, or use `publish_timeout`. |
+| `CytokineError.TopicFull` on `publish` | At least one active subscriber reached `subscriber_capacity` under `BackpressurePolicy.FailFast`, or its next room is promised to a waiting `publish_timeout`. | Drain slow consumers faster, increase `subscriber_capacity`, switch to `DropNewest`/`DropOldest`, or use `publish_timeout`. |
 | `CytokineError.MaxSubscribersReached` on `subscribe` | Active subscriber count hit `TopicConfig.max_subscribers`. | Ensure stale subscriptions call `unsubscribe(move sub)` or `Subscription.close(move sub)` so slots are reclaimed. |
 | `CytokineError.BusClosed` on `try_recv` / `recv_timeout` | The producer called `TopicBus.shutdown` or `TopicBus.close` and all previously buffered events have been drained. | Exit the consumer loop cleanly. |

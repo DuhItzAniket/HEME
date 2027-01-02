@@ -195,45 +195,12 @@ pub fn Bulkhead.acquire_timeout(
     }
 }
 
-/// Cancellation-detached timed permit acquisition used when `heme.plasma.Ctx` has detached
-/// from ambient scope cancellation (`CORE-07`). Waits up to `timeout_ns` via `std.sys.Clock`
-/// without failing early on a cancelled outer task scope.
+/// Cancellation-detached timed permit acquisition (see `BulkheadHandle.acquire_timeout_detached`).
 pub fn Bulkhead.acquire_timeout_detached(
     b: Bulkhead,
     timeout_ns: u64,
 ) -> BulkheadPermit needs { std.sys.Clock } fails { PlateletError } {
-    let start_ns = std.sys.Clock.now()
-    let deadline_ns = heme.core.deadline_at(start_ns, timeout_ns)
-    loop {
-        if b.is_closed() {
-            atomic_u64_inc(b.rejected)
-            fail PlateletError.BulkheadClosed
-        }
-        match b.slots.try_recv() {
-            .Ok(()) => {
-                if b.is_closed() {
-                    atomic_u64_inc(b.rejected)
-                    fail PlateletError.BulkheadClosed
-                }
-                atomic_u64_inc(b.in_flight)
-                return BulkheadPermit { bulkhead_id: b.bulkhead_id, weight: 1u64 }
-            }
-            .Err(.Closed) => {
-                atomic_u64_inc(b.rejected)
-                fail PlateletError.BulkheadClosed
-            }
-            .Err(.Empty) => {
-                let now_ns = std.sys.Clock.now()
-                let rem = heme.core.remaining_ns(now_ns, deadline_ns)
-                if rem == 0u64 {
-                    atomic_u64_inc(b.rejected)
-                    fail PlateletError.BulkheadFull { max_concurrent: b.max_concurrent }
-                }
-                let slice_ns = if rem < 1_000_000u64 { rem } else { 1_000_000u64 }
-                std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
-            }
-        }
-    }
+    BulkheadHandle.acquire_timeout_detached(b.handle(), timeout_ns)?
 }
 
 /// Consumes `permit` and returns its concurrency slot to `b` ONLY if `permit` was minted by `b`
@@ -263,7 +230,9 @@ pub fn BulkheadPermit.release(move permit: BulkheadPermit, b: Bulkhead) {
     Bulkhead.release(b, move permit)
 }
 
-/// Borrowed, `Shareable` handle to a `Bulkhead` for concurrent `std.tasks` `scope` / `fork` tasks.
+/// Borrowed, `Copy` and `Shareable` handle to a `Bulkhead` for concurrent `std.tasks` `scope` / `fork`
+/// tasks. Every copy draws from the same permits; pass it to the `execute_resilient*_with_handle`
+/// entry points to put one bulkhead in front of concurrent pipeline calls.
 @derive(Copy)
 pub struct BulkheadHandle {
     priv bulkhead_id: u64
@@ -385,6 +354,47 @@ pub fn BulkheadHandle.acquire_timeout(
                     fail PlateletError.BulkheadClosed
                 }
                 fail PlateletError.Cancelled
+            }
+        }
+    }
+}
+
+/// Cancellation-detached timed permit acquisition used when `heme.plasma.Ctx` has detached
+/// from ambient scope cancellation (`CORE-07`). Waits up to `timeout_ns` via `std.sys.Clock`
+/// without failing early on a cancelled outer task scope.
+pub fn BulkheadHandle.acquire_timeout_detached(
+    h: BulkheadHandle,
+    timeout_ns: u64,
+) -> BulkheadPermit needs { std.sys.Clock } fails { PlateletError } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = heme.core.deadline_at(start_ns, timeout_ns)
+    loop {
+        if h.is_closed() {
+            atomic_u64_inc(h.rejected)
+            fail PlateletError.BulkheadClosed
+        }
+        match h.slots.try_recv() {
+            .Ok(()) => {
+                if h.is_closed() {
+                    atomic_u64_inc(h.rejected)
+                    fail PlateletError.BulkheadClosed
+                }
+                atomic_u64_inc(h.in_flight)
+                return BulkheadPermit { bulkhead_id: h.bulkhead_id, weight: 1u64 }
+            }
+            .Err(.Closed) => {
+                atomic_u64_inc(h.rejected)
+                fail PlateletError.BulkheadClosed
+            }
+            .Err(.Empty) => {
+                let now_ns = std.sys.Clock.now()
+                let rem = heme.core.remaining_ns(now_ns, deadline_ns)
+                if rem == 0u64 {
+                    atomic_u64_inc(h.rejected)
+                    fail PlateletError.BulkheadFull { max_concurrent: h.max_concurrent }
+                }
+                let slice_ns = if rem < 1_000_000u64 { rem } else { 1_000_000u64 }
+                std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
             }
         }
     }

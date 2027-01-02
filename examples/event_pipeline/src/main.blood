@@ -449,7 +449,7 @@ pub fn run_pipeline_scenario() -> PipelineReport needs { std.sys.Clock, std.task
     let cb = try {
         heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
             window_size: 8u64,
-            min_calls: 4u64,
+            min_calls: 2u64, // enough evidence after one failed and one successful payment attempt
             failure_rate_bps: 5_000u64,
             open_duration_ns: 10_000_000u64,
             half_open_max_probes: 1u64,
@@ -785,7 +785,7 @@ pub fn run_pipeline_scenario() -> PipelineReport needs { std.sys.Clock, std.task
         let cb_snap = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
         let lim_snap = aimd.stats()
         let sig = try {
-            heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb_snap, lim_snap, 0u64)?
+            heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb_snap, lim_snap, 0u64, std.sys.Clock.now())?
         } catch {
             e => fail make_err("coagulation.signal", "$e")
         }

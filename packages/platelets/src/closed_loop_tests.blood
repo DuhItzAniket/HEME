@@ -1,0 +1,514 @@
+/// Closed-loop tests of `execute_resilient*` and `execute_hedged`: shared bulkheads, caller-side
+/// deadlines and cancellation, late results, detached work, and outage recovery.
+///
+/// Breaker and schedule time comes from `Clock.Test`, which only the tests advance. Nothing sleeps:
+/// a "slow" call waits for its own cancellation token, so a 1 ms attempt limit always expires first.
+namespace heme.platelets
+
+priv const MS: u64 = 1_000_000u64
+
+priv fn sim_breaker_cfg() -> BreakerConfig {
+    BreakerConfig {
+        window_size: 10u64,
+        min_calls: 4u64,
+        failure_rate_bps: 5_000u64,
+        open_duration_ns: 2_000u64 * MS,
+        half_open_max_probes: 2u64,
+        half_open_successes_to_close: 2u64,
+    }
+}
+
+priv fn sim_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+        0x59u8, 0x5Au8, 0x5Bu8, 0x5Cu8, 0x5Du8, 0x5Eu8, 0x5Fu8, 0x60u8,
+    ])
+}
+
+priv fn breaker_stats(cb: std.sync.Shared<std.sync.Mutex<CircuitBreaker>>) -> BreakerStats {
+    std.sync.Shared.with_mutex(cb) { mut b => b.stats() }
+}
+
+/// A downstream call slower than any limit used here: it only ends by being cancelled, which it
+/// reports as a transient I/O error, the way `std.sys.Net` surfaces a cancelled wait.
+priv fn outlasts_limit() -> Result<u64, DownstreamError> needs { std.tasks.Tasks } {
+    scope { std.tasks.scope_token().wait() }
+    .Err(.TransientReset)
+}
+
+/// Zero-length wait: succeeds at once, unless the surrounding scope is already cancelled.
+priv fn can_wait() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: 0i64 })?
+        true
+    } catch {
+        std.tasks.Cancelled {} => false
+    }
+}
+
+priv fn raise_to(a: std.sync.Atomic<u64>, value: u64) {
+    let seen = a.load(.Acquire)
+    while value > seen {
+        let (now, ok) = a.compare_exchange(seen, value, .AcqRel, .Acquire)
+        seen = if ok { value } else { now }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-01: one bulkhead in front of concurrent pipeline calls
+// ---------------------------------------------------------------------------
+
+test "RESIL-01: concurrent execute_resilient_with_handle calls share one bulkhead (3 run, 13 see BulkheadFull)" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(3u64)?
+        defer Bulkhead.close(move bh)
+        let handle = bh.handle()
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let sched = schedule.recurs(0u64)
+        let active = std.sync.Atomic.new<u64>(0u64)
+        let peak = std.sync.Atomic.new<u64>(0u64)
+        let succeeded = std.sync.Atomic.new<u64>(0u64)
+        let full = std.sync.Atomic.new<u64>(0u64)
+        let others_rejected = std.sync.WaitFlag.new()
+        let cfg = PipelineConfig {
+            per_attempt_timeout_ns: 30_000u64 * MS,
+            total_timeout_ns: 30_000u64 * MS,
+            bulkhead_wait_ns: 0u64,
+            retry_cost: 10u64,
+        }
+
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0u64..16u64 {
+                let t = fork {
+                    let outcome = try execute_resilient_with_handle(cfg, cb, handle, sched, budget, i) {
+                        let cur = active.fetch_add(1u64, .AcqRel) + 1u64
+                        raise_to(peak, cur)
+                        // Hold the permit until every task that cannot get one has been rejected.
+                        let _ = others_rejected.wait_timeout(20_000u64 * MS)
+                        let _ = active.fetch_sub(1u64, .AcqRel)
+                        Result<u64, DownstreamError>.Ok(i)
+                    }
+                    match outcome {
+                        .Ok(.Ok(_)) => { let _ = succeeded.fetch_add(1u64, .AcqRel) }
+                        .Err(PlateletError.BulkheadFull { max_concurrent }) => {
+                            if max_concurrent == 3u64 && full.fetch_add(1u64, .AcqRel) + 1u64 == 13u64 {
+                                others_rejected.notify_all()
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        std.sync.WaitFlag.close(move others_rejected)
+
+        assert peak.load(.Acquire) == 3u64
+        assert succeeded.load(.Acquire) == 3u64 && full.load(.Acquire) == 13u64
+        assert bh.in_flight() == 0u64 && bh.available() == 3u64 && bh.rejected() == 13u64
+    }
+}
+
+test "RESIL-01: every *_handle entry point draws from the Bulkhead it was borrowed from" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let h = bh.handle()
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let sched = schedule.recurs(0u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let cfg = PipelineConfig {}
+        let waiting = PipelineConfig { bulkhead_wait_ns: 5u64 * MS }
+
+        let a = execute_resilient_with_handle(cfg, cb, h, sched, budget, 1u64) { Result<u64, DownstreamError>.Ok(h.in_flight()) }?
+        let b = execute_resilient_with_limiter_and_handle(cfg, unlim, cb, h, sched, budget, 1u64) { Result<u64, DownstreamError>.Ok(h.in_flight()) }?
+        assert a == .Ok(1u64) && b == .Ok(1u64)
+
+        let held = bh.try_acquire()?
+        defer bh.release(move held)
+        let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-handle")?, sim_sip_key()).detach_cancellation()
+        let refused = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            try execute_resilient_in_ctx_with_handle(waiting, unlim, cb, h, sched, budget, 1u64) { Result<u64, DownstreamError>.Ok(1u64) }
+        }
+        assert refused == .Err(PlateletError.BulkheadFull { max_concurrent: 1u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-07: the caller's own deadline or cancellation never trips the shared breaker
+// ---------------------------------------------------------------------------
+
+/// Context whose deadline is `left_ns` after the current `Clock.Test` reading.
+priv fn ctx_with_deadline(left_ns: u64) -> heme.plasma.RequestContext needs { std.sys.Clock } fails { heme.core.CoreError } {
+    heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-deadline")?, sim_sip_key())
+        .with_tighter_deadline(std.sys.Clock.now() + left_ns)
+}
+
+test "RESIL-07: twenty callers with short deadlines leave the breaker Closed, a hung downstream still trips it" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(2u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let once = schedule.recurs(0u64)
+
+        for _ in 0u64..20u64 {
+            let ctx = ctx_with_deadline(MS)?
+            let out = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+                try execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, once, budget, 1u64) { outlasts_limit() }
+            }
+            assert out == .Err(PlateletError.Timeout { limit_ns: MS })
+        }
+        assert breaker_stats(cb).state == .Closed && breaker_stats(cb).window_failures == 0u64
+
+        // Patient callers are served, and attempts that had their full time still count.
+        let served = execute_resilient(PipelineConfig {}, cb, bh, once, budget, 1u64) { Result<u64, DownstreamError>.Ok(60u64) }?
+        assert served == .Ok(60u64)
+        let impatient = PipelineConfig { per_attempt_timeout_ns: MS }
+        for _ in 0u64..3u64 {
+            let hung = try execute_resilient(impatient, cb, bh, once, budget, 1u64) { outlasts_limit() }
+            assert hung == .Err(PlateletError.Timeout { limit_ns: MS })
+        }
+        assert breaker_stats(cb).state == .Open && breaker_stats(cb).window_failures == 3u64
+    }
+}
+
+test "RESIL-07: a deadline just short of the per-attempt timeout still counts a hung downstream as failing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let cfg = PipelineConfig { per_attempt_timeout_ns: MS }
+        // 90% of the configured time counts, 1 ns less does not.
+        for (left_ns, failures) in [(MS / 10u64 * 9u64, 1u64), (MS / 10u64 * 9u64 - 1u64, 1u64), (MS, 2u64)] {
+            let ctx = ctx_with_deadline(left_ns)?
+            let out = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+                try execute_resilient_in_ctx(cfg, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) { outlasts_limit() }
+            }
+            assert out == .Err(PlateletError.Timeout { limit_ns: left_ns })
+            assert breaker_stats(cb).window_failures == failures
+        }
+    }
+}
+
+test "RESIL-07: a body that reports the caller's short deadline as its own Timeout error does not count either" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        // A client library that honors `Ctx.deadline_ns()` gives up before the attempt limit expires.
+        let gave_up = Result<u64, PlateletError>.Err(.Timeout { limit_ns: MS })
+        for _ in 0u64..20u64 {
+            let ctx = ctx_with_deadline(1_000u64 * MS)?
+            let out = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+                execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) { gave_up }?
+            }
+            assert out == gave_up
+        }
+        assert breaker_stats(cb).state == .Closed && breaker_stats(cb).window_total == 0u64
+
+        // The same error from an attempt that had its full time is about the downstream.
+        let full = execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(0u64), budget, 1u64) { gave_up }?
+        assert full == gave_up && breaker_stats(cb).window_failures == 1u64
+        // Other failures count however little time the caller left.
+        let ctx = ctx_with_deadline(1_000u64 * MS)?
+        let reset = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) {
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            }?
+        }
+        assert reset == .Err(.TransientReset) && breaker_stats(cb).window_failures == 2u64
+    }
+}
+
+test "RESIL-07: twenty client disconnects mid-call return Cancelled, never retry, and leave the breaker Closed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let calls = std.sync.Atomic.new<u64>(0u64)
+        for _ in 0u64..20u64 {
+            let out = scope {
+                let client = std.tasks.scope_token()
+                try execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(3u64), budget, 1u64) {
+                    let _ = calls.fetch_add(1u64, .AcqRel)
+                    // The client hangs up while the call is in flight.
+                    client.cancel()
+                    outlasts_limit()
+                }
+            }
+            assert out == .Err(PlateletError.Cancelled)
+        }
+        assert calls.load(.Acquire) == 20u64
+        assert breaker_stats(cb).state == .Closed && breaker_stats(cb).window_failures == 0u64
+        assert budget.available() == 100u64 && bh.in_flight() == 0u64
+
+        // A probe that is cancelled frees its HalfOpen slot.
+        std.sync.Shared.with_mutex(cb) { mut b => let _ = b.force_open(std.sys.Clock.now()) }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: (2_000u64 * MS).to_i64() })
+        for _ in 0u64..5u64 {
+            let probe = scope {
+                let client = std.tasks.scope_token()
+                try execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(0u64), budget, 1u64) {
+                    client.cancel()
+                    outlasts_limit()
+                }
+            }
+            assert probe == .Err(PlateletError.Cancelled)
+        }
+        assert breaker_stats(cb).state == .HalfOpen && breaker_stats(cb).half_open_in_flight == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-13: a result that arrives while the expired attempt is joined is used
+// ---------------------------------------------------------------------------
+
+test "RESIL-13: a late success is returned, runs once, and counts as a slow call" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let cfg = PipelineConfig { per_attempt_timeout_ns: MS }
+        let committed = std.sync.Atomic.new<u64>(0u64)
+        let out = execute_resilient(cfg, cb, bh, schedule.recurs(2u64), budget, 1u64) {
+            // Completes only after the attempt limit has expired.
+            let _ = outlasts_limit()
+            let _ = committed.fetch_add(1u64, .AcqRel)
+            Result<u64, DownstreamError>.Ok(40u64)
+        }?
+        assert out == .Ok(40u64) && committed.load(.Acquire) == 1u64
+        assert breaker_stats(cb).window_failures == 1u64 && breaker_stats(cb).window_total == 1u64
+
+        // Cut short by the caller instead: a late success says nothing bad about the downstream.
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let ctx = ctx_with_deadline(MS)?
+        let late = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 1u64) {
+                let _ = outlasts_limit()
+                Result<u64, DownstreamError>.Ok(8u64)
+            }?
+        }
+        assert late == .Ok(8u64)
+        assert breaker_stats(cb).window_failures == 1u64 && breaker_stats(cb).window_total == 2u64
+
+        // A late permanent error is returned as well instead of repeating the request.
+        let calls = std.sync.Atomic.new<u64>(0u64)
+        let denied = execute_resilient(cfg, cb, bh, schedule.recurs(2u64), budget, 1u64) {
+            let _ = calls.fetch_add(1u64, .AcqRel)
+            let _ = outlasts_limit()
+            Result<u64, DownstreamError>.Err(.Unauthorized)
+        }?
+        assert denied == .Err(.Unauthorized) && calls.load(.Acquire) == 1u64
+        assert breaker_stats(cb).window_failures == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-06: detached work really outlives the cancelled scope
+// ---------------------------------------------------------------------------
+
+test "RESIL-06: detached work can wait inside a cancelled scope, and its own timeout still counts" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let attached = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-detach")?, sim_sip_key())
+        let ctx = attached.detach_cancellation()
+
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            scope {
+                std.tasks.scope_token().cancel()
+                assert !can_wait()
+                let waited = execute_resilient_in_ctx(PipelineConfig {}, unlim, cb, bh, schedule.recurs(0u64), budget, 7u64) {
+                    let replies = std.sync.Channel.new<u64>(1u64)
+                    let got = scope {
+                        let io = fork {
+                            let _ = replies.try_send(if can_wait() { 200u64 } else { 499u64 })
+                        }
+                        let v = try { replies.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+                        std.tasks.Task.join_ok(move io)
+                        v
+                    }
+                    std.sync.Channel.release(move replies)
+                    if can_wait() { Result<u64, DownstreamError>.Ok(got) } else { Result<u64, DownstreamError>.Err(.TransientReset) }
+                }?
+                assert waited == .Ok(200u64)
+                assert breaker_stats(cb).window_failures == 0u64
+
+                // The attempt's own 1 ms timeout still wakes a detached body that never finishes.
+                let hung = try execute_resilient_in_ctx(
+                    PipelineConfig { per_attempt_timeout_ns: MS },
+                    unlim,
+                    cb,
+                    bh,
+                    schedule.recurs(0u64),
+                    budget,
+                    7u64,
+                ) {
+                    outlasts_limit()
+                }
+                assert hung == .Err(PlateletError.Timeout { limit_ns: MS })
+                assert breaker_stats(cb).window_failures == 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RESIL-14: hedging stops on permanent errors
+// ---------------------------------------------------------------------------
+
+test "RESIL-14: execute_hedged returns a permanent error at once, without launching or paying for backups" {
+    provide { std.tasks.PoolTasks } {
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let calls = std.sync.Atomic.new<u64>(0u64)
+
+        // Permanent error from the primary: no backup is released, and nothing waits out the 60 s delay.
+        let patient = HedgeConfig { delay_ns: 60_000u64 * MS, max_extra_attempts: 3u64, hedge_cost: 10u64 }
+        let denied = execute_hedged(patient, budget) { _ =>
+            let _ = calls.fetch_add(1u64, .AcqRel)
+            Result<u64, DownstreamError>.Err(.Unauthorized)
+        }?
+        assert denied == .Err(.Unauthorized) && calls.load(.Acquire) == 1u64
+        assert budget.available() == 100u64
+
+        // Permanent error from the backup: the slow primary is cancelled and the verdict returned,
+        // not the primary's own report of having been cancelled.
+        calls.store(0u64, .Release)
+        let eager = HedgeConfig { delay_ns: 0u64, max_extra_attempts: 1u64, hedge_cost: 10u64 }
+        let from_backup = execute_hedged(eager, budget) { idx =>
+            let _ = calls.fetch_add(1u64, .AcqRel)
+            if idx == 0u64 {
+                // Bounded so that the old behaviour (never cancelled) fails instead of hanging.
+                scope { let _ = std.tasks.scope_token().wait_timeout(5_000u64 * MS) }
+                Result<u64, DownstreamError>.Err(.TransientReset)
+            } else {
+                Result<u64, DownstreamError>.Err(.BadRequest)
+            }
+        }?
+        // The backup may settle the call before the primary has even started.
+        assert from_backup == .Err(.BadRequest) && calls.load(.Acquire) <= 2u64
+        assert budget.available() == 90u64
+
+        // A retryable primary error still releases the first backup early, which wins.
+        calls.store(0u64, .Release)
+        let rescued = execute_hedged(patient, budget) { idx =>
+            let _ = calls.fetch_add(1u64, .AcqRel)
+            if idx == 0u64 { Result<u64, DownstreamError>.Err(.TransientReset) } else { Result<u64, DownstreamError>.Ok(idx) }
+        }?
+        assert rescued == .Ok(1u64) && calls.load(.Acquire) == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closed loop: outage and recovery through the full pipeline
+// ---------------------------------------------------------------------------
+
+test "closed loop: an outage opens the breaker, load on the dead downstream stays bounded, and service recovers" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        for outage_ms in [700u64, 5_000u64, 14_300u64] {
+            let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+            defer std.sync.Shared.release_mutex(move cb)
+            let bh = Bulkhead.new(4u64)?
+            defer Bulkhead.close(move bh)
+            let budget = schedule.RetryBudget.new(100u64, 1u64)
+            let down_from = std.sys.Clock.now() + 5_000u64 * MS
+            let down_until = down_from + outage_ms * MS
+            let calls_while_down = std.sync.Atomic.new<u64>(0u64)
+            let served_before = 0u64
+            let recovered_at = 0u64
+            let failed_after_recovery = 0u64
+            // One request every 100 ms of virtual time for 30 s.
+            for i in 0u64..300u64 {
+                let now = std.sys.Clock.now()
+                let out = try execute_resilient(PipelineConfig {}, cb, bh, schedule.recurs(1u64), budget, i) {
+                    if now >= down_from && now < down_until {
+                        let _ = calls_while_down.fetch_add(1u64, .AcqRel)
+                        Result<u64, DownstreamError>.Err(.TransientReset)
+                    } else {
+                        Result<u64, DownstreamError>.Ok(i)
+                    }
+                }
+                let ok = out is .Ok(.Ok(_))
+                if now < down_from && ok { served_before = served_before + 1u64 }
+                if now >= down_until {
+                    if ok && recovered_at == 0u64 { recovered_at = now }
+                    if !ok && recovered_at != 0u64 { failed_after_recovery = failed_after_recovery + 1u64 }
+                }
+                std.sys.Clock.Test.advance(std.time.Duration { ns: (100u64 * MS).to_i64() })
+            }
+            assert served_before == 50u64
+            // Tripping takes at most 10 failures, then one failing probe per 2 s cool-down.
+            assert calls_while_down.load(.Acquire) <= 10u64 + outage_ms / 2_000u64 + 1u64
+            assert recovered_at != 0u64 && recovered_at <= down_until + 2_100u64 * MS
+            assert failed_after_recovery == 0u64
+            assert breaker_stats(cb).state == .Closed && bh.in_flight() == 0u64
+        }
+    }
+}
+
+test "RESIL-06: a detached call still waits for its bulkhead permit inside a cancelled scope" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let unlim = ratelimit.AtomicLimiter.new(ratelimit.Config.unlimited())
+        let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("corr-permit")?, sim_sip_key()).detach_cancellation()
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            scope {
+                std.tasks.scope_token().cancel()
+                let out = execute_resilient_in_ctx(
+                    PipelineConfig { bulkhead_wait_ns: 5u64 * MS },
+                    unlim,
+                    cb,
+                    bh,
+                    schedule.recurs(0u64),
+                    budget,
+                    7u64,
+                ) {
+                    Result<u64, DownstreamError>.Ok(1u64)
+                }?
+                assert out == .Ok(1u64)
+            }
+        }
+    }
+}
+
+test "RESIL-14: a caller that leaves gets Cancelled, whatever permanent error the interrupted attempt reports" {
+    provide { std.tasks.PoolTasks } {
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        let out = scope {
+            let client = std.tasks.scope_token()
+            try execute_hedged(HedgeConfig { delay_ns: 60_000u64 * MS }, budget) { _ =>
+                client.cancel()
+                let _ = outlasts_limit()
+                Result<u64, DownstreamError>.Err(.Forbidden)
+            }
+        }
+        assert out == .Err(PlateletError.Cancelled) && budget.available() == 100u64
+    }
+}
