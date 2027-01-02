@@ -1026,3 +1026,46 @@ test "CORE-09: a failing wait closes the watcher, reports the error, and request
         assert !cancel_src.is_cancelled() && !shared.with { d => d.is_drain_requested() }
     }
 }
+
+// Found by the model in `drain_model_tests.blood`. Waiters used to be woken here while B was still
+// working. The flag never goes off again, so `wait_drained` then spun until B had finished.
+test "a request finishing as a drain begins does not wake waiters while another one works" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    assert run_work(c, .Check)
+    // A gives its slot back as the last one in flight, and is held up before it reads the phase.
+    let a = work_step(c, .Release)
+    assert a == .WakeIfDraining
+    assert run_work(c, .Check)
+    c.begin_drain()?
+    let _ = run_work(c, a)
+    assert c.in_flight() == 1u64 && !c.drained_flag.is_set()
+    // B is now the last one, and wakes them.
+    let _ = run_work(c, .Release)
+    assert c.is_drained() && c.drained_flag.is_set()
+}
+
+test "a waiter that looks while the service drains and stops still hears that it drained" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    // The waiter reads the phase and is held up. Meanwhile an idle service drains and stops.
+    let at = wait_step(c, .Look)
+    c.begin_drain()?
+    c.mark_stopped()?
+    assert wait_step(c, at) == .Wait
+    assert drain_verdict(c) == .Some(true)
+}
+
+test "wait_drained that runs out of time while work is in flight returns false" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    assert run_work(c, .Check)
+    c.begin_drain()?
+    provide { std.sys.Clock.Test } {
+        assert !c.wait_drained(1u64)
+    }
+    let _ = run_work(c, .Release)
+}

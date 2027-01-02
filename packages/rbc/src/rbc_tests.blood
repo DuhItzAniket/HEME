@@ -657,3 +657,23 @@ test "EDGE-18: push_some decodes valid frames that straddle reads at the smalles
     assert refused is .Err(.BufferLimitExceeded { max: 122, actual: 160 })
     assert dec.buffered_bytes() == 80u64 && dec.remaining_capacity() == 42u64
 }
+
+test "SPEC-04: ChunkAssembler accepts exactly max_chunks chunks and refuses the next unchanged" {
+    let cfg = FrameConfig {}
+    let wire = split_payload(5u32, "abcdef", 2u64, cfg)?
+    assert wire.len() == 3u64
+    let limit = heme.core.ByteLimit.new(64u64)?
+
+    let exact = ChunkAssembler.new(5u32, limit, 3u64)?
+    for i in 0u64..3u64 {
+        let _ = exact.push_frame(decode_frame(wire[i], cfg)?)?
+    }
+    assert exact.is_complete()
+
+    let short = ChunkAssembler.new(5u32, limit, 2u64)?
+    for i in 0u64..2u64 {
+        let _ = short.push_frame(decode_frame(wire[i], cfg)?)?
+    }
+    assert (try short.push_frame(decode_frame(wire[2u64], cfg)?)) == .Err(.ChunkLimitExceeded { max: 2u64 })
+    assert short.chunks_received() == 2u64 && short.assembled_bytes() == 4u64 && !short.is_complete()
+}

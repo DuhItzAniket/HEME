@@ -88,7 +88,7 @@ Reference symbols anywhere via dot-qualified paths (`heme.coagulation.CascadeCoo
 | **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
 | **Package Capabilities** | `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (strictly matching `heme.platelets` dependency ceiling; zero `.Fs`, `.Net`, `.Env`, `.Process`) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.platelets`](./platelets.md), [`heme.t_reg`](./t_reg.md) |
-| **Test Dependencies** | None (`test_deps: []`) |
+| **Test Dependencies** | Official Blood package `verify` (`caps: []`, test-only) |
 | **Native FFI / `std.Unsafe`** | None (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
 | **Supported Hosts** | Linux x86-64/ARM64 (Tier 1), macOS ARM64 (Tier 1), Windows x86-64 |
 
@@ -277,6 +277,7 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
   - `blood test --engine native packages/coagulation`
   - `blood test --guard packages/coagulation`
   - `blood test --engine vm packages/coagulation` (all but two: the pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
+- **Model-checked with `pkg/verify`:** [`cascade_model_tests.blood`](../../packages/coagulation/src/cascade_model_tests.blood) drives the real coordinator through every order of signals, operator actions and clock steps. It proves that more pressure never admits more traffic, that traffic returns only after low pressure, dwell time and probes and by at most one canary step, and that every stage recovers once the fault is over and nobody holds it. Limits: one configuration, with values on both sides of every threshold. Where the signals come from (a live breaker and limiter) is covered by the closed-loop tests instead.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.coagulation` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---
