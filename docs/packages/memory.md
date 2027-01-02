@@ -291,7 +291,7 @@ Verified structural and allocation properties (enforced by tests in `packages/me
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard` (`21/21` on the default, `--engine vm` and `--engine native` lanes on Windows x86-64, including VM `std.Tape` property tests).
+- **Blood Compiler:** Verified on `anomalyco/blood` `v0.0.28` across `blood check`, `blood lint` (`0 lint findings`), `blood test`, `blood test --engine vm`, `blood test --engine native`, and `blood test --guard`: all tests pass on every lane, including the VM `std.Tape` property tests.
 - **Wasm32 Freestanding:** Fully compatible (`caps: []`, zero OS syscalls, zero FFI).
 - **SemVer Stability:** Pre-1.0 (`0.1.0`); public types and method signatures follow Project HEME workspace versioning.
 

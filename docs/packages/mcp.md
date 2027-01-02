@@ -290,7 +290,7 @@ Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `31/31` tests on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
 - **MCP:** behaviour checked against the `2025-11-25` specification (tools, annotations, error handling, tool names).
 - **Since 0.1.0**, callers must account for:
   - `McpGuardConfig.input_limits` and `max_message_bytes` are gone; nothing ever read them.
@@ -321,7 +321,7 @@ All normative invariants (`INV-MCP-01`–`08`) and all 6 mandatory adversarial t
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| `McpError.CapabilityDenied` on a write tool | Confirm `McpToolPolicy` has `fs_write: true`, `call_ctx.fs_scope` is `.Some(FsScope.read_write(...))`, and `req.target_path` is `.Some(relative_path)` (never `.None` or containing `..`/`:`). From `read_text`/`verified_path` it means the path runs through a symlink or junction, or the file is over `max_file_bytes`. |
+| `McpError.CapabilityDenied` on a write tool | Confirm `McpToolPolicy` has `fs_write: true`, `call_ctx.fs_scope` is `.Some(FsScope.read_write(...))`, and `req.target_path` is `.Some(relative_path)` (never `.None` or containing `..`/`:`). A symlink, a junction or an oversized file is found by `heme.capabilities_fs` inside the handler and fails there with a `CapError`. |
 | `McpError.AccessDenied` on a file the tool should open | The policy needs an `Allow` for the tool's action on the file too. Its resource is the path below the `FsScope`'s constructor root, e.g. `reports/*`. |
 | `McpError.InvalidConfig` from `build_catalog` | The advertised schema constrains the input, but the policy does not say who checks it. Use `with_input_schema` with the same schema, or `with_handler_validation`. |
 | `McpError.ToolNotRegistered` from `McpToolRegistry.build_catalog` | Every `mcp.Tool` advertised to clients MUST have a matching `McpToolPolicy` registered in `McpToolRegistry` first (`McpToolPolicy.to_mcp_tool` guarantees exact name parity). |

@@ -245,6 +245,7 @@ pub fn send_correlated(
 | `TruncatedHeader { needed, actual }` | `RBC_TRUNCATED_HEADER` | `.InvalidInput` | `false` | `400` |
 | `TruncatedPayload { needed, actual }` | `RBC_TRUNCATED_PAYLOAD` | `.InvalidInput` | `false` | `400` |
 | `ChecksumMismatch { expected, actual }` | `RBC_CHECKSUM_MISMATCH` | `.InvalidInput` | `false` | `400` |
+| `StreamIdMismatch { expected, actual }` | `RBC_STREAM_ID_MISMATCH` | `.InvalidInput` | `false` | `400` |
 | `EmptyPayload` | `RBC_EMPTY_PAYLOAD` | `.InvalidInput` | `false` | `400` |
 | `InvalidCorrelation` | `RBC_INVALID_CORRELATION` | `.InvalidInput` | `false` | `400` |
 | `FrameTooLarge { max, actual }` | `RBC_FRAME_TOO_LARGE` | `.BudgetExceeded` | `false` | `429` |
@@ -298,5 +299,5 @@ pub fn send_correlated(
 | `RbcError.InvalidConfig` on `FrameConfig.new` | `max_frame_bytes == 0`, exceeds `16 MiB`, or `max_buffer_bytes < HEADER_BYTES + max_frame_bytes`. | Ensure `max_buffer_bytes >= 22 + max_frame_bytes` (and `<= 32 MiB`). With `push_bytes`, add the largest read size; `push_some` works at the minimum. |
 | `RbcError.ChecksumMismatch` | Corrupted header/payload bit or misaligned stream offset. | Close/reset the untrusted transport stream; inspect upstream framing boundaries. |
 | `RbcError.BufferLimitExceeded` in `FrameDecoder.push_bytes` | Unread bytes plus incoming chunk exceeded `cfg.max_buffer_bytes`. This can happen with a well-behaved peer when one read straddles two frames. | Use `push_some` (see section 7), or size the buffer for the largest read, and drain `next_frame()` after every push. |
-| `RbcError.ChunkSequenceInvalid` | Out-of-order, duplicated, mismatched `stream_id`, or post-`END_STREAM` frame fed to `ChunkAssembler`. | Deliver chunks strictly in `seq = 0, 1, 2, ...` order per `stream_id`. |
+| `RbcError.ChunkSequenceInvalid` | Out-of-order, duplicated, or post-`END_STREAM` frame fed to `ChunkAssembler`. | Deliver chunks strictly in `seq = 0, 1, 2, ...` order per `stream_id`. |
 | `RbcError.InvalidCorrelation` | `FLAG_HAS_CORRELATION` payload had invalid `cid_len`, non-UTF-8 bytes, or forbidden characters. | Encode correlation IDs exclusively via `encode_correlated_frame` / `encode_context_frame`. |

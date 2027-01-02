@@ -260,7 +260,6 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/lifecycle/src/lifecycle_tests.blood` verifies 0 heap allocations on `DrainCoordinator.enter_work`, `finish_work`, `phase`, `health`, `readiness`, `in_flight`, `is_drained`, `LifecyclePhase.can_transition`, and `capped_backoff_ns`.
 - **Zero-FD Drain Signaling:** `DrainCoordinator` embeds `std.sync.WaitFlag` (inline atomics using futex/`WaitOnAddress`), allocating zero heap bytes and zero OS file descriptors.
-- **Benchmarks Status:** Authoritative `blood bench` latency/throughput measurements (`bench_coordinator_enter_leave`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated here.
 
 ---
 
@@ -282,9 +281,9 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/lifecycle`: `ok: check`
   - `blood lint packages/lifecycle`: `ok: 0 lint findings`
-  - `blood test packages/lifecycle`: `27/27 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
-  - `blood test --engine native packages/lifecycle`: `27/27 passed`
-  - `blood test --guard packages/lifecycle`: `27/27 passed` (`guard=on`)
+  - `blood test packages/lifecycle`: all pass, including 3 VM `std.Tape` property tests
+  - `blood test --engine native packages/lifecycle`: all pass
+  - `blood test --guard packages/lifecycle`: all pass
 - **Zero Wall-Clock Sleeps in Tests:** All timeout, backoff, and signal tests use virtual `std.sys.Clock.Test`, `std.sys.Signals.Test`, and `std.sync.WaitFlag`.
 
 ---

@@ -44,6 +44,7 @@ Most libraries work with their defaults. These ask you something first:
 - **`heme.antibody`:** a `TokenPolicy` is refused until you state where your crypto backend comes from (`with_provenance`), and you choose how replayed tokens are handled (`with_replay_mode`).
 - **`heme.complement`:** requests are limited per client and per principal. If many clients share one principal, widen or turn off the principal limit.
 - **`heme.coagulation`:** an isolated cascade recovers only if something outside `admit()` reports healthy probes, and `evaluate()` should run on a timer.
+- **`heme.ai`:** a router's token budget (100,000 by default) lasts for its whole life. Refill it on a timer with `refill_tokens`.
 - **`heme.platelets`:** set `per_attempt_timeout_ns` to a time your callers really grant. Shorter attempts don't count against the breaker.
 - **`heme.workflow`:** steps run at least once. Give external effects the idempotency key the step receives.
 

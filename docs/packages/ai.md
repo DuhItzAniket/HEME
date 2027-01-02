@@ -169,10 +169,13 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 
 ### 5.6 Router (`router.blood`)
 
-- **`ProviderEndpointSpec`**, **`ProviderEndpoint`** (`{new, validate_egress}`), **`RouterConfig`** (`{with_defaults, validate}`) as before.
+- **`pub struct ProviderEndpointSpec`**: `{ id, provider_kind, model, base_url, zone, weight = 100, max_tokens_per_req = 4_096 }`. A provider is skipped for requests whose `max_output_tokens` is above its `max_tokens_per_req`. **`ProviderEndpoint`**: `{new, validate_egress}`.
+- **`pub struct RouterConfig`** (`{with_defaults, validate}`): `max_providers = 64`, `max_failover_attempts = 3`, `preferred_zone = ""`, `breaker_cfg` (opens at 50% failures of at least 2 calls, for 15 s), `aimd_cfg`, `rate_per_sec = 100`, `rate_burst = 100`, `token_budget_capacity = 100_000`, `failover_budget_capacity = 100`, `failover_cost = 10`, `json_guard`.
+  - **`token_budget_capacity` is for the life of the router, not per minute.** Nothing refills it by itself. A service calls `refill_tokens` on a timer, or it stops answering after the first 100,000 tokens.
 - **`pub struct ProviderRouter`**:
   - Setup: `{new, register_provider, register_provider_with_net_scope, deregister_provider, eject_provider, restore_provider}`.
   - One call in two steps: `begin(mut r, mut c: Completion, now_ns) -> ProviderAttempt fails { AiError }`, then `finish(mut r, mut c, move attempt, move outcome: AttemptOutcome, now_ns) -> AttemptStep fails { AiError }` or `abandon(mut r, move attempt, tokens_used)`.
+  - Budget: `refill_tokens(mut r, tokens)` adds tokens up to `token_budget_capacity`, after settling an overdraft.
   - Reading: `{config, provider_count, healthy_provider_count, tokens_remaining, tokens_spent, tokens_billed, in_flight, total_requests, total_succeeded, total_failovers, total_rejected, failover_budget_available, provider_view, breaker_state}`.
 - **`pub struct Completion`**: `new(req, deadline_ns) -> Completion fails { AiError }`, `attempts`, `deadline_ns`.
 - **`pub linear struct ProviderAttempt`**: `endpoint`, `number`, `reserved_tokens`. The compiler makes you give it back.
@@ -413,6 +416,7 @@ All key LLM attack surfaces are tested explicitly in [`ai_tests.blood`](../../pa
 | `AiError.UnsafeInput` on ordinary text | Look for a lone `\r` or an invisible character such as `U+200B`, `U+2028`, `U+202E` or `U+FEFF`. `\r\n`, direction marks and joiners are fine. |
 | `AiError.InvalidRequest` from `ChatRequest.new` in a tool loop | Push `resp.to_message()` before the results, and give every call of that answer exactly one `tool_result` or `tool_error`. |
 | A Chat Completions model answers 400 to every request | Try `send_temperature: false`; for compatible servers also `legacy_max_tokens: true`. |
+| `TokenBudgetExceeded` on every call after a while | The budget is used up and never refills by itself. Call `refill_tokens` on a timer, or raise `token_budget_capacity`. |
 | `TokenBudgetExceeded` although `tokens_billed()` is low | Calls in flight hold reservations of their prompt plus `max_output_tokens`. Lower that limit or raise the budget. |
 | `AiError.StructuredOutputInvalid` when model wraps JSON in Markdown fences | Strip any ```` ```json ... ``` ```` wrapper before calling `parse_structured_output`, or instruct the provider to emit strict raw JSON object mode. Duplicate object keys and non-object top-level JSON values are rejected fail-closed. |
 | `AiError.ProviderFailed { class: .Unauthorized }` | Every provider tried refused for good, the last one for its key. One bad key among good ones shows as failovers and an open breaker instead. |

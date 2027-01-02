@@ -371,7 +371,7 @@ try {
 ## 10. Limitations
 
 - **Single-Threaded Value Types:** `TokenBudget` and `BoundedCounter` are pure `@derive(Copy)` value types (`mut` borrow semantics) with no internal locks or atomics. Cross-thread shared quotas belong in `heme.capabilities.ToolBudget` (atomic CAS + linear leases) or caller-owned `std.sync.Mutex<T>`.
-- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.version` and `ServiceMeta.environment` are `pub str` fields for ergonomics. While `ServiceMeta.new` validates both fields and `ServiceMeta.name` (`ComponentId`) validates automatically during `std.json.decode<ServiceMeta>`, callers decoding untrusted `ServiceMeta` JSON MUST call `meta.validate()?` before forwarding `version`/`environment` into headers or logs.
+- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.new` and `std.json.decode<ServiceMeta>` validate `version` and `environment`, but both are `pub str` fields, so a struct literal is not checked. Call `meta.validate()?` on one before forwarding it into headers or logs.
 - **Basis-Point Denominator Ceiling:** `BasisPoints.ratio_meets_or_exceeds` and `ratio_bps_floor` intentionally cap `denominator <= 10^12` (`MAX_SAFE_RATE_DENOM`) so exact `u64` cross-multiplication never overflows. Ratios with denominators exceeding `10^12` fail closed with `CoreError.InvalidRatio`.
 - **No Wall-Clock or Random ID Generation:** Because `heme.core` is strictly `caps: []`, it validates and stores IDs rather than generating random UUIDs or reading system clocks (`std.sys.Clock` / `std.sys.Random` belong in higher layers).
 

@@ -11,9 +11,9 @@
 `heme.plasma` provides typed, compile-time request and execution context propagation for Project HEME. It carries immutable/copy-on-derive ambient metadata across service boundaries and structured concurrency workers via Blood's statically resolved `service`/`layer`/`provide` system (`heme.plasma.Ctx`):
 
 - **Correlation & Trace Identity:** `heme.core.CorrelationId`, optional per-hop `heme.core.RequestId`, and Blood's native W3C `std.log.SpanContext` (`TraceId`, `SpanId`, flags), with typed `parse_traceparent` / `format_traceparent` / zero-alloc `format_traceparent_bytes` helpers delegating directly to `std.log.SpanContext`.
-- **Monotonic Deadlines & Cancellation Detachment:** Overflow-safe `u64` nanosecond deadlines (`with_tighter_deadline` clamping, `with_narrowed_deadline` fail-closed rejection on widening, `with_timeout`) plus explicit `without_cancel` detachment (`cancel_detached`, `Ctx.Detached`) for post-response audit and telemetry flushes.
+- **Monotonic Deadlines & Cancellation Detachment:** Overflow-safe `u64` nanosecond deadlines (`with_tighter_deadline` clamping, `with_narrowed_deadline` fail-closed rejection on widening, `with_timeout`) plus explicit cancellation detachment (`detach_cancellation`, `Ctx.Detached`) for post-response audit and telemetry flushes.
 - **Authenticated Principal Reference:** Validated `PrincipalRef` (`subject`, optional `tenant`, `auth_scheme`) strictly free of raw credentials or control characters.
-- **Bounded, HashDoS-Safe Baggage with `std.Redacted<str>` Isolation:** `Baggage` backed by `std.SecureMap` (keyed SipHash-1-3 via `heme.core.secure_map_with_key`), enforcing strict entry-count (`<= 32`), key-length (`<= 64`), value-length (`<= 512`), and total-byte (`<= 4096`) limits, blocking accidental plaintext credential keys, isolating `std.Redacted<str>` values from `Show` and outbound W3C `baggage` headers, and providing pure W3C `baggage` header parsing/formatting.
+- **Bounded, HashDoS-Safe Baggage with `std.Redacted<str>` Isolation:** `Baggage` backed by `std.SecureMap` (keyed SipHash-1-3 via `heme.core.secure_map_with_key`), enforcing strict entry-count (`<= 64`), key-length (`<= 256`), and value-length and total-byte (`<= 8192`) limits, blocking accidental plaintext credential keys, isolating `std.Redacted<str>` values from `Show` and outbound W3C `baggage` headers, and providing pure W3C `baggage` header parsing/formatting.
 
 **Biological Naming Basis ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) `#04`):** Like blood plasma suspending cells while carrying dissolved signals continuously throughout circulation, `heme.plasma` carries typed ambient metadata across HEME services. Unlike biological plasma, it is strictly typed and statically checked via `needs { heme.plasma.Ctx }`—never an untyped runtime bag and never conflated with rejected *plasma cells* (`#15`).
 
@@ -188,7 +188,7 @@ All public symbols below match live `blood map --docs packages/plasma` output on
   - `baggage_get_redacted(key: str) -> Option<std.Redacted<str>>`
 - **Layers:**
   - `pub layer Ctx.Scoped(move ctx: RequestContext): Ctx` — binds `ctx` to a `provide` scope (propagates into `std.tasks` `fork`/`par_map` workers and restores outer scope on exit).
-  - `pub layer Ctx.Detached: Ctx needs { Ctx }` — wrapping layer (`..` forwarding) enabling `without_cancel` detachment while preserving all correlation, span, principal, deadline, and baggage metadata.
+  - `pub layer Ctx.Detached: Ctx needs { Ctx }` — wrapping layer (`..` forwarding) that detaches from cancellation while preserving all correlation, span, principal, deadline, and baggage metadata.
   - `pub layer Ctx.WithDeadline(candidate_ns: u64): Ctx needs { Ctx }` — wrapping layer monotonically clamping the ambient deadline to `min(outer, candidate_ns)`.
   - `pub layer Ctx.WithSpan(span: std.log.SpanContext): Ctx needs { Ctx }` — wrapping layer overriding the ambient W3C `SpanContext`.
 - **Ambient Helpers:**
@@ -215,7 +215,7 @@ flowchart TD
 
 ### Why `RequestContext` Uses `cancel_detached: bool` Instead of Storing `CancelToken`
 
-In Blood `v0.0.28`, `std.tasks.CancelToken` references a stack-allocated `ScopeFrame` cell (`is_scope_ref_origin`), making it **`Shareable` but never `Portable`** (`compiler/check/service.blood:648`). Any layer implementing a `pub shareable service` requires every retained parameter to be both `Shareable` and `Portable`. By storing `cancel_detached: bool` on `RequestContext` and checking cancellation via `is_cancelled_with(token)` (with lexical `std.tasks.scope_token()` or `CancelSource.token`), `RequestContext` remains 100% `Shareable + Portable + Clone` and propagates cleanly into `std.tasks` `scope`/`fork`/`par_map` workers with zero mutexes or atomic overhead.
+In Blood `v0.0.28`, `std.tasks.CancelToken` references a stack-allocated `ScopeFrame` cell (`is_scope_ref_origin`), making it **`Shareable` but never `Portable`** (`compiler/check/service.blood:648`). Any layer implementing a `pub shareable service` requires every retained parameter to be both `Shareable` and `Portable`. By storing `cancel_detached: bool` on `RequestContext` and checking cancellation via `is_cancelled_with(token.is_cancelled())` (with lexical `std.tasks.scope_token()` or `CancelSource.token`), `RequestContext` remains 100% `Shareable + Portable + Clone` and propagates cleanly into `std.tasks` `scope`/`fork`/`par_map` workers with zero mutexes or atomic overhead.
 
 ---
 
@@ -309,7 +309,7 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 - **Caller-Supplied `SipKey`:** Because `heme.plasma` declares `caps: []` (no `.Random`), callers construct `Baggage` / `RequestContext` with an explicit `std.crypto.SipKey` sourced from `std.sys.Random` (or deterministic test bytes in unit tests).
 - **Copy-on-Derive Snapshots:** `RequestContext.with_*` methods clone the context snapshot (bounded to `<= 64` entries / `<= 8192` bytes) rather than using interior mutation, keeping `Ctx.Scoped` lock-free across parallel workers.
 - **W3C `baggage` Member Properties are lost:** Both parsers check optional `;prop=...` metadata and then drop it, so `key=v;ttl=30` is forwarded as `key=v`. A proxy that must preserve properties has to forward the raw header.
-- **No HEME package parses inbound baggage for you:** Edge code must call `parse_inbound_baggage` itself.
+- **Inbound baggage is not read automatically:** Edge code must call `parse_inbound_baggage` itself. `heme.capillary` does so, but only with `trust_proxy_headers: true`.
 - **Encoding can outgrow the header:** One non-ASCII byte takes three on the wire, so a full map of non-ASCII text may not fit 8192 bytes. `format_baggage_header` leaves out entries that do not fit; check `outbound_baggage_overflow`.
 - **Future-Version `traceparent` Forwarding:** Delegating to `std.log.SpanContext.parse_traceparent` accepts future versions (`01..=fe`) and masks unknown flag bits to bit 0 (`sampled`); proxies that must forward unknown future-version trailing fields verbatim should keep the raw header bytes alongside `SpanContext`.
 
@@ -320,10 +320,8 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/plasma`: `ok: check`
   - `blood lint packages/plasma`: `ok: 0 lint findings`
-  - `blood test packages/plasma`: `22/22 passed`
-  - `blood test --engine native packages/plasma`: `22/22 passed`
-  - `blood test --guard packages/plasma`: `22/22 passed`
-  - `blood test --engine vm packages/plasma`: `19/22` pure/property tests pass, 3 are refused (`shareable service` stateful layers and `PoolTasks` OS threads execute on native/guard via auto-routed `blood test`).
+  - `blood test packages/plasma`, `--engine native` and `--guard`: all tests pass
+  - `blood test --engine vm packages/plasma`: the pure and property tests pass, 3 tests are refused (`shareable service` stateful layers and `PoolTasks` OS threads execute on native/guard via auto-routed `blood test`).
 - **Wasm32 Freestanding:** Library code declares `caps: []`, `allow_ffi: false`, and zero OS syscalls.
 
 ---
@@ -346,6 +344,6 @@ Every failed `Baggage.put` or `Baggage.put_redacted` leaves the map and `total_b
 |---|---|
 | `PlasmaError.SensitiveKeyRejected` on `Baggage.put` | The key is named like a credential, or the value contains one (a URL with a password). Use `Baggage.put_redacted(key, std.Redacted.new(move val))` for sensitive values, or choose a non-credential metadata key. |
 | `PlasmaError.DeadlineWidened` on `with_narrowed_deadline` | A child attempted to set a deadline later than its parent's. Use `with_tighter_deadline` if clamping to `min(parent, candidate)` is desired instead of failing closed. |
-| `layer_service_mismatch` when storing `CancelToken` in a custom `shareable service` layer | `std.tasks.CancelToken` is scope-bound (`Shareable` but not `Portable`). Store `cancel_detached: bool` in context and pass `std.tasks.scope_token()` / `CancelSource.token` to `is_cancelled_with`. |
+| `layer_service_mismatch` when storing `CancelToken` in a custom `shareable service` layer | `std.tasks.CancelToken` is scope-bound (`Shareable` but not `Portable`). Store `cancel_detached: bool` in context and pass `is_cancelled()` of `std.tasks.scope_token()` or a `CancelSource` token to `is_cancelled_with`. |
 | `blood test --engine vm` refuses `Ctx.Scoped` / `PoolTasks` tests with `host effects require native execution` | Stateful `shareable service` layers and `std.tasks.PoolTasks` run natively; use `blood test` (auto-routes pure/property tests to VM and `Ctx`/`PoolTasks` tests to native), `blood test --engine native`, and `blood test --guard`. |
-| `sealed_field_write` calling `std.tasks.Tasks.is_cancelled(tok)` | `Tasks.is_cancelled` is sealed to `std.tasks`; call `tok.is_cancelled()` (or `heme.plasma.current_is_cancelled_with(tok)`). |
+| `sealed_field_write` calling `std.tasks.Tasks.is_cancelled(tok)` | `Tasks.is_cancelled` is sealed to `std.tasks`; call `tok.is_cancelled()` (or `heme.plasma.current_is_cancelled_with(tok.is_cancelled())`). |

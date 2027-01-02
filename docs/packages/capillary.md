@@ -268,7 +268,7 @@ priv fn worker(listener: std.os.Fd, router: http.Router, state: AppState)
 ## 13. Troubleshooting
 
 - **`/readyz` returns `503` while `/healthz` returns `200`:** Either `DrainCoordinator` has entered `Draining` or `CascadeCoordinator` has escalated to `Shedding`/`Isolated`. Inspect the JSON `phase` and `stage` fields returned by `/readyz`.
-- **HTTP `403 IMM_PRINCIPAL_MISSING`:** Populate `X-Subject` behind a trusted proxy with `trust_proxy_headers: true` (or inject an authenticated `PrincipalRef` via `heme.antibody`) before invoking `authorize_in_ctx` / `authorize_egress_in_ctx`.
+- **HTTP `401 IMM_PRINCIPAL_MISSING`:** Populate `X-Subject` behind a trusted proxy with `trust_proxy_headers: true` (or inject an authenticated `PrincipalRef` via `heme.antibody`) before invoking `authorize_in_ctx` / `authorize_egress_in_ctx`.
 - **HTTP `500 CAPILLARY_INVALID_CONFIG` "peer identity must not be empty":** pass the peer address to `preflight_http` (section 5.5).
 - **Unexpected `429` for many users at once:** the service is behind a proxy with `trust_proxy_headers: false`, so they all share the proxy's address.
 - **`X-Priority: critical` has no effect:** the tier can only be raised by a trusted proxy that also sends `X-Subject`.

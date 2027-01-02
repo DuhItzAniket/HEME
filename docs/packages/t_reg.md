@@ -342,11 +342,11 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check packages/t_reg`), `0` lint findings (`blood lint packages/t_reg`), and **30/30** tests passing across **all four** test engines:
-  - `blood test packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
-  - `blood test --engine vm packages/t_reg`: `30/30` passed (`0` failed, `0` refused — including the closed-loop queueing simulations; plain tests that call `new()` instead of `with_id()` are refused by the VM because `std.sync.next_unique_id` counts as a host effect)
-  - `blood test --engine native packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
-  - `blood test --guard packages/t_reg`: `30/30` passed (`0` failed, `0` refused)
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors (`blood check packages/t_reg`), `0` lint findings (`blood lint packages/t_reg`), and all tests passing on all four test engines:
+  - `blood test packages/t_reg`
+  - `blood test --engine vm packages/t_reg`, including the closed-loop queueing simulations. Your own plain tests must use `with_id()` instead of `new()` there, because the VM refuses `std.sync.next_unique_id` as a host effect.
+  - `blood test --engine native packages/t_reg`
+  - `blood test --guard packages/t_reg`
 - **WebAssembly:** Pure `caps: []`, zero FFI, zero `std.Unsafe`, zero OS syscalls — ready for freestanding `wasm32-unknown-unknown` builds.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.t_reg` is `0.1.0`; APIs may evolve before `1.0`.
 

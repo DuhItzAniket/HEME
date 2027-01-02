@@ -389,7 +389,7 @@ try {
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `40/40` tests in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, plus `5/5` in `tests/workflow_crash` and its 25 separate-process crash scenarios.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing in `packages/workflow` on the default, `--engine vm` and `--engine native` lanes, and in `tests/workflow_crash` with its separate-process crash scenarios.
 - **Journals From 0.1.0:** load and resume unchanged. Code written against 0.1.0 needs the new `WorkflowError`, `WorkflowStatus` and `JournalEvent` variants in any exhaustive `match` or `catch`.
 - **WebAssembly:** Pure `caps: []`, zero FFI, zero `std.Unsafe`, zero OS syscalls — ready for freestanding `wasm32-unknown-unknown` builds.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.workflow` is `0.1.0`; APIs may evolve before `1.0`.
