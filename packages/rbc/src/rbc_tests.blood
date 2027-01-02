@@ -515,7 +515,7 @@ priv fn crc32_bit_oracle(data: [u8]) -> u32 {
     crc ^ 0xFFFF_FFFFu32
 }
 
-test "prop: 256-entry IEEE CRC-32 LUT matches bit-by-bit oracle across arbitrary payloads and splits" (seed: u64, mut t: std.Tape) {
+test "prop: crc32_ieee matches bit-by-bit oracle across arbitrary payloads and splits" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let n = t.pick(257u64)
     let buf: Vec<u8> = Vec.with_capacity(n)
@@ -523,8 +523,7 @@ test "prop: 256-entry IEEE CRC-32 LUT matches bit-by-bit oracle across arbitrary
         buf.push(t.pick(256u64).to_u8())
     }
     let oracle = crc32_bit_oracle(buf)
-    let lut = crc32_ieee(buf)
-    assert lut == oracle
+    assert crc32_ieee(buf) == oracle
 
     // Also verify streaming split `crc32_ieee_range` matches single-pass `oracle`
     if n > 0u64 {
@@ -565,4 +564,88 @@ test "regression CORE-30/BB-13: ChunkAssembler rejects stream_id mismatch and FL
         _ => ?
     }
     assert corr_rej && asm.chunks_received() == 0u64 && !asm.is_complete()
+}
+
+test "ECO-10: crc32_ieee family matches zlib on lengths around every block size, and clamps its range" {
+    // Expected values computed with zlib over byte i = (i * 31 + 7) ^ (i >> 8), low 8 bits. The
+    // table-driven implementation this replaced gives the same ones.
+    let vectors: Vec<(u64, u32)> = [
+        (0u64, 0x00000000u32),
+        (1u64, 0x4C667A2Eu32),
+        (7u64, 0x3E483922u32),
+        (8u64, 0xA7560428u32),
+        (15u64, 0x8F77FABBu32),
+        (16u64, 0x0636A895u32),
+        (31u64, 0x45D69B08u32),
+        (32u64, 0x4923FBA6u32),
+        (33u64, 0xD390BD70u32),
+        (47u64, 0x8AB4CD02u32),
+        (48u64, 0xF93C01D2u32),
+        (63u64, 0x794B269Du32),
+        (64u64, 0x84C86088u32),
+        (65u64, 0x34E57BECu32),
+        (127u64, 0x4A84318Au32),
+        (128u64, 0x9C4CE8E8u32),
+        (1000u64, 0x6590591Bu32),
+        (4096u64, 0x0430BE95u32),
+        (65537u64, 0xDB047334u32)
+    ]
+    for i in 0u64..vectors.len() {
+        let (n, expected) = vectors[i]
+        let buf: Vec<u8> = Vec.with_capacity(n)
+        for k in 0u64..n {
+            buf.push(((k * 31u64 + 7u64) ^ (k >> 8u64)).to_u8())
+        }
+        assert crc32_ieee(buf) == expected
+        let split = n / 3u64
+        assert crc32_ieee_update(crc32_ieee(buf[0u64..split]), buf[split..n]) == expected
+        assert crc32_ieee_range(crc32_ieee_range(0u32, buf, 0u64, split), buf, split, std.u64.MAX) == expected
+    }
+    // Out-of-range and empty ranges leave the running value alone instead of trapping.
+    let small: [u8; 3] = [1u8, 2u8, 3u8]
+    assert crc32_ieee_range(0x1234_5678u32, small, 3u64, 5u64) == 0x1234_5678u32
+    assert crc32_ieee_range(0x1234_5678u32, small, 9u64, 1u64) == 0x1234_5678u32
+    assert crc32_ieee_range(0x1234_5678u32, small, std.u64.MAX, std.u64.MAX) == 0x1234_5678u32
+    assert crc32_ieee_range(0u32, small, 1u64, 0u64) == 0u32
+}
+
+test "EDGE-18: push_some decodes valid frames that straddle reads at the smallest allowed buffer" {
+    let cfg = FrameConfig.new(100u64, HEADER_BYTES + 100u64)?
+    let stream: Vec<u8> = Vec.new()
+    for seq in 0u32..5u32 {
+        let payload: Vec<u8> = Vec.filled(100u64, seq.to_u8())
+        let wire = encode_frame(FrameMeta { seq }, payload, cfg)?
+        for i in 0u64..wire.len() {
+            stream.push(wire[i])
+        }
+    }
+    for read_size in [1u64, 80u64, 122u64, 123u64, 610u64] {
+        let dec = FrameDecoder.new(cfg)?
+        let pos = 0u64
+        let next_seq = 0u32
+        while pos < stream.len() {
+            let end = std.num.min(pos + read_size, stream.len())
+            while pos < end {
+                let room = dec.remaining_capacity()
+                let taken = dec.push_some(stream[pos..end])?
+                assert taken == std.num.min(room, end - pos)
+                let drained = 0u64
+                while dec.next_frame()? is .Some(fr) {
+                    assert fr.header.seq == next_seq && fr.payload.len() == 100u64
+                    next_seq = next_seq + 1u32
+                    drained = drained + 1u64
+                }
+                assert taken > 0u64 || drained > 0u64
+                pos = pos + taken
+            }
+        }
+        assert next_seq == 5u32 && dec.buffered_bytes() == 0u64
+    }
+
+    // `push_bytes` keeps its all-or-nothing contract: refused whole, nothing buffered.
+    let dec = FrameDecoder.new(cfg)?
+    dec.push_bytes(stream[0u64..80u64])?
+    let refused = try dec.push_bytes(stream[80u64..160u64])
+    assert refused is .Err(.BufferLimitExceeded { max: 122, actual: 160 })
+    assert dec.buffered_bytes() == 80u64 && dec.remaining_capacity() == 42u64
 }

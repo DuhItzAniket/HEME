@@ -103,17 +103,17 @@ All public symbols below match live `blood map heme.rbc` output on `blood 0.0.28
   - Fields: `version: u8`, `flags: u8`, `stream_id: u32`, `seq: u32`, `payload_len: u32`, `crc32: u32`.
   - Methods: `is_end_stream`, `has_correlation`, `is_priority`, `total_frame_bytes() -> u64`.
 - **`pub struct DecodedFrame`** (`@derive(Eq, Show)`): `header: FrameHeader`, `payload: Vec<u8>`.
-- **CRC-32 Functions (zero heap allocations):**
+- **CRC-32 Functions (zero heap allocations, thin wrappers over Blood's `std.hash.crc32_from`):**
   - `crc32_ieee(data: [u8]) -> u32` (verified against IEEE 802.3 vector `"123456789" -> 0xCBF43926`)
   - `crc32_ieee_update(crc_init: u32, data: [u8]) -> u32`
-  - `crc32_ieee_range(crc_init: u32, data: [u8], start: u64, len: u64) -> u32`
+  - `crc32_ieee_range(crc_init: u32, data: [u8], start: u64, len: u64) -> u32` (range clamped to `data`; an empty range returns `crc_init`)
 - **Codec Functions:**
   - `encode_frame(meta: FrameMeta, payload: [u8], cfg: FrameConfig) -> Vec<u8> fails { RbcError }`
   - `peek_header(buf: [u8], cfg: FrameConfig) -> FrameHeader fails { RbcError }` (`0` heap allocations)
   - `decode_frame(buf: [u8], cfg: FrameConfig) -> DecodedFrame fails { RbcError }`
 - **`pub struct FrameDecoder`**:
   - `FrameDecoder.new(cfg: FrameConfig) -> FrameDecoder fails { RbcError }`
-  - `config`, `buffered_bytes`, `frames_decoded`, `clear`, `push_bytes(mut dec, chunk: [u8]) fails { RbcError }`, `next_frame(mut dec) -> Option<DecodedFrame> fails { RbcError }`.
+  - `config`, `buffered_bytes`, `frames_decoded`, `clear`, `push_bytes(mut dec, chunk: [u8]) fails { RbcError }` (all or nothing), `push_some(mut dec, chunk: [u8]) -> u64 fails { RbcError }` (takes what fits, returns the count), `remaining_capacity(dec) -> u64`, `next_frame(mut dec) -> Option<DecodedFrame> fails { RbcError }`.
 
 ### 5.4 Chunk Splitting, Reassembly & Correlated Envelopes (`packages/rbc/src/chunker.blood`)
 
@@ -183,6 +183,21 @@ pub fn roundtrip_chunks(payload: [u8]) -> Vec<u8> fails { heme.core.CoreError, h
 }
 ```
 
+### Reading From a Socket: Reads That Straddle Frames
+
+A read can carry the end of one frame and the start of the next. Then a buffer of exactly `22 + max_frame_bytes` cannot hold both, although no frame is oversized. `push_some` takes what fits; draining frames makes room for the rest:
+
+```blood
+let rest = received[0u64..n]
+while rest.len() > 0u64 {
+    let taken = dec.push_some(rest)?
+    while dec.next_frame()? is .Some(frame) { handle(frame) }
+    rest = rest[taken..rest.len()]
+}
+```
+
+The loop always advances: a full buffer contains at least one whole frame, so either `next_frame` returns it or the stream is invalid and `next_frame` fails. Use `push_bytes` only when `max_buffer_bytes >= 22 + max_frame_bytes + largest read` (the defaults, 4 MiB and 1 MiB, leave about 3 MiB for one read).
+
 ### Correlated Wire Frame Using `heme.plasma.RequestContext`
 
 ```blood
@@ -226,8 +241,9 @@ pub fn send_correlated(
 
 - **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378), `main` @ `3940618`, `AMD EPYC 9V74 80-Core Processor`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 43-benchmark report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
   - `bench_rbc_peek_header` (22-byte `HME1` header validation): **9.00 ns** median (`9.28 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter; `5.46 ns` on `AMD EPYC 9V45` in Run `52951840503`).
-  - `bench_rbc_encode_decode_frame` (64-byte payload `encode_frame` + `decode_frame` round-trip incl. 2× 256-entry LUT IEEE CRC-32): **393.40 ns** median (`402.67 ns` p95, `2.0` allocs/iter, `176.0` heap B/iter, `0.0` buffer copies/iter) — **2.27× faster** wall-clock than pre-LUT `891.53 ns` (Run `52951840503`).
-  - `bench_rbc_crc32_ieee_1kb` (pure-Blood 256-entry `CRC32_IEEE_TABLE` LUT over 1,024 bytes): **2,204.26 ns** median (`2,207.75 ns` p95, `0.0` allocs/iter, **`~443.0 MiB/s`** / `2.15 ns/byte`) — **2.50× faster** wall-clock than pre-LUT bitwise `5,516.36 ns` (`~177.0 MiB/s`, Run `52951840503`), even on slower `EPYC 9V74`.
+  - `bench_rbc_encode_decode_frame` (64-byte payload `encode_frame` + `decode_frame` round-trip incl. 2× CRC-32, measured with the former table-driven CRC): **393.40 ns** median (`402.67 ns` p95, `2.0` allocs/iter, `176.0` heap B/iter, `0.0` buffer copies/iter) — **2.27× faster** wall-clock than pre-LUT `891.53 ns` (Run `52951840503`).
+  - `bench_rbc_crc32_ieee_1kb` (former 256-entry table implementation over 1,024 bytes; **out of date**): **2,204.26 ns** median (`2,207.75 ns` p95, `0.0` allocs/iter, **`~443.0 MiB/s`** / `2.15 ns/byte`) — **2.50× faster** wall-clock than pre-LUT bitwise `5,516.36 ns` (`~177.0 MiB/s`, Run `52951840503`), even on slower `EPYC 9V74`.
+- **CRC-32 since those runs:** the table was replaced by `std.hash.crc32_from`, which folds 16 bytes at a time with carry-less multiplication where the CPU has it. The two CRC figures above describe the removed code and must be re-measured; no new figure is claimed here.
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `crc32_ieee` and `peek_header` (both valid headers and `FrameTooLarge` rejections) are verified at `0` heap allocations in `packages/rbc/src/rbc_tests.blood`.
 - **Fail-Before-Allocate Decoding:** `decode_frame` and `FrameDecoder.next_frame` validate magic, version, flags, `max_frame_bytes`, payload length, and IEEE CRC-32 **before** allocating any decoded payload `Vec<u8>`.
 
@@ -262,8 +278,8 @@ pub fn send_correlated(
 
 | Diagnostic / Error | Cause | Fix |
 |---|---|---|
-| `RbcError.InvalidConfig` on `FrameConfig.new` | `max_frame_bytes == 0`, exceeds `16 MiB`, or `max_buffer_bytes < HEADER_BYTES + max_frame_bytes`. | Ensure `max_buffer_bytes >= 22 + max_frame_bytes` (and `<= 32 MiB`). |
+| `RbcError.InvalidConfig` on `FrameConfig.new` | `max_frame_bytes == 0`, exceeds `16 MiB`, or `max_buffer_bytes < HEADER_BYTES + max_frame_bytes`. | Ensure `max_buffer_bytes >= 22 + max_frame_bytes` (and `<= 32 MiB`). With `push_bytes`, add the largest read size; `push_some` works at the minimum. |
 | `RbcError.ChecksumMismatch` | Corrupted header/payload bit or misaligned stream offset. | Close/reset the untrusted transport stream; inspect upstream framing boundaries. |
-| `RbcError.BufferLimitExceeded` in `FrameDecoder.push_bytes` | Unread bytes plus incoming chunk exceeded `cfg.max_buffer_bytes`. | Drain `next_frame()` in a loop after every `push_bytes`, or drop abusive slow-loris peers. |
+| `RbcError.BufferLimitExceeded` in `FrameDecoder.push_bytes` | Unread bytes plus incoming chunk exceeded `cfg.max_buffer_bytes`. This can happen with a well-behaved peer when one read straddles two frames. | Use `push_some` (see section 7), or size the buffer for the largest read, and drain `next_frame()` after every push. |
 | `RbcError.ChunkSequenceInvalid` | Out-of-order, duplicated, mismatched `stream_id`, or post-`END_STREAM` frame fed to `ChunkAssembler`. | Deliver chunks strictly in `seq = 0, 1, 2, ...` order per `stream_id`. |
 | `RbcError.InvalidCorrelation` | `FLAG_HAS_CORRELATION` payload had invalid `cid_len`, non-UTF-8 bytes, or forbidden characters. | Encode correlation IDs exclusively via `encode_correlated_frame` / `encode_context_frame`. |
