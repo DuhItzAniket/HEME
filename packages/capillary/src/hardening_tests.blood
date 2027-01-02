@@ -22,9 +22,10 @@ priv layer EchoContextApp(trust: bool): http.App {
                 let acme = x.ctx.baggage.get_cloned("tenant") ?? "none"
                 let bag = x.ctx.baggage.len()
                 let dropped = x.baggage_dropped
+                let hasty = x.deadline_from_caller
                 let key = x.client_key
                 let cid = x.ctx.correlation_id.as_str()
-                http.Response.ok("key=$key subject=$subject roles=$roles tier=$tier left=$left_ms tenant=$acme bag=$bag dropped=$dropped;$cid")
+                http.Response.ok("key=$key subject=$subject roles=$roles tier=$tier left=$left_ms tenant=$acme bag=$bag dropped=$dropped hasty=$hasty;$cid")
             }
             .Err(err) => error_to_http_response(err)
         }
@@ -45,6 +46,10 @@ test "EDGE-08: repeated identity headers are refused and every X-Role line count
             assert one == 200u16
             let (two, body) = send_raw("${name}: 7\r\nX-Other: z\r\n${name}: 7\r\n")?
             assert two == 400u16 && std.text.contains(body, "NEU_HEADER_REJECTED")
+            // An empty line counts as a line, in front of the real one or behind it.
+            let (first_empty, _) = send_raw("${name}:\r\n${name}: 7\r\n")?
+            let (last_empty, _) = send_raw("${name}: 7\r\n${name}:   \r\n")?
+            assert first_empty == 400u16 && last_empty == 400u16
         }
         let tp = "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
         let (tp_one, _) = send_raw(tp)?
@@ -53,6 +58,12 @@ test "EDGE-08: repeated identity headers are refused and every X-Role line count
 
         let (_, split) = send_raw("X-Role: writer\r\nAccept: a/b\r\nx-role: suspended, reader\r\n")?
         assert std.text.contains(split, "roles=writer|suspended|reader ")
+
+        // Joining does not exempt a later line from the checks.
+        let (bidi, _) = send_raw("X-Role: writer\r\nX-Role: a\u{202E}b\r\n")?
+        let long = std.text.repeat("a", 600u64)
+        let (too_long, _) = send_raw("X-Role: writer\r\nX-Role: $long\r\n")?
+        assert bidi == 400u16 && too_long == 400u16
 
         // A value that is not UTF-8 used to look like an absent header.
         let wire = std.bytes.of_str("GET /ctx HTTP/1.1\r\nHost: x\r\nX-Role: suspended")
@@ -128,9 +139,11 @@ priv layer RateProbeApp(move store: std.sync.Shared<std.sync.Mutex<CapillaryGate
 test "EDGE-14: X-Timeout-Ms only shortens the deadline and inbound baggage is kept" {
     provide { EchoContextApp(false) } {
         let (_, short) = send_raw("X-Timeout-Ms: 50\r\n")?
-        assert std.text.contains(short, "left=50 ")
+        assert std.text.contains(short, "left=50 ") && std.text.contains(short, "hasty=true;")
         let (_, long) = send_raw("X-Timeout-Ms: 60000\r\n")?
-        assert std.text.contains(long, "left=2000 ")
+        assert std.text.contains(long, "left=2000 ") && std.text.contains(long, "hasty=false;")
+        let (_, equal) = send_raw("X-Timeout-Ms: 2000\r\n")?
+        assert std.text.contains(equal, "hasty=false;")
         let (_, huge) = send_raw("X-Timeout-Ms: 99999999999999999999\r\n")?
         assert std.text.contains(huge, "left=2000 ")
         let (_, zero) = send_raw("X-Timeout-Ms: 0\r\n")?
@@ -143,7 +156,7 @@ test "EDGE-14: X-Timeout-Ms only shortens the deadline and inbound baggage is ke
     provide { EchoContextApp(true) } {
         // Two lines are one list; the credential is dropped without failing the request.
         let (status, body) = send_raw("baggage: tenant=acme,session=s3cret\r\nbaggage: region=eu\r\n")?
-        assert status == 200u16 && std.text.contains(body, "tenant=acme bag=2 dropped=1;")
+        assert status == 200u16 && std.text.contains(body, "tenant=acme bag=2 dropped=1 hasty=false;")
     }
     // The gate refuses work nobody waits for any more.
     let gate = make_test_gate(10u64, 1_000u64)?
@@ -165,6 +178,9 @@ test "EDGE-15: requests without X-Correlation-Id get distinct ones" {
             assert !seen.contains(cid)
             seen.insert(move cid)
         }
+        // Two independent halves: 128 bits, not 64 written twice.
+        let digest = keyed_digest(cap_sip_key(), "x")
+        assert digest[0u64..16u64] != digest[16u64..32u64]
         let (_, sent) = send_raw("X-Correlation-Id: mine-1\r\n")?
         assert std.text.ends_with(sent, ";mine-1")
     }
@@ -267,10 +283,11 @@ test "EDGE-16: an empty endpoint set is not a backend failure, and new registrat
     let slow = heme.core.ComponentId.parse("backend-slow")?
     let _ = gate.endpoints.deregister(fast)?
     let _ = gate.endpoints.deregister(slow)?
+    let limit = gate.limiter.limit()
     for _ in 0u64..50u64 {
         assert refusal_code(mut gate, 10u64) == "CHEMO_NO_HEALTHY_ENDPOINTS"
     }
-    assert gate.limiter.in_flight() == 0u64
+    assert gate.limiter.in_flight() == 0u64 && gate.limiter.limit() == limit
 
     // A rolling restart under one ID: each registration fails until its breaker opens, the next one
     // must be tried at once, and breakers of gone registrations must not pile up.
@@ -298,4 +315,63 @@ test "EDGE-16: an empty endpoint set is not a backend failure, and new registrat
     assert gone is .Ok(_) && again
     assert gate.breaker_state(fast, 10u64) == .Some(.Closed)
     assert (gate.endpoints.get_view(fast) ?? fail CapillaryError.InvalidConfig { detail: "gone" }).active_requests == 0u64
+}
+
+test "breaker counters are readable per endpoint, and a shared gate settles calls of every kind" {
+    let gate = make_test_gate(100u64, 0u64)?
+    let fast = heme.core.ComponentId.parse("backend-fast")?
+    let slow = heme.core.ComponentId.parse("backend-slow")?
+    gate.endpoints.eject(slow)?
+    assert gate.breaker_stats(fast) is .None
+    let before = gate.limiter.limit()
+    let shared = std.sync.Shared.new_mutex<CapillaryGate>(move gate)
+    defer std.sync.Shared.release_mutex(move shared)
+    // Cancelled calls leave no trace, whatever their number.
+    for _ in 0u64..10u64 {
+        let g = begin_shared(shared, 10u64)?
+        cancel_shared_dispatch(shared, move g)
+    }
+    let after = std.sync.Shared.with_mutex<CapillaryGate, u64>(shared, |mut g: CapillaryGate| g.limiter.limit())
+    assert after == before
+    let g = begin_shared(shared, 10u64)?
+    finish_shared_dispatch(shared, move g, false, 1u64, 10u64)
+    let (stats, busy) = std.sync.Shared.with_mutex<CapillaryGate, (Option<heme.platelets.BreakerStats>, u64)>(shared, |mut g: CapillaryGate| {
+        (g.breaker_stats(fast), g.limiter.in_flight())
+    })
+    let seen = stats ?? fail CapillaryError.InvalidConfig { detail: "no breaker" }
+    assert seen.window_total == 1u64 && seen.window_failures == 1u64 && busy == 0u64
+}
+
+priv fn begin_shared(gate: std.sync.Shared<std.sync.Mutex<CapillaryGate>>, now_ns: u64) -> DispatchGuard fails { CapillaryError } {
+    std.sync.Shared.with_mutex<CapillaryGate, Result<DispatchGuard, CapillaryError>>(gate, |mut g: CapillaryGate| -> Result<DispatchGuard, CapillaryError> {
+        try g.begin_dispatch(.High, now_ns)
+    })?
+}
+
+test "an endpoint the operator ejected is not probed, and the preferred zone is kept while it serves" {
+    let gate = make_test_gate(100u64, 0u64)?
+    let fast = heme.core.ComponentId.parse("backend-fast")?
+    for _ in 0u64..2u64 {
+        let g = gate.begin_dispatch(.High, 10u64)?
+        assert g.upstream_str() == "backend-fast"
+        let _ = gate.finish_dispatch(move g, false, 1u64, 10u64)
+    }
+    gate.endpoints.eject(fast)?
+    // Its breaker would admit a probe by now, but maintenance is not over.
+    let later = 30u64 * SECOND
+    assert gate.breaker_state(fast, later) == .Some(.HalfOpen)
+    for _ in 0u64..20u64 {
+        let g = gate.begin_dispatch(.High, later)?
+        assert g.upstream_str() == "backend-slow"
+        let _ = gate.finish_dispatch(move g, true, 1_000_000u64, later)
+    }
+
+    let zoned = make_test_gate(100u64, 0u64)?
+    zoned.cfg.preferred_zone = "zone-b"
+    zoned.endpoints.register(heme.chemokine.EndpointConfig.new("far", "10.0.1.1:443", "zone-b", 100u64)?.with_initial_rtt(90_000_000u64))?
+    for _ in 0u64..20u64 {
+        let g = zoned.begin_dispatch(.High, 10u64)?
+        assert g.upstream_str() == "far"
+        zoned.cancel_dispatch(move g)
+    }
 }

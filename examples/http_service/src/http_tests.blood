@@ -7,17 +7,28 @@ priv const PEER: str = "192.0.2.44"
 priv enum Script {
     Answers { status: u16 }
     Garbage
+    /// Answers, but only if it is given this long.
+    Needs { timeout_ns: u64 }
     Fails { error: DialError }
 }
 
 /// Inventory that answers by script, without a socket.
 priv layer FakeInventory(script: Script): Dial {
-    fn send(_method: http.Method, _url: str, _headers: str, _body: str, _timeout_ns: u64) -> http.Reply fails { DialError } {
+    fn send(_method: http.Method, _url: str, _headers: str, _body: str, timeout_ns: u64) -> http.Reply fails { DialError } {
         match script {
             .Answers { status } => http.Reply {
                 status,
                 headers: "",
                 body: std.bytes.of_str(std.json.encode(Reservation { remaining: 1u64, correlation_id: "", budget_ms: "", baggage: "" })),
+            }
+            .Needs { timeout_ns: needed } => if timeout_ns < needed {
+                fail DialError.TimedOut
+            } else {
+                http.Reply {
+                    status: 200u16,
+                    headers: "",
+                    body: std.bytes.of_str(std.json.encode(Reservation { remaining: 1u64, correlation_id: "", budget_ms: "", baggage: "" })),
+                }
             }
             .Garbage => http.Reply { status: 200u16, headers: "", body: std.bytes.of_str("not json") }
             .Fails { error } => fail error.clone()
@@ -120,6 +131,24 @@ test "an order answers according to what the inventory did, and repeated failure
         // "Out of stock" is an answer, not a failure.
         let (sold_out, _) = one_order(.Answers { status: 409u16 }, 8u64)?
         assert sold_out == 409u16
+    }
+}
+
+test "callers with tiny deadlines cannot open the breaker for everyone else" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let state = ServiceState.open(behind_proxy(50u64), std.sys.Clock.now())?
+        defer ServiceState.release(move state)
+        let bh = heme.platelets.Bulkhead.new(4u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        provide { FakeInventory(.Needs { timeout_ns: 100_000_000u64 }), HemeHttpApp(state, bh.handle(), PEER) } {
+            for _ in 0u64..20u64 {
+                let hasty = http.call_req(alice_order("hasty").header("X-Timeout-Ms", "1"), http.Config {})
+                assert hasty.status == 504u16
+            }
+            assert http.call_req(alice_order("patient"), http.Config {}).status == 200u16
+        }
     }
 }
 

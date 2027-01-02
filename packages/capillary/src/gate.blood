@@ -319,6 +319,22 @@ pub fn CapillaryGate.breaker_state(
     }
 }
 
+/// Returns the breaker counters of endpoint `id`, for example to derive a
+/// `heme.coagulation.CascadeSignal` from failure rates, or `.None` if it is not registered or has
+/// not been called yet.
+pub fn CapillaryGate.breaker_stats(
+    gate: CapillaryGate,
+    id: heme.core.ComponentId,
+) -> Option<heme.platelets.BreakerStats> {
+    match gate.endpoints.get_view(id) {
+        .Some(ep) => {
+            let generation = ep.generation
+            gate.breakers.stats("$generation")
+        }
+        .None => .None
+    }
+}
+
 priv fn generation_state(gate: CapillaryGate, generation: u64, now_ns: u64) -> heme.platelets.BreakerState {
     gate.breakers.state("$generation", now_ns) ?? .Closed
 }
@@ -543,8 +559,9 @@ pub fn CapillaryGate.finish_dispatch(
     ep_name
 }
 
-/// Cancels an in-flight `DispatchGuard` without penalizing the endpoint's breaker or `AimdLimiter`
-/// (e.g., on caller cancellation before upstream I/O completes).
+/// Cancels an in-flight `DispatchGuard` without penalizing the endpoint's breaker or `AimdLimiter`:
+/// for a call that was never made, or that ended for a reason of the caller's, such as its own short
+/// deadline (`ExtractedContext.deadline_from_caller`).
 pub fn CapillaryGate.cancel_dispatch(
     mut gate: CapillaryGate,
     move guard: DispatchGuard,
@@ -578,6 +595,24 @@ pub fn finish_shared_dispatch(
     match move held {
         .None => ()
         .Some(d) => finish_shared_dispatch(gate, move d, succeeded, observed_rtt_ns, now_ns)
+    }
+}
+
+/// `cancel_dispatch` on a gate shared between tasks; see `finish_shared_dispatch`.
+pub fn cancel_shared_dispatch(
+    gate: std.sync.Shared<std.sync.Mutex<CapillaryGate>>,
+    move guard: DispatchGuard,
+) {
+    let held: Option<DispatchGuard> = .Some(move guard)
+    std.sync.Shared.with_mutex<CapillaryGate, ()>(gate, |mut g: CapillaryGate| {
+        if move std.mem.replace<Option<DispatchGuard>>(mut held, .None) is .Some(d) {
+            g.cancel_dispatch(move d)
+        }
+    })
+    // Always empty here: `with_mutex` runs its closure exactly once.
+    match move held {
+        .None => ()
+        .Some(d) => cancel_shared_dispatch(gate, move d)
     }
 }
 

@@ -43,6 +43,7 @@ Headers a trusted proxy must remove from client requests before it sets its own:
 | **T-HTTP-03** | H1 rotates `X-Client-Key` to escape the rate limit, or to fill the limiter's table and lock out everyone else | D | The key is the connection's address, or what a trusted proxy says; an empty address is a configuration error, never a shared bucket | `capillary`: "EDGE-02: rotating X-Client-Key ..."; end-to-end: `rotated_key_status` |
 | **T-HTTP-04** | H1 sends `X-Priority: critical` to survive load shedding | D | The header can only lower the tier, unless a trusted proxy also names the subject | `capillary`: "EDGE-02/EDGE-09 ..." |
 | **T-HTTP-05** | H1 sends a huge `X-Timeout-Ms` to hold resources | D | The deadline can only get shorter than the service's own; malformed values are refused; expired ones get `504` before any work | `capillary`: "EDGE-14 ..."; end-to-end: `upstream_budget_ms` |
+| **T-HTTP-14** | H1 or H3 sends requests with tiny `X-Timeout-Ms` values, so that the timeouts open the breaker of a healthy upstream for everybody | D | `deadline_from_caller` marks such requests, and the application settles their timeouts with `cancel_dispatch`. **The application must do this;** the gate cannot tell why a call failed | `capillary`: "EDGE-14 ..."; `http_service`: "callers with tiny deadlines ..." |
 | **T-HTTP-06** | H1 plants baggage that travels to every upstream, or credentials arrive in it and spread | I, T | Baggage is taken only through a trusted proxy; members that look like credentials, are malformed or exceed the limits are dropped and counted | `capillary`: "EDGE-14 ..." |
 | **T-HTTP-07** | Unlabelled requests share a correlation ID, so nobody can tell who did what | R | A unique ID per request. A client may still choose its own; see section 5 | `capillary`: "EDGE-15 ..." |
 | **T-HTTP-08** | CRLF injection, control characters, bidi overrides, JSON bombs, oversized bodies | T, D | Refused before they are used as a key, written to a log or parsed | `capillary`: "capillary gate enforces probes ..."; end-to-end: `raw_crlf_status`, `bidi_header_status`, `json_bomb_status` |
@@ -50,6 +51,7 @@ Headers a trusted proxy must remove from client requests before it sets its own:
 | **T-HTTP-10** | H3 makes the service call an internal address | S, I | `authorize_egress_in_ctx` checks the policy and the `NetScope` | end-to-end: `ssrf_blocked_status` |
 | **T-HTTP-11** | H4: one dead backend keeps being chosen because it fails fast, and its failures block the healthy ones | D | One breaker per endpoint; failing endpoints leave rotation and are probed; an empty endpoint set opens no breaker | `capillary`: "EDGE-01 ..." (two tests), "EDGE-16 ..." |
 | **T-HTTP-12** | H1 opens connections and sends nothing, or one byte at a time | D | `ServeLimits` ends idle connections after 5 s and stalled requests after 2 s by default. **Partial:** see section 5 | `capillary`: "serve_connection frees the task ..." |
+| **T-HTTP-15** | H1 opens connections and aborts them at once, so that accepting fails until the service gives up | D | `accept_next` outlasts any number of failed accepts; only an unusable listener ends it | `capillary`: "accept_next survives clients that vanish ..." |
 | **T-HTTP-13** | A restart cuts off requests that are being worked on | D | On a signal: no new connections, requests under way are answered, `drain_ms` bounds the wait | `capillary`: "a stopping server ..."; end-to-end: `in_flight_status`, `unfinished` |
 
 "End-to-end" is the self-check of `examples/http_service`: two servers and a client on real loopback connections. It runs as a test and as the default mode of the program, which exits `1` if any expectation fails.
@@ -72,6 +74,7 @@ Headers a trusted proxy must remove from client requests before it sets its own:
 2. Leave `trust_proxy_headers` off, or make sure that only the proxy can connect and that it strips the six headers in section 2.
 3. Pass the real peer address to `preflight_http`.
 4. Call `begin_dispatch` before the upstream call and settle it with the real outcome. Do not use `dispatch_protected`, which reports success without a call.
-5. Hold no lock on the gate while waiting for an upstream.
-6. Give `ServeLimits` values that fit the clients, and a worker count that fits the connections you expect.
-7. Stop on SIGTERM through `heme.lifecycle.DrainCoordinator`. If a load balancer polls `/readyz`, keep accepting for a few polls after it turned `503`. The example stops accepting at once.
+5. Settle a call with `cancel_dispatch` if it was never sent or if only the caller's own deadline ended it.
+6. Hold no lock on the gate while waiting for an upstream.
+7. Give `ServeLimits` values that fit the clients, and a worker count that fits the connections you expect.
+8. Stop on SIGTERM through `heme.lifecycle.DrainCoordinator`. If a load balancer polls `/readyz`, keep accepting for a few polls after it turned `503`. The example stops accepting at once.

@@ -329,18 +329,28 @@ priv fn place_order(
         .Ok(g) => g
         .Err(err) => return heme.capillary.error_to_http_response(err)
     }
-    let outcome = reserve(state.inventory, ext.ctx, ReserveRequest { item: order.item.clone(), quantity: order.quantity })
+    let want = ReserveRequest { item: order.item.clone(), quantity: order.quantity }
+    let outcome = reserve(state.inventory, ext.ctx, want, ext.deadline_from_caller)
     let ended = std.sys.Clock.now()
-    let healthy = match outcome {
-        .Ok((status, _)) => status < 500u16
-        .Err(_) => false
-    }
     let upstream = guard.upstream_str().to_owned()
-    heme.capillary.finish_shared_dispatch(state.gate, move guard, healthy, ended - started, ended)
+    let gave_up = match outcome {
+        .Ok(_) => false
+        .Err(err) => err.class == .Cancelled || (ext.deadline_from_caller && err.class == .Timeout)
+    }
+    if gave_up {
+        // The caller did not wait long enough to tell whether the inventory is well.
+        heme.capillary.cancel_shared_dispatch(state.gate, move guard)
+    } else {
+        let healthy = match outcome {
+            .Ok((status, _)) => status < 500u16
+            .Err(_) => false
+        }
+        heme.capillary.finish_shared_dispatch(state.gate, move guard, healthy, ended - started, ended)
+    }
 
     match outcome {
         .Err(err) => {
-            let status: u16 = if err.class == .Timeout { 504u16 } else { 502u16 }
+            let status: u16 = if gave_up || err.class == .Timeout { 504u16 } else { 502u16 }
             http.Response.error_json(status, err.code, "inventory call failed")
         }
         .Ok((200u16, body)) => match try std.json.decode_bytes<Reservation>(body) {

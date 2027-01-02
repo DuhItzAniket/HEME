@@ -642,6 +642,14 @@ test "EDGE-18: push_some decodes valid frames that straddle reads at the smalles
         assert next_seq == 5u32 && dec.buffered_bytes() == 0u64
     }
 
+    // Bytes of frames already handed out no longer count against the capacity.
+    let partly = FrameDecoder.new(cfg)?
+    let small = encode_frame(FrameMeta { seq: 0u32 }, "0123456789", cfg)?
+    partly.push_bytes(small)?
+    partly.push_bytes(small[0u64..10u64])?
+    assert partly.next_frame()? is .Some(_)
+    assert partly.buffered_bytes() == 10u64 && partly.remaining_capacity() == 112u64
+
     // `push_bytes` keeps its all-or-nothing contract: refused whole, nothing buffered.
     let dec = FrameDecoder.new(cfg)?
     dec.push_bytes(stream[0u64..80u64])?

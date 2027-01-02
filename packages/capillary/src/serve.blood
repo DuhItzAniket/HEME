@@ -20,7 +20,8 @@ namespace heme.capillary
 
 /// How often a wait looks whether the server is stopping.
 priv const STOP_CHECK_NS: u64 = 50_000_000u64
-priv const ACCEPT_FAILURES_TOLERATED: u64 = 100u64
+/// Failed accepts in a row before pausing for `STOP_CHECK_NS`.
+priv const ACCEPT_FAILURES_BEFORE_PAUSE: u64 = 16u64
 priv const READ_CHUNK_BYTES: u64 = 16_384u64
 priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
 
@@ -35,8 +36,9 @@ pub struct ServeLimits {
 /// Waits for the next connection on the non-blocking `listener`. Returns `.None` once `stopping()`
 /// or the task scope is cancelled. Several tasks may wait on one listener.
 ///
-/// A connection lost before it was taken, or a passing shortage of descriptors, is waited out. It
-/// fails only if accepting keeps failing for about five seconds.
+/// A connection that is lost before it was taken, or a shortage of descriptors, is waited out for as
+/// long as it lasts: clients can cause both, so neither may end the service. It fails only if
+/// `listener` itself is unusable or cannot be polled.
 pub fn accept_next(
     listener: std.os.Fd,
     stopping: || -> bool,
@@ -63,14 +65,25 @@ pub fn accept_next(
                 if err.kind is .WouldBlock {
                     continue
                 }
-                failures = failures + 1u64
-                if failures >= ACCEPT_FAILURES_TOLERATED {
+                if is_dead_listener(err) {
                     fail err
                 }
-                std.sys.Clock.sleep(std.time.nanos(STOP_CHECK_NS))
+                failures = failures + 1u64
+                if failures % ACCEPT_FAILURES_BEFORE_PAUSE == 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(STOP_CHECK_NS))
+                }
             }
         }
     }
+}
+
+priv fn is_dead_listener(err: std.sys.IoError) -> bool {
+    for code in [std.os.EBADF, std.os.ENOTSOCK, std.os.ENOSYS] {
+        if err.kind == std.sys.io_of(code, "").kind {
+            return true
+        }
+    }
+    false
 }
 
 /// Serves `fd` until the peer leaves, a limit in `limits` ends it, or the server stops, and closes

@@ -81,12 +81,16 @@ pub fn inventory_client(port: u16, now_ns: u64) -> heme.vascular.VascularClient 
 /// Reserves stock for `order`, carrying the deadline, correlation ID and baggage of `ctx`.
 /// Returns the upstream status and body, or the failure in HEME's common error type.
 ///
+/// `impatient` says that the deadline of `ctx` is the caller's own and shorter than the service
+/// would give. Running out of it is reported as `.Cancelled`, which no breaker counts.
+///
 /// The client is locked for the whole call because it takes the call mutably, so calls to the
 /// inventory go out one at a time, however many orders are in progress.
 pub fn reserve(
     client: std.sync.Shared<std.sync.Mutex<heme.vascular.VascularClient>>,
     ctx: heme.plasma.RequestContext,
     order: ReserveRequest,
+    impatient: bool,
 ) -> Result<(u16, Vec<u8>), heme.core.HemeError> needs { Dial, std.sys.Clock } {
     let call = heme.vascular.OutboundRequest.post("/reserve", std.bytes.of_str(std.json.encode(order)))
         .with_header("Content-Type", "application/json")
@@ -104,7 +108,11 @@ pub fn reserve(
                 let latency_ns = std.sys.Clock.now() - started
                 match reply {
                     .Ok(r) => .Ok(heme.vascular.TransportOutput { status: r.status, body: r.body.clone(), latency_ns })
-                    .Err(.TimedOut) => .Err(heme.vascular.TransportError.timeout("inventory timed out", latency_ns))
+                    .Err(.TimedOut) => .Err(if impatient {
+                        heme.vascular.TransportError { class: .Cancelled, message: "caller's deadline passed", latency_ns }
+                    } else {
+                        heme.vascular.TransportError.timeout("inventory timed out", latency_ns)
+                    })
                     .Err(e) => .Err(heme.vascular.TransportError.unavailable("$e", latency_ns))
                 }
             })

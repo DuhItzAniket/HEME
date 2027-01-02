@@ -70,7 +70,7 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
 ### 5.2 Probes, Header/JSON Screening & Context Extraction (`packages/capillary/src/context.blood`)
 
 - **`pub struct ProbeResponse`** (`@derive(Eq, Show, std.Json)`): `status`, `phase`, `stage`.
-- **`pub struct ExtractedContext`**: `ctx: heme.plasma.RequestContext`, `client_key: str`, `roles: Vec<str>`, `priority: heme.coagulation.PriorityTier`, `traceparent_echo: Option<str>`, `baggage_dropped: u64`.
+- **`pub struct ExtractedContext`**: `ctx: heme.plasma.RequestContext`, `client_key: str`, `roles: Vec<str>`, `priority: heme.coagulation.PriorityTier`, `traceparent_echo: Option<str>`, `baggage_dropped: u64`, `deadline_from_caller: bool` (see section 5.6).
 - **Functions:**
   - `healthz_response(drain, stage) -> http.Response`
   - `readyz_response(drain, cascade) -> http.Response`
@@ -98,15 +98,15 @@ All public symbols match live `blood check` / `blood map packages/capillary` on 
     - `preflight_http(mut gate, req, peer, now_ns, validate_json) -> ExtractedContext fails { CapillaryError }`
     - `authorize_in_ctx(gate, move roles, target) -> str needs { heme.plasma.Ctx } fails { CapillaryError }`
     - `begin_dispatch(mut gate, priority, now_ns) -> DispatchGuard fails { CapillaryError }` / `finish_dispatch(mut gate, move guard, succeeded, observed_rtt_ns, now_ns)` / `cancel_dispatch(mut gate, move guard)`
-    - `breaker_state(gate, id, now_ns) -> Option<heme.platelets.BreakerState>`
+    - `breaker_state(gate, id, now_ns) -> Option<heme.platelets.BreakerState>` / `breaker_stats(gate, id) -> Option<heme.platelets.BreakerStats>` (`.None` until the endpoint was first called), for example to derive a `CascadeSignal` from failure rates
     - `dispatch_protected(mut gate, priority, observed_rtt_ns, now_ns) -> str fails { CapillaryError }` (for simulated hops: it records a success without making a call, so never use it in front of a real upstream)
     - `authorize_egress_in_ctx(gate, move roles, target, raw_url) -> EgressOutcome needs { heme.plasma.Ctx } fails { CapillaryError }`
-- **`pub fn finish_shared_dispatch(gate: Shared<Mutex<CapillaryGate>>, move guard, succeeded, observed_rtt_ns, now_ns)`**: `finish_dispatch` for a gate shared between tasks.
+- **`pub fn finish_shared_dispatch(gate: Shared<Mutex<CapillaryGate>>, move guard, succeeded, observed_rtt_ns, now_ns)`**: `finish_dispatch` for a gate shared between tasks. `cancel_shared_dispatch(gate, move guard)` is `cancel_dispatch` for one.
 
 ### 5.4 Serving Connections (`packages/capillary/src/serve.blood`)
 
 - **`pub struct ServeLimits`**: `http: http.Config` (idle 5 s, stalled request 2 s, write 10 s), `drain_ms = 5_000`.
-- **`accept_next(listener, stopping: || -> bool) -> Option<std.os.Fd> needs { Net, Poll, Clock } fails { std.sys.IoError }`**: the next connection of a non-blocking listener, or `.None` once `stopping()`.
+- **`accept_next(listener, stopping: || -> bool) -> Option<std.os.Fd> needs { Net, Poll, Clock } fails { std.sys.IoError }`**: the next connection of a non-blocking listener, or `.None` once `stopping()`. Connections that vanish before they are taken and shortages of descriptors are waited out, however long they last, because clients can cause both. It fails only if the listener itself is unusable or cannot be polled.
 - **`serve_connection(move fd, router, limits, stopping) needs { http.App, Net, Poll, Clock }`**: serves one connection on the calling task and closes it.
 
 ### 5.5 Who Is Calling, and What Is Believed
@@ -140,6 +140,9 @@ Each registered endpoint has its own circuit breaker, configured by `breaker_cfg
 - `EndpointRegistry.eject` is left to the operator: the gate never restores an endpoint that it did not eject itself.
 - The concurrency limit is shared by all endpoints. A failed call shrinks it, a failed probe does not.
 - Failures count only as they are reported. Call `finish_dispatch` with the real outcome.
+- **A deadline set by the caller is not evidence against the endpoint.** If a call ran out of time and `ExtractedContext.deadline_from_caller` is true (`X-Timeout-Ms` left less than `default_timeout_ns`), settle it with `cancel_dispatch`. Reported as a failure, a few requests with `X-Timeout-Ms: 1` would open the breaker of a healthy endpoint for everybody. The price: an endpoint that hangs is noticed only by callers that grant it the full time. Settle a call that was never sent the same way.
+- `begin_dispatch` looks at every endpoint while it holds the gate, so its cost grows with their number.
+- Do not replace `gate.endpoints` with another registry. Breakers belong to the registrations of the one passed to `CapillaryGate.new`; register and deregister endpoints in it instead.
 
 ---
 
