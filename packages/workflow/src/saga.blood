@@ -1,96 +1,225 @@
-/// LIFO compensating saga engine (`compensate_lifo`, `SagaRunner`, `CompensationReport`)
-/// and `heme.t_reg` concurrency / tenant-quota admission helpers.
+/// LIFO compensating saga engine: the step-at-a-time rollback API on `WorkflowRun`, the
+/// in-memory `compensate_lifo` pass, the durable `compensate_durable` pass, `SagaRunner`, and
+/// `heme.t_reg` concurrency / tenant-quota admission helpers.
 namespace heme.workflow
 
 /// Summary returned when a LIFO saga compensation pass finishes cleanly.
 @derive(Copy, Eq, Show)
 pub struct CompensationReport {
+    /// Steps undone by this pass.
     pub compensated_now: u64
+    /// Steps settled by an earlier, interrupted pass.
     pub skipped_already_compensated: u64
     pub failed: u64
+    /// `Compensated`, or `PartiallyCompensated` if any effect was left standing or in doubt.
     pub final_status: WorkflowStatus
+    /// Steps this pass recorded as having no compensator.
+    pub not_compensatable: u64 = 0u64
 }
 
-priv fn prepare_compensation(mut run: WorkflowRun) fails { WorkflowError } {
+/// One committed step that still has to be undone.
+@derive(Eq, Show)
+pub struct CompensationStep {
+    pub seq: u64
+    pub step_name: str
+    pub output: str
+    /// `output` is only the first part of what the step returned, so an identifier the
+    /// compensator needs may be missing. Look the effect up by `forward_key` instead.
+    pub output_truncated: bool
+    /// Key the forward effect ran under (`StepAttempt.idempotency_key`).
+    pub forward_key: str
+    /// Key for the compensating effect: the same on every attempt, in any process.
+    pub idempotency_key: str
+}
+
+/// What a compensator did about a step.
+@derive(Copy, Eq, Show)
+pub enum CompensationOutcome {
+    /// The effect was undone.
+    Compensated
+    /// There is no way to undo this step; its effect stands.
+    NotCompensatable
+}
+
+/// Starts rolling `run` back, journaling `CompensationStarted` so a resumed run continues the
+/// rollback instead of moving forward. Does nothing if rollback has already been started.
+///
+/// `cause` is recorded for `WorkflowRun.compensation_cause`; a failed step's own class wins.
+pub fn WorkflowRun.begin_compensation(
+    mut run: WorkflowRun,
+    now_ns: u64,
+    cause: heme.core.ErrorClass,
+) fails { WorkflowError } {
     if run.status.is_terminal() {
         fail WorkflowError.WorkflowAlreadyTerminal { status: run.status }
     }
+    // A journal from before `CompensationStarted` may hold settled steps without one.
+    let already_settling = match next_settle_idx(run) {
+        .Some(idx) => idx + 1u64 < run.completed_steps.len()
+        .None => run.completed_steps.len() > 0u64
+    }
+    if run.comp_cause_code is .Some(_) || already_settling {
+        run.status = .Compensating
+        return
+    }
+    let code = match run.failed_error_code {
+        .Some(c) => c.clone()
+        .None => error_class_code(cause)
+    }
+    run.journal.append(.CompensationStarted {
+        started_at_ns: now_ns,
+        cause_code: code.clone(),
+    })?
+    run.comp_cause_code = .Some(code)
     run.status = .Compensating
 }
 
-priv fn record_comp_ok(
+priv fn next_settle_idx(run: WorkflowRun) -> Option<u64> {
+    let n = run.completed_steps.len()
+    for offset in 0u64..n {
+        let idx = (n - 1u64) - offset
+        if !run.completed_steps[idx].compensated {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+/// Most recent committed step not yet undone, or `.None` when rollback can be finished.
+pub fn WorkflowRun.next_compensation(run: WorkflowRun) -> Option<CompensationStep> {
+    let idx = match next_settle_idx(run) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let step = run.completed_steps[idx]
+    let forward_key = step_idempotency_key(run.workflow_id, step.step_name)
+    .Some(CompensationStep {
+        seq: step.seq,
+        step_name: step.step_name.clone(),
+        output: step.output.clone(),
+        output_truncated: step.output_truncated,
+        forward_key: forward_key.clone(),
+        idempotency_key: "$forward_key/undo",
+    })
+}
+
+/// Index of step `seq` if it is the one `next_compensation` returns and rollback has begun.
+priv fn require_next_to_settle(run: WorkflowRun, seq: u64) -> u64 fails { WorkflowError } {
+    if run.status != .Compensating {
+        fail WorkflowError.WorkflowAlreadyTerminal { status: run.status }
+    }
+    match next_settle_idx(run) {
+        .Some(idx) => {
+            if run.completed_steps[idx].seq != seq {
+                fail WorkflowError.NonDeterminismDetected { seq }
+            }
+            idx
+        }
+        .None => fail WorkflowError.NonDeterminismDetected { seq }
+    }
+}
+
+/// Journals the outcome of undoing step `seq`, which must be the one `next_compensation` named.
+/// Persist the run (`commit`) before undoing the next step.
+pub fn WorkflowRun.settle_compensation(
     mut run: WorkflowRun,
-    idx: u64,
+    seq: u64,
+    outcome: CompensationOutcome,
 ) fails { WorkflowError } {
-    let seq = run.completed_steps[idx].seq
+    let idx = require_next_to_settle(run, seq)?
     let step_name = run.completed_steps[idx].step_name.clone()
-    run.journal.append(.CompensationCompleted { seq, step_name })?
+    run.journal.append(match outcome {
+        .Compensated => JournalEvent.CompensationCompleted { seq, step_name }
+        .NotCompensatable => JournalEvent.CompensationSkipped { seq, step_name }
+    })?
     run.completed_steps[idx].compensated = true
 }
 
-priv fn record_comp_err(
+/// Journals that undoing step `seq` failed, and returns the error to report. A retryable `class`
+/// leaves the run `Compensating`, so the pass can be repeated; any other class ends it `Failed`.
+pub fn WorkflowRun.fail_compensation(
     mut run: WorkflowRun,
-    idx: u64,
+    seq: u64,
     now_ns: u64,
     class: heme.core.ErrorClass,
-    compensated_total: u64,
 ) -> WorkflowError {
-    let seq = run.completed_steps[idx].seq
+    match try record_compensation_failure(mut run, seq, now_ns, class) {
+        .Ok(err) => err
+        .Err(err) => err
+    }
+}
+
+priv fn record_compensation_failure(
+    mut run: WorkflowRun,
+    seq: u64,
+    now_ns: u64,
+    class: heme.core.ErrorClass,
+) -> WorkflowError fails { WorkflowError } {
+    let idx = require_next_to_settle(run, seq)?
     let step_name = run.completed_steps[idx].step_name.clone()
-    let err_code = error_class_code(class)
-    let retryable = class.is_retryable()
-    let _ = try {
+    // A pass may be repeated any number of times. Once the journal is nearly full, its failures go
+    // unrecorded, so that there is still room to settle the steps that are left and finish.
+    let to_settle = idx + 1u64
+    if !class.is_retryable() || run.journal.len() + to_settle + 2u64 < MAX_JOURNAL_EVENTS {
         run.journal.append(.CompensationFailed {
             seq,
             step_name: step_name.clone(),
-            error_code: err_code,
+            error_code: error_class_code(class),
         })?
-        if !retryable {
-            run.journal.append(.Finished {
-                status: .Failed,
-                finished_at_ns: now_ns,
-            })?
-        }
-        true
-    } catch {
-        WorkflowError.JournalCorrupt { event_index } => {
-            return WorkflowError.JournalCorrupt { event_index }
-        }
-        WorkflowError.InvalidConfig | WorkflowError.InvalidWorkflowId | WorkflowError.InvalidStepName | WorkflowError.DuplicateStepName | WorkflowError.StepLimitExceeded { .. } | WorkflowError.DeadlineExceeded { .. } | WorkflowError.NonDeterminismDetected { .. } | WorkflowError.StepFailed { .. } | WorkflowError.CompensationFailed { .. } | WorkflowError.WorkflowAlreadyTerminal { .. } | WorkflowError.AdmissionRejected { .. } => false
-    }
-    let remaining = 0u64
-    for j in 0u64..(idx + 1u64) {
-        if !run.completed_steps[j].compensated {
-            remaining = remaining + 1u64
-        }
-    }
-    if retryable {
-        run.status = .Compensating
-    } else {
-        run.status = .Failed
     }
     run.failed_comp_name = .Some(step_name)
+    if !class.is_retryable() {
+        run.journal.append(.Finished { status: .Failed, finished_at_ns: now_ns })?
+        run.status = .Failed
+    }
     WorkflowError.CompensationFailed {
         seq,
-        compensated: compensated_total,
-        failed_remaining: remaining,
+        compensated: run.completed_steps.len() - (idx + 1u64),
+        failed_remaining: idx + 1u64,
     }
 }
 
-priv fn finish_compensated(
+/// Ends a rollback with nothing left to undo, returning the terminal status it recorded:
+/// `Compensated`, or `PartiallyCompensated` if a step had no compensator or is still in doubt.
+///
+/// Fails `NonDeterminismDetected` naming the next step if any is still unsettled.
+pub fn WorkflowRun.finish_compensation(
     mut run: WorkflowRun,
     now_ns: u64,
-) fails { WorkflowError } {
-    run.journal.append(.Finished {
-        status: .Compensated,
-        finished_at_ns: now_ns,
-    })?
-    run.status = .Compensated
+) -> WorkflowStatus fails { WorkflowError } {
+    if run.status != .Compensating {
+        fail WorkflowError.WorkflowAlreadyTerminal { status: run.status }
+    }
+    match next_settle_idx(run) {
+        .Some(idx) => fail WorkflowError.NonDeterminismDetected { seq: run.completed_steps[idx].seq }
+        .None => ()
+    }
+    let evs = run.journal.events()
+    let any_skipped = for i in 0u64..evs.len() {
+        if evs[i] is .CompensationSkipped { .. } {
+            break true
+        }
+    } else { false }
+    let final_status = if any_skipped || run.open_attempt is .Some(_) {
+        WorkflowStatus.PartiallyCompensated
+    } else {
+        WorkflowStatus.Compensated
+    }
+    run.journal.append(.Finished { status: final_status, finished_at_ns: now_ns })?
+    run.status = final_status
+    final_status
 }
 
-/// Walks all completed forward steps in strict reverse (LIFO) order, skipping any step already
-/// marked `CompensationCompleted` in the journal (idempotent recovery after mid-compensation
-/// crashes) and invoking `@inline compensator(step_name, output)` for each uncompensated step.
+/// Undoes all committed forward steps in strict reverse (LIFO) order, skipping any step an
+/// earlier pass already settled, and invoking `compensator(step_name, output)` for the rest.
+///
+/// This pass records its progress in memory only. If the process dies part-way, a run resumed
+/// from the last saved journal undoes every step again. Use `compensate_durable` (or the
+/// step-at-a-time `next_compensation` / `settle_compensation`, saving in between) when repeating
+/// a compensation would do harm.
+///
+/// If a step's output was over the size limit, `output` is only its first part; the
+/// step-at-a-time API and `compensate_durable` say so through `CompensationStep`.
 ///
 /// Zero stored closures (`ADR-0002`): callers dispatch compensation logic by `step_name` inside
 /// the inline callback.
@@ -100,53 +229,119 @@ pub fn compensate_lifo<E: heme.core.ClassifyError>(
     now_ns: u64,
     compensator: (str, str) -> Result<(), E>,
 ) -> Result<CompensationReport, WorkflowError> {
-    try {
-        prepare_compensation(mut run)?
-    } catch {
-        err => return .Err(err)
+    match try run.begin_compensation(now_ns, .Cancelled) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
     }
-
-    let n = run.completed_steps.len()
     let compensated_now = 0u64
-    let skipped = 0u64
-    let offset = 0u64
+    while run.next_compensation() is .Some(step) {
+        match compensator(step.step_name, step.output) {
+            .Ok(()) => ()
+            .Err(domain_err) => {
+                let cls = heme.core.ClassifyError.error_class(domain_err)
+                return .Err(run.fail_compensation(step.seq, now_ns, cls))
+            }
+        }
+        match try run.settle_compensation(step.seq, .Compensated) {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        compensated_now = compensated_now + 1u64
+    }
+    finish_report(mut run, now_ns, compensated_now, 0u64)
+}
 
-    while offset < n {
-        let idx = (n - 1u64) - offset
-        if run.completed_steps[idx].compensated {
-            skipped = skipped + 1u64
-        } else {
-            let sname = run.completed_steps[idx].step_name.clone()
-            let sout = run.completed_steps[idx].output.clone()
-            match compensator(sname, sout) {
-                .Ok(()) => {
-                    try {
-                        record_comp_ok(mut run, idx)?
-                    } catch {
-                        err => return .Err(err)
-                    }
-                    compensated_now = compensated_now + 1u64
-                }
-                .Err(domain_err) => {
-                    let cls = heme.core.ClassifyError.error_class(domain_err)
-                    return .Err(record_comp_err(mut run, idx, now_ns, cls, compensated_now + skipped))
+priv fn finish_report(
+    mut run: WorkflowRun,
+    now_ns: u64,
+    compensated_now: u64,
+    not_compensatable: u64,
+) -> Result<CompensationReport, WorkflowError> {
+    match try run.finish_compensation(now_ns) {
+        .Ok(final_status) => .Ok(CompensationReport {
+            compensated_now,
+            skipped_already_compensated: run.completed_steps.len() - (compensated_now + not_compensatable),
+            failed: 0u64,
+            final_status,
+            not_compensatable,
+        })
+        .Err(err) => .Err(err)
+    }
+}
+
+/// `compensate_lifo` that commits through `JournalWriter` after every step, so a crash repeats
+/// at most the one compensation whose outcome was not yet stored.
+///
+/// The start of the rollback is committed before the first compensator runs: a resumed run is
+/// `Compensating` and must call this again, and cannot continue forward. Compensators run at
+/// least once; pass `CompensationStep.idempotency_key` to the dependency, or make them safe to
+/// repeat. Two processes rolling the same run back at once can both undo the same step before
+/// one of them fails with `JournalConflict`.
+///
+/// After `JournalUnavailable` the same call may be repeated: it stores what this run has already
+/// undone and goes on from there.
+pub fn compensate_durable<E: heme.core.ClassifyError>(
+    mut run: WorkflowRun,
+    now_ns: u64,
+    cause: heme.core.ErrorClass,
+    compensator: (CompensationStep) -> Result<CompensationOutcome, E>,
+) -> Result<CompensationReport, WorkflowError> needs { JournalWriter } {
+    if run.outcome_unreported && (run.status == .Compensated || run.status == .PartiallyCompensated) {
+        return commit_end(mut run, .Ok(CompensationReport {
+            compensated_now: 0u64,
+            skipped_already_compensated: run.completed_steps.len(),
+            failed: 0u64,
+            final_status: run.status,
+        }))
+    }
+    match try run.begin_compensation(now_ns, cause) {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    let compensated_now = 0u64
+    let not_compensatable = 0u64
+    while run.next_compensation() is .Some(step) {
+        match try run.commit() {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        let outcome = match compensator(step) {
+            .Ok(o) => o
+            .Err(domain_err) => {
+                let cls = heme.core.ClassifyError.error_class(domain_err)
+                let report = run.fail_compensation(step.seq, now_ns, cls)
+                return match try run.commit() {
+                    .Ok(_) => .Err(report)
+                    .Err(err) => .Err(err)
                 }
             }
         }
-        offset = offset + 1u64
+        match try run.settle_compensation(step.seq, outcome) {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        match outcome {
+            .Compensated => { compensated_now = compensated_now + 1u64 }
+            .NotCompensatable => { not_compensatable = not_compensatable + 1u64 }
+        }
     }
+    let report = finish_report(mut run, now_ns, compensated_now, not_compensatable)
+    commit_end(mut run, report)
+}
 
-    try {
-        finish_compensated(mut run, now_ns)?
-    } catch {
-        err => return .Err(err)
+/// Commits the end of a rollback, remembering it as unreported if the store refuses it.
+priv fn commit_end(
+    mut run: WorkflowRun,
+    report: Result<CompensationReport, WorkflowError>,
+) -> Result<CompensationReport, WorkflowError> needs { JournalWriter } {
+    run.outcome_unreported = true
+    match try run.commit() {
+        .Ok(_) => {
+            run.outcome_unreported = false
+            report
+        }
+        .Err(err) => .Err(err)
     }
-    .Ok(CompensationReport {
-        compensated_now,
-        skipped_already_compensated: skipped,
-        failed: 0u64,
-        final_status: .Compensated,
-    })
 }
 
 /// Configured saga runner factory pairing validated `WorkflowConfig` and SipHash key with
@@ -177,6 +372,15 @@ pub fn SagaRunner.start(
     started_at_ns: u64,
 ) -> WorkflowRun fails { WorkflowError } {
     WorkflowRun.new(workflow_id, runner.cfg, runner.key, started_at_ns)?
+}
+
+/// Opens `workflow_id` durably: see `WorkflowRun.open_durable`.
+pub fn SagaRunner.open_durable(
+    runner: SagaRunner,
+    workflow_id: str,
+    now_ns: u64,
+) -> WorkflowRun needs { JournalStore, JournalWriter } fails { WorkflowError } {
+    WorkflowRun.open_durable(workflow_id, runner.cfg, runner.key, now_ns)?
 }
 
 /// Resumes a `WorkflowRun` from a persisted `WorkflowJournal`.

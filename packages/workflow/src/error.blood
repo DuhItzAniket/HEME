@@ -1,11 +1,12 @@
 /// Deterministic event-sourced durable workflow and LIFO compensating saga engine for
 /// Project HEME (`namespace heme.workflow`).
 ///
-/// Plain-English summary: executes multi-step durable workflows backed by an append-only
-/// `WorkflowJournal` and `service JournalStore`, replaying committed step outputs without
-/// re-executing side effects after crashes, detecting mutated step order (`NonDeterminismDetected`),
-/// rolling back completed steps in strict reverse (LIFO) order with idempotent crash recovery,
-/// enforcing `heme.plasma` deadlines, and integrating `heme.t_reg` admission control.
+/// Plain-English summary: executes multi-step workflows over an append-only `WorkflowJournal`.
+/// The `*_durable` functions commit every state change through `service JournalWriter` before
+/// returning, so a restarted process replays stored outcomes, continues an interrupted rollback in
+/// reverse (LIFO) order, and repeats at most the one effect whose outcome was not yet stored, under
+/// a stable idempotency key. Also detects changed step order (`NonDeterminismDetected`), enforces
+/// `heme.plasma` deadlines, and integrates `heme.t_reg` admission control.
 /// Plain technical name per `NAMING_RATIONALE.md` §2.
 namespace heme.workflow
 
@@ -15,14 +16,20 @@ pub const MAX_STEPS: u64 = 256u64
 /// Maximum allowed byte length of a validated workflow identifier (`128` ASCII bytes).
 pub const MAX_WORKFLOW_ID_BYTES: u64 = 128u64
 
-/// Maximum allowed byte length of a validated workflow step name (`64` ASCII bytes).
-pub const MAX_STEP_NAME_BYTES: u64 = 64u64
+/// Maximum allowed byte length of a validated workflow step name (`128` ASCII bytes).
+pub const MAX_STEP_NAME_BYTES: u64 = 128u64
 
 /// Maximum allowed byte length of a single journaled step output (`64 KiB`).
 pub const MAX_OUTPUT_BYTES: u64 = 65_536u64
 
 /// Maximum number of `JournalEvent` records permitted in a single workflow journal (`4_096`).
 pub const MAX_JOURNAL_EVENTS: u64 = 4_096u64
+
+/// Maximum allowed byte length of a single `JournalEvent.ValueRecorded` value (`256 KiB`).
+pub const MAX_RECORDED_VALUE_BYTES: u64 = 262_144u64
+
+/// Maximum number of attempts `execute_step_durable` makes for one step in one call.
+pub const MAX_STEP_ATTEMPTS: u64 = 64u64
 
 /// Maximum number of workflows stored in `JournalStore.InMemory` (`4_096`, HashDoS/OOM ceiling).
 pub const MAX_STORE_WORKFLOWS: u64 = 4_096u64
@@ -34,14 +41,19 @@ pub enum WorkflowStatus {
     Running
     Compensating
     Completed
+    /// Every committed step was undone.
     Compensated
+    /// The rollback pass finished, but at least one committed step had no compensator or one
+    /// step was still in doubt (started, never confirmed). Needs manual reconciliation.
+    PartiallyCompensated
     Failed
 }
 
-/// Returns `true` iff `s` is a terminal workflow state (`Completed`, `Compensated`, or `Failed`).
+/// Returns `true` iff `s` is a terminal workflow state (`Completed`, `Compensated`,
+/// `PartiallyCompensated`, or `Failed`).
 pub fn WorkflowStatus.is_terminal(s: WorkflowStatus) -> bool {
     match s {
-        .Completed | .Compensated | .Failed => true
+        .Completed | .Compensated | .PartiallyCompensated | .Failed => true
         .Pending | .Running | .Compensating => false
     }
 }
@@ -65,6 +77,14 @@ pub enum WorkflowError {
     StepFailed { seq: u64, class: heme.core.ErrorClass }
     CompensationFailed { seq: u64, compensated: u64, failed_remaining: u64 }
     JournalCorrupt { event_index: u64 }
+    /// The store holds `actual_len` events where the writer expected `expected_len`: another
+    /// writer got there first, or the workflow id is already in use. Reload before continuing.
+    JournalConflict { expected_len: u64, actual_len: u64 }
+    /// The journal store could not complete an operation. After a failed write the outcome is
+    /// unknown until the journal is loaded again.
+    JournalUnavailable { class: heme.core.ErrorClass }
+    /// No room is left in the journal for another step and its compensation.
+    JournalFull { max_events: u64 }
     WorkflowAlreadyTerminal { status: WorkflowStatus }
     AdmissionRejected { cause: heme.t_reg.TregError }
 }
@@ -73,11 +93,12 @@ impl heme.core.ClassifyError for WorkflowError {
     fn error_class(e: WorkflowError) -> heme.core.ErrorClass {
         match e {
             .InvalidConfig | .InvalidWorkflowId | .InvalidStepName | .DuplicateStepName => .InvalidInput
-            .StepLimitExceeded { .. } => .BudgetExceeded
+            .StepLimitExceeded { .. } | .JournalFull { .. } => .BudgetExceeded
             .DeadlineExceeded { .. } => .Timeout
             .NonDeterminismDetected { .. } | .CompensationFailed { .. } | .JournalCorrupt { .. } => .Internal
             .StepFailed { class, .. } => class
-            .WorkflowAlreadyTerminal { .. } => .Conflict
+            .JournalUnavailable { class } => class
+            .WorkflowAlreadyTerminal { .. } | .JournalConflict { .. } => .Conflict
             .AdmissionRejected { cause } => heme.core.ClassifyError.error_class(cause)
         }
     }
@@ -96,6 +117,9 @@ pub fn WorkflowError.code(e: WorkflowError) -> str {
         .StepFailed { .. } => "WF_STEP_FAILED"
         .CompensationFailed { .. } => "WF_COMPENSATION_FAILED"
         .JournalCorrupt { .. } => "WF_JOURNAL_CORRUPT"
+        .JournalConflict { .. } => "WF_JOURNAL_CONFLICT"
+        .JournalUnavailable { .. } => "WF_JOURNAL_UNAVAILABLE"
+        .JournalFull { .. } => "WF_JOURNAL_FULL"
         .WorkflowAlreadyTerminal { .. } => "WF_ALREADY_TERMINAL"
         .AdmissionRejected { .. } => "WF_ADMISSION_REJECTED"
     }
@@ -170,29 +194,30 @@ priv fn is_safe_ident_byte(b: u8) -> bool {
         || b == '-'
 }
 
-/// Validates a workflow identifier (`1..=128` safe ASCII bytes `[A-Za-z0-9._:-]`).
-pub fn validate_workflow_id(workflow_id: str) fails { WorkflowError } {
-    let n = workflow_id.len()
-    if n == 0u64 || n > MAX_WORKFLOW_ID_BYTES {
-        fail WorkflowError.InvalidWorkflowId
+priv fn is_safe_ident(s: str, max_bytes: u64) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > max_bytes {
+        return false
     }
     for i in 0u64..n {
-        if !is_safe_ident_byte(workflow_id.byte(i)) {
-            fail WorkflowError.InvalidWorkflowId
+        if !is_safe_ident_byte(s.byte(i)) {
+            return false
         }
+    }
+    true
+}
+
+/// Validates a workflow identifier (`1..=128` safe ASCII bytes `[A-Za-z0-9._:-]`).
+pub fn validate_workflow_id(workflow_id: str) fails { WorkflowError } {
+    if !is_safe_ident(workflow_id, MAX_WORKFLOW_ID_BYTES) {
+        fail WorkflowError.InvalidWorkflowId
     }
 }
 
-/// Validates a workflow step name (`1..=64` safe ASCII bytes `[A-Za-z0-9._:-]`).
+/// Validates a workflow step name (`1..=128` safe ASCII bytes `[A-Za-z0-9._:-]`).
 pub fn validate_step_name(step_name: str) fails { WorkflowError } {
-    let n = step_name.len()
-    if n == 0u64 || n > MAX_STEP_NAME_BYTES {
+    if !is_safe_ident(step_name, MAX_STEP_NAME_BYTES) {
         fail WorkflowError.InvalidStepName
-    }
-    for i in 0u64..n {
-        if !is_safe_ident_byte(step_name.byte(i)) {
-            fail WorkflowError.InvalidStepName
-        }
     }
 }
 

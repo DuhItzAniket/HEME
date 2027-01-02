@@ -263,7 +263,7 @@ priv fn build_bench_workflow_journal() -> Option<heme.workflow.WorkflowJournal> 
         j.append(.StepCompleted { seq: 4u64, step_name: "step_4", output: "out-4" })?
         .Some(j)
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => .None
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => .None
     }
 }
 
@@ -276,7 +276,7 @@ priv fn step_workflow_replay_4(
     let run = try {
         heme.workflow.WorkflowRun.resume(journal.clone(), cfg, key)?
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => return 0u64
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => return 0u64
     }
     let names: [str; 4] = ["step_1", "step_2", "step_3", "step_4"]
     let total_len: u64 = 0u64

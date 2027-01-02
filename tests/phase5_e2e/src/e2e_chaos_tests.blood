@@ -672,7 +672,7 @@ test "e2e_chaos scenario 4: crash-resume workflow replay under QuotaGovernor Ten
         run1.checkpoint_to(mut store)?
         true
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
     }
     let settled = gov.complete_with_actual(move lease1, 20u64)
     assert saved_ok && settled == 20u64
@@ -707,7 +707,7 @@ test "e2e_chaos scenario 4: crash-resume workflow replay under QuotaGovernor Ten
         run2.complete(550u64)?
         true
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
     }
     gov.complete(move lease2)
 

@@ -49,6 +49,12 @@ pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 16_384
 /// Default importance score in basis points (`5_000` = `50.00%`).
 pub const DEFAULT_IMPORTANCE_BPS: u64 = 5_000
 
+/// Most value bytes one token can stand for when a caller supplies its own token count.
+///
+/// Real tokenizers average about four bytes a token and rarely pass sixteen, so this refuses
+/// counts that would let large entries slip under a token budget without refusing accurate ones.
+pub const MAX_BYTES_PER_TOKEN: u64 = 16
+
 /// Zero-allocation, secret-free failure taxonomy returned by `heme.memory`.
 @derive(Copy, Eq, Show)
 pub enum MemoryError {
@@ -58,6 +64,14 @@ pub enum MemoryError {
     InvalidTenant
     /// Memory entry key is empty, exceeds `MAX_KEY_BYTES`, or contains unsafe bytes.
     InvalidKey
+    /// Plaintext write under a key that names a credential (`is_sensitive_memory_key`). Use
+    /// `put_redacted`, or `PutOptions.allow_sensitive_key` if the value is not a secret.
+    SensitiveKey
+    /// `PutOptions.with_tokens` gave fewer tokens than the value can hold (`MAX_BYTES_PER_TOKEN`).
+    TokenEstimateTooLow { min: u64, given: u64 }
+    /// Under `LowestImportance`, making room would evict an entry more important than the new one.
+    /// The write needs an importance of at least `needed_bps`.
+    InsufficientImportance { incoming_bps: u64, needed_bps: u64 }
     /// Single entry byte footprint (`key + value`) exceeds `max_entry_bytes` (or tenant byte ceiling in strict mode).
     EntryTooLarge { max: u64, actual: u64 }
     /// Entry token estimate exceeds `max_tokens_per_tenant` (or remaining budget in strict mode).
@@ -77,8 +91,8 @@ pub enum MemoryError {
 impl heme.core.ClassifyError for MemoryError {
     fn error_class(e: MemoryError) -> heme.core.ErrorClass {
         match e {
-            .InvalidConfig | .InvalidTenant | .InvalidKey => .InvalidInput
-            .EntryTooLarge { .. } | .TokenBudgetExceeded { .. } | .TenantLimitExceeded { .. } | .NamespaceFull { .. } => .BudgetExceeded
+            .InvalidConfig | .InvalidTenant | .InvalidKey | .SensitiveKey | .TokenEstimateTooLow { .. } => .InvalidInput
+            .InsufficientImportance { .. } | .EntryTooLarge { .. } | .TokenBudgetExceeded { .. } | .TenantLimitExceeded { .. } | .NamespaceFull { .. } => .BudgetExceeded
             .NotFound | .Expired { .. } => .NotFound
             .CrossTenantDenied => .Forbidden
         }
@@ -91,6 +105,9 @@ pub fn MemoryError.code(e: MemoryError) -> str {
         .InvalidConfig => "MEMORY_INVALID_CONFIG"
         .InvalidTenant => "MEMORY_INVALID_TENANT"
         .InvalidKey => "MEMORY_INVALID_KEY"
+        .SensitiveKey => "MEMORY_SENSITIVE_KEY"
+        .TokenEstimateTooLow { .. } => "MEMORY_TOKEN_ESTIMATE_TOO_LOW"
+        .InsufficientImportance { .. } => "MEMORY_INSUFFICIENT_IMPORTANCE"
         .EntryTooLarge { .. } => "MEMORY_ENTRY_TOO_LARGE"
         .TokenBudgetExceeded { .. } => "MEMORY_TOKEN_BUDGET_EXCEEDED"
         .TenantLimitExceeded { .. } => "MEMORY_TENANT_LIMIT_EXCEEDED"
@@ -136,7 +153,8 @@ pub enum EvictionPolicy {
     Fifo
     /// Evicts the least-recently accessed entry (`last_accessed_ns`, then access sequence, then key).
     Lru
-    /// Evicts the lowest-importance entry (`importance_bps`, then LRU timestamp/sequence, then key).
+    /// Evicts the lowest-importance entry (`importance_bps`, then LRU timestamp/sequence, then key),
+    /// and refuses a new entry rather than evict one more important than it.
     LowestImportance
 }
 

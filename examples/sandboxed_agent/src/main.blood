@@ -92,6 +92,11 @@ priv fn setup_tools(key: std.crypto.SipKey) -> heme.agent.ToolRegistry fails { A
         | heme.agent.AgentError.ToolCapabilityDenied
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.DirectiveTooLarge { .. }
+        | heme.agent.AgentError.ReplayDiverged { .. }
+        | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.WorkflowStepLimit { .. }
+        | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
         | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => {
@@ -215,6 +220,9 @@ priv fn make_wf(key: std.crypto.SipKey, id: str) -> heme.workflow.WorkflowRun fa
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
         | heme.workflow.WorkflowError.AdmissionRejected => {
             fail AgentDemoError { scenario: "setup", detail: "workflow setup failed" }
@@ -415,6 +423,9 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
         | heme.workflow.WorkflowError.AdmissionRejected => {
             fail AgentDemoError { scenario: "replay", detail: "failed to resume journal" }
