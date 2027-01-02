@@ -26,9 +26,9 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 | **Phase 5** | End-to-End Integrated Applications, Chaos E2E & Benchmark Maturity | **Complete & Merged (PR #4)** | Merged `cfc1f8c` w/ 100% green Linux + Windows CI (`204/204` tests, 4/4 runnable examples incl. 13-pkg `event_pipeline` & official `pkg/http` `http_service`, `tests/phase5_e2e`) & **31/31** clean-Clang Linux benchmarks (`52951840503`) |
 | **Phase 6** | Security Orchestration, Sandboxed AI Agent & Memory Infrastructure | **Core Merged (PR #5)** | Merged `3313d40` w/ 100% green Linux + Windows CI (`236/236` tests, 108/108 10-pkg pure VM): 4 pure `caps: []` libraries (`macrophage`, `complement`, `memory`, `agent`), 5th runnable example `examples/sandboxed_agent`, `THREAT_MODEL_AGENT.md` & published 31/31 benchmarks; adaptive multi-node extensions (`homeostasis`, `spleen`, `dendritic`, `nk`, `rag`) deferred |
 | **Wave 5** | Official Blood Adapters, CRC-32 LUT, Phase 6 Benchmarks & Visual Brand Overhaul | **Complete & Merged (PRs #6 & #7)** | Merged `3940618` (PR #6) & `a47c957` (PR #7) w/ **43/43** clean-Clang Linux benchmarks + 6 release ELF/Wasm32 sizes (`52994651378`, **2.50×** CRC-32 LUT speedup): `capillary`, `antibody`, `mcp`, `observability`, `http_service` refactor (`1,165 -> 625 LOC`), `phase6_bench`, `THREAT_MODEL_AUTH_MCP.md`, `heme-banner.svg`, `README.md` overhaul & GitHub metadata |
-| **Wave 6** | Independent Red-Team Security, Systems & Black-Box Audit Remediation | **Complete & Merged (PR #8)** | Merged `b81a40c` w/ 100% green CI (`Security` `53018341526`, `CI` `53018341489`): `BUG-0004`–`BUG-0023` resolved across all 21 libraries + stateful Blood lexer `verify_workspace.py`, permanent `tests/blackbox_audit`, `311/311` tests, external `blackbox-qa` `32/49 -> 49/49` passing |
+| **Wave 6** | AI red-team Security, Systems & Black-Box Audit Remediation | **Complete & Merged (PR #8)** | Merged `b81a40c` w/ 100% green CI (`Security` `53018341526`, `CI` `53018341489`): `BUG-0004`–`BUG-0023` resolved across all 21 libraries + stateful Blood lexer `verify_workspace.py`, permanent `tests/blackbox_audit`, `311/311` tests, external `blackbox-qa` `32/49 -> 49/49` passing |
 | **Wave 7** | 25/25 Architecture Completion (`config`, `vascular`, `ai`, `test`) & Static Docs Site | **Pre-Gate (`feat/wave7-complete-ecosystem`)** | Delivered final 4 libraries (`config`, `vascular`, `ai`, `test` — **25/25** architecture libraries, **18/25** strictly `caps: []`), extended `tests/blackbox_audit` (14/14), `BUG-0024`–`BUG-0026` black-box hardening, Blood-palette static docs site (`site/` + `tools/build_docs_site.py --check`), **36 packages / `349/349` tests / `144/144` 12-pkg pure VM**; PR #9 next |
-| **Phase 7** | Ecosystem Maturity, Release Readiness & `1.0` Alignment | **5/5 Workflows Live Verified on `main`** | All **5/5** GitHub Actions workflows verified live green on `main` (`ci.yml`, `security.yml`, `release-validation.yml`, `compatibility.yml`, `benchmarks.yml`); independent security audit & Blood `1.0` SemVer stability track upstream Blood `1.0` |
+| **Phase 7** | Ecosystem Maturity, Release Readiness & `1.0` Alignment | **5/5 Workflows Live Verified on `main`** | All **5/5** GitHub Actions workflows verified live green on `main` (`ci.yml`, `security.yml`, `release-validation.yml`, `compatibility.yml`, `benchmarks.yml`); AI security audit & Blood `1.0` SemVer stability track upstream Blood `1.0` |
 
 ---
 
@@ -54,7 +54,7 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 - [x] `VISION.md`, `ROADMAP.md`, `ARCHITECTURE.md`, `docs/architecture/MODULE_SPECS.md`, `docs/architecture/DEPENDENCY_GRAPH.md`, `docs/decisions/README.md`, and `ADR-0001` through `ADR-0008` are complete and mutually consistent.
 - [x] Zero invented Blood syntax in any spec or ADR (100% verified against `blood 0.0.28` probe and `BLOOD_LANGUAGE_AUDIT.md`: zero `dyn Trait`, zero Rule 15 stored capturing closures, pure `trait`/`impl`, zero `Blood.toml` regressions).
 - [x] Dependency DAG is provably acyclic (`Layer 0 -> Layer 1 -> Layer 2 -> Layer 3`) with `caps: []` and `allow_ffi: false` enforced on every pure core package.
-- [x] Independent `@verifier` audit passes with 0 open defects.
+- [x] AI `verifier` audit passes with 0 open defects.
 
 ---
 
@@ -71,7 +71,7 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 **Measurable Exit Criteria:**
 - [x] `blood check`, `blood lint` (`0` findings), `blood test --engine vm` (5/5), `blood test --engine native` (5/5), `blood test --guard` (5/5), `blood build --dev`, and `blood build --target wasm32-wasip1` (`26,969` B) pass with exit code `0` across the HEME workspace on Windows x86_64 with zero stray artifacts.
 - [x] Zero `std.Unsafe`, zero unaudited production crypto deps, zero circular workspace dependencies, explicit `caps` ceilings, 219 relative Markdown links, and secret hygiene verified automatically via `python tools/verify_workspace.py --strict-security` and `scripts/check_all.ps1`.
-- [x] Independent `@verifier` audit passed (0 open defects) and live GitHub Actions CI passed 100% green (`Security` run `52929650615`, `CI` Linux + Windows run `52929650683`) prior to merging PR #1 (`4372240`) into `main`.
+- [x] AI `verifier` audit passed (0 open defects) and live GitHub Actions CI passed 100% green (`Security` run `52929650615`, `CI` Linux + Windows run `52929650683`) prior to merging PR #1 (`4372240`) into `main`.
 
 ---
 
@@ -125,7 +125,7 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 - [x] Waves 4A–4C packages (`cytokine`, `chemokine`, `t_reg`, `immune`, `neutrophil`, `workflow`, `rbc`, `coagulation`) + `benchmarks/phase4_bench` pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/native/`--guard`), 7-pkg pure VM (**84/84**), and `verify_workspace.py --strict-security` (**18 workspace packages, `193/193` tests**).
 - [x] **Compile-Time Determinism & Replay Gate (`heme.workflow`):** `packages/workflow` enforces pure `caps: []` (forbidding ambient `Clock`/`Random`/`Net`/`Fs` at compile time via Blood's `needs` effect row and manifest ceiling) and passes crash-replay, `NonDeterminismDetected`, and idempotent LIFO saga tests (`13/13` VM/native/guard).
 - [x] **Domain C Policy & Perimeter Security Gate (`heme.immune`, `heme.neutrophil`):** `THREAT_MODEL_IMMUNE.md` (`INV-IMM-01..08`, `INV-NEU-01..08`, `ADV-IMM-01..06`, `ADV-NEU-01..06`), `require_audited_crypto` rejection of `.UnauditedTestOnly`, and `BUG-0003` hardening verified (`#120`).
-- [x] **Phase 4 PR #3 CI & Clean-Clang Linux Benchmark Gate:** Independent `@verifier` Wave 4C sign-off (`#132`), PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) 100% green Linux + Windows GitHub Actions CI (`Security` `52947442383`, `CI` `52947442339`) merged to `main` (`d3d3ec1`), and authoritative clean-Clang Linux `benchmarks.yml` Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) capturing **27/27** Phase 3 + Phase 4 benchmarks published in `docs/performance/RESULTS.md` & 6 package guides §9.
+- [x] **Phase 4 PR #3 CI & Clean-Clang Linux Benchmark Gate:** AI `verifier` Wave 4C sign-off (`#132`), PR [`#3`](https://github.com/DuhItzAniket/HEME/pull/3) 100% green Linux + Windows GitHub Actions CI (`Security` `52947442383`, `CI` `52947442339`) merged to `main` (`d3d3ec1`), and authoritative clean-Clang Linux `benchmarks.yml` Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) capturing **27/27** Phase 3 + Phase 4 benchmarks published in `docs/performance/RESULTS.md` & 6 package guides §9.
 - [x] **Wave 4D Complete (100% of 25 Architecture Libraries Shipped):** `heme.capillary`, `heme.antibody`, `heme.mcp`, and `heme.observability` merged in Wave 5 (PR #6 `3940618`); `heme.config`, `heme.vascular`, `heme.ai`, and `heme.test` delivered in Wave 7 (`feat/wave7-complete-ecosystem`, 15 locked pure-Blood deps in `package.lock`, registered in `DEPENDENCY_AUDIT.md`).
 
 ---
@@ -142,7 +142,7 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 
 **Measurable Exit Criteria:**
 - [x] `examples/event_pipeline` (13 libs, 4/4 tests), `examples/http_service` (official `pkg/http`, 3/3 tests), `tests/phase5_e2e` (4/4 chaos tests), and expanded `benchmarks/phase4_bench` (4/4 tests, 18 benchmarks) build cleanly (`--dev`), pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), and execute deterministically with zero `sleep()` and zero leaked linear leases.
-- [x] Unified 21-package verification (`scripts/check_all.*` 11/11 across all 4 examples + `DEPENDENCY_AUDIT.md` `http` lock registration), independent `@verifier` Phase 5 sign-off (`#154`), PR [`#4`](https://github.com/DuhItzAniket/HEME/pull/4) 100% green Linux + Windows GitHub Actions CI (`Security` `52951332858`, `CI` `52951332897`) merged to `main` (`cfc1f8c`), and post-PR #4 clean-Clang Linux `benchmarks.yml` Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) capturing all **31/31** benchmarks published in `docs/performance/RESULTS.md` & `docs/packages/{rbc,coagulation}.md` §9.
+- [x] Unified 21-package verification (`scripts/check_all.*` 11/11 across all 4 examples + `DEPENDENCY_AUDIT.md` `http` lock registration), AI `verifier` Phase 5 sign-off (`#154`), PR [`#4`](https://github.com/DuhItzAniket/HEME/pull/4) 100% green Linux + Windows GitHub Actions CI (`Security` `52951332858`, `CI` `52951332897`) merged to `main` (`cfc1f8c`), and post-PR #4 clean-Clang Linux `benchmarks.yml` Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) capturing all **31/31** benchmarks published in `docs/performance/RESULTS.md` & `docs/packages/{rbc,coagulation}.md` §9.
 - [ ] Future Networked AI Gateway Extension: integrate `heme.ai` (networked LLM provider clients) alongside `heme.agent`, `heme.memory`, `heme.mcp`, `heme.capillary`, and `heme.observability` once `heme.ai` lands.
 
 ---
@@ -166,7 +166,7 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 **Measurable Exit Criteria:**
 - [x] `heme.macrophage` (7/7), `heme.complement` (5/5), `heme.memory` (12/12), `heme.agent` (7/7), and `examples/sandboxed_agent` (1/1) pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), 10-pkg pure VM (**108/108**), and `verify_workspace.py --strict-security` (**26 packages, `236/236` tests**).
 - [x] `docs/security/THREAT_MODEL_AGENT.md` and adversarial suites (`ADV-AGT-01..06`, `ADV-MEM-01..04`, `ADV-MAC-01..03`, `ADV-CMP-01..03`) verified cleanly with zero `sleep()`, zero FFI, and zero `std.Unsafe`.
-- [x] Unified 26-package commit, independent `@verifier` Phase 6/7 gate, PR [`#5`](https://github.com/DuhItzAniket/HEME/pull/5) 100% green Linux + Windows GitHub Actions CI (`ci.yml` `52954961953`, `security.yml` `52954961898` / `52955469591`) merged to `main` (`3313d40`), and live execution of `.github/workflows/release-validation.yml` (`52955482021`) & `.github/workflows/compatibility.yml` (`52955486159`) on merged `main` (proving all 5/5 workflows in `.github/workflows/` live).
+- [x] Unified 26-package commit, AI `verifier` Phase 6/7 gate, PR [`#5`](https://github.com/DuhItzAniket/HEME/pull/5) 100% green Linux + Windows GitHub Actions CI (`ci.yml` `52954961953`, `security.yml` `52954961898` / `52955469591`) merged to `main` (`3313d40`), and live execution of `.github/workflows/release-validation.yml` (`52955482021`) & `.github/workflows/compatibility.yml` (`52955486159`) on merged `main` (proving all 5/5 workflows in `.github/workflows/` live).
 - [ ] Deferred multi-node/adaptive modules (`homeostasis`, `spleen`, `dendritic`, `nk`, `rag`) promoted only after ADR review; `heme.nk` ships ONLY after audited mTLS attestation is verified and registered in `DEPENDENCY_AUDIT.md`.
 
 ---
@@ -187,14 +187,14 @@ What follows is the plan and log of the phases up to 2027-01-01, kept as written
 **Measurable Exit Criteria (All Met & Verified):**
 - [x] `heme.capillary` (3/3), `heme.antibody` (9/9 VM), `heme.mcp` (9/9), `heme.observability` (7/7), updated `heme.rbc` (9/9 VM), refactored `examples/http_service` (3/3), and `benchmarks/phase6_bench` (3/3, 12 `bench_*`) pass `blood check`, `blood lint` (`0` findings), `blood test` (auto/`--engine native`/`--guard`), 11-pkg pure VM (**118/118**), and `verify_workspace.py --strict-security` (**31 packages, `268/268` tests**, 12 locked pure-Blood deps, `0` new `workspace.blood` `grants`).
 - [x] `docs/security/THREAT_MODEL_AUTH_MCP.md`, `docs/assets/heme-banner.svg` (valid XML, Blood palette), zero-slop `README.md`, and 31-package living docs pass programmatic and link validation with `0` defects.
-- [x] Unified 31-package commit (`187063d`), CI 11-pkg pure-VM & binary-size tracking updates, independent `@verifier` Wave 5 gate (`#210`), and PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) 100% green Linux + Windows GitHub Actions CI (`Security` `52993860148`, `CI` `52993860191`) merged to `main` (`3940618`).
+- [x] Unified 31-package commit (`187063d`), CI 11-pkg pure-VM & binary-size tracking updates, AI `verifier` Wave 5 gate (`#210`), and PR [`#6`](https://github.com/DuhItzAniket/HEME/pull/6) 100% green Linux + Windows GitHub Actions CI (`Security` `52993860148`, `CI` `52993860191`) merged to `main` (`3940618`).
 - [x] Post-PR #6 clean-Clang Linux `benchmarks.yml` Run [`52994651378`](https://github.com/DuhItzAniket/HEME/actions/runs/52994651378) captured all **43/43** benchmarks (incl. **2.50×** `heme.rbc` LUT speedup & all 12 `phase6_bench` benchmarks) + 6 release ELF / `wasm32-wasip1` binary sizes, published and merged via PR [`#7`](https://github.com/DuhItzAniket/HEME/pull/7) (`a47c957`).
 
 ---
 
-## Wave 6 — Independent Red-Team Audit & Remediation (`COMPLETE & MERGED — PR #8 b81a40c`)
+## Wave 6 — AI red-team Audit & Remediation (`COMPLETE & MERGED — PR #8 b81a40c`)
 
-**Scope:** Conduct three independent cold-start read-only audits (`core-reviewer`, `sec-reviewer`, `blackbox-tester`), remediate every confirmed crash, security bypass, RFC/contract defect, and policy-gate loophole (`BUG-0004`–`BUG-0023`), and add a permanent workspace black-box regression suite (`tests/blackbox_audit`).
+**Scope:** Conduct three AI cold-start read-only audits (`core-reviewer`, `sec-reviewer`, `blackbox-tester`), remediate every confirmed crash, security bypass, RFC/contract defect, and policy-gate loophole (`BUG-0004`–`BUG-0023`), and add a permanent workspace black-box regression suite (`tests/blackbox_audit`).
 
 **Measurable Exit Criteria (All Met & Verified):**
 - [x] Remediated `BUG-0004`–`BUG-0023` across all 21 libraries + overhauled `tools/verify_workspace.py` with a stateful Blood lexer, `grants:` audit, structural `package.lock` parser, and all-UTF-8 secret scan (`24/24` self-tests).
