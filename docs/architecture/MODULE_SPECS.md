@@ -1,6 +1,6 @@
 # Project HEME — Module Engineering Specifications
 
-> **Status:** Phase 1 Normative Module Contracts (`2026-12-31`)  
+> **Status:** Phase 1 design record (`2026-12-31`), **not a description of the current code**. It was written before implementation and the libraries have since changed: names, limits, dependencies, `caps`, and some whole features differ. Examples: `heme.observability` has no OTLP bootstrap or `flush()`, `MAX_BAGGAGE_ENTRIES` is 64, and `FsScope` has no `allow_symlinks`. Read [docs/packages](../packages/README.md) for what exists; read this file for why it was planned.  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (all manifests, namespaces, types, effects, and method signatures strictly verified against live `v0.0.28` syntax — zero `import`/`use`, zero `let mut`, zero `dyn Trait`, zero Rule 15 stored capturing closures)  
 > **Parent Architecture:** [ARCHITECTURE.md](../../ARCHITECTURE.md) | **Dependency Graph:** [DEPENDENCY_GRAPH.md](./DEPENDENCY_GRAPH.md) | **Naming Governance:** [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md)
 
@@ -169,7 +169,7 @@ Package {
     caps: []
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -292,7 +292,7 @@ Package {
     caps: []
     test_caps: [.Fs, .Net, .Clock]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -439,8 +439,8 @@ Package {
     caps: [.Clock, .Process, .Scheduler]
     test_caps: [.Clock, .Process, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -618,8 +618,8 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
