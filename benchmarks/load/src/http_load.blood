@@ -1,0 +1,293 @@
+/// HTTP over loopback: one handler behind three servers, and the client that drives them.
+///
+/// Client and servers share the process and its CPUs, so the figures compare the servers with each
+/// other. They are not the most a server could do on a machine of its own.
+namespace heme.load_bench
+
+/// Which server answers.
+@derive(Copy, Eq, Show)
+pub enum Server {
+    /// Blood's `http.serve_on`: all connections on one thread.
+    Blood
+    /// `heme.capillary.serve_connection` on one thread per connection, with the bare handler.
+    CapillaryLoop
+    /// The same, with `CapillaryGate` checking each request before the handler.
+    CapillaryGate
+}
+
+pub const SERVERS: [Server; 3] = [.Blood, .CapillaryLoop, .CapillaryGate]
+
+pub fn Server.label(s: Server) -> str {
+    match s {
+        .Blood => "Blood http.serve_on"
+        .CapillaryLoop => "capillary serve loop"
+        .CapillaryGate => "capillary loop and gate"
+    }
+}
+
+priv const ANSWER: str = "{\"status\":\"accepted\",\"item\":\"widget\",\"quantity\":3}"
+priv const ORDER: str = "{\"tenant\":\"acme\",\"item\":\"widget\",\"quantity\":3}"
+/// Comes back in the answer only if the gate read it.
+priv const CORRELATION: str = "load-bench-1"
+priv const PEER: str = "127.0.0.1"
+priv const READ_CHUNK_BYTES: u64 = 4_096u64
+
+/// The request every client sends: a small JSON order with the headers the gate reads.
+priv fn request_text() -> str {
+    let n = ORDER.len()
+    "POST /orders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: $n\r\nX-Subject: alice\r\nX-Tenant: acme\r\nX-Role: writer\r\nX-Correlation-Id: $CORRELATION\r\n\r\n$ORDER"
+}
+
+priv fn order_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Post, "/orders", 0u32)?
+}
+
+/// The handler: it checks that the order arrived and answers a constant.
+priv fn take_order(req: http.Request, served: std.sync.Atomic<u64>) -> http.Response {
+    if req.body_bytes().len() != ORDER.len() {
+        return http.Response.error_json(400u16, "BAD_ORDER", "unexpected body")
+    }
+    let _ = served.fetch_add(1u64, .AcqRel)
+    http.Response.text(200u16, ANSWER.clone())
+}
+
+priv layer BareApp(served: std.sync.Atomic<u64>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { order_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        take_order(req, served)
+    }
+}
+
+/// Headers, rate limit, JSON screening and authorization, then the same handler.
+priv layer GatedApp(served: std.sync.Atomic<u64>, gate: std.sync.Mutex<heme.capillary.CapillaryGate>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { order_routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let now = std.sys.Clock.now()
+        let seen = std.sync.Mutex.with(gate) { mut g => try g.preflight_http(req, PEER, now, true) }
+        let ext = match seen {
+            .Ok(e) => e
+            .Err(err) => return heme.capillary.error_to_http_response(err)
+        }
+        let allowed = provide { heme.plasma.Ctx.Scoped(ext.ctx.clone()) } {
+            std.sync.Mutex.with(gate) { mut g =>
+                try g.authorize_in_ctx(ext.roles.clone(), heme.capillary.RoutePolicyTarget {
+                    action: "orders:write",
+                    resource: "orders/create",
+                    target_tenant: .Some("acme"),
+                })
+            }
+        }
+        if allowed is .Err(err) {
+            return heme.capillary.error_to_http_response(err)
+        }
+        let cid = ext.ctx.correlation_id.as_str().to_owned()
+        heme.capillary.attach_trace_headers(take_order(req, served), cid, ext.traceparent_echo.clone())
+    }
+}
+
+priv fn build_gate(now: u64) -> heme.capillary.CapillaryGate fails { SetupFailed } {
+    let key = fixed_key()
+    // High enough never to refuse: the check is measured, not the refusal.
+    let rate = match move (try heme.neutrophil.BoundaryRateGuard.per_second(key, 100_000_000u64, 100_000_000u64, 16u64)) {
+        .Ok(r) => r
+        .Err(e) => fail SetupFailed { what: "rate guard: $e" }
+    }
+    let rule = match try heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "writers",
+        role: "writer",
+        action: "orders:write",
+        resource: "orders/*",
+    }) {
+        .Ok(r) => r
+        .Err(e) => fail SetupFailed { what: "policy rule: $e" }
+    }
+    let policy = heme.immune.PolicyEngine.with_defaults(key)
+    if (try policy.add_rule(rule)) is .Err(e) {
+        fail SetupFailed { what: "policy: $e" }
+    }
+    match move (try heme.capillary.CapillaryGate.new(
+        heme.capillary.CapillaryConfig { sip_key: key, trust_proxy_headers: true },
+        move rate,
+        move policy,
+        build_scope()?,
+        heme.chemokine.EndpointRegistry.with_defaults(key),
+        build_limiter()?,
+        heme.platelets.BreakerConfig {},
+        heme.coagulation.CascadeCoordinator.with_defaults(now),
+    )) {
+        .Ok(g) => g
+        .Err(e) => fail SetupFailed { what: "gate: $e" }
+    }
+}
+
+priv fn io_text(what: str, err: std.sys.IoError) -> SetupFailed {
+    let why = std.sys.IoKind.message(err.kind)
+    SetupFailed { what: "$what: $why" }
+}
+
+/// Drives `server` over `connections` keep-alive connections, each on a thread of its own that
+/// sends its next request when the answer to the last one is there.
+pub fn run_http(server: Server, connections: u64, window_ns: u64) -> Checked
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { SetupFailed } requires connections > 0u64 {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener = match move (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+        .Ok(fd) => fd
+        .Err(err) => fail io_text("listen", err)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    }
+    let port = match bound {
+        .Ok(p) => p
+        .Err(err) => fail io_text("listen", err)
+    }
+    let served = std.sync.Atomic.new<u64>(0u64)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let gate = std.sync.Mutex.new<heme.capillary.CapillaryGate>(build_gate(std.sys.Clock.now())?)
+    defer { let _ = std.sync.Mutex.into_inner(move gate) }
+
+    let (m, served_to_the_end) = scope {
+        let serving = fork {
+            if server is .Blood {
+                serve_blood(listener, stop, served)
+            } else {
+                serve_capillary(listener, connections, stop, served, gate, server is .CapillaryGate)
+            }
+        }
+        let m = drive(port, connections, window_ns, server is .CapillaryGate)
+        stop.store(true, .Release)
+        (m, std.tasks.Task.join_ok(move serving))
+    }
+    let c = checked(move m)
+    if !served_to_the_end {
+        c.problems.push("the server gave up before it was told to stop")
+    }
+    let want = c.measured.all_ops
+    expect(mut c, "requests served", served.load(.Acquire), want)
+    c
+}
+
+/// Serves until `stop`; `false` if the server ended by itself.
+priv fn serve_blood(listener: std.os.Fd, stop: std.sync.Atomic<bool>, served: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let options = http.ServeOptions { tick_ms: .Some(20u64), drain_ms: 1_000u64 }
+    provide { BareApp(served) } {
+        let ended: Option<()> = try http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        })
+        ended is .Some(_)
+    }
+}
+
+/// Serves with `workers` threads until `stop`; `false` if one of them ended by itself.
+priv fn serve_capillary(
+    listener: std.os.Fd,
+    workers: u64,
+    stop: std.sync.Atomic<bool>,
+    served: std.sync.Atomic<u64>,
+    gate: std.sync.Mutex<heme.capillary.CapillaryGate>,
+    gated: bool,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } requires workers > 0u64 {
+    // Both apps have the same routes.
+    let router = match provide { BareApp(served) } { try http.compile_app() } {
+        .Ok(r) => r
+        .Err(_) => return false
+    }
+    let ended = std.tasks.for_n_bounded<bool>(workers, workers, |_i: u64| capillary_worker(listener, router, stop, served, gate, gated))
+    !ended.contains(false)
+}
+
+priv fn capillary_worker(
+    listener: std.os.Fd,
+    router: http.Router,
+    stop: std.sync.Atomic<bool>,
+    served: std.sync.Atomic<u64>,
+    gate: std.sync.Mutex<heme.capillary.CapillaryGate>,
+    gated: bool,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let limits = heme.capillary.ServeLimits {}
+    loop {
+        match move (try heme.capillary.accept_next(listener, || stop.load(.Acquire))) {
+            .Ok(.Some(fd)) => if gated {
+                provide { GatedApp(served, gate) } {
+                    heme.capillary.serve_connection(move fd, router, limits, || stop.load(.Acquire))
+                }
+            } else {
+                provide { BareApp(served) } {
+                    heme.capillary.serve_connection(move fd, router, limits, || stop.load(.Acquire))
+                }
+            }
+            .Ok(.None) => return true
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn drive(port: u16, connections: u64, window_ns: u64, gated: bool) -> Measured
+    needs { std.sys.Net, std.tasks.Tasks } requires connections > 0u64 {
+    let start = StartLine.new(connections)
+    let request = std.bytes.Bytes.from_vec(std.bytes.of_str(request_text()))
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(connections, connections, |_i: u64| {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+        match move (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }))) {
+            .Ok(fd) => {
+                let sock = move fd
+                defer std.sys.Net.close_quiet(move sock)
+                sample_loop(start, 1u64, window_ns, || exchange(sock, request, gated))
+            }
+            // Keeps the other threads from waiting for this one, and counts as failed.
+            .Err(_) => sample_loop(start, 1u64, window_ns, || false)
+        }
+    })
+    collect(1u64, parts)
+}
+
+/// Sends one request and reads its whole answer. Returns whether that was the expected one.
+priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes, gated: bool) -> bool needs { std.sys.Net } {
+    let sent = 0u64
+    while sent < request.len() {
+        match try std.sys.Net.send_from(fd, request, sent) {
+            .Ok(n) => { sent = sent + n }
+            .Err(_) => return false
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK_BYTES) {
+            .Ok(0u64) | .Err(_) => return false
+            .Ok(_) => ()
+        }
+        if is_whole_answer(rx.view_of(), gated) is .Some(good) {
+            return good
+        }
+    }
+}
+
+/// `.None` while more must come, then whether it is a `200` with the expected body, and with the
+/// gate's trace headers exactly if the request should have gone through the gate.
+pub fn is_whole_answer(rx: [u8], gated: bool) -> Option<bool> {
+    let head_end = std.bytes.find(rx, 0u64, rx.len(), std.bytes.of_str("\r\n\r\n"))
+    if head_end == rx.len() {
+        return .None
+    }
+    if head_end < 12u64 || rx[9u64..12u64] != std.bytes.of_str("200").view_of() {
+        return .Some(false)
+    }
+    let body = rx[head_end + 4u64..rx.len()]
+    if body.len() < ANSWER.len() {
+        return .None
+    }
+    let id = std.bytes.of_str(CORRELATION)
+    let traced = std.bytes.find(rx, 0u64, head_end, id) < head_end
+    .Some(traced == gated && body == std.bytes.of_str(ANSWER).view_of())
+}

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Microbenchmarks for `blood bench`. Results, and how to read them, are in [RESULTS.md](../docs/performance/RESULTS.md).
+Microbenchmarks for `blood bench`, and a [load benchmark](#load-benchmark) with real threads and sockets. Results, and how to read them, are in [RESULTS.md](../docs/performance/RESULTS.md).
 
 | Suite | Measures |
 |---|---|
@@ -22,3 +22,16 @@ blood bench benchmarks/phase4_bench/src/bench.blood --samples 3     # one suite,
 ## Add one
 
 Write `pub fn bench_<library>_<what>(mut b: std.perf.Bencher) -> u64` in a suite. Build inputs at run time and pass them through `black_box()`: with a literal, the compiler may do the work in advance and the result means nothing. Add a plain-Blood `bench_baseline_*` that does the same work where one exists. [BENCHMARK_METHODOLOGY.md](../docs/performance/BENCHMARK_METHODOLOGY.md) has the full rules.
+
+## Load benchmark
+
+A program, not a `blood bench` suite, because it needs threads, sockets and a real clock. It measures p50 to p99.9, throughput and CPU time of a shared circuit breaker, bulkhead, tool budget, event bus and outbound client at 1, 2, 4 and 8 threads, and of `heme.capillary` over loopback HTTP, each beside plain Blood.
+
+```bash
+blood build --release heme.load_bench.main -o target/load   # --dev with Clang 23.1.0..=23.1.6
+./target/load --quick                                        # about 3 seconds, smoke test
+./target/load                                                # about 45 seconds
+python tools/measure_startup.py "target/hello_heme" "target/http_service --serve 0"
+```
+
+It exits with a code other than 0 if anything was lost or failed. Set `BLOOD_THREADS=8` on machines with fewer CPUs. What the columns mean: [BENCHMARK_METHODOLOGY.md](../docs/performance/BENCHMARK_METHODOLOGY.md#3-the-load-benchmark).

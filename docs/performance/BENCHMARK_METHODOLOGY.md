@@ -1,54 +1,105 @@
 # Project HEME — Benchmark & Performance Methodology
 
-> **Last Updated:** `2026-12-31`  
+> **Last Updated:** `2027-01-02`  
 > **Governing ADR:** [ADR-0008 (Testing, Deterministic Verification, Model Checking & Benchmarking)](../decisions/ADR-0008-testing-verification-and-benchmarking.md)  
 > **Toolchain Risk Constraint:** [BLOCKERS.md](../project/BLOCKERS.md) (`BLK-001` — Clang `23.1.0..=23.1.6` `-O2`/`-O3` loop-vectorization miscompile)
 
----
-
-## 1. Core Principles
-
-Performance claims in Project HEME MUST be **empirical, reproducible, baseline-compared, and free of compiler miscompile artifacts**:
-
-1. **Zero Fabricated or Estimated Numbers:** Never publish extrapolated, guessed, or synthetic benchmark figures. Every number in [RESULTS.md](./RESULTS.md) MUST come from an executed `blood bench` / `blood profile` command with exact hardware, OS, compiler, and Clang metadata recorded.
-2. **Mandatory Clean-Clang Rule (`BLK-001`):** Official `--release` benchmarks MUST execute **exclusively** on a verified clean Clang driver (`<=22.x` or `>=23.1.8`; **never** Clang `23.1.0..=23.1.6` where Blood emits `clang_version_warning`). On local Windows hosts carrying Clang `23.1.2`, `--dev` runs may be used for functional smoke checks only and MUST NOT be published as performance baselines.
-3. **Zero-Allocation Hot-Path Discipline:** Critical fast paths (`heme.core` error classification & invalid-ID rejection, `heme.plasma` context/baggage lookup, `heme.capabilities.NetScope.check_resolved_ip`, `heme.lifecycle.Coordinator.enter_work`/`leave_work`, `heme.platelets.CircuitBreaker.allow`/`record_*`, `heme.platelets.Bulkhead.try_acquire`/`release`) MUST verify zero heap allocations using Blood's `@budget(max_heap_allocs: 0)` and `blood profile --alloc`.
+This page says what is measured, how, and what the figures do not tell you. The figures themselves are in [RESULTS.md](./RESULTS.md).
 
 ---
 
-## 2. Required Measurement Dimensions
+## 1. Rules
 
-Every Phase 3+ package benchmark suite measures the dimensions applicable to its workload:
+1. **No invented numbers.** Every figure in [RESULTS.md](./RESULTS.md) is copied from the log of a [`benchmarks.yml`](../../.github/workflows/benchmarks.yml) run, together with the commit, CPU, kernel, Blood and Clang versions.
+2. **Release builds from a clean Clang only (`BLK-001`).** Clang `23.1.0..=23.1.6` miscompiles `-O2` and `-O3` loops. The workflow refuses it. On a machine that has it, use `--dev` to see that a benchmark works, and do not publish what it prints.
+3. **Compare only within one run.** GitHub assigns the machine, and its CPUs differ. Two figures from different runs say nothing about each other unless the CPU is the same, and even then a fifth of difference can be noise.
 
-| Dimension | Tool / Measurement Method | What It Catches |
+---
+
+## 2. What is measured
+
+| Question | How | Where |
 |---|---|---|
-| **Throughput** (`ops/sec`, `MB/sec`) | `blood bench --samples <N> --warmup-ms <W> --min-ms <M>` | Algorithmic regressions, unnecessary cloning, lock contention. |
-| **Latency Distribution (Median / p50, p95, p99)** | `blood bench` sample quantiles & per-iteration monotonic timing (`std.perf.now_ns`) | Tail-latency spikes from slab refills, mutex stalls, or hash collisions. |
-| **Heap Allocations & Live Memory** | `blood profile --alloc`, `blood profile --heap-live`, and `@budget(max_heap_allocs: 0)` tests | Accidental hidden `.clone()`, string reallocation, or unbounded buffer growth. |
-| **CPU & Microarchitecture Cost** | `blood bench --hw`, `blood profile --sample`, `--asm`, `--mca` (Linux CI) | Missed bounds-check proofs (`blood profile --prove`), branch mispredictions, SIMD utilization. |
-| **Cold Startup Time** | Timed process launch (`heme.smoke` / Phase 5 gateway startup-to-ready) | Heavy init tables, synchronous blocking on startup. |
-| **Binary & Wasm Size** | Native stripped release binary bytes + `wasm32-unknown-unknown` raw & gzipped bytes (`--opt 3` and `--opt z`) | Generic monomorphization bloat (Zig "Writergate" lesson in `COMPETITIVE_ANALYSIS.md` §4.1). |
+| What does a check add to a call? | `blood bench`: one thread, warm caches, median of 20 batch averages | `benchmarks/phase*_bench` |
+| Does it allocate? | the same run, and `@budget(max_heap_allocs: 0)` in tests | same |
+| How long do calls take at p50, p90, p99, p99.9, and how many per second? | real clock and real threads | `benchmarks/load` |
+| What happens when threads compete for one object? | 1, 2, 4 and 8 threads on one breaker, bulkhead, tool budget, event bus, or outbound client | `benchmarks/load` |
+| What does `heme.capillary` cost a web server? | HTTP/1.1 over loopback with 1, 4 and 8 connections | `benchmarks/load` |
+| How much CPU time does an operation take? | CPU time of the process divided by its operations, Linux only | `benchmarks/load` |
+| How long until a program answers? | from launch to the first byte of output | [`tools/measure_startup.py`](../../tools/measure_startup.py) |
+| How large are the programs? | bytes of unstripped release builds and of `hello_heme` for `wasm32-wasip1` | `benchmarks.yml` |
+
+`blood bench` cannot answer the later questions: it runs one thread, allows no services, and reports averages of batches, in which a single slow call disappears.
 
 ---
 
-## 3. Baseline Comparison Discipline
+## 3. The load benchmark
 
-Every HEME abstraction MUST be benchmarked against the **simplest plain Blood `std/` / `pkg/*` baseline** performing the equivalent work without HEME's wrapper, so overhead is transparent and bounded:
+[`benchmarks/load`](../../benchmarks/load/package.blood) is an ordinary program:
 
-| HEME Target Benchmark | Plain Blood Baseline | Target Overhead Budget (To Verify in Phase 3–5) |
+```bash
+blood build --release heme.load_bench.main -o target/load
+./target/load           # about 45 seconds
+./target/load --quick   # about 3 seconds, a smoke test: its figures mean nothing
+```
+
+It needs 8 threads that run at once. Blood uses as many as there are CPUs, so with fewer set `BLOOD_THREADS=8`; the program says so and ends with code 2 otherwise. With fewer than 8 CPUs the 8-thread rows also contain the time a thread waits for a CPU, and so do HTTP rows with more than half as many connections as CPUs.
+
+### 3.1 Shared objects
+
+One object, shared by all threads, with nothing else in the loop. Each run lasts 0.5 s after a warm-up of a tenth of that, and has a new object. No thread stops before all have begun to measure, so a run can last a little longer.
+
+| HEME | One operation | Beside it, without HEME |
 |---|---|---|
-| `heme.core.CorrelationId.parse` / `ClassifyError` | Plain ASCII byte scan / enum match | `< 40 ns/op` parse; `< 2 ns/op` classify (`0` allocs on reject) |
-| `heme.plasma` `traceparent` parse & `Baggage.get_view` | Direct `std.SecureMap.get` / slice scan | `< 80 ns/op` parse; `< 50 ns/op` lookup (`0` allocs) |
-| `heme.capabilities` `FsScope.resolve_read` & `NetScope.check_resolved_ip` | `std.path.normalize` / raw `IpAddr` match | `< 250 ns/op` path jail; `< 30 ns/op` IP check (`0` allocs) |
-| `heme.lifecycle` `Coordinator.enter_work` / `leave_work` | Raw `std.sync.Atomic<u64>` fetch_add/sub | `< 25 ns/op` (`0` allocs) |
-| `heme.platelets` `CircuitBreaker` (`Closed` allow + record) & `Bulkhead` (`try_acquire` + `release`) | Direct unguarded function call / raw `Channel` try_recv+try_send | `< 35 ns/op` breaker; `< 30 ns/op` uncontended bulkhead (`0` allocs) |
-| Phase 4/5 end-to-end middleware (`capillary` + `plasma` + `neutrophil` + `platelets`) | Bare `pkg/http` handler returning static 200 | Quantify exact p50/p95/p99 delta per enabled layer |
+| circuit breaker in a `std.sync.Mutex` | `allow`, then `record_success`, each under the lock | a counter in a `Mutex`, locked twice |
+| bulkhead with 8 permits | `try_acquire`, `release` | a `Channel` that holds 8 permits |
+| tool budget | `acquire_lease`, `release` | take from and give back to two `Atomic` counters |
+| event bus with one subscriber | `publish`, `try_recv` | a `Channel`, `try_send` and `try_recv` |
+| vascular handle with two endpoints | a whole outbound call; the transport answers from memory | that transport alone |
+
+The counterparts do the same job with less: the counters do not check for zero, the channel has no topic, sequence or envelope, and the bare transport has no safety at all. The difference is the price of what HEME adds.
+
+The breaker gets the same time stamp in every call, so the cost of reading the clock is not in its figures. The outbound client reads the clock itself, and that is included.
+
+### 3.2 HTTP over loopback
+
+One client, one handler, three servers: Blood's `http.serve_on`, `heme.capillary.serve_connection` with the bare handler, and the same with `CapillaryGate` in front (header checks, rate limit, JSON screening, authorization, trace headers). The first one answers all connections on one thread, the others use one thread per connection. So the second row shows what the server loop changes and the third what the checks cost.
+
+Every connection is kept alive and sends its next small JSON order when the last one is answered. Each run lasts 2 s. Client and server share the CPUs of one machine, so these figures compare servers; they are not what a server could do on its own, and they contain no network, no TLS and no slow clients.
+
+### 3.3 How a time is taken
+
+- **Timer.** The program first measures what reading `std.perf.now_ns()` costs and its smallest step, and prints both. Nothing is subtracted.
+- **Batches.** An operation of a few nanoseconds cannot be timed alone. Operations are timed in batches just long enough that the timer adds at most about a tenth (a power of two, at most 256). The column `batch` says how many. With a batch above 1, a percentile is the percentile of **batch averages**: a single slow call is spread over its batch. The column `longest batch` is not divided, so no single operation took longer than that.
+- **Pairs.** An object and its counterpart get the same batch size unless they differ by more than four times. Compare p99 and p99.9 only between rows with the same batch size.
+- **Percentiles** come from a histogram with 64 buckets for every power of two. They are at most 1.6% above the true sample and never below. A percentile with too few samples behind it is shown as `-`.
+- **Throughput** is the number of operations from the first thread's start to the last thread's end, bookkeeping included.
+- **CPU time** is user and system time of the whole process, warm-up included, divided by all operations. Blood 0.0.28 gives programs no call for it, so it is read from `/proc/self/stat`, in steps of 10 ms. Elsewhere the column says `n/a`. For HTTP it contains the client.
+- **Closed loop.** A thread starts an operation when its last one is done. During a stall it sends nothing, so the percentiles do not contain the waiting time that requests arriving at a fixed rate would have had.
+
+### 3.4 What makes it fail
+
+The program ends with code 1 if an operation failed or was refused, if an HTTP answer is not the expected one or did not go through the gate in the row of the gate, if permits, budget or events are missing or left over afterwards, if the client's or server's own counters disagree with the number of operations, if the server stopped by itself, or if the threads were not all measuring at the same time. Figures from such a run are worthless.
 
 ---
 
-## 4. Reproducible Execution Protocol
+## 4. Cold start
 
-1. **Environment Pinning:** Record exact `git rev-parse HEAD`, `blood --version`, `clang --version` (verified outside `23.1.0..=23.1.6`), OS kernel, CPU model, physical core count, and memory in [RESULTS.md](./RESULTS.md).
-2. **Isolation:** Run benchmarks on an idle host/CI runner (`benchmarks.yml` on `ubuntu-latest` with clean Clang) using `--release` (never `--dev`).
-3. **Warmup & Sample Stability:** Use explicit warmup (`--warmup-ms`) and sufficient sample duration (`--min-ms`) so steady-state cache behavior is measured rather than cold startup jitter.
-4. **Regression Detection:** Save baselines with `blood bench --save <name>` and compare candidate PRs with `blood bench --compare <name>` (or `--twin` for paired A/B comparisons). Any `> 10%` p50/p99 regression or any new heap allocation on a zero-alloc hot path requires explicit justification or fix prior to merge.
+[`tools/measure_startup.py`](../../tools/measure_startup.py) launches `hello_heme` and `http_service --serve 0` fifty times each, in turns with `echo`, and times each launch until the first byte of output. For the service that is when it listens. Starting any process takes time too: that is the `echo` row. The files are already in the system's memory, so this is a new process, not a freshly booted machine.
+
+---
+
+## 5. Running it all
+
+The workflow runs every Sunday and on request (`gh workflow run benchmarks.yml`), on `ubuntu-latest`. It prints Markdown tables to its log; copy them to [RESULTS.md](./RESULTS.md) unchanged.
+
+To find out whether a change made something slower, run old and new code on the same machine, one after the other. For `blood bench`, `--save <name>` and `--compare <name>` do that.
+
+---
+
+## 6. Limits
+
+- GitHub's runners are virtual machines that share hardware with others. p99.9 and the longest batch also show their neighbours.
+- An object that all threads use without a pause is the worst case. Real services do something between two calls, and compete less.
+- Each row is one run. There is no confidence interval.
+- Not measured: TLS, large bodies, many idle connections, streaming, memory under load, and any other library than those in the tables.
