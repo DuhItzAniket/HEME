@@ -1050,3 +1050,75 @@ test "a Deny rule on a host stops the tool, in any spelling of the host" {
     let outside = try check_tool_preconditions(spec, "{}", .None, .Some("https://evil.example.com/"), guard, policy, sb)
     assert outside == .Err(.ToolCapabilityDenied)
 }
+
+@derive(Copy, Eq, Show)
+priv enum StopErr { ShuttingDown }
+
+impl heme.core.ClassifyError for StopErr {
+    fn error_class(_e: StopErr) -> heme.core.ErrorClass { .Cancelled }
+}
+
+test "a shutdown while the model is asked leaves a stored run to be continued, not undone" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let execs = 0u64
+    let undone = 0u64
+    provide { heme.workflow.MemoryJournal(agent_test_key(), 4u64) } {
+        for start in 0u64..2u64 {
+            let run = heme.workflow.WorkflowRun.open_durable("wf-stop", dagent_wf_cfg(), agent_test_key(), 1u64)?
+            let res = run_agent_loop_durable(
+                AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, || 1u64,
+                |turn, _tr| {
+                    if turn == 1u64 && start == 0u64 {
+                        Result<ModelDirective, StopErr>.Err(.ShuttingDown)
+                    } else {
+                        .Ok(if turn == 0u64 {
+                            ModelDirective.InvokeTool { call_id: "c", tool_name: "charge", args_json: "{}", target_path: .None, target_url: .None, tokens_used: 1u64 }
+                        } else {
+                            ModelDirective.FinalAnswer { text: "paid", tokens_used: 1u64 }
+                        })
+                    }
+                },
+                |_inv| { execs = execs + 1u64; Result<str, FakeErr>.Ok("ok") },
+                |_step| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+            )
+            if start == 0u64 {
+                assert res == .Err(.ModelFailed { class: .Cancelled })
+                assert run.status() == .Running
+            } else {
+                assert res is .Ok(_)
+            }
+        }
+        assert execs == 1u64 && undone == 0u64
+    }
+
+    // Without a durable journal nobody can continue the run, so its tools are undone.
+    let run = new_run("wf-stop-memory")?
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, dagent_sandbox(.None)?, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 {
+            Result<ModelDirective, StopErr>.Ok(.InvokeTool { call_id: "c", tool_name: "charge", args_json: "{}", target_path: .None, target_url: .None, tokens_used: 1u64 })
+        } else {
+            Result<ModelDirective, StopErr>.Err(.ShuttingDown)
+        },
+        |_tool, _args| Result<str, FakeErr>.Ok("ok"),
+        |_step, _out| { undone = undone + 1u64; Result<(), FakeErr>.Ok(()) },
+    )
+    assert res == .Err(.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Cancelled })
+    assert undone == 1u64
+}
+
+test "a full concurrency limiter refuses an agent start with a retryable error" {
+    let runner = heme.workflow.SagaRunner.new(dagent_wf_cfg(), agent_test_key())?
+    let limiter = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 1u64, 1u64, heme.core.BasisPoints.new(5_000u64)?, 50_000_000u64)?)?
+    let (_, lease) = start_agent_workflow_aimd(runner, mut limiter, "wf-first", 1u64)?
+    let refused: Option<AgentError> = match move (try start_agent_workflow_aimd(runner, mut limiter, "wf-second", 1u64)) {
+        .Ok((_, extra)) => {
+            limiter.cancel(move extra)
+            .None
+        }
+        .Err(err) => .Some(err)
+    }
+    limiter.cancel(move lease)
+    assert refused == .Some(.AdmissionRejected { class: .Overloaded })
+}

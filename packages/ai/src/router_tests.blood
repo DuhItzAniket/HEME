@@ -517,3 +517,75 @@ test "review: very large provider bodies and thinking are bounded" {
     let _ = s.push(wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")))?
     assert s.blocks.len() == 0u64
 }
+
+/// Errors of an HTTP client under the router, as `heme.vascular` classifies them.
+@derive(Copy, Eq, Show)
+priv enum ClientErr {
+    /// Its own concurrency limit: the request never left.
+    OwnLimit
+    /// The provider answered 503.
+    Upstream
+}
+
+impl heme.core.ClassifyError for ClientErr {
+    fn error_class(_e: ClientErr) -> heme.core.ErrorClass { .Overloaded }
+    fn fault_origin(e: ClientErr) -> heme.core.FaultOrigin {
+        match e {
+            .OwnLimit => .Local
+            .Upstream => .Downstream
+        }
+    }
+}
+
+test "a call the HTTP client refused itself moves on without blaming the provider" {
+    let req = make_simple_req("Hello")?
+    for (err, blamed) in [(ClientErr.OwnLimit, false), (ClientErr.Upstream, true)] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..4u64 {
+            let resp = complete_resilient(mut router, req, .None, 1_000u64, |ep, _r| {
+                if ep.id.as_str() == "primary-us" {
+                    Result<ChatResponse, ClientErr>.Err(err)
+                } else {
+                    Result<ChatResponse, ClientErr>.Ok(make_ok_resp(ep.model, "ok", 1u64, 1u64, 1_000u64))
+                }
+            })?
+            assert resp.provider_id != "primary-us"
+        }
+        assert (router.breaker_state("primary-us", 1_000u64) == .Some(.Open)) == blamed
+        assert (router.limiter.limit() < 16u64) == blamed
+        assert router.in_flight() == 0u64
+    }
+}
+
+test "callers with short deadlines cannot open a provider's breaker, and a hung provider still does" {
+    let req = make_simple_req("Hello")?
+    let sec = 1_000_000_000u64
+    // (deadline, time the call took, class, whether the provider is blamed)
+    for (limit, took, class, blamed) in [
+        (sec / 10u64, sec / 10u64, heme.core.ErrorClass.Timeout, false),
+        // A cut-off stream is a broken one, and HTTP timeouts are rounded down to milliseconds.
+        (sec, sec - 1_000_000u64, .Transient, false),
+        (30u64 * sec, 30u64 * sec, .Timeout, true),
+        // It failed long before the caller ran out of time.
+        (sec, sec / 2u64, .Timeout, true),
+        (sec, sec, .Overloaded, true),
+    ] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..3u64 {
+            let c = Completion.new(req, .Some(limit))?
+            let a = router.begin(mut c, 0u64)?
+            if rt_attempt_id(a) == "primary-us" {
+                let _ = router.finish(mut c, move a, AttemptOutcome.failed(class, 0u64), took)?
+            } else {
+                router.abandon(move a, 0u64)
+            }
+        }
+        assert (router.breaker_state("primary-us", took) == .Some(.Open)) == blamed
+    }
+}
+
+test "the time after which a rate-limited caller may retry survives the conversion" {
+    assert AiError.RateLimited { retry_after_ns: 1_500_001u64 }.to_heme_error("busy").retry_after_ms == .Some(2u64)
+    assert AiError.RateLimited { retry_after_ns: std.u64.MAX }.to_heme_error("never").retry_after_ms == .None
+    assert AiError.Overloaded.to_heme_error("busy").retry_after_ms == .None
+}

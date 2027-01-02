@@ -102,5 +102,6 @@ pub fn ComplementError.code(e: ComplementError) -> str {
 /// Converts `e` into a structured `heme.core.HemeError` carrying `detail`.
 pub fn ComplementError.to_heme_error(e: ComplementError, move detail: str) -> heme.core.HemeError {
     let cls = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.new(cls, ComplementError.code(e), move detail)
+    let out = heme.core.HemeError.new(cls, ComplementError.code(e), move detail)
+    if e is .RateLimited { retry_after_ns } { out.with_retry_after_ns(retry_after_ns) } else { out }
 }

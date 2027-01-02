@@ -47,6 +47,8 @@ pub const MAX_TOOL_ARG_BYTES: u64 = 65_536u64
 @derive(Copy, Eq, Show)
 pub enum AgentError {
     InvalidConfig
+    /// The concurrency limiter or tenant quota refused to start the run, with its own class.
+    AdmissionRejected { class: heme.core.ErrorClass }
     MaxTurnsExceeded { max_turns: u64 }
     TokenBudgetExceeded { requested: u64, remaining: u64 }
     DeadlineExceeded
@@ -83,7 +85,8 @@ impl heme.core.ClassifyError for AgentError {
             .DeadlineExceeded => .Timeout
             .ToolNotRegistered => .NotFound
             .ToolAuthDenied | .ToolCapabilityDenied => .Forbidden
-            .ToolExecutionFailed { class } | .ModelFailed { class } | .JournalFailed { class } => class
+            .ToolExecutionFailed { class } | .ModelFailed { class } | .JournalFailed { class }
+            | .AdmissionRejected { class } => class
             .WorkflowNotRunnable { .. } => .Conflict
             .CompensatedAfterFailure { cause_class, .. } => cause_class
             .CompensationFailed { .. } | .ReplayDiverged { .. } => .Internal
@@ -95,6 +98,7 @@ impl heme.core.ClassifyError for AgentError {
 pub fn AgentError.code(e: AgentError) -> str {
     match e {
         .InvalidConfig => "AGENT_INVALID_CONFIG"
+        .AdmissionRejected { .. } => "AGENT_ADMISSION_REJECTED"
         .MaxTurnsExceeded { .. } => "AGENT_MAX_TURNS_EXCEEDED"
         .TokenBudgetExceeded { .. } => "AGENT_TOKEN_BUDGET_EXCEEDED"
         .DeadlineExceeded => "AGENT_DEADLINE_EXCEEDED"

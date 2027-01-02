@@ -53,6 +53,8 @@ test "platelet_error classifies accurately via heme.core.ClassifyError and HemeE
     assert he_open.code == "PLT_CIRCUIT_OPEN"
     assert he_open.http_status() == 429u16
     assert he_open.retry_after_ms == .Some(5u64)
+    // Rounded up: a hint of 0 would say "retry now".
+    assert PlateletError.RateLimited { retry_after_ns: 1u64 }.to_heme_error("slow down").retry_after_ms == .Some(1u64)
 
     let he_cancel = PlateletError.Cancelled.to_heme_error("request cancelled")
     assert he_cancel.code == "PLT_CANCELLED"

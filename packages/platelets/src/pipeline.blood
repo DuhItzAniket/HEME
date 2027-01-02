@@ -431,8 +431,10 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                     } else {
                         // A body that honors the caller's deadline reports it as its own timeout.
                         let callers_deadline = err_class == .Timeout && !is_full_length_attempt(cfg, attempt_limit_ns)
-                        if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded || callers_deadline {
-                            // Caller faults, client cancellations and deadlines, and local budget caps
+                        // Refused on this side, for example by the limits of an HTTP client inside `body`.
+                        let refused_locally = err_class.is_retryable() && heme.core.ClassifyError.fault_origin(err) == .Local
+                        if err_class.is_caller_fault() || err_class == .Cancelled || err_class == .BudgetExceeded || callers_deadline || refused_locally {
+                            // Caller faults, client cancellations and deadlines, and local limits
                             // MUST NOT trip a shared downstream circuit breaker (`CORE-03`/`BB-06`).
                             record_breaker_ignored(breaker, move ticket)
                         } else {

@@ -106,5 +106,6 @@ pub fn NeutrophilError.code(e: NeutrophilError) -> str {
 /// Converts `e` into a cross-module `heme.core.HemeError`.
 pub fn NeutrophilError.to_heme_error(e: NeutrophilError, move detail: str) -> heme.core.HemeError {
     let code = NeutrophilError.code(e)
-    heme.core.HemeError.from_classified(e, move code, move detail)
+    let out = heme.core.HemeError.from_classified(e, move code, move detail)
+    if e is .RateLimited { retry_after_ns } { out.with_retry_after_ns(retry_after_ns) } else { out }
 }

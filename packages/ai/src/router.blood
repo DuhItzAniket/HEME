@@ -179,6 +179,11 @@ pub struct RouterConfig {
     pub failover_budget_capacity: u64 = 100u64
     pub failover_cost: u64 = 10u64
     pub json_guard: heme.neutrophil.JsonGuardConfig = strict_ai_json_guard()
+    /// A call that ran until the completion's deadline and failed with `.Timeout` or `.Transient`
+    /// counts against its provider only if it had at least this long. Otherwise callers in a hurry
+    /// could open a healthy provider's breaker for everyone. `0` counts every such call. Set it no
+    /// higher than the deadlines you use, or a provider that hangs is never noticed.
+    pub min_judged_timeout_ns: u64 = DEFAULT_MIN_JUDGED_TIMEOUT_NS
 }
 
 /// Returns a validated default `RouterConfig`.
@@ -739,6 +744,8 @@ pub struct AttemptOutcome {
     /// Tokens used at least: what was reported, or the size of the output.
     priv output_tokens: u64
     priv reported_tokens: u64
+    /// The call was refused on this side, for example by the HTTP client's own limits.
+    priv refused_locally: bool = false
 }
 
 /// The provider answered with `resp`. Its text is made safe to show (see `StreamAccumulator`).
@@ -777,13 +784,29 @@ priv fn failed_stream_outcome(class: heme.core.ErrorClass, usage: TokenUsage) ->
 }
 
 /// `completed` or `failed` from the result of a call; a failure counts as having used no tokens.
+///
+/// A retryable error of `FaultOrigin.Local`, such as `heme.vascular.VascularError.ShedByCascade` or
+/// `ConcurrencyLimited`, never reached the provider: the next one is tried, and this one is not
+/// blamed.
 pub fn AttemptOutcome.from_result<E: heme.core.ClassifyError>(
     move res: Result<ChatResponse, E>,
 ) -> AttemptOutcome {
     match move res {
         .Ok(resp) => AttemptOutcome.completed(resp)
-        .Err(err) => AttemptOutcome.failed(heme.core.ClassifyError.error_class(err), 0u64)
+        .Err(err) => {
+            let class = heme.core.ClassifyError.error_class(err)
+            let out = AttemptOutcome.failed(class, 0u64)
+            out.refused_locally = class.is_retryable() && heme.core.ClassifyError.fault_origin(err) == .Local
+            out
+        }
     }
+}
+
+/// Whether a failed call that was given `had_ns` and took `took_ns` was ended by a deadline of the
+/// caller that was too short to say anything about the provider.
+priv fn cut_short(class: heme.core.ErrorClass, had_ns: u64, took_ns: u64, min_judged_ns: u64) -> bool {
+    // HTTP timeouts are rounded, so the call may end a little before the deadline.
+    (class == .Timeout || class == .Transient) && had_ns < min_judged_ns && took_ns >= had_ns - had_ns / 10u64
 }
 
 /// What to do after `ProviderRouter.finish`.
@@ -918,7 +941,7 @@ pub fn ProviderRouter.finish(
         r.give_back(id, move ticket, move slot, move endpoint_lease)
         fail AiError.InvalidRequest
     }
-    let AttemptOutcome { answer, unusable, output_tokens, reported_tokens } = move outcome
+    let AttemptOutcome { answer, unusable, output_tokens, reported_tokens, refused_locally } = move outcome
     let billed = max_u64(reported_tokens, heme.core.saturating_add_u64(c.prompt_tokens, output_tokens))
     match move answer {
         .Ok(resp) => {
@@ -950,7 +973,20 @@ pub fn ProviderRouter.finish(
         .Err(class) => {
             r.settle_tokens(reserved_tokens, if reported_tokens == 0u64 { 0u64 } else { billed })
             let _ = r.endpoints.release_lease(move endpoint_lease)
+            let hurried = match c.deadline_ns {
+                .Some(dl) => cut_short(
+                    class,
+                    heme.core.remaining_ns(started_at_ns, dl),
+                    heme.core.elapsed_ns(started_at_ns, now_ns),
+                    r.cfg.min_judged_timeout_ns,
+                )
+                .None => false
+            }
             match class {
+                .Transient | .Timeout | .Overloaded if refused_locally || hurried => {
+                    r.breakers.record_ignored(id, move ticket)
+                    r.limiter.cancel(move slot)
+                }
                 .InvalidInput | .Cancelled => {
                     r.breakers.record_ignored(id, move ticket)
                     r.limiter.cancel(move slot)
