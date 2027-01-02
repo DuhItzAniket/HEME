@@ -104,6 +104,8 @@ test "a run reports throughput over the whole time and fails on lost overlap, fa
     let serial = checked(collect(1u64, [thread_part(0u64, 10u64, 1u64, 0u64), thread_part(20u64, 30u64, 1u64, 0u64)]))
     assert serial.problems == ["the threads did not run at the same time"]
     let broken = checked(collect(1u64, [thread_part(0u64, 10u64, 1u64, 2u64)]))
+    let idle = checked(collect(1u64, [thread_part(0u64, 10u64, 0u64, 0u64)]))
+    assert idle.problems == ["nothing was measured"]
     assert broken.problems == ["2 of 6 operations failed"]
 }
 
@@ -127,6 +129,9 @@ test "numbers, rows and tables are written as documented" {
     let row = Row { label: "thing", heme: true, run: move run, cpu_ns_per_op: .None }
     // One sample says something about the median and nothing about the tail.
     assert cells(row, .Nanos) == ["thing", "1", "40,000,000", "25.0", "-", "-", "-", "4", "100", "n/a"]
+    // The same run in microseconds: percentiles, longest batch and CPU time all change.
+    let slow = Row { label: "web", heme: false, run: checked(collect(1u64, [thread_part(0u64, 2_500u64, 1u64, 0u64)])), cpu_ns_per_op: .Some(7_500.0) }
+    assert cells(slow, .Micros) == ["web", "1", "400,000", "2.5", "-", "-", "-", "1", "2.5", "7.5"]
     let table = markdown_table(header("object", "threads", .Nanos), [move row], .Nanos)
     assert table.lines().len() == 3u64
     assert table.contains("|---|---:|") && table.contains("| **thing** | 1 |")
@@ -152,26 +157,76 @@ test "an answer counts only when it is whole, a 200, and the expected one" {
     let good = "HTTP/1.1 200 OK\r\ncontent-length: $n\r\n\r\n$ANSWER"
     let bytes = std.bytes.of_str(good)
     for cut in 0u64..bytes.len() {
-        assert is_whole_answer(bytes[0u64..cut]) == .None
+        assert is_whole_answer(bytes[0u64..cut], false) == .None
     }
-    assert is_whole_answer(bytes) == .Some(true)
-    assert is_whole_answer(std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\n\r\n")) == .Some(false)
-    assert is_whole_answer(std.bytes.of_str(good.replace("widget", "gadget"))) == .Some(false)
+    assert is_whole_answer(bytes, false) == .Some(true)
+    assert is_whole_answer(std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\n\r\n"), false) == .Some(false)
+    assert is_whole_answer(std.bytes.of_str(good.replace("widget", "gadget")), false) == .Some(false)
+    // The row of the gate means nothing if the requests went past the gate, and the other way round.
+    assert is_whole_answer(bytes, true) == .Some(false)
+    let traced = std.bytes.of_str(good.replace("content-length", "x-correlation-id: load-bench-1\r\ncontent-length"))
+    assert is_whole_answer(traced, true) == .Some(true) && is_whole_answer(traced, false) == .Some(false)
+}
+
+test "a thread counts its warm-up and failures, but times only whole batches inside the window" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let window = 2_000_000u64
+    let part = sample_loop(StartLine.new(1u64), 4u64, window, || {
+        // Every third operation fails, and each takes at least a microsecond.
+        let n = calls.fetch_add(1u64, .AcqRel)
+        let end = std.perf.now_ns() + 1_000u64
+        while std.perf.now_ns() < end {}
+        n % 3u64 != 0u64
+    })
+    let all = calls.load(.Acquire)
+    assert part.all_ops == all && part.failures == (all + 2u64) / 3u64
+    assert part.timed_ops == part.samples.count() * 4u64
+    assert part.timed_ops > 0u64 && part.timed_ops < part.all_ops
+    // A sample is the time of a whole batch, not of one operation.
+    assert part.samples.percentile(0u64) >= 4_000u64
+    assert part.ended_ns - part.started_ns >= window
+}
+
+test "the timer reports hundredths of a nanosecond" {
+    let timer = Timer.measure()
+    // A reading takes longer than 1 ns and less than 10 us on any machine.
+    assert timer.cost_hundredths > 100u64 && timer.cost_hundredths < 1_000_000u64
+    assert timer.step_ns > 0u64 && timer.step_ns < 1_000_000_000u64
+}
+
+test "CPU time is the difference of two readings per operation, or unknown" {
+    assert cpu_per_op(.Some(1_000u64), .Some(3_000u64), 10u64) == .Some(200.0)
+    assert cpu_per_op(.Some(1_000u64), .Some(1_000u64), 10u64) == .None
+    assert cpu_per_op(.Some(1_000u64), .Some(3_000u64), 0u64) == .None
+    assert cpu_per_op(.None, .Some(3_000u64), 10u64) == .None
 }
 
 test "every object and server passes its own checks on real threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Threads that take turns on one CPU slot would wait for each other for good.
+        let threads = std.num.min(std.tasks.Tasks.width(), 2u64)
         for i in 0u64..SUBJECTS.len() {
             for heme in [false, true] {
-                let run = run_subject(SUBJECTS[i], heme, 2u64, 4u64, 2_000_000u64)?
-                // A loaded machine may start the threads one after the other in so short a run.
-                assert run.problems.is_empty() || run.problems == ["the threads did not run at the same time"]
+                let run = run_subject(SUBJECTS[i], heme, threads, 4u64, 2_000_000u64)?
+                assert run.problems.is_empty()
                 assert run.measured.timed_ops > 0u64
             }
         }
         for i in 0u64..SERVERS.len() {
-            let run = run_http(SERVERS[i], 2u64, 5_000_000u64)?
-            assert run.problems.is_empty() || run.problems == ["the threads did not run at the same time"]
+            let run = run_http(SERVERS[i], threads, 5_000_000u64)?
+            assert run.problems.is_empty()
+        }
+    }
+}
+
+test "no thread stops before the last one has begun, however short the run" {
+    provide { std.tasks.PoolTasks } {
+        let threads = std.num.min(std.tasks.Tasks.width(), 2u64)
+        for _round in 0u64..200u64 {
+            // Waking up from the barrier takes longer than this window.
+            let start = StartLine.new(threads)
+            let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, 1u64, 1_000u64, || true))
+            assert collect(1u64, parts).overlapped
         }
     }
 }

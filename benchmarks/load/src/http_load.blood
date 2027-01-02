@@ -27,13 +27,15 @@ pub fn Server.label(s: Server) -> str {
 
 priv const ANSWER: str = "{\"status\":\"accepted\",\"item\":\"widget\",\"quantity\":3}"
 priv const ORDER: str = "{\"tenant\":\"acme\",\"item\":\"widget\",\"quantity\":3}"
+/// Comes back in the answer only if the gate read it.
+priv const CORRELATION: str = "load-bench-1"
 priv const PEER: str = "127.0.0.1"
 priv const READ_CHUNK_BYTES: u64 = 4_096u64
 
 /// The request every client sends: a small JSON order with the headers the gate reads.
 priv fn request_text() -> str {
     let n = ORDER.len()
-    "POST /orders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: $n\r\nX-Subject: alice\r\nX-Tenant: acme\r\nX-Role: writer\r\nX-Correlation-Id: load-bench-1\r\n\r\n$ORDER"
+    "POST /orders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: $n\r\nX-Subject: alice\r\nX-Tenant: acme\r\nX-Role: writer\r\nX-Correlation-Id: $CORRELATION\r\n\r\n$ORDER"
 }
 
 priv fn order_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -162,7 +164,7 @@ pub fn run_http(server: Server, connections: u64, window_ns: u64) -> Checked
                 serve_capillary(listener, connections, stop, served, gate, server is .CapillaryGate)
             }
         }
-        let m = drive(port, connections, window_ns)
+        let m = drive(port, connections, window_ns, server is .CapillaryGate)
         stop.store(true, .Release)
         (m, std.tasks.Task.join_ok(move serving))
     }
@@ -231,9 +233,9 @@ priv fn capillary_worker(
     }
 }
 
-priv fn drive(port: u16, connections: u64, window_ns: u64) -> Measured
+priv fn drive(port: u16, connections: u64, window_ns: u64, gated: bool) -> Measured
     needs { std.sys.Net, std.tasks.Tasks } requires connections > 0u64 {
-    let start = std.sync.Barrier.new(connections)
+    let start = StartLine.new(connections)
     let request = std.bytes.Bytes.from_vec(std.bytes.of_str(request_text()))
     let parts = std.tasks.for_n_bounded<ThreadSamples>(connections, connections, |_i: u64| {
         let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
@@ -241,7 +243,7 @@ priv fn drive(port: u16, connections: u64, window_ns: u64) -> Measured
             .Ok(fd) => {
                 let sock = move fd
                 defer std.sys.Net.close_quiet(move sock)
-                sample_loop(start, 1u64, window_ns, || exchange(sock, request))
+                sample_loop(start, 1u64, window_ns, || exchange(sock, request, gated))
             }
             // Keeps the other threads from waiting for this one, and counts as failed.
             .Err(_) => sample_loop(start, 1u64, window_ns, || false)
@@ -251,7 +253,7 @@ priv fn drive(port: u16, connections: u64, window_ns: u64) -> Measured
 }
 
 /// Sends one request and reads its whole answer. Returns whether that was the expected one.
-priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes, gated: bool) -> bool needs { std.sys.Net } {
     let sent = 0u64
     while sent < request.len() {
         match try std.sys.Net.send_from(fd, request, sent) {
@@ -265,14 +267,15 @@ priv fn exchange(fd: std.os.Fd, request: std.bytes.Bytes) -> bool needs { std.sy
             .Ok(0u64) | .Err(_) => return false
             .Ok(_) => ()
         }
-        if is_whole_answer(rx.view_of()) is .Some(good) {
+        if is_whole_answer(rx.view_of(), gated) is .Some(good) {
             return good
         }
     }
 }
 
-/// `.None` while more must come, then whether it is a `200` with the expected body.
-pub fn is_whole_answer(rx: [u8]) -> Option<bool> {
+/// `.None` while more must come, then whether it is a `200` with the expected body, and with the
+/// gate's trace headers exactly if the request should have gone through the gate.
+pub fn is_whole_answer(rx: [u8], gated: bool) -> Option<bool> {
     let head_end = std.bytes.find(rx, 0u64, rx.len(), std.bytes.of_str("\r\n\r\n"))
     if head_end == rx.len() {
         return .None
@@ -284,5 +287,7 @@ pub fn is_whole_answer(rx: [u8]) -> Option<bool> {
     if body.len() < ANSWER.len() {
         return .None
     }
-    .Some(body == std.bytes.of_str(ANSWER).view_of())
+    let id = std.bytes.of_str(CORRELATION)
+    let traced = std.bytes.find(rx, 0u64, head_end, id) < head_end
+    .Some(traced == gated && body == std.bytes.of_str(ANSWER).view_of())
 }

@@ -90,7 +90,7 @@ A program, not a `blood bench` suite, because it needs threads, sockets and a re
 ```bash
 blood build --release heme.load_bench.main -o target/load   # --dev with Clang 23.1.0..=23.1.6
 ./target/load --quick                                        # about 3 seconds, smoke test
-./target/load                                                # about 50 seconds
+./target/load                                                # about 45 seconds
 python tools/measure_startup.py "target/hello_heme" "target/http_service --serve 0"
 ```
 

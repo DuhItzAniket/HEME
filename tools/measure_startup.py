@@ -19,8 +19,13 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+
+
+# A program that prints nothing for this long is stopped, and the script fails.
+SILENCE_LIMIT_S = 30.0
 
 
 def percentile(ordered: list[float], share: float) -> float:
@@ -31,8 +36,11 @@ def percentile(ordered: list[float], share: float) -> float:
 def first_byte_ms(command: list[str]) -> float:
     start = time.perf_counter_ns()
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0) as proc:
+        watchdog = threading.Timer(SILENCE_LIMIT_S, proc.kill)
+        watchdog.start()
         first = proc.stdout.read(1)
         elapsed = time.perf_counter_ns() - start
+        watchdog.cancel()
         if first:
             # A server goes on; a program that is already ending is not harmed by this.
             proc.kill()

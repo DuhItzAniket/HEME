@@ -31,6 +31,17 @@ pub fn Measured.ops_per_second(m: Measured) -> u64 {
     if m.wall_ns == 0u64 { 0u64 } else { (m.timed_ops.to_f64() * 1e9 / m.wall_ns.to_f64()).to_u64() }
 }
 
+/// Where the threads of one run meet, before and after they begin to measure.
+pub struct StartLine {
+    priv threads: u64
+    priv gate: std.sync.Barrier
+    priv measuring: std.sync.Atomic<u64>
+}
+
+pub fn StartLine.new(threads: u64) -> StartLine requires threads > 0u64 {
+    StartLine { threads, gate: std.sync.Barrier.new(threads), measuring: std.sync.Atomic.new<u64>(0u64) }
+}
+
 /// What one thread measured.
 pub struct ThreadSamples {
     samples: Histogram
@@ -43,8 +54,12 @@ pub struct ThreadSamples {
 
 /// Runs `op` for a tenth of `window_ns` unmeasured, waits for the other threads, and then times it
 /// in batches of `batch` for `window_ns`. `op` returns whether it succeeded.
+///
+/// With fewer CPUs than threads a thread may get a CPU only after the others' windows are over. So
+/// nobody stops before everybody has begun, or that thread would be measured without competition.
+/// All threads must therefore be able to run at once: `Tasks.width()` may not be below their number.
 @inline
-pub fn sample_loop(start: std.sync.Barrier, batch: u64, window_ns: u64, op: () -> bool) -> ThreadSamples {
+pub fn sample_loop(start: StartLine, batch: u64, window_ns: u64, op: () -> bool) -> ThreadSamples {
     let out = ThreadSamples {
         samples: Histogram.new(),
         timed_ops: 0u64,
@@ -56,7 +71,8 @@ pub fn sample_loop(start: std.sync.Barrier, batch: u64, window_ns: u64, op: () -
     let warming = true
     let t0 = std.perf.now_ns()
     let until = t0 + window_ns / 10u64
-    while t0 < until {
+    let all_began = false
+    while t0 < until || !(warming || all_began) {
         let failed = 0u64
         for _i in 0u64..batch {
             if !op() { failed = failed + 1u64 }
@@ -68,14 +84,17 @@ pub fn sample_loop(start: std.sync.Barrier, batch: u64, window_ns: u64, op: () -
             out.samples.record(t1 - t0)
             out.timed_ops = out.timed_ops + batch
         }
+        // Before the clock, so that no thread ends before the last one's start.
+        all_began = start.measuring.load(.Acquire) == start.threads
         // Read again: the bookkeeping is not part of the next sample.
         t0 = std.perf.now_ns()
         if warming && t0 >= until {
-            let _ = start.wait()
+            let _ = start.gate.wait()
             warming = false
             t0 = std.perf.now_ns()
             out.started_ns = t0
             until = t0 + window_ns
+            let _ = start.measuring.fetch_add(1u64, .AcqRel)
         }
     }
     out.ended_ns = t0
@@ -110,7 +129,7 @@ pub fn collect(batch: u64, parts: Vec<ThreadSamples>) -> Measured {
     }
     if parts.len() > 0u64 {
         out.wall_ns = last_end - first_start
-        out.overlapped = last_start < first_end
+        out.overlapped = last_start <= first_end
     }
     out
 }

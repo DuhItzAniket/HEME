@@ -39,15 +39,15 @@ This page says what is measured, how, and what the figures do not tell you. The 
 
 ```bash
 blood build --release heme.load_bench.main -o target/load
-./target/load           # about 50 seconds
+./target/load           # about 45 seconds
 ./target/load --quick   # about 3 seconds, a smoke test: its figures mean nothing
 ```
 
-It needs 8 threads that run at once. Blood uses as many as there are CPUs, so with fewer set `BLOOD_THREADS=8`; the program says so and ends with code 2 otherwise. With fewer than 8 CPUs the 8-thread rows also contain the time a thread waits for a CPU.
+It needs 8 threads that run at once. Blood uses as many as there are CPUs, so with fewer set `BLOOD_THREADS=8`; the program says so and ends with code 2 otherwise. With fewer than 8 CPUs the 8-thread rows also contain the time a thread waits for a CPU, and so do HTTP rows with more than half as many connections as CPUs.
 
 ### 3.1 Shared objects
 
-One object, shared by all threads, with nothing else in the loop. Each run lasts 0.5 s after a warm-up of a tenth of that, and has a new object.
+One object, shared by all threads, with nothing else in the loop. Each run lasts 0.5 s after a warm-up of a tenth of that, and has a new object. No thread stops before all have begun to measure, so a run can last a little longer.
 
 | HEME | One operation | Beside it, without HEME |
 |---|---|---|
@@ -79,7 +79,7 @@ Every connection is kept alive and sends its next small JSON order when the last
 
 ### 3.4 What makes it fail
 
-The program ends with code 1 if an operation failed or was refused, if permits, budget or events are missing or left over afterwards, if the client's or server's own counters disagree with the number of operations, if the server stopped by itself, or if the threads were never active at the same time. Figures from such a run are worthless.
+The program ends with code 1 if an operation failed or was refused, if an HTTP answer is not the expected one or did not go through the gate in the row of the gate, if permits, budget or events are missing or left over afterwards, if the client's or server's own counters disagree with the number of operations, if the server stopped by itself, or if the threads were not all measuring at the same time. Figures from such a run are worthless.
 
 ---
 

@@ -87,7 +87,7 @@ priv fn run_breaker(threads: u64, batch: u64, window_ns: u64) -> Checked
         .Err(e) => fail SetupFailed { what: "breaker: $e" }
     }
     let shared = std.sync.Mutex.new<heme.platelets.CircuitBreaker>(move built)
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         let admitted = std.sync.Mutex.with(shared) { mut cb => try cb.allow(now) }
         match move admitted {
@@ -103,6 +103,9 @@ priv fn run_breaker(threads: u64, batch: u64, window_ns: u64) -> Checked
     if st.state != .Closed {
         c.problems.push("breaker did not stay closed")
     }
+    // It keeps no total, only its last `window_size` results.
+    let want = std.num.min(c.measured.all_ops, (heme.platelets.BreakerConfig {}).window_size)
+    expect(mut c, "breaker results on record", st.window_total, want)
     expect(mut c, "breaker refusals", st.total_rejected, 0u64)
     expect(mut c, "breaker failures", st.window_failures, 0u64)
     c
@@ -112,7 +115,7 @@ priv fn run_breaker(threads: u64, batch: u64, window_ns: u64) -> Checked
 priv fn run_mutex(threads: u64, batch: u64, window_ns: u64) -> Checked
     needs { std.tasks.Tasks } requires threads > 0u64 {
     let shared = std.sync.Mutex.new<u64>(0u64)
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         let seen = std.sync.Mutex.with<u64, u64>(shared) { mut n => n }
         std.sync.Mutex.with<u64, ()>(shared) { mut n => n = n + 1u64 }
@@ -133,7 +136,7 @@ priv fn run_bulkhead(threads: u64, batch: u64, window_ns: u64) -> Checked
         .Err(e) => fail SetupFailed { what: "bulkhead: $e" }
     }
     let bh = owner.handle()
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         match move (try bh.try_acquire()) {
             .Ok(permit) => {
@@ -158,7 +161,7 @@ priv fn run_permits(threads: u64, batch: u64, window_ns: u64) -> Checked
     for _i in 0u64..PERMITS {
         let _ = slots.try_send(())
     }
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         if slots.try_recv() is .Ok(_) { slots.try_send(()) is .Ok(_) } else { false }
     }))
@@ -178,7 +181,7 @@ priv const LEASE_BYTES: u64 = 64u64
 priv fn run_budget(threads: u64, batch: u64, window_ns: u64) -> Checked
     needs { std.tasks.Tasks } requires threads > 0u64 {
     let budget = heme.capabilities.ToolBudget.new(BUDGET_CALLS, BUDGET_BYTES, .None)
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         match move (try budget.acquire_lease(1u64, LEASE_BYTES, 0i64)) {
             .Ok(lease) => {
@@ -199,7 +202,7 @@ priv fn run_atomics(threads: u64, batch: u64, window_ns: u64) -> Checked
     needs { std.tasks.Tasks } requires threads > 0u64 {
     let calls = std.sync.Atomic.new<u64>(BUDGET_CALLS)
     let bytes = std.sync.Atomic.new<u64>(BUDGET_BYTES)
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         let had = calls.fetch_sub(1u64, .AcqRel)
         let _ = bytes.fetch_sub(LEASE_BYTES, .AcqRel)
@@ -231,7 +234,7 @@ priv fn run_bus(threads: u64, batch: u64, window_ns: u64) -> Checked
     defer heme.cytokine.Subscription.close(move sub)
     let tx = bus.handle()
     let rx = sub.handle()
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         let sent = match try tx.publish(7u64, 0u64) {
             .Ok(r) => r.delivered == 1u64
@@ -252,7 +255,7 @@ priv fn run_bus(threads: u64, batch: u64, window_ns: u64) -> Checked
 priv fn run_channel(threads: u64, batch: u64, window_ns: u64) -> Checked
     needs { std.tasks.Tasks } requires threads > 0u64 {
     let ch = std.sync.Channel.new<u64>(QUEUE)
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         if ch.try_send(7u64) is .Ok(_) { ch.try_recv() is .Ok(_) } else { false }
     }))
@@ -323,7 +326,7 @@ priv fn run_vascular(threads: u64, batch: u64, window_ns: u64) -> Checked
         client.register_endpoint("a", "https://api.example.com/a", "z1", 100u64)?
         client.register_endpoint("b", "https://api.example.com/b", "z1", 100u64)?
     }
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
         let req = heme.vascular.OutboundRequest.get("/v1/orders")
         match try client.execute_with_transport(req, .None, .None, .None, |_ep, url, _hs, _b, _t| .Ok(answer_from_memory(url))) {
@@ -346,7 +349,7 @@ priv fn run_vascular(threads: u64, batch: u64, window_ns: u64) -> Checked
 priv fn run_transport(threads: u64, batch: u64, window_ns: u64) -> Checked
     needs { std.tasks.Tasks } requires threads > 0u64 {
     let url = "https://api.example.com/a/v1/orders"
-    let start = std.sync.Barrier.new(threads)
+    let start = StartLine.new(threads)
     let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || answer_from_memory(url).status == 200u16))
     checked(collect(batch, parts))
 }

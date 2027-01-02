@@ -182,6 +182,7 @@ jobs:
 
       - name: Build and run the load benchmark (latency percentiles, throughput, contention, HTTP, CPU time)
         shell: bash
+        timeout-minutes: 20
         env:
           # The runner may have fewer CPUs than the 8 threads the program needs at once.
           BLOOD_THREADS: "8"
@@ -202,6 +203,7 @@ jobs:
 
       - name: Measure cold start
         shell: bash
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           python3 tools/measure_startup.py --runs 50 \
@@ -238,7 +240,8 @@ jobs:
             fi
             echo ""
             echo "### Load"
-            sed -n '/^### Shared objects/,$p' target/bench/load.txt
+            # From the table with the CPU on, without the readable tables before it.
+            sed '1,/^## Markdown/d' target/bench/load.txt
             echo ""
             cat target/bench/startup.md
           } >> "$GITHUB_STEP_SUMMARY"

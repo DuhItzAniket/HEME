@@ -2,7 +2,7 @@
 /// plain Blood. Prints readable tables while it runs and the Markdown for RESULTS.md at the end.
 ///
 /// ```text
-/// load            about 50 seconds
+/// load            about 45 seconds
 /// load --quick    a few seconds, to see that everything works; its figures mean nothing
 /// ```
 ///
@@ -130,6 +130,7 @@ priv fn run_all(plan: Plan) -> u8
     let http_table = markdown_table(http_head, servers, .Micros)
     say("\n## Markdown for docs/performance/RESULTS.md\n")
     say("| | |\n|---|---|\n| CPU | $cpu |\n| Logical CPUs | $cores |\n| Timer | $cost ns per reading, $step ns steps |\n")
+    say("Rows with more threads than logical CPUs also contain the time a thread waits for a CPU. For HTTP the client needs a thread per connection as well.\n")
     say("### Shared objects\n\n$object_table")
     say("### HTTP over loopback\n\n$http_table")
     let n = problems.len()
