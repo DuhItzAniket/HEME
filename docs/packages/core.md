@@ -133,6 +133,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
     - `HemeError.budget_exceeded(move code: str, move detail: str) -> HemeError`
     - `HemeError.internal(move code: str, move detail: str) -> HemeError`
     - `HemeError.from_classified<E: ClassifyError>(err: E, move code: str, move detail: str) -> HemeError`
+    - `HemeError.with_retry_after_ns(move e: HemeError, wait_ns: u64) -> HemeError` (rounded up to milliseconds; `u64.MAX` sets no hint)
     - `HemeError.is_retryable(e: HemeError) -> bool`
     - `HemeError.http_status(e: HemeError) -> u16`
 - **Free helper:** `pub fn is_error_retryable<E: ClassifyError>(err: E) -> bool`.

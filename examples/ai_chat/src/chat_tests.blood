@@ -11,3 +11,46 @@ test "the chat fails over, calls the tool and returns the streamed answer over r
         }
     }
 }
+
+test "a cancelled call ends the completion and blames no provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.TlsNone } {
+        // Accepts connections and never answers.
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let router = heme.ai.ProviderRouter.new(std.crypto.SipKey.from_bytes([7u8; 16]), heme.ai.RouterConfig.with_defaults()?)?
+        for id in ["a", "b"] {
+            router.register_provider(heme.ai.ProviderEndpoint.new(heme.ai.ProviderEndpointSpec {
+                id: id.clone(), provider_kind: "openai", model: "m", base_url: "http://127.0.0.1:$port/$id", zone: "z",
+            })?)?
+        }
+        let shared = std.sync.Mutex.new(move router)
+        defer { let _ = std.sync.Mutex.into_inner(move shared) }
+        let zero = heme.core.BasisPoints.new(0u64)?
+        let req = heme.ai.ChatRequest.new("m", [heme.ai.ChatMessage.user("hi")?], 16u64, zero)?
+        for _ in 0u64..2u64 {
+            let ended_cancelled = scope {
+                let call = fork {
+                    shared.with { mut r => try ask(mut r, req, std.Redacted.new("not-a-real-key")) } == .Err(.ProviderFailed { class: .Cancelled })
+                }
+                let conn = try std.sys.Net.accept(listener)
+                std.tasks.scope_token().cancel()
+                let seen = std.tasks.Task.join_ok(move call)
+                if move conn is .Ok(fd) {
+                    std.sys.Net.close_quiet(move fd)
+                }
+                seen
+            }
+            assert ended_cancelled
+        }
+        let now = std.sys.Clock.now()
+        let (unblamed, failovers, in_flight) = shared.with { mut r =>
+            (
+                r.breaker_state("a", now) == .Some(.Closed) && r.breaker_state("b", now) == .Some(.Closed),
+                r.total_failovers(),
+                r.in_flight(),
+            )
+        }
+        assert unblamed && failovers == 0u64 && in_flight == 0u64
+    }
+}

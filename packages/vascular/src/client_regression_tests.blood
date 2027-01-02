@@ -472,6 +472,18 @@ test "a redirect to another allowed origin carries no request headers and no bod
     }
 }
 
+test "an upstream that says it is overloaded with 529 is reported as overloaded" {
+    provide { std.sys.Clock.Test } {
+        let client_owner = one_endpoint_client(VascularConfig { max_attempts: 1u64 }, "https://a.orders.example")?
+        defer { let _ = client_owner.close() }
+        let res = try client_owner.handle().execute_with_transport(
+            OutboundRequest.get("/v1"), .None, .None, .None,
+            |_ep, _url, _hs, _b, _t| .Ok(TransportOutput { status: 529u16 }),
+        )
+        assert res is .Err(.UpstreamFailed { class: .Overloaded, .. })
+    }
+}
+
 test "redirect hops share the attempt's time and stop at max_redirects" {
     let stub = http.ClientStubConfig.empty().with_route(redirect_to(302u16, "/loop", "/loop")?)
     provide { std.sys.Clock.Test, http.Client.Stub(move stub), SlowHostB } {

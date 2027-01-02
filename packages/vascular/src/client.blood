@@ -839,7 +839,8 @@ priv fn is_transient_http_status(status: u16) -> bool {
 priv fn classify_http_status(status: u16) -> heme.core.ErrorClass {
     if status == 408u16 || status == 504u16 {
         .Timeout
-    } else if status == 429u16 {
+    } else if status == 429u16 || status == 529u16 {
+        // 529 is not registered, but several APIs use it for "overloaded".
         .Overloaded
     } else if status == 401u16 {
         .Unauthorized
@@ -1180,7 +1181,9 @@ priv fn judge_error(err: TransportError, budget_ns: u64, full_budget_ns: u64) ->
 /// Executes `req` through the full HEME outbound resilience, SSRF, load-balancing, and failover
 /// pipeline using an `@inline` transport callback:
 ///
-/// 1. Request validation, `DrainCoordinator` admission, and optional `Bulkhead` permit.
+/// 1. Request validation, `DrainCoordinator` admission, and optional `Bulkhead` permit. Pass `.None`
+///    for calls made while serving a request that already holds a `DrainGuard`: a draining
+///    coordinator refuses new work, so the accepted request could not finish.
 /// 2. One total deadline: `default_timeout_ns` from now, or the `RequestContext` deadline if sooner.
 /// 3. `CascadeCoordinator` priority shedding and an `AimdLimiter` lease.
 /// 4. Up to `max_attempts` attempts on different endpoints (one for non-idempotent methods unless

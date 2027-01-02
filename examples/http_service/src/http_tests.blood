@@ -154,6 +154,29 @@ test "callers with tiny deadlines cannot open the breaker for everyone else" {
     }
 }
 
+test "limits of the outbound client refuse orders without opening the breaker of the inventory" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let state = ServiceState.open(behind_proxy(50u64), std.sys.Clock.now())?
+        defer ServiceState.release(move state)
+        let inventory = inventory_client(9u16, std.sys.Clock.now())?
+        defer { let _ = heme.vascular.VascularClient.close(move inventory) }
+        let out = inventory.handle()
+        let bh = heme.platelets.Bulkhead.new(4u64)?
+        defer heme.platelets.Bulkhead.close(move bh)
+        provide { FakeInventory(.Answers { status: 200u16 }), HemeHttpApp(state, bh.handle(), out, PEER) } {
+            out.with_state { mut st => let _ = st.cascade.force_isolate(0u64, .None) }
+            for _ in 0u64..8u64 {
+                let refused = http.call_req(alice_order("one"), http.Config {})
+                assert refused.status == 503u16 && refused.body_text()?.contains("VASC_SHED_BY_CASCADE")
+            }
+            out.with_state { mut st => let _ = st.cascade.reset(0u64, .None) }
+            assert http.call_req(alice_order("one"), http.Config {}).status == 200u16
+        }
+    }
+}
+
 /// Sends `times` orders to a fresh service and returns the last answer.
 priv fn one_order(script: Script, times: u64) -> (u16, str)
     needs { std.sys.Clock } fails { ServiceError, std.Malformed, heme.platelets.PlateletError } {

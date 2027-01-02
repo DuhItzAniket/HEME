@@ -335,8 +335,13 @@ priv fn place_order(
         .Ok(_) => false
         .Err(err) => err.class == .Cancelled || (ext.deadline_from_caller && err.class == .Timeout)
     }
-    if gave_up {
-        // The caller did not wait long enough to tell whether the inventory is well.
+    // The outbound client refused the call itself, because of one of its own limits.
+    let refused_here = match outcome {
+        .Ok(_) => false
+        .Err(err) => err.origin == .Local && err.is_retryable()
+    }
+    if gave_up || refused_here {
+        // The caller did not wait long enough, or nobody asked: that says nothing about the inventory.
         heme.capillary.cancel_shared_dispatch(state.gate, move guard)
     } else {
         let healthy = match outcome {
@@ -348,7 +353,7 @@ priv fn place_order(
 
     match outcome {
         .Err(err) => {
-            let status: u16 = if gave_up || err.class == .Timeout { 504u16 } else { 502u16 }
+            let status: u16 = if refused_here { 503u16 } else if gave_up || err.class == .Timeout { 504u16 } else { 502u16 }
             http.Response.error_json(status, err.code, "inventory call failed")
         }
         .Ok((200u16, body)) => match try std.json.decode_bytes<Reservation>(body) {
