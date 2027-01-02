@@ -38,6 +38,38 @@ test "AI-04: answers that exceed the budget are debited and returned, and then s
     assert router.tokens_billed() == 1_200u64
 }
 
+test "a spent budget serves again after refill_tokens, which settles the overdraft first" {
+    let router = build_two_provider_router(1_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    // Two calls in flight hold the whole budget, and the first uses more than all of it.
+    let c1 = Completion.new(req, .None)?
+    let c2 = Completion.new(req, .None)?
+    let a = router.begin(mut c1, 1_000u64)?
+    let b = match try router.begin(mut c2, 1_000u64) {
+        .Ok(v) => v
+        .Err(err) => {
+            router.abandon(move a, 0u64)
+            fail err
+        }
+    }
+    router.abandon(move a, 1_300u64)
+    router.abandon(move b, 0u64)
+    assert router.tokens_remaining() == 0u64 && router.tokens_billed() == 1_300u64
+    let c3 = Completion.new(req, .None)?
+    assert rt_begin_error(mut router, mut c3, 2_000u64) is .Some(.TokenBudgetExceeded { .. })
+
+    // 300 tokens are still owed from the overdraft.
+    router.refill_tokens(200u64)
+    assert router.tokens_remaining() == 0u64
+    router.refill_tokens(600u64)
+    assert router.tokens_remaining() == 500u64
+    let c4 = Completion.new(req, .None)?
+    assert rt_begin_error(mut router, mut c4, 3_000u64) is .None
+    // Never above the capacity.
+    router.refill_tokens(std.u64.MAX)
+    assert router.tokens_remaining() == 1_000u64 && router.tokens_spent() == 0u64
+}
+
 test "AI-04: the budget is reserved while a call runs and refunded however it ends" {
     let router = build_two_provider_router(10_000u64, "us-east")?
     let req = make_simple_req("Hello")?
