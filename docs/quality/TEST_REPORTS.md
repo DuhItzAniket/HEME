@@ -5,6 +5,8 @@
 > **Honesty Rule:** Every entry below records **only** real commands executed directly against the Blood toolchain, GitHub Actions CI, or `tools/verify_workspace.py`, with exact exit codes and counts. Zero synthetic or projected results.
 
 
+> **Package boundary review (2027-01-02, branch `review3/a`, Windows x86-64, verdict cache off):** 718/718 on auto and on native. `--guard`, the VM list and outside installs were not repeated.
+>
 > **Latest (2027-01-02, commit before `c1d1ccf`, Windows x86-64, verdict cache off):** 709/709 on auto, native and `--guard`; 234/234 on the pure VM list; 27/27 libraries installed from outside. [CI run 53230436039](https://github.com/DuhItzAniket/HEME/actions/runs/53230436039) passed Linux, ASan, TSan, fuzzing and outside installs. Everything below is older.
 
 ---
