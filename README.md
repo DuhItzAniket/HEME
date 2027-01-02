@@ -144,7 +144,7 @@ blood build --dev heme.event_pipeline.main -o target/event_pipeline && ./target/
 
 ## Performance
 
-PERF_PLACEHOLDER
+Most in-memory checks take nanoseconds to a few microseconds. This branch was measured on Linux in [run 53230438868](https://github.com/DuhItzAniket/HEME/actions/runs/53230438868) (AMD EPYC 7763, median of 20 samples): a closed circuit breaker adds 3.1 ns, an AIMD limit 2.1 ns, a full MCP tool check 2.2 µs, and a CRC-32 over 1 KiB takes 83 ns. These are uncontended microbenchmarks, not tail latency or network throughput. [RESULTS.md](./docs/performance/RESULTS.md) still holds an older run, from before most of this code changed.
 
 ## Work on HEME
 

@@ -159,7 +159,7 @@ jobs:
             printf "%-30s %-18s %12s\n" "------------------------------" "------------------" "------------"
           } > "$SIZE_FILE"
 
-          for entry in heme.hello_heme.main heme.resilient_worker.main heme.event_pipeline.main heme.http_service.main heme.sandboxed_agent.main; do
+          for entry in heme.hello_heme.main heme.resilient_worker.main heme.event_pipeline.main heme.http_service.main heme.ai_chat.main heme.sandboxed_agent.main; do
             name="${entry#heme.}"
             name="${name%.main}"
             out="target/bench/bins/${name}-rel"
@@ -175,6 +175,10 @@ jobs:
 
           rm -rf target/bench/bins
           cat "$SIZE_FILE"
+
+      - name: Print the tables for docs/performance/RESULTS.md
+        if: steps.bench.outputs.has_benchmarks == 'true'
+        run: python3 tools/format_benchmarks.py target/bench/benchmark-results.json target/bench/binary-sizes.txt
 
       - name: Upload benchmark report artifact
         uses: actions/upload-artifact@v4

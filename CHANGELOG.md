@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Audit fixes (2027-01-02, `feat/independent-audit-hardening`)
+
+Details per defect are in [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) section 4; each package guide describes its current API.
+
+- **Added:** `heme.workflow_fs` (file-backed workflow journals), `heme.capabilities_fs` (link checks before opening a file), Anthropic and OpenAI-compatible message formats in `heme.ai`, `examples/ai_chat`, and CI jobs for outside installs, documentation samples, fuzzing, ASan and TSan.
+- **Breaking:** `heme.vascular` calls go through `VascularClient.handle()` and no longer take `now_ns`; `heme.capillary` takes the peer address and a `BreakerConfig`; `heme.antibody` refuses a `TokenPolicy` without a stated provenance; `heme.mcp` and `heme.agent` need an `Allow` for each file a tool opens; `heme.cytokine` declares `caps: [.Scheduler]`; `heme.plasma.current_is_cancelled_with` takes a `bool`; new error variants in `heme.workflow`, `heme.agent`, `heme.ai`, `heme.mcp`, `heme.memory`, `heme.antibody` and `heme.capillary`; agent journals from before this change cannot be resumed.
+- **Removed:** `.Path` dependencies in libraries, `FsScope.allow_symlinks`, and the integer "connection pool" in `heme.vascular`.
+
 ### Added — Wave 7: Complete 25/25 Architecture Libraries & Blood-Themed Static Docs Site (`feat/wave7-complete-ecosystem`)
 - **`heme.config` (`packages/config`, `caps: [.Env, .Fs]`):** Implemented typed layered configuration & multi-issue startup validation facade over official Blood `pkg/config` & `pkg/toml` (`ConfigStore` over `std.SecureMap`, `defaults -> TOML -> .env -> env -> overrides`, `ConfigValidationReport`, `get_secret -> std.Redacted<str>`, plaintext secret-key denial, redacted summaries, 8/8 auto/native/guard tests) + `docs/packages/config.md`.
 - **`heme.vascular` (`packages/vascular`, `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`):** Implemented outbound SSRF-guarded, pooled (`pkg/pool`), load-balanced, and resilient HTTP/service transport client (`VascularClient`) integrating official `pkg/http` & `pkg/pool` with `NetScope`, `DrainCoordinator`, `CascadeCoordinator`, `AimdLimiter`, `chemokine` P2C+EWMA, `platelets` breaker/bulkhead, and `plasma` trace propagation (9/9 auto/native/guard tests) + `docs/packages/vascular.md`.

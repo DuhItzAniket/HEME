@@ -5,6 +5,9 @@
 > **Historical Baselines Preserved:** Run [`52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503) (`AMD EPYC 9V45`, 31/31) · Run [`52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056) (`Intel Xeon 6975P-C`, 27/27) · Run [`52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044) (`AMD EPYC 9V74`, 13/13)  
 > **Methodology:** [BENCHMARK_METHODOLOGY.md](./BENCHMARK_METHODOLOGY.md) ([ADR-0008](../decisions/ADR-0008-testing-verification-and-benchmarking.md), `BLK-001` compliant)
 
+> [!WARNING]
+> **Out of date.** These numbers are from commit `3940618`. Most measured code has changed since, `heme.rbc` no longer has its own CRC-32 table, `bench_core_id_parse` allocates once (the `0.0` below came from a literal input), and the explanation for `BasisPoints` beating division is unproven. The `p95` column is the spread of batch averages, not tail latency. A newer run: [53230438868](https://github.com/DuhItzAniket/HEME/actions/runs/53230438868).
+
 ---
 
 ## 1. Latest Authoritative Environment Metadata (Run `52994651378`)
