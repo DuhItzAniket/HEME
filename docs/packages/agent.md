@@ -19,7 +19,7 @@
    - `heme.core.TokenBudget` token consumption (`TokenBudgetExceeded`)
    - `heme.neutrophil.validate_json_complexity` argument bomb guard (`ToolInputUnsafe`)
    - `heme.immune.PolicyEngine` default-deny tenant-isolated AuthZ (`ToolAuthDenied`)
-   - `heme.capabilities` `FsScope` (`resolve_read`/`resolve_write`), `NetScope.check_url` SSRF block, and `ToolBudget` `linear CapabilityLease` (committed when the handler succeeded, refunded otherwise — zero leaked leases)
+   - `heme.capabilities` `FsScope` (`resolve_read`/`resolve_write`), `NetScope.check_url` SSRF block, `ToolBudget` `linear CapabilityLease` (settled by real use once the handler ran, refunded otherwise — zero leaked leases), and authorization of the file a call names
    - `heme.workflow.WorkflowRun` replay of recorded model decisions and tool outcomes after a crash, and strict LIFO compensation of committed `compensatable` tools on fatal failure (`CompensatedAfterFailure`).
 3. **Adaptive Admission Bridges (`loop.blood`):** `start_agent_workflow_aimd` and `start_agent_workflow_quota` integrate `heme.t_reg.AimdLimiter` and `heme.t_reg.QuotaGovernor` directly into agent session starts.
 
@@ -40,6 +40,25 @@ The other loops (`run_agent_loop`, `run_agent_loop_with_clock`, `run_agent_loop_
 **On the same handle:** calling the loop again with the `WorkflowRun` it returned an error on does what a resume would: it replays what that run has recorded and continues. This is how to retry after `ModelFailed` or a `JournalFailed` whose class is retryable, if nothing was rolled back. The replay starts at the first `model:t0` in the run, so one workflow holds one agent loop. Steps of your own may come before it.
 
 Journals recorded by `heme.agent` 0.1.0 before directives were journaled cannot be resumed: the loop returns `ReplayDiverged` and neither runs nor undoes anything. Finish such runs with the old version, or settle them by hand.
+
+### What a tool call costs
+
+- A live call that reaches its handler spends one call of `sandbox.tool_budget`, also when the handler fails: it may have had its effect. A call refused before that costs nothing, and replayed calls never pay again.
+- Bytes are charged by real size: arguments plus output, or arguments alone after a failure. `estimated_cost_units` is only the minimum that must be available to start.
+- If the output is larger than what is left, the budget drops to zero and the output is cut to what was left, ending with `TRUNCATED_OUTPUT_MARKER`. The cut text is what is journaled, so a resume replays exactly what the model saw, without running the tool again, and a compensator receives the same text. Put an id that `compensate_tool` needs at the start of the output. The marker itself is not charged.
+- After that the model can still give its answer. Its next tool call finds the budget empty and ends the run with `ToolCapabilityDenied`, and rolls back if `compensate_on_fatal` is set.
+- `ToolBudget` lives in memory. After a crash, the process that resumes decides what budget the rest of the run gets.
+
+### Files: policy, then disk
+
+A call with a `target_path` needs two `Allow`s for the tool's action: on the tool's `resource`, and on the file, whose resource is its path below the root the `FsScope` was constructed with. `Deny secrets/*` therefore stops every tool, also when the scope was narrowed into `secrets` or the name is spelled `Secrets/`. File names that `heme.immune` cannot express as a resource (spaces, `~`, non-ASCII) are refused.
+
+That reads only the path's text. This library has no filesystem, so a symlink on disk is the handler's job, and one call does it. The application root provides the filesystem:
+
+- `call.witness.read_text()` checks the path on disk and reads the file, up to the scope's `max_file_bytes`.
+- `call.witness.verified_path()` checks it and returns the path, for a handler that writes or opens the file itself.
+
+Both need a loop that hands over the witness: `run_agent_loop_durable` or `run_agent_loop_witnessed`. They fail with `AgentError`, which implements `ClassifyError`, so a handler can use it as its own error type. A link swapped in between the check and the open is not caught ([THREAT_MODEL_CAPABILITIES.md](../security/THREAT_MODEL_CAPABILITIES.md) §4.5).
 
 **Naming rationale ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) §2):** Plain technical name `heme.agent` — hematology and immunology contain no honest equivalent for LLM inference or autonomous tool loops, so HEME mandates plain technical names for Domain F AI packages.
 
@@ -146,7 +165,8 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 - **`pub enum ToolFailureReason`**: `UnknownTool`, `InvalidArguments`, `Denied`, `ExecutionFailed`. Show it to the model so it can correct itself.
 - **`pub struct AgentConfig`** (`@derive(Eq, Show)`): `max_turns = 16`, `max_identical_calls = 2`, `max_calls_per_tool = 16`, `token_budget_capacity = 16_384`, `json_guard = JsonGuardConfig {}`, `compensate_on_fatal = true`, `max_tool_errors = 3`, `feed_back_denials = false`, `max_model_retries = 0`; `AgentConfig.validate(cfg) fails { AgentError }`.
 - **`pub struct AgentSandbox`**: `{ principal, roles, target_tenant, deadline_ns, fs_scope, net_scope, tool_budget, sip_key }`; `AgentSandbox.from_request_ctx(...) -> AgentSandbox fails { AgentError }`.
-- **`pub struct ToolExecutionWitness`**: `{ safe_path: Option<heme.capabilities.SafePath>, safe_target: Option<heme.capabilities.SafeTarget> }` — typed capability witnesses handed to witnessed tool executors.
+- **`pub struct ToolExecutionWitness`**: `{ safe_path: Option<heme.capabilities.SafePath>, safe_target: Option<heme.capabilities.SafeTarget> }` — typed capability witnesses handed to witnessed tool executors, with `verified_path(w) -> str needs { std.sys.Fs } fails { AgentError }` and `read_text(w) -> str needs { std.sys.Fs } fails { AgentError }`.
+- **`pub const TRUNCATED_OUTPUT_MARKER: str`**: ends a tool output that the `ToolBudget` could not cover.
 - **`pub struct ToolInvocation`**: `{ turn, call_id, tool_name, args_json, witness, idempotency_key, attempt }` — what `run_agent_loop_durable` hands to a tool handler.
 - **`pub struct AgentStepResult`** (`@derive(Eq, Show)`): `{ final_answer, turns_executed, tool_calls_executed, tool_calls_replayed, tool_errors, tokens_spent, tokens_remaining, transcript, workflow_status }`.
 - **Admission & Precondition Helpers:**
@@ -170,6 +190,7 @@ All public symbols below match live `blood map --docs packages/agent` output on 
 | Authorization, path or URL denial | Ends the run. With `feed_back_denials: true` it is reported back like the above. |
 | Model callback error | Ends the run with `ModelFailed { class }`. With `max_model_retries > 0`, retryable classes are tried again at once, until the deadline. |
 | Exhausted `ToolBudget`, tokens, turns, deadline, or a detected loop | Ends the run. |
+| Tool output over what is left of `ToolBudget` | Cut, journaled and shown to the model; the run goes on, but the next tool call ends it. |
 | Tool output over the workflow's `max_output_bytes` | Ends the run. The tool counts as done: its budget stays spent and rollback undoes it. |
 | `ReplayDiverged`, `JournalFailed`, `WorkflowNotRunnable` | Ends the run and **never** rolls back, whatever `compensate_on_fatal` says. The journal and the run disagree, so undoing could destroy valid work. |
 
@@ -308,7 +329,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 |---|---|---|---|---|
 | `InvalidConfig` | `AGENT_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `AgentConfig`, `ToolSpec`, or `ToolRegistry` limit/duplicate |
 | `ToolInputUnsafe` | `AGENT_TOOL_INPUT_UNSAFE` | `InvalidInput` | `400` | Invalid `call_id`, oversized `args_json`, or `heme.neutrophil` JSON complexity bomb rejection |
-| `ToolAuthDenied` | `AGENT_TOOL_AUTH_DENIED` | `Forbidden` | `403` | `heme.immune.PolicyEngine` denied `(principal, roles, action, resource, tenant)` or missing principal |
+| `ToolAuthDenied` | `AGENT_TOOL_AUTH_DENIED` | `Forbidden` | `403` | `heme.immune.PolicyEngine` denied `(principal, roles, action, resource, tenant)` for the tool or for the file it names, or missing principal |
 | `ToolCapabilityDenied` | `AGENT_TOOL_CAPABILITY_DENIED` | `Forbidden` | `403` | `FsScope` traversal/ADS, `NetScope` SSRF/scheme/host denial, `ToolBudget` exhaustion/revocation, or `heme.t_reg` admission refusal |
 | `ToolNotRegistered` | `AGENT_TOOL_NOT_REGISTERED` | `NotFound` | `404` | Model emitted an undeclared `tool_name` once more than `max_tool_errors` allows |
 | `DeadlineExceeded` | `AGENT_DEADLINE_EXCEEDED` | `Timeout` | `408` | `now_ns >= sandbox.deadline_ns` or workflow deadline elapsed |
@@ -353,8 +374,8 @@ Per [THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) §4:
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `34/34` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
-- **Since 0.1.0:** `ToolExecutionFailed` and `ModelFailed` carry a `class`, `AgentError` and `TranscriptEntry` have new variants, steps are named `<tool>:t<turn>` instead of `<tool>:<call_id>`, and tool mistakes are fed back to the model unless `max_tool_errors` is `0`.
+- **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and `40/40` tests natively. Under forced `--engine vm` only the `std.Tape` property test runs; the rest use `heme.capabilities.ToolBudget`'s atomics, which need the native engine.
+- **Since 0.1.0:** a tool that opens files needs an `Allow` for those files as well as for the tool, a handler that fails spends its call, and output is charged by its size. `ToolExecutionFailed` and `ModelFailed` carry a `class`, `AgentError` and `TranscriptEntry` have new variants, steps are named `<tool>:t<turn>` instead of `<tool>:<call_id>`, and tool mistakes are fed back to the model unless `max_tool_errors` is `0`.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.agent` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---
@@ -380,7 +401,7 @@ The normative invariants (`INV-AGT-01`–`09`) and all 6 mandatory adversarial t
 | Symptom / Error | Cause & Fix |
 |---|---|
 | `AgentError.ToolCapabilityDenied` on a valid tool call | Verify `target_path` / `target_url` is supplied when `requires_fs_scope` / `requires_net_scope` is `true`, the corresponding `FsScope`/`NetScope` is `.Some(...)` on `AgentSandbox`, and `tool_budget` has remaining calls and bytes. |
-| `AgentError.ToolAuthDenied` on an authorized role | Confirm `sandbox.principal.tenant` matches `sandbox.target_tenant` (both non-empty `.Some`) for tenant-isolated `Allow` rules in `PolicyEngine`. |
+| `AgentError.ToolAuthDenied` on an authorized role | Confirm `sandbox.principal.tenant` matches `sandbox.target_tenant` (both non-empty `.Some`) for tenant-isolated `Allow` rules in `PolicyEngine`. If the call has a `target_path`, the policy also needs an `Allow` for the tool's action on that file, e.g. `guides/*`. |
 | `AgentError.LoopDetected` during intentional retries | `run_agent_loop` caps identical `(tool_name, args_json)` signatures at `max_identical_calls` (default `2`). Raise `max_identical_calls` (up to `16`) or vary tool arguments when polling. |
 | `AgentError.ReplayDiverged` on resume | The journal was written by an older `heme.agent`, or with other tools or settings in the middle of a run. Nothing was undone. Resume with the version and configuration that started the run, or settle it by hand. |
 | `AgentError.JournalFailed { class: Conflict }` | Another process is running this workflow. Stop one of them, then open the workflow again. |

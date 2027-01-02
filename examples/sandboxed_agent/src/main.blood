@@ -126,9 +126,17 @@ priv fn setup_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngine fails {
             action: "orders:write",
             resource: "orders/*",
         })?
+        // The files `read_doc` may open, by their path below the scope's root.
+        let r4 = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: "allow-agent-catalog-files",
+            role: "agent-worker",
+            action: "docs:read",
+            resource: "catalog/*",
+        })?
         eng.add_rule(move r1)?
         eng.add_rule(move r2)?
         eng.add_rule(move r3)?
+        eng.add_rule(move r4)?
         eng
     } catch {
         heme.immune.ImmuneError.InvalidConfig { .. }

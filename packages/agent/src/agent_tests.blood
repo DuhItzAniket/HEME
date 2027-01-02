@@ -75,6 +75,15 @@ priv fn build_standard_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngin
     eng.add_rule(move r1)?
     eng.add_rule(move r2)?
     eng.add_rule(move r3)?
+    // Reading a document takes a permission on the file as well as on the tool.
+    for file in ["guide.md", "ok.md", "report.txt"] {
+        eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: std.text.concat("allow-file-", file),
+            role: "agent-worker",
+            action: "docs:read",
+            resource: file.clone(),
+        })?)?
+    }
     eng
 }
 
@@ -721,8 +730,8 @@ test "ADV-AGT-05: crash-resume replay executes 0 duplicate tools, fatal error ro
     assert comp_order.len() == 2u64
     assert comp_order[0u64] == "reserve_shipping:t1"
     assert comp_order[1u64] == "reserve_inventory:t0"
-    // 2 succeeded calls debited; 3rd failed call refunded its lease -> remaining_calls == 2!
-    assert sb3.tool_budget.remaining_calls() == 2u64
+    // All 3 calls reached their handler, so all 3 are spent, the failed one too.
+    assert sb3.tool_budget.remaining_calls() == 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +761,7 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
     let wf = start_wf(key, "wf-prop-agent", .None)?
 
     let executed = 0u64
+    let started = 0u64
     let compensated = 0u64
 
     let out = run_agent_loop(
@@ -780,6 +790,7 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
             }
         },
         |_tool, _args| {
+            started = started + 1u64
             if executed == fail_turn {
                 Result<str, StubToolErr>.Err(.DownstreamFail)
             } else {
@@ -797,8 +808,8 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
     // 1. Executed tools never exceed max_calls or max_turns
     assert executed <= max_calls
     assert executed <= max_turns
-    // 2. ToolBudget remaining_calls conservation: exactly `max_calls - executed` (failed leases refunded!)
-    assert sb.tool_budget.remaining_calls() == max_calls - executed
+    // 2. ToolBudget conservation: one call for every handler that started, whether or not it failed
+    assert sb.tool_budget.remaining_calls() == max_calls - started
     // 3. On Ok: tokens spent <= tok_cap, turns <= max_turns, compensated == 0
     match out {
         .Ok(r) => {
