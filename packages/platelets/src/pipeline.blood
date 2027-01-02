@@ -463,7 +463,11 @@ priv fn execute_pipeline_core<T: std.Portable, E: heme.core.ClassifyError + std.
                 schedule.Step.Continue { delay_ns, .. } => {
                     let rem_after = heme.core.remaining_ns(after_ns, total_deadline)
                     if rem_after == 0u64 || delay_ns >= rem_after {
-                        fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
+                        // No time for another attempt: the downstream's own error says more.
+                        match last_err {
+                            .Some(err) => break .Err(err)
+                            .None => fail PlateletError.Timeout { limit_ns: cfg.total_timeout_ns }
+                        }
                     }
                     if budget.try_spend(cfg.retry_cost) { .Some(delay_ns) } else { .None }
                 }

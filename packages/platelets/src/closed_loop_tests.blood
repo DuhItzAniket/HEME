@@ -330,6 +330,39 @@ test "RESIL-13: a late success is returned, runs once, and counts as a slow call
 }
 
 // ---------------------------------------------------------------------------
+// RESIL-14: an error that cannot be retried in time is returned, not replaced by `Timeout`
+// ---------------------------------------------------------------------------
+
+test "RESIL-14: a retry that does not fit the deadline returns the downstream's error" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
+        defer std.sync.Shared.release_mutex(move cb)
+        let bh = Bulkhead.new(1u64)?
+        defer Bulkhead.close(move bh)
+        let budget = schedule.RetryBudget.new(100u64, 1u64)
+        // The next attempt would start after the 10 s total timeout. No time has passed yet.
+        let out = try execute_resilient(PipelineConfig {}, cb, bh, schedule.spaced(20_000u64 * MS), budget, 1u64) {
+            Result<u64, DownstreamError>.Err(.TransientReset)
+        }
+        assert out == .Ok(.Err(.TransientReset))
+        assert breaker_stats(cb).window_failures == 1u64
+
+        // A timed-out attempt has no error of its own to return.
+        let hung = try execute_resilient(
+            PipelineConfig { per_attempt_timeout_ns: MS },
+            cb,
+            bh,
+            schedule.spaced(20_000u64 * MS),
+            budget,
+            1u64,
+        ) {
+            outlasts_limit()
+        }
+        assert hung == .Err(PlateletError.Timeout { limit_ns: 10_000u64 * MS })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RESIL-06: detached work really outlives the cancelled scope
 // ---------------------------------------------------------------------------
 
