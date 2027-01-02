@@ -1,0 +1,350 @@
+/// Exhaustive `pkg/verify` model of `CascadeCoordinator`: every order of signals, operator actions
+/// and clock steps, within the bounds below.
+///
+/// There is no second copy of the state machine here. `step` puts a real `CascadeCoordinator` into
+/// the state it is given, calls the real `evaluate`, `force_isolate`, `release_manual_hold` or
+/// `reset`, and reads the result back. What a step may do is stated separately, in terms of the
+/// share of traffic that the real `admit` lets through.
+///
+/// Bounds: one configuration (a recovery takes two canary steps), pressure on both sides of every
+/// threshold, utilization on both sides of `saturation_bps`, one probe too few and just enough, and
+/// a clock that is behind, just at, within or past the dwell time.
+namespace heme.coagulation
+
+priv const MODEL_PRESSURES: [u64; 10] = [0, 100, 101, 199, 200, 399, 400, 699, 700, 10_000]
+priv const MODEL_DWELL: u64 = 2
+priv const MODEL_STEP_BPS: u64 = 4_000
+/// `stage_entered_ns` of every coordinator the model builds.
+priv const MODEL_ENTERED_NS: u64 = 1_000
+
+/// What the surroundings may still do. It only ever moves from `Storm` to one of the others.
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelWeather {
+    /// Anything can happen.
+    Storm
+    /// The fault is over, but the limiter stays full.
+    Busy
+    /// The fault is over.
+    Calm
+}
+
+@derive(Eq, Hash, Show)
+priv struct CascadeModelState {
+    pub stage: ContainmentStage
+    pub recovering_from: ContainmentStage
+    pub held: bool
+    pub canary_bps: u16
+    /// Time since the stage was entered, plus one: `0` means the clock was set back before it.
+    pub age: u8
+    pub weather: ModelWeather
+    /// The rule that the step into this state broke, or `""`.
+    pub broke: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CascadeModelAction {
+    Evaluate { pressure: u64, by_breaker: bool, saturated: bool, enough_probes: bool }
+    Tick
+    ClockBack
+    ForceIsolate
+    ReleaseHold
+    Reset
+    FaultEnds { busy: bool }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CascadePred {
+    CalmAndReleased
+    BusyAndReleased
+    Normal
+    NormalTrafficAdmitted
+}
+
+@derive(Copy, Eq)
+priv enum CascadeLaw {
+    TimePasses
+    HealthIsReported
+}
+
+priv struct CascadeModel {
+    pub cfg: CascadeConfig
+}
+
+priv fn cascade_model_cfg() -> CascadeConfig {
+    CascadeConfig {
+        deescalate_bps: 100u64,
+        degraded_bps: 200u64,
+        shedding_bps: 400u64,
+        isolated_bps: 700u64,
+        min_dwell_ns: MODEL_DWELL,
+        healthy_probes_to_recover: 2u64,
+        recovery_step_bps: MODEL_STEP_BPS,
+        saturation_bps: 900u64,
+    }
+}
+
+priv fn model_now(s: CascadeModelState) -> u64 { MODEL_ENTERED_NS - 1u64 + s.age.to_u64() }
+
+/// A real coordinator in state `s`.
+priv fn coordinator_of(cfg: CascadeConfig, s: CascadeModelState) -> CascadeCoordinator {
+    CascadeCoordinator {
+        cfg: cfg.clone(),
+        stage: s.stage,
+        recovering_from: s.recovering_from,
+        manual_hold: s.held,
+        stage_entered_ns: MODEL_ENTERED_NS,
+        recovery_canary_raw: s.canary_bps.to_u64(),
+        next_seq: 1u64,
+        history: Vec.new(),
+    }
+}
+
+/// How much of `tier`'s traffic the real gate admits, in basis points.
+priv fn admitted_share(c: CascadeCoordinator, tier: PriorityTier) -> u64 {
+    match c.admit(tier, 0u64) {
+        .Err(_) => 0u64
+        .Ok(.Admit) => heme.core.BPS_SCALE
+        .Ok(.AdmitCanary { canary_bps }) => canary_bps
+    }
+}
+
+/// Shares of `BestEffort`, `Normal`, `High` and `Critical`, in that order.
+priv fn shares_of(c: CascadeCoordinator) -> [u64; 4] {
+    [
+        admitted_share(c, .BestEffort),
+        admitted_share(c, .Normal),
+        admitted_share(c, .High),
+        admitted_share(c, .Critical),
+    ]
+}
+
+/// Whether the gate really cuts `tier` off at the share it reports.
+priv fn share_is_exact(c: CascadeCoordinator, tier: PriorityTier) -> bool {
+    let share = admitted_share(c, tier)
+    let below = share == 0u64 || c.admit(tier, share - 1u64) is .Ok(_)
+    let above = share >= heme.core.BPS_SCALE || c.admit(tier, share) is .Err(_)
+    below && above
+}
+
+priv fn model_signal(pressure: u64, by_breaker: bool, saturated: bool, enough_probes: bool) -> Option<CascadeSignal> {
+    let (errors, open) = if by_breaker { (0u64, pressure) } else { (pressure, 0u64) }
+    match try CascadeSignal.from_metrics(errors, open, if saturated { 900u64 } else { 899u64 }, if enough_probes { 2u64 } else { 1u64 }) {
+        .Ok(sig) => .Some(sig)
+        .Err(_) => .None
+    }
+}
+
+/// The rule that evaluating a signal broke, or `""`. `before` and `after` are traffic shares.
+priv fn judge_evaluation(
+    s: CascadeModelState,
+    a: CascadeModelAction,
+    before: [u64; 4],
+    after: [u64; 4],
+    moved: bool,
+) -> str {
+    let (p, saturated, enough_probes) = match a {
+        .Evaluate { pressure, saturated, enough_probes, .. } => (pressure, saturated, enough_probes)
+        _ => return ""
+    }
+    if s.held {
+        return if moved { "a signal ended a manual hold" } else { "" }
+    }
+    if p >= 700u64 && after[3u64] != 0u64 {
+        return "a fault at isolated_bps left traffic admitted"
+    }
+    if p >= 400u64 && after[1u64] != 0u64 {
+        return "a fault at shedding_bps left Normal traffic admitted"
+    }
+    if (p >= 200u64 || (saturated && s.stage == .Normal)) && after[0u64] != 0u64 {
+        return "a fault or saturation left BestEffort traffic admitted"
+    }
+    let may_recover = p <= 100u64 && s.age.to_u64() > MODEL_DWELL && enough_probes
+    for i in 0u64..4u64 {
+        if after[i] > before[i] && !may_recover {
+            return "traffic was let back in without low pressure, dwell time and probes"
+        }
+        if after[i] < before[i] && p < 200u64 && !saturated {
+            return "traffic was shed without a fault"
+        }
+    }
+    // `BestEffort` and `Normal` come back in canary steps. `High` and `Critical` return at once.
+    for i in 0u64..2u64 {
+        if after[i] > before[i] && after[i] - before[i] > MODEL_STEP_BPS {
+            return "the canary rose by more than recovery_step_bps"
+        }
+    }
+    if moved && !may_recover && p < 200u64 && !saturated { "the stage moved without a reason" } else { "" }
+}
+
+impl verify.Model<CascadeModelState, CascadeModelAction> for CascadeModel {
+    fn init(_m: CascadeModel, mut out: Vec<CascadeModelState>) {
+        out.push(CascadeModelState {
+            stage: .Normal,
+            recovering_from: .Normal,
+            held: false,
+            canary_bps: 10_000u16,
+            age: 1u8,
+            weather: .Storm,
+            broke: "",
+        })
+    }
+
+    fn actions(_m: CascadeModel, s: CascadeModelState, mut out: Vec<CascadeModelAction>) {
+        if s.broke != "" {
+            return
+        }
+        if s.age.to_u64() <= MODEL_DWELL {
+            out.push(.Tick)
+        }
+        if s.held {
+            out.push(.ReleaseHold)
+        }
+        if s.weather != .Storm {
+            for pressure in [0u64, 100u64] {
+                out.push(.Evaluate { pressure, by_breaker: false, saturated: s.weather == .Busy, enough_probes: true })
+            }
+            return
+        }
+        for i in 0u64..MODEL_PRESSURES.len() {
+            for bits in 0u64..8u64 {
+                out.push(.Evaluate {
+                    pressure: MODEL_PRESSURES[i],
+                    by_breaker: (bits & 1u64) != 0u64,
+                    saturated: (bits & 2u64) != 0u64,
+                    enough_probes: (bits & 4u64) != 0u64,
+                })
+            }
+        }
+        if s.age != 0u8 {
+            out.push(.ClockBack)
+        }
+        out.push(.ForceIsolate)
+        out.push(.Reset)
+        out.push(.FaultEnds { busy: false })
+        out.push(.FaultEnds { busy: true })
+    }
+
+    fn step(m: CascadeModel, s: CascadeModelState, a: CascadeModelAction) -> Option<CascadeModelState> {
+        let next = s.clone()
+        match a {
+            .Tick => { next.age = s.age + 1u8 }
+            .ClockBack => { next.age = 0u8 }
+            .FaultEnds { busy } => { next.weather = if busy { .Busy } else { .Calm } }
+            .Evaluate { .. } | .ForceIsolate | .ReleaseHold | .Reset => {
+                let c = coordinator_of(m.cfg, s)
+                let before = shares_of(c)
+                let now = model_now(s)
+                let event: Option<IncidentEvent> = match a {
+                    .Evaluate { pressure, by_breaker, saturated, enough_probes } => {
+                        c.evaluate(model_signal(pressure, by_breaker, saturated, enough_probes)?, now)
+                    }
+                    .ForceIsolate => .Some(c.force_isolate(now, .None))
+                    .Reset => c.reset(now, .None)
+                    _ => {
+                        let _ = c.release_manual_hold(now)
+                        .None
+                    }
+                }
+                let after = shares_of(c)
+                next.stage = c.stage
+                next.recovering_from = c.recovering_from
+                next.held = c.manual_hold
+                next.canary_bps = c.recovery_canary_raw.to_u16()
+                // A stage entered (or a hold released) now starts its dwell time over.
+                if c.stage_entered_ns != MODEL_ENTERED_NS || now == MODEL_ENTERED_NS {
+                    next.age = 1u8
+                }
+                let moved = next.stage != s.stage || next.canary_bps != s.canary_bps
+                let reported = match event {
+                    .Some(ev) => ev.from_stage == s.stage && ev.to_stage == next.stage && c.incident_count() == 1u64
+                    .None => !moved
+                }
+                next.broke = match a {
+                    .Evaluate { .. } => judge_evaluation(s, a, before, after, moved)
+                    .ForceIsolate => if c.is_manually_held() && after == [0u64, 0u64, 0u64, 0u64] { "" } else { "force_isolate left traffic admitted" }
+                    .ReleaseHold => if before == after && next.age == 1u8 { "" } else { "release_manual_hold let traffic in" }
+                    _ => if next.stage == .Normal && !next.held { "" } else { "reset did not restore Normal" }
+                }
+                if next.broke == "" && !reported {
+                    next.broke = "a transition and its IncidentEvent disagree"
+                }
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(m: CascadeModel, s: CascadeModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broke != "" {
+            broken.push(verify.FailureId.invariant("transition", .Custom(s.broke.clone())))
+        }
+        let c = coordinator_of(m.cfg, s)
+        let shares = shares_of(c)
+        if shares[0u64] > shares[1u64] || shares[1u64] > shares[2u64] || shares[2u64] > shares[3u64] {
+            broken.push(verify.FailureId.invariant("priority", .Custom("a lower tier is admitted more")))
+        }
+        for tier in [PriorityTier.BestEffort, .Normal, .High, .Critical] {
+            if !share_is_exact(c, tier) {
+                broken.push(verify.FailureId.invariant("canary", .Custom("admit does not cut off at the canary share")))
+            }
+        }
+        if s.stage == .Recovering && (s.canary_bps == 0u16 || s.canary_bps >= 10_000u16) {
+            broken.push(verify.FailureId.invariant("canary", .Custom("Recovering with an empty or a full canary")))
+        }
+        if s.stage == .Normal && shares[0u64] != heme.core.BPS_SCALE {
+            broken.push(verify.FailureId.invariant("normal", .Custom("Normal does not admit everything")))
+        }
+        if s.held && shares[3u64] != 0u64 {
+            broken.push(verify.FailureId.invariant("hold", .Custom("traffic is admitted during a manual hold")))
+        }
+    }
+}
+
+impl verify.Temporal<CascadeModelState, CascadeModelAction, CascadePred, CascadeLaw> for CascadeModel {
+    fn holds(m: CascadeModel, p: CascadePred, s: CascadeModelState) -> bool {
+        match p {
+            .CalmAndReleased => s.weather == .Calm && !s.held
+            .BusyAndReleased => s.weather == .Busy && !s.held
+            .Normal => s.stage == .Normal
+            .NormalTrafficAdmitted => admitted_share(coordinator_of(m.cfg, s), .Normal) == heme.core.BPS_SCALE
+        }
+    }
+
+    fn law(_m: CascadeModel, a: CascadeModelAction) -> Option<CascadeLaw> {
+        match a {
+            .Tick => .Some(.TimePasses)
+            .Evaluate { .. } => .Some(.HealthIsReported)
+            .ClockBack | .ForceIsolate | .ReleaseHold | .Reset | .FaultEnds { .. } => .None
+        }
+    }
+
+    fn law_bit(_m: CascadeModel, law: CascadeLaw) -> u8 {
+        match law { .TimePasses => 0u8, .HealthIsReported => 1u8 }
+    }
+
+    fn properties(_m: CascadeModel, mut props: Vec<verify.Property<CascadePred>>, mut fair: Vec<verify.Fairness<CascadeLaw>>) {
+        // Once the fault is over and no operator holds it, every stage recovers.
+        props.push(.LeadsTo { trigger: .CalmAndReleased, response: .Normal })
+        // A full limiter alone costs `BestEffort` at most.
+        props.push(.LeadsTo { trigger: .BusyAndReleased, response: .NormalTrafficAdmitted })
+        fair.push(.Weak { law: .TimePasses })
+        fair.push(.Weak { law: .HealthIsReported })
+    }
+}
+
+/// Fails the test with the actions that lead to a broken rule.
+priv fn explain_cascade(found: verify.Proof<CascadeModelAction>) needs { std.test.Asserts } {
+    match found {
+        .Violated { detail, witness: .Trace { steps, .. }, .. } => std.test.fail_msg("$detail: $steps")
+        .Violated { detail, witness: .Lasso { stem, cycle, .. }, .. } => std.test.fail_msg("$detail: $stem then forever $cycle")
+        _ => found.assert_proved()
+    }
+}
+
+test "model: every cascade history contains faults at once and recovers step by step when they end" {
+    let sp = verify.spec<CascadeModel, CascadeModelState, CascadeModelAction>(CascadeModel { cfg: cascade_model_cfg() })
+    let found = sp.try_explore(.{ name: "cascade" })
+    explain_cascade(found.verdict)
+    explain_cascade(sp.try_liveness(found.space, .{ name: "cascade" }))
+    // Guards against a model that no longer gets anywhere.
+    assert found.space.is_exhausted() && found.space.states_len() > 100u64
+}
