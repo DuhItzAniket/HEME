@@ -154,6 +154,10 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev
           ./target/ci/sandboxed_agent-dev
 
+          # Kills real processes at every step boundary and checks that each resume is correct.
+          blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev
+          ./target/ci/workflow_crash-dev
+
           REL_LOG="${RUNNER_TEMP}/release-build.log"
           blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel 2>&1 | tee "$REL_LOG"
           blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel 2>&1 | tee -a "$REL_LOG"
@@ -341,6 +345,11 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\ci\sandboxed_agent-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\workflow_crash-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if ($env:CLEAN_CLANG -eq "true") {

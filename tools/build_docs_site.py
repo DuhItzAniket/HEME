@@ -58,6 +58,7 @@ PACKAGE_DOMAIN: dict[str, str] = {
     "antibody": "C",
     "t_reg": "D",
     "workflow": "D",
+    "workflow_fs": "D",
     "platelets": "E",
     "coagulation": "E",
     "memory": "F",
@@ -75,6 +76,10 @@ THREAT_MODEL_LINK: dict[str, str] = {
     "complement": "THREAT_MODEL_AGENT.md",
     "memory": "THREAT_MODEL_AGENT.md",
     "agent": "THREAT_MODEL_AGENT.md",
+    "workflow": "THREAT_MODEL_AGENT.md",
+    "workflow_fs": "THREAT_MODEL_AGENT.md",
+    "vascular": "THREAT_MODEL_HTTP.md",
+    "capillary": "THREAT_MODEL_HTTP_SERVER.md",
     "antibody": "THREAT_MODEL_AUTH_MCP.md",
     "mcp": "THREAT_MODEL_AUTH_MCP.md",
 }
@@ -187,7 +192,7 @@ def parse_workspace(root: pathlib.Path) -> tuple[str, list[PackageInfo], dict[st
         # Only parse runtime `deps: [...]`, excluding `test_deps: [...]`.
         deps_m = re.search(r"(?<!test_)deps:\s*\[(.*?)\]", txt, re.S)
         deps_blk = deps_m.group(1) if deps_m else ""
-        local_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"(heme\.[^"]+)"[^}]*\.Path', deps_blk))
+        local_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"(heme\.[^"]+)"', deps_blk))
         blood_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"[^}]*\.Blood', deps_blk))
         leaf = d.name
         raw_libs.append(
