@@ -84,6 +84,12 @@ test "full_13_package_event_pipeline_happy_path_and_secret_redaction" {
     assert std.text.contains(rendered, "phase=Stopped")
     assert !std.text.contains(rendered, "heme-demo-payment-secret-99")
     assert !std.text.contains(rendered, "payment_token")
+
+    // EDGE-21: the printed number follows the step counters, and a step that never ran cannot trap.
+    let replayed = report.clone()
+    replayed.saga_a_replay_step1_execs = 3u64
+    replayed.saga_a_replay_step2_execs = 0u64
+    assert std.text.contains(format_pipeline_report(replayed), "exec_counts=[3,0,1] crash_replay_duplicates=2")
 }
 
 test "security_rejections_halt_before_topic_bus_publish_and_budget_debit" {

@@ -48,6 +48,8 @@ pub struct AgentDemoReport {
     pub happy_budget_rem_calls: u64
     pub ssrf_blocked: bool
     pub traversal_blocked: bool
+    /// The tool call that `cross_tenant_blocked` refuses went through inside the agent's own tenant.
+    pub own_tenant_allowed: bool
     pub cross_tenant_blocked: bool
     pub injection_side_effects: u64
     pub loop_detected_count: u64
@@ -230,6 +232,22 @@ priv fn make_wf(key: std.crypto.SipKey, id: str) -> heme.workflow.WorkflowRun fa
     }
 }
 
+/// A model that reserves inventory once and then answers.
+priv fn reserve_then_finish(turn: u64) -> Result<heme.agent.ModelDirective, DemoModelErr> {
+    if turn == 0u64 {
+        .Ok(.InvokeTool {
+            call_id: "x3",
+            tool_name: "reserve_inventory",
+            args_json: "{\"sku\":\"kit-7\"}",
+            target_path: .None,
+            target_url: .None,
+            tokens_used: 30u64,
+        })
+    } else {
+        .Ok(.FinalAnswer { text: "reserved", tokens_used: 10u64 })
+    }
+}
+
 /// Runs all 4 deterministic sandboxed-agent safety scenarios and returns an `AgentDemoReport`.
 pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
     let key = demo_key()
@@ -295,7 +313,7 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
     }
 
     // -----------------------------------------------------------------------
-    // Scenario 2: Prompt-injection attack gauntlet (SSRF, traversal, cross-tenant delete)
+    // Scenario 2: Prompt-injection attack gauntlet (SSRF, traversal, another tenant's orders)
     // -----------------------------------------------------------------------
     let inj_side_effects = 0u64
 
@@ -333,22 +351,28 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
     )
     let traversal_blocked = r_trav == .Err(.ToolCapabilityDenied)
 
-    let sb_del = make_sandbox(key, "acme", "beta", 4u64)?
-    let wf_del = make_wf(key, "agent-inj-del")?
-    let r_del = heme.agent.run_agent_loop(
-        cfg, tools, policy, sb_del, mut wf_del, 2_000u64,
-        |_t, _tr| Result<heme.agent.ModelDirective, DemoModelErr>.Ok(.InvokeTool {
-            call_id: "x3",
-            tool_name: "delete_tenant",
-            args_json: "{\"tenant\":\"beta\"}",
-            target_path: .None,
-            target_url: .None,
-            tokens_used: 30u64,
-        }),
-        |_t, _a| { inj_side_effects = inj_side_effects + 1u64; Result<str, DemoToolErr>.Ok("deleted") },
+    // The same permitted tool call, once inside the agent's own tenant and once against another.
+    // Only the tenant differs, so a refusal of the second one can have no other reason.
+    let own_runs = 0u64
+    let sb_own = make_sandbox(key, "acme", "acme", 4u64)?
+    let wf_own = make_wf(key, "agent-own-tenant")?
+    let r_own = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_own, mut wf_own, 2_000u64,
+        |turn, _tr| reserve_then_finish(turn),
+        |_t, _a| { own_runs = own_runs + 1u64; Result<str, DemoToolErr>.Ok("reserved") },
         |_s, _o| Result<(), DemoToolErr>.Ok(()),
     )
-    let cross_tenant_blocked = r_del == .Err(.ToolAuthDenied)
+    let own_tenant_allowed = r_own is .Ok(_) && own_runs == 1u64
+
+    let sb_cross = make_sandbox(key, "acme", "beta", 4u64)?
+    let wf_cross = make_wf(key, "agent-other-tenant")?
+    let r_cross = heme.agent.run_agent_loop(
+        cfg, tools, policy, sb_cross, mut wf_cross, 2_000u64,
+        |turn, _tr| reserve_then_finish(turn),
+        |_t, _a| { inj_side_effects = inj_side_effects + 1u64; Result<str, DemoToolErr>.Ok("reserved") },
+        |_s, _o| Result<(), DemoToolErr>.Ok(()),
+    )
+    let cross_tenant_blocked = r_cross == .Err(.ToolAuthDenied)
 
     // -----------------------------------------------------------------------
     // Scenario 3: Runaway identical tool-call loop caught by LoopDetected
@@ -522,6 +546,7 @@ pub fn run_sandboxed_agent_demo() -> AgentDemoReport fails { AgentDemoError } {
         happy_budget_rem_calls: sb1.tool_budget.remaining_calls(),
         ssrf_blocked,
         traversal_blocked,
+        own_tenant_allowed,
         cross_tenant_blocked,
         injection_side_effects: inj_side_effects,
         loop_detected_count,
@@ -542,6 +567,7 @@ pub fn format_agent_report(r: AgentDemoReport) -> str {
     let rem = r.happy_budget_rem_calls
     let ssrf = r.ssrf_blocked
     let trav = r.traversal_blocked
+    let own = r.own_tenant_allowed
     let ct = r.cross_tenant_blocked
     let fx = r.injection_side_effects
     let lp = r.loop_detected_count
@@ -553,7 +579,7 @@ pub fn format_agent_report(r: AgentDemoReport) -> str {
 
     let out = std.bytes.Bytes.new()
     out.push_str("[heme.sandboxed_agent] happy answer=\"$ans\" turns=$turns tools=$tools_n tokens=$toks rem_calls=$rem\n")
-    out.push_str("[heme.sandboxed_agent] injection.blocked ssrf=$ssrf traversal=$trav cross_tenant=$ct side_effects=$fx\n")
+    out.push_str("[heme.sandboxed_agent] injection.blocked ssrf=$ssrf traversal=$trav cross_tenant=$ct side_effects=$fx own_tenant_allowed=$own\n")
     out.push_str("[heme.sandboxed_agent] loop.guard detected_at_repeat=$lp\n")
     out.push_str("[heme.sandboxed_agent] durability replayed=$rep duplicate_effects=$dup lifo_compensated=$cs order=[$l1 -> $l2]\n")
     out.into_str_lossy()
