@@ -1,7 +1,7 @@
 /// Project HEME root workspace manifest (`anomalyco/blood` v0.0.28).
 /// All transitive `grants` for fetched external dependencies live here (never in member manifests).
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: ["packages/*", "examples/*", "tests/*", "benchmarks/*"]
     grants: [
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }

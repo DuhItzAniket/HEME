@@ -59,6 +59,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: blood test --engine native
 
+      - name: Print the refreshed lockfile
+        if: always()
+        run: cat package.lock
+
       - name: Publish compatibility summary
         if: always()
         shell: bash
