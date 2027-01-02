@@ -43,7 +43,7 @@ Cross-ecosystem black-box security and correctness regression suite spanning all
 
 ### Separate-process crash test: `tests/workflow_crash` (`heme.workflow_crash`)
 
-A program, not a `blood test` suite: it starts copies of itself as workers that run a five-step saga over `heme.workflow_fs.FileJournal`, and each worker kills its own process (`SIGKILL` / `TerminateProcess`) at a chosen point. The workflow is then restarted and the log of effects checked. 25 scenarios cover a kill after every commit, before and after every effect, after completion, before and after every compensation, and four workers started on the same workflow at once. `src/durable_store_tests.blood` holds the `blood test` suite for `heme.workflow`'s durable entry points that needs a shared in-memory store.
+A program, not a `blood test` suite: it starts copies of itself as workers that run a five-step saga over `heme.workflow_fs.FileJournal`, and each worker kills its own process (`SIGKILL` / `TerminateProcess`) at a chosen point. The workflow is then restarted and the log of effects checked. 25 scenarios cover a kill after every commit, before and after every effect, after completion, before and after every compensation, and four workers started on the same workflow at once. `src/durable_store_tests.blood` holds the `blood test` suite for `heme.workflow`'s durable entry points that needs a shared in-memory store, and `src/crash_model_tests.blood` a `pkg/verify` model of them: the engine runs a small saga with a crash or an outage at every journal write, in every order of up to three.
 
 ```bash
 blood build --dev heme.workflow_crash.main -o target/workflow_crash && target/workflow_crash
