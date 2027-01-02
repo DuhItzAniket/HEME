@@ -100,6 +100,22 @@ priv fn atomic_try_debit(atom: std.sync.Atomic<u64>, amount: u64) -> bool {
     true
 }
 
+/// Atomically subtracts as much of `amount` from `atom` as it holds, returning what was taken.
+priv fn atomic_debit_up_to(atom: std.sync.Atomic<u64>, amount: u64) -> u64 {
+    while true {
+        let cur = atom.load(.Acquire)
+        let taken = if amount > cur { cur } else { amount }
+        if taken == 0u64 {
+            return 0u64
+        }
+        let (_, ok) = atom.compare_exchange(cur, cur - taken, .AcqRel, .Acquire)
+        if ok {
+            return taken
+        }
+    }
+    0u64
+}
+
 priv fn atomic_bool_load(a: std.sync.Atomic<bool>) -> bool {
     a.load(.Acquire)
 }
@@ -425,6 +441,27 @@ pub fn ScopedToolBudget.acquire_lease(
         reserved_bytes: bytes,
         expires_ns: s.deadline_ns,
     }
+}
+
+/// Charges `b` for `bytes` that finished work used beyond its lease, and returns how many were
+/// charged. The balance stops at zero: a result smaller than `bytes` means the budget could not
+/// cover the work and is now empty, so the caller should withhold the output.
+///
+/// `commit_and_refund` never charges more than the reservation. To charge the real size, call both:
+/// `lease.commit_and_refund(b, actual) + b.charge_overrun(saturating_sub(actual, reserved))`.
+pub fn ToolBudget.charge_overrun(b: ToolBudget, bytes: u64) -> u64 {
+    atomic_debit_up_to(b.remaining_bytes, bytes)
+}
+
+/// Scoped counterpart of `ToolBudget.charge_overrun`. A `narrow_scoped` child also charges its
+/// parent, and the result is what both levels could cover.
+pub fn ScopedToolBudget.charge_overrun(s: ScopedToolBudget, bytes: u64) -> u64 {
+    let own = atomic_debit_up_to(s.remaining_bytes, bytes)
+    if !s.debits_parent {
+        return own
+    }
+    let shared = atomic_debit_up_to(s.parent_bytes, bytes)
+    if own < shared { own } else { shared }
 }
 
 /// Returns the unique identifier of the budget that minted `lease`.

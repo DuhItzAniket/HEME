@@ -407,3 +407,31 @@ test "SEC-15: CapabilityLease rejects cross-budget refund inflation and parent.r
         .Err(e) => e == .LeaseExpired
     }
 }
+
+test "AI-07: charge_overrun debits past the reservation, stops at zero and reaches the parent" {
+    let b = ToolBudget.new(4u64, 100u64, .None)
+    let lease = b.acquire_lease(1u64, 10u64, 0i64)?
+    assert lease.commit_and_refund(b, 30u64) + b.charge_overrun(20u64) == 30u64
+    assert b.remaining_bytes() == 70u64 && b.remaining_calls() == 3u64
+    assert b.charge_overrun(1_000u64) == 70u64
+    assert b.remaining_bytes() == 0u64
+    assert b.charge_overrun(1u64) == 0u64
+    let refused = match try b.acquire_lease(1u64, 1u64, 0i64) {
+        .Ok(l) => { l.release(b); false }
+        .Err(e) => e is .BudgetExhausted { .. }
+    }
+    assert refused
+
+    // A shared-quota child charges both levels; the smaller balance decides.
+    let parent = ToolBudget.new(4u64, 100u64, .None)
+    let child = parent.narrow_scoped(4u64, 40u64, .None)?
+    assert child.charge_overrun(30u64) == 30u64
+    assert child.remaining_bytes() == 10u64 && parent.remaining_bytes() == 70u64
+    assert child.charge_overrun(50u64) == 10u64
+    assert child.remaining_bytes() == 0u64 && parent.remaining_bytes() == 20u64
+
+    // A carved child paid its parent up front.
+    let carved = parent.carve_scoped(1u64, 15u64, .None)?
+    assert carved.charge_overrun(50u64) == 15u64
+    assert parent.remaining_bytes() == 5u64
+}
