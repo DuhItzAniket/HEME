@@ -135,10 +135,7 @@ pub fn WireStream.finish(s: WireStream, model: str, latency_ns: u64) -> ChatResp
 pub fn WireStream.outcome(s: WireStream, model: str, latency_ns: u64) -> AttemptOutcome {
     match try s.finish(model, latency_ns) {
         .Ok(resp) => AttemptOutcome.completed(resp)
-        .Err(err) => AttemptOutcome.failed(
-            s.failure ?? heme.core.ClassifyError.error_class(err),
-            s.usage().total_tokens,
-        )
+        .Err(err) => failed_stream_outcome(s.failure ?? heme.core.ClassifyError.error_class(err), s.usage())
     }
 }
 

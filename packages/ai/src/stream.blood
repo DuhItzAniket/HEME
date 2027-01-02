@@ -92,7 +92,7 @@ pub fn StreamAccumulator.chunks_received(acc: StreamAccumulator) -> u64 { acc.ch
 pub fn StreamAccumulator.is_finished(acc: StreamAccumulator) -> bool { acc.finish_reason is .Some(_) }
 
 /// Token counts so far: what the provider reported, or an estimate of the output from its size. If
-/// the stream breaks off, report `usage().total_tokens` as spent (`AttemptOutcome.failed`).
+/// the stream breaks off, report `usage().total_tokens` as used (`AttemptOutcome.failed`).
 pub fn StreamAccumulator.usage(acc: StreamAccumulator) -> TokenUsage {
     if acc.usage.completion_tokens > 0u64 || acc.usage.total_tokens > acc.usage.prompt_tokens || acc.held_bytes == 0u64 {
         acc.usage

@@ -737,13 +737,24 @@ pub fn AttemptOutcome.completed(move resp: ChatResponse) -> AttemptOutcome {
 }
 
 /// The call failed with `class` after using `tokens_used` tokens. Pass `0` if the provider refused
-/// the request, and `StreamAccumulator.usage().total_tokens` if a stream broke off.
+/// the request. Any other number is billed as at least the estimated prompt. For a stream that
+/// broke off, use `WireStream.outcome`.
 ///
 /// `.InvalidInput` and `.Cancelled` are the caller's and end the completion. Every other class is
 /// held against this provider, and the next one is tried. So report a check of your own that
 /// refuses the call as `.InvalidInput`, not as `.Forbidden`.
 pub fn AttemptOutcome.failed(class: heme.core.ErrorClass, tokens_used: u64) -> AttemptOutcome {
     AttemptOutcome { answer: .Err(class), unusable: .None, output_tokens: 0u64, reported_tokens: tokens_used }
+}
+
+/// `failed` for a stream that had delivered `usage`. Its prompt count may still have been missing.
+priv fn failed_stream_outcome(class: heme.core.ErrorClass, usage: TokenUsage) -> AttemptOutcome {
+    AttemptOutcome {
+        answer: .Err(class),
+        unusable: .None,
+        output_tokens: usage.completion_tokens,
+        reported_tokens: usage.total_tokens,
+    }
 }
 
 /// `completed` or `failed` from the result of a call; a failure counts as having used no tokens.
@@ -885,10 +896,10 @@ pub fn ProviderRouter.finish(
         fail AiError.InvalidRequest
     }
     let AttemptOutcome { answer, unusable, output_tokens, reported_tokens } = move outcome
+    let billed = max_u64(reported_tokens, heme.core.saturating_add_u64(c.prompt_tokens, output_tokens))
     match move answer {
         .Ok(resp) => {
-            let min_total = heme.core.saturating_add_u64(c.prompt_tokens, output_tokens)
-            r.settle_tokens(reserved_tokens, if reported_tokens > min_total { reported_tokens } else { min_total })
+            r.settle_tokens(reserved_tokens, billed)
             let elapsed = heme.core.elapsed_ns(started_at_ns, now_ns)
             let rtt = if resp.latency_ns > 0u64 {
                 resp.latency_ns
@@ -914,7 +925,8 @@ pub fn ProviderRouter.finish(
             .Done { response: out }
         }
         .Err(class) => {
-            r.settle_tokens(reserved_tokens, reported_tokens)
+            let used_nothing = reported_tokens == 0u64 && output_tokens == 0u64
+            r.settle_tokens(reserved_tokens, if used_nothing { 0u64 } else { billed })
             let _ = r.endpoints.release_lease(move endpoint_lease)
             match class {
                 .InvalidInput | .Cancelled => {
