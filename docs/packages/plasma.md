@@ -214,8 +214,8 @@ pub fn handle_order(now_ns: u64) -> str needs { heme.plasma.Ctx } {
         return "expired"
     }
     let cid = heme.plasma.Ctx.correlation_id()
-    let region = heme.plasma.Ctx.baggage_get("region") ?? "unknown"
-    "${cid.as_str()}:$region"
+    let served_from = heme.plasma.Ctx.baggage_get("region") ?? "unknown"
+    "${cid.as_str()}:$served_from"
 }
 
 pub fn dispatch(sip_key: std.crypto.SipKey) -> str fails { heme.core.CoreError, heme.plasma.PlasmaError } {

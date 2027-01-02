@@ -207,8 +207,55 @@ jobs:
       - name: Install and type-check each library outside this repository
         run: python3 tools/check_consumers.py --check-docs
 
+      - name: Type-check every complete code sample in the documentation
+        run: python3 tools/check_doc_snippets.py
+
       - name: Generated documentation site is up to date
         run: python3 tools/build_docs_site.py --check
+
+  fuzz:
+    name: Fuzz the property tests (300 cases each)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      # The fuzzer runs on the VM, which refuses tests that need the real scheduler or clock.
+      - name: Fuzz on the VM
+        run: blood test -k prop --fuzz 300 $(ls -d packages/*/ | grep -vE '/(cytokine|observability|vascular|capillary|workflow_fs|test)/')
+
+      - name: Run the native property tests with 100 seeds
+        run: blood test -k prop --seeds 100 --engine native packages/cytokine packages/observability packages/vascular
+
+  sanitizers:
+    name: Tests under ${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Run the workspace tests under ${{ matrix.sanitizer }}
+        run: blood test --${{ matrix.sanitizer }}
 
   windows:
     name: Windows x86_64 (Blood v0.0.28)
