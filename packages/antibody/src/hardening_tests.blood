@@ -59,6 +59,19 @@ test "a malformed jti is refused in both replay modes" {
     }
 }
 
+test "SPEC-04: a token with a forbidden algorithm is refused for that before its key is looked up" {
+    provide { crypto.Unaudited } {
+        let policy = make_test_policy(jwt.AlgorithmSet.only(.EdDSA))?
+        let verifier = hs_verifier(policy, 8u64)?
+        let payload = "{\"iss\":\"https://auth.heme.local\",\"aud\":\"heme-api\",\"sub\":\"a\",\"exp\":2000,\"jti\":\"x\"}"
+        // Without the algorithm check, the answer would say which key ids exist.
+        for kid in ["k1", "no-such-key"] {
+            let token = sign_raw_hs256(kid, payload, hs256_secret_a())?
+            assert outcome(mut verifier, token, 1_500u64) == "AB_ALGORITHM_REJECTED"
+        }
+    }
+}
+
 test "revoke_jti stops a token in both modes until it expires and reports a full list" {
     provide { crypto.Unaudited } {
         let base = make_test_policy(jwt.AlgorithmSet.only(.HS256))?

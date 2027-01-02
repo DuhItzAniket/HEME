@@ -197,6 +197,8 @@ The breaker is shared, so only evidence about the *downstream* may open it:
 
 "Ignored" frees a `HalfOpen` probe slot. Two consequences follow. A downstream that hangs is only detected by callers that give it (nearly) the configured per-attempt time, so set `per_attempt_timeout_ns` to a limit real callers grant. And a late non-retryable `.Err` other than a caller fault cannot be told apart from the body's view of its own cancellation, so it is handled as a timeout.
 
+A caller fault during a `HalfOpen` probe is ignored too, because the body may have failed before it reached the downstream. If your body knows that the downstream answered, such as an HTTP client that got a 404, return that answer as `.Ok` and check it afterwards, so that the breaker can close.
+
 ### Detached Work
 
 With `heme.plasma.Ctx.is_cancel_detached()` the call is meant to finish although the scope around it was cancelled. Blood scopes inherit cancellation, which would make every `sleep`, `recv` or network wait of the body fail at once. `execute_resilient_in_ctx` therefore runs detached attempts inside a native `defer`, where Blood masks enclosing cancellation; the attempt's own timeout and cancellation still work.

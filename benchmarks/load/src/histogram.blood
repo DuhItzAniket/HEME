@@ -1,0 +1,81 @@
+/// A latency histogram of fixed size, so that millions of samples need no list.
+///
+/// Values below 128 ns are exact. Above that every power of two is split into 64 buckets, so a
+/// percentile is at most 1/64 (1.6%) above the true sample, and never below it. The count and the
+/// maximum are exact.
+namespace heme.load_bench
+
+/// Index of the bucket of `std.u64.MAX`, plus one.
+priv const BUCKETS: u64 = 3_776u64
+
+/// Recorded durations in nanoseconds.
+pub struct Histogram {
+    priv counts: Vec<u64>
+    priv total: u64
+    priv largest: u64
+}
+
+pub fn Histogram.new() -> Histogram {
+    Histogram {
+        counts: Vec.filled<u64>(BUCKETS, 0u64),
+        total: 0u64,
+        largest: 0u64,
+    }
+}
+
+/// How far `value` must be shifted right to fit in 7 bits, `0` below 128.
+priv fn shift_of(value: u64) -> u64 {
+    if value < 128u64 { 0u64 } else { 57u64 - value.leading_zeros() }
+}
+
+priv fn bucket_of(value: u64) -> u64 {
+    let shift = shift_of(value)
+    shift * 64u64 + (value >> shift)
+}
+
+/// The largest value that lands in `bucket`.
+priv fn bucket_top(bucket: u64) -> u64 {
+    if bucket < 128u64 {
+        return bucket
+    }
+    let shift = bucket / 64u64 - 1u64
+    let first = (bucket - shift * 64u64) << shift
+    first + ((1u64 << shift) - 1u64)
+}
+
+pub fn Histogram.record(mut h: Histogram, value: u64) {
+    let b = bucket_of(value)
+    h.counts[b] = h.counts[b] + 1u64
+    h.total = h.total + 1u64
+    if value > h.largest { h.largest = value }
+}
+
+/// Adds every sample of `other` to `h`.
+pub fn Histogram.merge(mut h: Histogram, other: Histogram) {
+    for i in 0u64..BUCKETS {
+        h.counts[i] = h.counts[i] + other.counts[i]
+    }
+    h.total = h.total + other.total
+    if other.largest > h.largest { h.largest = other.largest }
+}
+
+pub fn Histogram.count(h: Histogram) -> u64 { h.total }
+
+pub fn Histogram.max(h: Histogram) -> u64 { h.largest }
+
+/// The nearest-rank percentile: the smallest value that at least `permille` thousandths of the
+/// samples do not exceed (`500` is the median, `999` is p99.9). `0` without samples.
+pub fn Histogram.percentile(h: Histogram, permille: u64) -> u64 requires permille <= 1_000u64 {
+    if h.total == 0u64 {
+        return 0u64
+    }
+    let rank = std.num.max((h.total * permille + 999u64) / 1_000u64, 1u64)
+    let seen = 0u64
+    for i in 0u64..BUCKETS {
+        seen = seen + h.counts[i]
+        if seen >= rank {
+            return std.num.min(bucket_top(i), h.largest)
+        }
+    }
+    h.largest
+}

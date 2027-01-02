@@ -1,0 +1,29 @@
+/// Load benchmark for Project HEME (`namespace heme.load_bench`): latency percentiles, throughput
+/// and CPU time of shared HEME primitives and of `heme.capillary` over loopback HTTP, each next to
+/// plain Blood without HEME. Real clocks, real threads; exits non-zero if the work went wrong.
+/// Zero FFI, zero `std.Unsafe`.
+Package {
+    name: "heme.load_bench"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.load_bench.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "heme.core", source: .Path { path: "../../packages/core" } }
+        Dep { name: "heme.plasma", source: .Path { path: "../../packages/plasma" } }
+        Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
+        Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" }, caps: [.Scheduler] }
+        Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
+        Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
+        Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }
+        Dep { name: "heme.neutrophil", source: .Path { path: "../../packages/neutrophil" } }
+        Dep { name: "heme.coagulation", source: .Path { path: "../../packages/coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.capillary", source: .Path { path: "../../packages/capillary" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "heme.vascular", source: .Path { path: "../../packages/vascular" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: []
+}

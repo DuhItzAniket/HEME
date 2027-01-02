@@ -1,5 +1,6 @@
-/// Regression tests for the independent audit of `heme.mcp` (AI-07, AI-09, AI-23, AI-29, AI-30) and
-/// for per-file authorization. Strictly pure: the only disk is `std.sys.MemFs`, and zero `sleep()`.
+/// Regression tests for the independent audit of `heme.mcp` (AI-07, AI-09, AI-23, AI-29, AI-30), for
+/// per-file authorization, and for a guard shared by several tasks (BUG-0178). The only disk is
+/// `std.sys.MemFs`, and zero `sleep()`.
 namespace heme.mcp
 
 priv fn run_ok(text: str) -> Result<mcp.Tool.Result, McpError> {
@@ -424,4 +425,97 @@ test "a Deny rule on a host stops the tool" {
     }
     let res = try guard.authorize_and_validate(ctx, req, 1u64)
     assert match res { .Ok(_) => false, .Err(e) => e == .AccessDenied }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-0178: a shared guard is free while tools run
+// ---------------------------------------------------------------------------
+
+/// One governed call to `fs.read` through a guard and a governor that several tasks share. `tool` runs
+/// without their lock.
+@inline
+priv fn shared_call(
+    state: std.sync.Shared<std.sync.Mutex<(McpGuard, heme.t_reg.QuotaGovernor)>>,
+    ctx: McpCallContext,
+    budget: heme.capabilities.ToolBudget,
+    tool: (McpCapabilitiesWitness) -> Result<mcp.Tool.Result, McpError>,
+) -> McpDispatchOutcome fails { McpError } {
+    let call = state.with_mutex { mut st => st.0.begin_tool_governed(ctx, file_request("a.txt"), budget, mut st.1, 1u64)? }
+    let result = tool(call.witness())
+    state.with_mutex { mut st => st.0.finish_tool_governed(move call, budget, mut st.1, move result)? }
+}
+
+test "BUG-0178: two slow tools behind one shared guard run at the same time" {
+    let key = test_sip_key()
+    let gov = heme.t_reg.QuotaGovernor.new(key, 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let ctx = build_call_ctx(key, "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(5u64, 1_000u64, .None)
+    provide { std.tasks.PoolTasks } {
+        let state = std.sync.Shared.new_mutex((guard_with(.None, .None)?, move gov))
+        defer std.sync.Shared.release_mutex(move state)
+        // Each tool returns only once both have started. The timeout runs out only if they cannot overlap.
+        let both_inside = std.sync.Latch.new(2u64)
+        let overlapped = scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for _ in 0u64..2u64 {
+                let t = fork {
+                    let met = false
+                    let res = try shared_call(state, ctx, budget, |_w| {
+                        both_inside.count_down()
+                        met = both_inside.wait_timeout(std.time.Duration { ns: 5_000_000_000i64 })
+                        run_ok("done")
+                    })
+                    met && res is .Ok(_)
+                }
+                tasks.push_linear(move t)
+            }
+            let all = true
+            Vec.drain_with(move tasks) { move t => all = std.tasks.Task.join_ok(move t) && all }
+            all
+        }
+        assert overlapped
+        let (allowed, in_flight) = state.with_mutex { mut st => (st.0.total_allowed(), st.1.global_in_flight()) }
+        assert allowed == 2u64 && in_flight == 0u64
+    }
+    assert budget.remaining_calls() == 3u64 && budget.remaining_bytes() == 1_000u64 - 2u64 * 6u64
+}
+
+test "BUG-0178: an abandoned call costs the same as a failed one and frees the tenant's slot" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(3u64, 100u64, .None)
+    let gov = heme.t_reg.QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(1u64, 25u64)?)?
+
+    let plain = guard.begin_tool(ctx, sum_request("{}"), budget, 1u64)?
+    guard.abandon_tool(move plain, budget)
+    assert budget.remaining_calls() == 2u64 && budget.remaining_bytes() == 98u64
+
+    let held = guard.begin_tool_governed(ctx, file_request("a.txt"), budget, mut gov, 1u64)?
+    // The tenant may have one call in flight, and the refused one gives its budget back.
+    let second = try guard.begin_tool_governed(ctx, file_request("b.txt"), budget, mut gov, 1u64)
+    let refused = match move second {
+        .Ok(c) => {
+            guard.abandon_tool_governed(move c, budget, mut gov)
+            false
+        }
+        .Err(err) => err == .QuotaExceeded
+    }
+    guard.abandon_tool_governed(move held, budget, mut gov)
+    assert refused && gov.global_in_flight() == 0u64
+    assert budget.remaining_calls() == 1u64 && budget.remaining_bytes() == 96u64
+    assert guard.total_allowed() == 0u64 && guard.total_denied() == 3u64
+}
+
+test "BUG-0178: finishing with another budget charges that one nothing and withholds the overrun" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(1u64, 1_000u64, .None)
+    let other = heme.capabilities.ToolBudget.new(1u64, 1_000u64, .None)
+    let call = guard.begin_tool(ctx, sum_request("{}"), budget, 1u64)?
+    let done = guard.finish_tool(move call, other, run_ok(of(500u64)))?
+    assert done.output_withheld && done.result.is_error()
+    assert other.remaining_calls() == 1u64 && other.remaining_bytes() == 1_000u64
+    assert budget.remaining_calls() == 0u64
 }

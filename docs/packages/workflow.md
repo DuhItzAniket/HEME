@@ -31,6 +31,8 @@ A workflow survives a crash when it is opened with `WorkflowRun.open_durable` an
 
 [`tests/workflow_crash`](../../tests/workflow_crash/src/main.blood) checks all of this with real processes that are killed at every boundary of a five-step saga, inside every step, and during rollback.
 
+[`crash_model_tests.blood`](../../tests/workflow_crash/src/crash_model_tests.blood) goes further without processes: a `pkg/verify` model runs the real engine with a crash or an outage at every journal write, up to three in any order. An outage may also have stored the events it reports as failed. In each of these histories the saga ends complete or undone, nothing runs before its intent is stored, and nothing stored runs again. Its limits are one saga of three steps, one process at a time, at most one outage and one crash per run of the process, and failed writes that keep a prefix of the events being written.
+
 ### Determinism: what the compiler checks and what replay checks
 
 A function can only use the services in its `needs` row. An orchestrator that declares only `needs { heme.workflow.JournalStore, heme.workflow.JournalWriter, MyActivities }` cannot compile if it calls `std.sys.Clock`, `std.sys.Random`, `std.sys.Fs` or `std.sys.Net` itself. That is the recommended shape: put every effect behind a service of your own (Example 2).

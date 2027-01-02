@@ -177,7 +177,7 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
   - Setup: `{new, register_provider, register_provider_with_net_scope, deregister_provider, eject_provider, restore_provider}`.
   - One call in two steps: `begin(mut r, mut c: Completion, now_ns) -> ProviderAttempt fails { AiError }`, then `finish(mut r, mut c, move attempt, move outcome: AttemptOutcome, now_ns) -> AttemptStep fails { AiError }` or `abandon(mut r, move attempt, tokens_used)`.
   - Budget: `refill_tokens(mut r, tokens)` adds tokens up to `token_budget_capacity`, after settling an overdraft.
-  - Reading: `{config, provider_count, healthy_provider_count, tokens_remaining, tokens_spent, tokens_billed, in_flight, total_requests, total_succeeded, total_failovers, total_rejected, failover_budget_available, provider_view, breaker_state}`.
+  - Reading: `{config, provider_count, healthy_provider_count, tokens_remaining, tokens_spent, tokens_billed, tokens_clamped, total_clamped, in_flight, total_requests, total_succeeded, total_failovers, total_rejected, failover_budget_available, provider_view, breaker_state}`.
 - **`pub struct Completion`**: `new(req, deadline_ns) -> Completion fails { AiError }`, `attempts`, `deadline_ns`.
 - **`pub linear struct ProviderAttempt`**: `endpoint`, `number`, `reserved_tokens`. The compiler makes you give it back.
 - **`pub struct AttemptOutcome`**: `completed(move resp)`, `failed(class, tokens_used)`, `from_result(move res)`.
@@ -215,6 +215,8 @@ flowchart LR
 
 **Budget.** `begin` reserves the prompt estimate plus `max_output_tokens`, or everything left if that is less but covers the prompt. `finish` gives the reservation back and debits the tokens used: the reported count, or the size-based estimate if that is higher. If they exceed what is left, the budget goes to zero, the answer is still returned, and `tokens_billed()` shows the real sum. What could not be debited is taken from the reservations that other calls in flight give back. So the budget can be overdrawn by the last calls admitted, not by more. Calls in flight can make others fail `TokenBudgetExceeded` although part of the reservation will come back. Answers that fail validation and streams that break off are billed too; a broken stream counts the text, tool arguments and visible thinking received, if the provider had reported fewer output tokens.
 
+**Counts nobody can believe.** A reported count is billed only up to what the call can have used. For the prompt that is one token per byte sent (thinking that is sent back included), plus 2,048 tokens and 64 per message and tool for what the provider adds. For the output it is the requested `max_output_tokens`, or one token per byte received if that is more, so a provider that ignores the limit is still paid for what it wrote. Received means text, tool calls and the thinking of the Messages API. Not counted are reasoning fields of Chat Completions servers, and, in an answer that did not come as a stream, tool calls and thinking dropped because it was cut off; an overrun hidden there is not billed. The rest is not billed. `total_clamped()` counts such calls and `tokens_clamped()` the tokens; watch them, because anything above zero means that a provider, or a gateway in front of it, counts wrongly or adds a long prompt of its own. `ChatResponse.usage` keeps the number the provider reported, and `heme.agent` charges it to the run it belongs to.
+
 **Failover.** By the class of the failure:
 
 | Class | Example | Next provider | Breaker | Concurrency limit |
@@ -234,7 +236,29 @@ If your callback itself refuses a call, report `InvalidInput`, not `Forbidden`, 
 
 **Deadline.** Checked before every attempt with a fresh clock reading. A running call is not interrupted, and an answer that arrives late is returned, because it is paid for: give your HTTP call a timeout.
 
-**Over `heme.vascular`.** Use one client per provider with `max_attempts: 1`, so that only the router fails over, and pass a `RequestContext` with the completion's deadline. Register the provider's origin as the endpoint and send its path as the request path. `heme.vascular` returns 429 and 5xx as errors without the body, so a provider that is out of credit (429 with `insufficient_quota`) looks overloaded. To tell them apart, call `classify_error` inside an `execute_with_transport` callback and return `TransportError.endpoint_fault(class, ...)`.
+**Over `heme.vascular`.** Use one client per provider with `max_attempts: 1`, so that only the router fails over, and pass a `RequestContext` with the completion's deadline. Register the provider's origin as the endpoint and send its path as the request path. `heme.vascular` returns 429 and 5xx as errors. Their class comes from the status alone, so a provider that is out of credit (429 with `insufficient_quota`) would look overloaded; `failed_answer` has the body that tells them apart:
+
+```blood
+pub fn outcome_of(
+    format: heme.ai.WireFormat,
+    move res: Result<heme.vascular.OutboundResponse, heme.vascular.VascularError>,
+) -> heme.ai.AttemptOutcome {
+    match move res {
+        .Ok(r) => {
+            if !r.is_ok() {
+                return heme.ai.AttemptOutcome.failed(format.classify_error(r.status, r.body), 0u64)
+            }
+            heme.ai.AttemptOutcome.from_result(try format.decode_response(r.body, r.elapsed_ns))
+        }
+        .Err(err) => match err.failed_answer() {
+            .Some(a) => heme.ai.AttemptOutcome.failed(format.classify_error(a.status, a.body), 0u64)
+            .None => heme.ai.AttemptOutcome.from_result(Result<heme.ai.ChatResponse, heme.vascular.VascularError>.Err(err.clone()))
+        }
+    }
+}
+```
+
+`err.retry_after_ns()` is the provider's `retry-after`, if you want to wait for it instead of failing over.
 
 **Concurrency.** The limit starts at 16, grows by one per answer up to 128, and shrinks when a provider reports overload, fails or times out. Duration counts as overload only above 10 minutes, because a long answer takes long on an idle provider too; set `aimd_cfg.rtt_threshold_ns` lower if all your answers are short.
 

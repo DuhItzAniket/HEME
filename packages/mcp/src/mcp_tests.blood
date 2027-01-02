@@ -1,6 +1,6 @@
 /// Comprehensive unit, official `pkg/mcp` `Session`/`Catalog`/`LineFramer` integration,
 /// adversarial (`ADV-MCP-01`..`06`), and `std.Tape` property tests for `heme.mcp`.
-/// Strictly pure (`caps: []`, `test_caps: []`, zero wall-clock `sleep()`).
+/// Strictly pure (zero wall-clock `sleep()`).
 namespace heme.mcp
 
 priv fn test_sip_key() -> std.crypto.SipKey {

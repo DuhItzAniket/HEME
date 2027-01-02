@@ -1,0 +1,592 @@
+/// Exhaustive `pkg/verify` model of durable workflows: a saga whose process may die at every single
+/// write to its journal, again and again, or find the store down for one write.
+///
+/// One action of the model is one life of the process, from start to end or to its crash. It runs
+/// the real `WorkflowRun.resume`, `execute_step_durable`, `record_value_durable`,
+/// `compensate_durable` and `complete_durable`. Only what survives a crash is model state: the
+/// stored events, and which effects stand in the outside world.
+///
+/// The saga runs `a`, records a choice between `go` and `stop`, runs `b` (whose first attempt fails
+/// and is retried) and `c`, and completes. In some scenarios `c` is refused; then, or after `stop`,
+/// it rolls back. Each effect and each undo checks for itself that it was allowed to run.
+///
+/// Bounds: this saga, `MODEL_TROUBLES` crashes or outages in any order, one process at a time. One
+/// life has at most one outage and then one crash. Either keeps any prefix of the events being
+/// written, as the `JournalWriter` contract allows: a store may report a failure and have them. It
+/// lives here and not in `packages/workflow` because that package is tested on the VM, which has no
+/// layers with state.
+namespace heme.workflow_crash
+
+priv const MODEL_TROUBLES: u8 = 3
+priv const MODEL_ID: str = "wf-model"
+priv const MODEL_STEPS: [str; 3] = ["a", "b", "c"]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Scenario {
+    /// Every step succeeds.
+    Smooth
+    /// `c` is refused for good.
+    Refused
+    /// `c` is refused, and the first try of undoing `b` fails but may be repeated.
+    RefusedUndoFlaky
+    /// `c` is refused, and `a` cannot be undone.
+    RefusedNoUndo
+}
+
+@derive(Eq, Hash, Show)
+priv struct CrashModelState {
+    pub scenario: Scenario
+    /// The stored journal, one event per line as JSON.
+    pub journal: str
+    /// Whether the effect of `a`, `b` and `c` stands.
+    pub stands: [bool; 3]
+    pub undo_failed_once: bool
+    pub troubles_left: u8
+    /// A life has ended by telling its caller the outcome.
+    pub reported: bool
+    /// The rule that the last life broke, or `""`.
+    pub broke: str
+}
+
+/// One life. `crash_at` and `outage_at` count the writes of this life from 1; `0` means never.
+@derive(Copy, Eq, Hash, Show)
+priv struct Life {
+    /// What the operator says if asked during this life.
+    pub go: bool
+    pub crash_at: u64 = 0
+    /// How many events of the write at `crash_at` are stored.
+    pub kept: u64 = 0
+    pub outage_at: u64 = 0
+    /// How many events of the write at `outage_at` are stored although it reports a failure.
+    pub outage_kept: u64 = 0
+}
+
+/// Everything outside the process.
+priv struct World {
+    pub scenario: Scenario
+    pub life: Life
+    pub stored: Vec<heme.workflow.JournalEvent>
+    /// How many events each write of this life had.
+    pub writes: Vec<u64>
+    pub dead: bool
+    /// The store kept events of a write that it reported as failed.
+    pub lost_answer: bool
+    pub stands: [bool; 3]
+    pub undo_failed_once: bool
+    pub broke: str
+}
+
+priv fn World.blame(mut w: World, rule: str) {
+    if w.broke == "" {
+        w.broke = rule.clone()
+    }
+}
+
+/// The writer of a process that dies at `life.crash_at`.
+priv layer MortalJournal(world: std.sync.Shared<std.sync.Mutex<World>>): heme.workflow.JournalWriter {
+    fn append(commit: heme.workflow.JournalCommit) -> u64 fails { heme.workflow.WorkflowError } {
+        let out = std.sync.Shared.with_mutex<World, Result<u64, heme.workflow.WorkflowError>>(
+            world,
+            |mut w: World| write_events(mut w, commit),
+        )
+        match out {
+            .Ok(n) => n
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn write_events(mut w: World, commit: heme.workflow.JournalCommit) -> Result<u64, heme.workflow.WorkflowError> {
+    let down = heme.workflow.WorkflowError.JournalUnavailable { class: .Transient }
+    if w.dead {
+        return .Err(down)
+    }
+    if commit.expected_len() != w.stored.len() {
+        if !w.lost_answer {
+            w.blame("the only writer got its own stored length wrong")
+        }
+        return .Err(.JournalConflict { expected_len: commit.expected_len(), actual_len: w.stored.len() })
+    }
+    let events = commit.events()
+    w.writes.push(events.len())
+    let refused = w.writes.len() == w.life.outage_at
+    w.dead = w.writes.len() == w.life.crash_at
+    let kept = if refused {
+        std.num.min(w.life.outage_kept, events.len())
+    } else if w.dead {
+        std.num.min(w.life.kept, events.len())
+    } else {
+        events.len()
+    }
+    w.lost_answer = w.lost_answer || (refused && kept > 0u64)
+    for i in 0u64..kept {
+        w.stored.push(events[i].clone())
+    }
+    if refused || w.dead { .Err(down) } else { .Ok(w.stored.len()) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SagaErr {
+    Flaky
+    Refused
+}
+
+impl heme.core.ClassifyError for SagaErr {
+    fn error_class(e: SagaErr) -> heme.core.ErrorClass {
+        match e { .Flaky => .Transient, .Refused => .Forbidden }
+    }
+}
+
+/// Whether the outcome of step `name` is stored.
+priv fn is_settled(stored: [heme.workflow.JournalEvent], name: str) -> bool {
+    for i in 0u64..stored.len() {
+        match stored[i] {
+            .StepCompleted { step_name, .. } | .StepFailed { step_name, .. } => {
+                if step_name == name {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn is_undone(stored: [heme.workflow.JournalEvent], name: str) -> bool {
+    for i in 0u64..stored.len() {
+        match stored[i] {
+            .CompensationCompleted { step_name, .. } | .CompensationSkipped { step_name, .. } => {
+                if step_name == name {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn recorded_choice(stored: [heme.workflow.JournalEvent]) -> Option<str> {
+    for i in 0u64..stored.len() {
+        if stored[i] is .ValueRecorded { value, .. } {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn rollback_began(stored: [heme.workflow.JournalEvent]) -> bool {
+    for i in 0u64..stored.len() {
+        if stored[i] is .CompensationStarted { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// The effect of step `i`. It looks at what is stored at this moment to see if it may run.
+priv fn act(mut w: World, i: u64, at: heme.workflow.StepAttempt) -> Result<str, SagaErr> {
+    let name = MODEL_STEPS[i]
+    let n = w.stored.len()
+    let announced = n > 0u64 && match w.stored[n - 1u64] {
+        .StepStarted { step_name, attempt, .. } => step_name == name && attempt == at.attempt
+        _ => false
+    }
+    if w.dead || !announced {
+        w.blame("an effect ran before its attempt was stored")
+    }
+    if is_settled(w.stored, name) {
+        w.blame("an effect ran again although its outcome was stored")
+    }
+    if rollback_began(w.stored) {
+        w.blame("a step ran after the rollback had begun")
+    }
+    if i > 0u64 && !is_settled(w.stored, MODEL_STEPS[i - 1u64]) {
+        w.blame("a step ran before the one it follows was stored")
+    }
+    if at.idempotency_key != "$MODEL_ID/$name" {
+        w.blame("the idempotency key changed")
+    }
+    if i == 1u64 && at.attempt == 1u64 {
+        return .Err(.Flaky)
+    }
+    if i == 2u64 && w.scenario != .Smooth {
+        return .Err(.Refused)
+    }
+    w.stands[i] = true
+    .Ok("out-$name")
+}
+
+priv fn undo(mut w: World, step: heme.workflow.CompensationStep) -> Result<heme.workflow.CompensationOutcome, SagaErr> {
+    if w.dead || !rollback_began(w.stored) {
+        w.blame("an undo ran before the rollback was stored")
+    }
+    if is_undone(w.stored, step.step_name) {
+        w.blame("an undo ran again although it was stored")
+    }
+    let i = step.seq - 1u64
+    for later in step.seq..3u64 {
+        if w.stands[later] && !is_undone(w.stored, MODEL_STEPS[later]) {
+            w.blame("a step was undone before a later one")
+        }
+    }
+    if step.step_name != MODEL_STEPS[i] || step.output != "out-${step.step_name}" || step.idempotency_key != "$MODEL_ID/${step.step_name}/undo" {
+        w.blame("the undo got another step's name, output or key")
+    }
+    if i == 1u64 && w.scenario == .RefusedUndoFlaky && !w.undo_failed_once {
+        w.undo_failed_once = true
+        return .Err(.Flaky)
+    }
+    if i == 0u64 && w.scenario == .RefusedNoUndo {
+        return .Ok(.NotCompensatable)
+    }
+    w.stands[i] = false
+    .Ok(.Compensated)
+}
+
+/// How a life ended, as its caller sees it.
+@derive(Copy, Eq, Show)
+priv enum LifeEnd {
+    Ended { status: heme.workflow.WorkflowStatus }
+    /// The process died, or an undo failed and is left to the next life.
+    Unfinished
+}
+
+/// Whether to make the same call again: the store was down for a moment, and the process lives.
+priv fn worth_repeating<T>(res: Result<T, heme.workflow.WorkflowError>, world: std.sync.Shared<std.sync.Mutex<World>>) -> bool {
+    res is .Err(.JournalUnavailable { .. }) && !std.sync.Shared.with_mutex<World, bool>(world, |mut w: World| w.dead)
+}
+
+priv fn do_model_step(
+    mut run: heme.workflow.WorkflowRun,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+    i: u64,
+) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    heme.workflow.execute_step_durable(
+        mut run, MODEL_STEPS[i], 10u64, heme.workflow.StepOptions { max_attempts: 2u64 },
+        |at| std.sync.Shared.with_mutex<World, Result<str, SagaErr>>(world, |mut w: World| act(mut w, i, at)),
+    )
+}
+
+priv fn model_step(
+    mut run: heme.workflow.WorkflowRun,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+    i: u64,
+) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    let first = do_model_step(mut run, world, i)
+    let res = if worth_repeating(first, world) { do_model_step(mut run, world, i) } else { first }
+    if res is .Ok(_) | .Err(.StepFailed { .. }) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            if !is_settled(w.stored, MODEL_STEPS[i]) {
+                w.blame("a step's outcome was reported before it was stored")
+            }
+        })
+    }
+    res
+}
+
+priv fn model_choice(
+    mut run: heme.workflow.WorkflowRun,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+    go: bool,
+) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    let first = heme.workflow.record_value_durable(mut run, "choice", || Result<str, SagaErr>.Ok(if go { "go" } else { "stop" }))
+    let res = if worth_repeating(first, world) {
+        // Asked again, the operator would say the opposite. The recorded answer must win.
+        heme.workflow.record_value_durable(mut run, "choice", || Result<str, SagaErr>.Ok(if go { "stop" } else { "go" }))
+    } else {
+        first
+    }
+    if res is .Ok(answer) {
+        std.sync.Shared.with_mutex<World, ()>(world, |mut w: World| {
+            if recorded_choice(w.stored) != .Some(answer.clone()) {
+                w.blame("the workflow acted on a choice other than the stored one")
+            }
+        })
+    }
+    res
+}
+
+priv fn model_rollback(
+    mut run: heme.workflow.WorkflowRun,
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+) -> Result<LifeEnd, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    for _ in 0u64..2u64 {
+        let res = heme.workflow.compensate_durable(mut run, 20u64, .Cancelled, |step| {
+            std.sync.Shared.with_mutex<World, Result<heme.workflow.CompensationOutcome, SagaErr>>(
+                world, |mut w: World| undo(mut w, step),
+            )
+        })
+        match res {
+            .Ok(report) => return .Ok(.Ended { status: report.final_status })
+            .Err(.CompensationFailed { .. }) => return .Ok(.Unfinished)
+            .Err(err) => {
+                if !worth_repeating(res, world) {
+                    return .Err(err)
+                }
+            }
+        }
+    }
+    .Err(.JournalUnavailable { class: .Transient })
+}
+
+/// One life of the saga's process: the program a user of `heme.workflow` would write.
+priv fn saga(
+    world: std.sync.Shared<std.sync.Mutex<World>>,
+    go: bool,
+) -> LifeEnd needs { heme.workflow.JournalWriter } fails { heme.workflow.WorkflowError } {
+    let stored = std.sync.Shared.with_mutex<World, Vec<heme.workflow.JournalEvent>>(world, |mut w: World| w.stored.clone())
+    let cfg = heme.workflow.WorkflowConfig {}
+    let run = if stored.is_empty() {
+        let fresh = heme.workflow.WorkflowRun.new(MODEL_ID, cfg, store_key(), 1u64)?
+        // `open_durable` stores the start before the caller sees the run.
+        let first = try fresh.commit()
+        if worth_repeating(first, world) {
+            fresh.commit()?
+        } else {
+            first?
+        }
+        fresh
+    } else {
+        heme.workflow.WorkflowRun.resume(heme.workflow.WorkflowJournal.from_events(stored)?, cfg, store_key())?
+    }
+    if run.status() is .Compensated | .PartiallyCompensated {
+        return .Ended { status: run.status() }
+    }
+    if !run.needs_compensation() {
+        let _ = model_step(mut run, world, 0u64)?
+        let go_on = if model_choice(mut run, world, go)? == "stop" {
+            false
+        } else {
+            let _ = model_step(mut run, world, 1u64)?
+            match model_step(mut run, world, 2u64) {
+                .Ok(_) => true
+                .Err(.StepFailed { .. }) => false
+                .Err(err) => fail err
+            }
+        }
+        if go_on {
+            let first = try run.complete_durable(30u64)
+            if worth_repeating(first, world) {
+                run.complete_durable(30u64)?
+            } else {
+                first?
+            }
+            return .Ended { status: run.status() }
+        }
+    }
+    model_rollback(mut run, world)?
+}
+
+priv fn read_journal(text: str) -> Vec<heme.workflow.JournalEvent> fails { std.json.Bad } {
+    let out: Vec<heme.workflow.JournalEvent> = Vec.new()
+    for line in text.lines() {
+        out.push(std.json.decode<heme.workflow.JournalEvent>(line)?)
+    }
+    out
+}
+
+priv fn write_journal(events: [heme.workflow.JournalEvent]) -> str {
+    let out = ""
+    for i in 0u64..events.len() {
+        out.push(std.json.encode<heme.workflow.JournalEvent>(events[i]))
+        out.push("\n")
+    }
+    out
+}
+
+/// What one life did.
+priv struct Lived {
+    pub next: CrashModelState
+    /// How many events each write had.
+    pub writes: Vec<u64>
+}
+
+/// Runs one life of the process from state `s`.
+priv fn live(s: CrashModelState, life: Life) -> Option<Lived> {
+    let before = match try read_journal(s.journal) {
+        .Ok(events) => events
+        .Err(_) => return .None
+    }
+    let world = std.sync.Shared.new_mutex<World>(World {
+        scenario: s.scenario,
+        life,
+        stored: before.clone(),
+        writes: [],
+        dead: false,
+        lost_answer: false,
+        stands: s.stands,
+        undo_failed_once: s.undo_failed_once,
+        broke: "",
+    })
+    defer std.sync.Shared.release_mutex(move world)
+    let end: Result<LifeEnd, heme.workflow.WorkflowError> = provide { MortalJournal(world) } { try saga(world, life.go) }
+    .Some(std.sync.Shared.with_mutex<World, Lived>(world, |mut w: World| {
+        judge_life(mut w, end, before.len())
+        let troubles: u8 = (if life.crash_at != 0u64 { 1u8 } else { 0u8 }) + if life.outage_at != 0u64 { 1u8 } else { 0u8 }
+        Lived {
+            next: CrashModelState {
+                scenario: s.scenario,
+                journal: write_journal(w.stored),
+                stands: w.stands,
+                undo_failed_once: w.undo_failed_once,
+                troubles_left: s.troubles_left - troubles,
+                reported: s.reported || end is .Ok(.Ended { .. }),
+                broke: w.broke.clone(),
+            },
+            writes: w.writes.clone(),
+        }
+    }))
+}
+
+/// How many events each write of this life has.
+priv fn writes_of(s: CrashModelState, life: Life) -> Vec<u64> {
+    match live(s, life) {
+        .Some(l) => l.writes
+        .None => []
+    }
+}
+
+/// Compares what the caller was told, what is stored and what stands in the outside world.
+priv fn judge_life(mut w: World, end: Result<LifeEnd, heme.workflow.WorkflowError>, stored_before: u64) {
+    let status: heme.workflow.WorkflowStatus = match end {
+        .Ok(.Ended { status }) => status
+        .Ok(.Unfinished) => return
+        .Err(err) => {
+            // After a lost answer the run no longer knows what is stored, and must be loaded again.
+            let expected = (w.dead && err is .JournalUnavailable { .. }) || (w.lost_answer && err is .JournalConflict { .. })
+            if !expected {
+                w.blame("a life failed with ${err.code()}")
+            }
+            return
+        }
+    }
+    let n = w.stored.len()
+    let stored_status: Option<heme.workflow.WorkflowStatus> = match w.stored[n - 1u64] {
+        .Finished { status: st, .. } => .Some(st)
+        _ => .None
+    }
+    if stored_status != .Some(status) {
+        w.blame("an outcome was reported before it was stored")
+    }
+    if stored_before == n && !w.writes.is_empty() {
+        w.blame("a finished workflow was written to")
+    }
+    let (a, b, c) = (w.stands[0u64], w.stands[1u64], w.stands[2u64])
+    let right = match status {
+        .Completed => a && b && c && w.scenario == .Smooth
+        .Compensated => !a && !b && !c && w.scenario != .RefusedNoUndo
+        .PartiallyCompensated => a && !b && !c && w.scenario == .RefusedNoUndo
+        _ => false
+    }
+    if !right {
+        w.blame("the workflow ended $status, but that is not what stands outside")
+    }
+}
+
+@derive(Copy)
+priv struct CrashModel {}
+
+impl verify.Model<CrashModelState, Life> for CrashModel {
+    fn init(_m: CrashModel, mut out: Vec<CrashModelState>) {
+        for scenario in [Scenario.Smooth, .Refused, .RefusedUndoFlaky, .RefusedNoUndo] {
+            out.push(CrashModelState {
+                scenario,
+                journal: "",
+                stands: [false, false, false],
+                undo_failed_once: false,
+                troubles_left: MODEL_TROUBLES,
+                reported: false,
+                broke: "",
+            })
+        }
+    }
+
+    fn actions(_m: CrashModel, s: CrashModelState, mut out: Vec<Life>) {
+        if s.broke != "" {
+            return
+        }
+        for go in [true, false] {
+            out.push(Life { go })
+            if s.troubles_left == 0u8 {
+                continue
+            }
+            // A first, untroubled life says which writes there are to interrupt.
+            let writes = writes_of(s, Life { go })
+            for at in 1u64..writes.len() + 1u64 {
+                for kept in 0u64..writes[at - 1u64] + 1u64 {
+                    out.push(Life { go, crash_at: at, kept })
+                    out.push(Life { go, outage_at: at, outage_kept: kept })
+                }
+                if s.troubles_left == 1u8 {
+                    continue
+                }
+                // The process rides out the outage, and dies later in the same life.
+                let later = writes_of(s, Life { go, outage_at: at })
+                for crash_at in at + 1u64..later.len() + 1u64 {
+                    for kept in 0u64..later[crash_at - 1u64] + 1u64 {
+                        out.push(Life { go, crash_at, kept, outage_at: at })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: CrashModel, s: CrashModelState, a: Life) -> Option<CrashModelState> {
+        .Some(live(s, a)?.next)
+    }
+
+    fn check(_m: CrashModel, s: CrashModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broke != "" {
+            broken.push(verify.FailureId.invariant("life", .Custom(s.broke.clone())))
+        }
+        let loads = match try read_journal(s.journal) {
+            .Ok(events) => (try heme.workflow.fold_journal(events)) is .Ok(_)
+            .Err(_) => false
+        }
+        if !loads {
+            broken.push(verify.FailureId.invariant("journal", .Custom("a crash left a journal that cannot be resumed")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CrashPred {
+    Reported
+}
+
+impl verify.Temporal<CrashModelState, Life, CrashPred, u8> for CrashModel {
+    fn holds(_m: CrashModel, p: CrashPred, s: CrashModelState) -> bool {
+        match p { .Reported => s.reported }
+    }
+
+    /// The process is started again after each crash, and crashes only so many times.
+    fn law(_m: CrashModel, a: Life) -> Option<u8> {
+        if a.crash_at == 0u64 && a.outage_at == 0u64 { .Some(0u8) } else { .None }
+    }
+
+    fn properties(_m: CrashModel, mut props: Vec<verify.Property<CrashPred>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.Eventually { pred: .Reported })
+        fair.push(.Weak { law: 0u8 })
+    }
+}
+
+/// Fails the test with the lives that lead to a broken rule.
+priv fn explain_crashes(found: verify.Proof<Life>) needs { std.test.Asserts } {
+    match found {
+        .Violated { detail, witness: .Trace { steps, .. }, .. } => std.test.fail_msg("$detail: $steps")
+        .Violated { detail, witness: .Lasso { stem, cycle, .. }, .. } => std.test.fail_msg("$detail: $stem then forever $cycle")
+        _ => found.assert_proved()
+    }
+}
+
+// Takes under a second natively, but far longer with `--guard` or a sanitizer on a slow machine.
+@timeout(ms: 180_000)
+test "model: whenever the process dies, the saga ends complete or undone, and nothing stored runs again" {
+    let sp = verify.spec<CrashModel, CrashModelState, Life>(CrashModel {})
+    let found = sp.try_explore(.{ name: "saga", max_states: .Some(50_000u64) })
+    explain_crashes(found.verdict)
+    explain_crashes(sp.try_liveness(found.space, .{ name: "saga" }))
+    // Guards against a model that no longer gets anywhere.
+    assert found.space.states_len() > 1_000u64
+}

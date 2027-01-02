@@ -1,0 +1,362 @@
+/// Exhaustive `pkg/verify` model of supervision: every sequence of worker exits, run times and
+/// backoffs, for every `RestartPolicy`.
+///
+/// The model never decides anything itself. `step` puts a real `RestartBudget` into the current
+/// state, calls the real `on_exit`, and compares the decision with `expected_decision`, which
+/// states the rules of the guide over a plain list of past restarts. A second test runs the real
+/// `supervise_worker` and `supervise_in_context` through every short script of exits and compares
+/// each start time and the final result with the same rules.
+///
+/// Bounds: one worker, `max_restarts` 2, a window of 5 time units, and backoffs of 1, 2, 3, 3, ...
+/// units. A worker may run for any time. Clock steps backwards are left to the other tests.
+namespace heme.lifecycle
+
+/// One time unit of the model: long enough that the runner's sleep slices do not matter.
+priv const UNIT_NS: u64 = 10_000_000
+priv const MODEL_WINDOW: u8 = 5
+priv const MODEL_MAX_RESTARTS: u64 = 2
+priv const MODEL_BACKOFFS: [u8; 4] = [1, 2, 3, 3]
+
+priv fn supervisor_model_cfg(policy: RestartPolicy) -> SupervisorConfig {
+    SupervisorConfig {
+        policy,
+        max_restarts: MODEL_MAX_RESTARTS,
+        window_ns: MODEL_WINDOW.to_u64() * UNIT_NS,
+        base_backoff_ns: UNIT_NS,
+        max_backoff_ns: 3u64 * UNIT_NS,
+    }
+}
+
+/// The rules of the guide. `recent` holds the age of every restart still in the window, `streak`
+/// how many restarts there were since the backoff last started over.
+priv fn expected_decision(policy: RestartPolicy, failed: bool, recent: u64, streak: u64) -> RestartDecision {
+    let restarts = policy == .Permanent || (policy == .Transient && failed)
+    if !restarts {
+        .StopClean
+    } else if recent >= MODEL_MAX_RESTARTS {
+        .Escalate { restarts_in_window: recent + 1u64 }
+    } else {
+        .RestartAfter { delay_ns: MODEL_BACKOFFS[std.num.min(streak, 3u64)].to_u64() * UNIT_NS, attempt: streak + 1u64 }
+    }
+}
+
+/// `recent` after one time unit: everything is older, and what reaches the window's end is gone.
+priv fn aged(recent: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..recent.len() {
+        if recent[i] + 1u8 < MODEL_WINDOW {
+            out.push(recent[i] + 1u8)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SupervisedAt {
+    Running
+    BackingOff { left: u8 }
+    Stopped
+    Escalated
+}
+
+@derive(Eq, Hash, Show)
+priv struct SupervisorModelState {
+    pub policy: RestartPolicy
+    /// The worker fails as soon as it starts, every time.
+    pub crash_loop: bool
+    pub at: SupervisedAt
+    /// Ages of `RestartBudget.timestamps`, at most `MODEL_WINDOW` each: the code treats older ones alike.
+    pub stored: Vec<u8>
+    /// `RestartBudget.consecutive`, at most 3: the backoff no longer grows after that.
+    pub streak: u8
+    /// Ages of the restarts that really happened and are still in the window.
+    pub recent: Vec<u8>
+    pub broke: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SupervisorModelAction {
+    TimePasses
+    Exits { failed: bool }
+    ResetBackoff
+}
+
+@derive(Copy, Eq)
+priv enum SupervisorPred {
+    BackingOff
+    Running
+    CrashLooping
+    Escalated
+}
+
+@derive(Copy)
+priv struct SupervisorModel {}
+
+/// Far enough from zero that no age reaches back before the clock's start.
+priv const MODEL_NOW: u64 = 1_000_000_000_000
+
+priv fn budget_of(s: SupervisorModelState) -> RestartBudget {
+    let timestamps: Vec<u64> = Vec.new()
+    for i in 0u64..s.stored.len() {
+        timestamps.push(MODEL_NOW - s.stored[i].to_u64() * UNIT_NS)
+    }
+    RestartBudget {
+        cfg: supervisor_model_cfg(s.policy),
+        timestamps,
+        consecutive: s.streak.to_u64(),
+        total_restarts: 0u64,
+    }
+}
+
+impl verify.Model<SupervisorModelState, SupervisorModelAction> for SupervisorModel {
+    fn init(_m: SupervisorModel, mut out: Vec<SupervisorModelState>) {
+        for policy in [RestartPolicy.Permanent, .Transient, .Temporary] {
+            for crash_loop in [false, true] {
+                out.push(SupervisorModelState {
+                    policy, crash_loop, at: .Running, stored: [], streak: 0u8, recent: [], broke: "",
+                })
+            }
+        }
+    }
+
+    fn actions(_m: SupervisorModel, s: SupervisorModelState, mut out: Vec<SupervisorModelAction>) {
+        if s.broke != "" {
+            return
+        }
+        match s.at {
+            .BackingOff { .. } => out.push(.TimePasses)
+            .Running => {
+                out.push(.Exits { failed: true })
+                if !s.crash_loop {
+                    out.push(.Exits { failed: false })
+                    out.push(.TimePasses)
+                    out.push(.ResetBackoff)
+                }
+            }
+            .Stopped | .Escalated => ()
+        }
+    }
+
+    fn step(_m: SupervisorModel, s: SupervisorModelState, a: SupervisorModelAction) -> Option<SupervisorModelState> {
+        let next = s.clone()
+        match a {
+            .TimePasses => {
+                for i in 0u64..next.stored.len() {
+                    next.stored[i] = std.num.min(next.stored[i] + 1u8, MODEL_WINDOW)
+                }
+                next.recent = aged(s.recent)
+                if s.at is .BackingOff { left } {
+                    next.at = if left <= 1u8 { .Running } else { .BackingOff { left: left - 1u8 } }
+                }
+            }
+            .ResetBackoff => {
+                let b = budget_of(s)
+                b.reset_backoff()
+                next.streak = b.consecutive.to_u8()
+            }
+            .Exits { failed } => {
+                let b = budget_of(s)
+                // The backoff starts over once every restart has left the window.
+                let streak = if s.recent.is_empty() { 0u64 } else { s.streak.to_u64() }
+                let want = expected_decision(s.policy, failed, s.recent.len(), streak)
+                let got = b.on_exit(failed, MODEL_NOW)
+                if got != want {
+                    next.broke = "on_exit returned $got instead of $want"
+                }
+                next.at = match got {
+                    .StopClean => .Stopped
+                    .Escalate { .. } => .Escalated
+                    .RestartAfter { delay_ns, .. } => {
+                        next.recent.push(0u8)
+                        .BackingOff { left: (delay_ns / UNIT_NS).to_u8() }
+                    }
+                }
+                next.stored = Vec.new()
+                for i in 0u64..b.timestamps.len() {
+                    next.stored.push(((MODEL_NOW - b.timestamps[i]) / UNIT_NS).to_u8())
+                }
+                next.streak = std.num.min(b.consecutive, 3u64).to_u8()
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: SupervisorModel, s: SupervisorModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broke != "" {
+            broken.push(verify.FailureId.invariant("decision", .Custom(s.broke.clone())))
+        }
+        if s.recent.len() > MODEL_MAX_RESTARTS {
+            broken.push(verify.FailureId.invariant("intensity", .Custom("more than max_restarts in one window")))
+        }
+        if budget_of(s).restarts_in_window(MODEL_NOW) != s.recent.len() {
+            broken.push(verify.FailureId.invariant("intensity", .Custom("restarts_in_window is wrong")))
+        }
+    }
+}
+
+impl verify.Temporal<SupervisorModelState, SupervisorModelAction, SupervisorPred, u8> for SupervisorModel {
+    fn holds(_m: SupervisorModel, p: SupervisorPred, s: SupervisorModelState) -> bool {
+        match p {
+            .BackingOff => s.at is .BackingOff { .. }
+            .Running => s.at == .Running
+            .CrashLooping => s.crash_loop && s.policy != .Temporary
+            .Escalated => s.at == .Escalated
+        }
+    }
+
+    fn law(_m: SupervisorModel, a: SupervisorModelAction) -> Option<u8> {
+        match a {
+            .TimePasses => .Some(0u8)
+            .Exits { .. } => .Some(1u8)
+            .ResetBackoff => .None
+        }
+    }
+
+    fn law_bit(_m: SupervisorModel, law: u8) -> u8 { law }
+
+    fn properties(_m: SupervisorModel, mut props: Vec<verify.Property<SupervisorPred>>, mut fair: Vec<verify.Fairness<u8>>) {
+        // A restart that was decided on happens, and a crash loop is given up on.
+        props.push(.LeadsTo { trigger: .BackingOff, response: .Running })
+        props.push(.LeadsTo { trigger: .CrashLooping, response: .Escalated })
+        fair.push(.Weak { law: 0u8 })
+        fair.push(.Weak { law: 1u8 })
+    }
+}
+
+/// Fails the test with the actions that lead to a broken rule.
+priv fn explain_supervisor(found: verify.Proof<SupervisorModelAction>) needs { std.test.Asserts } {
+    match found {
+        .Violated { detail, witness: .Trace { steps, .. }, .. } => std.test.fail_msg("$detail: $steps")
+        .Violated { detail, witness: .Lasso { stem, cycle, .. }, .. } => std.test.fail_msg("$detail: $stem then forever $cycle")
+        _ => found.assert_proved()
+    }
+}
+
+test "model: for every exit history, restarts stay within the budget and a crash loop escalates" {
+    let sp = verify.spec<SupervisorModel, SupervisorModelState, SupervisorModelAction>(SupervisorModel {})
+    let found = sp.try_explore(.{ name: "supervisor", max_states: .Some(50_000u64) })
+    explain_supervisor(found.verdict)
+    explain_supervisor(sp.try_liveness(found.space, .{ name: "supervisor" }))
+    // Guards against a model that no longer gets anywhere.
+    assert found.space.states_len() > 200u64
+}
+
+// ---------------------------------------------------------------------------
+// The runners, against the same rules
+// ---------------------------------------------------------------------------
+
+/// What a worker does each time it is started.
+@derive(Copy, Eq, Show)
+priv struct ScriptedRun {
+    pub takes: u8
+    pub failed: bool
+}
+
+/// The start time of every run, in model time units, and how supervision must end.
+priv struct Supervision {
+    pub starts: Vec<u64>
+    pub result: Result<u64, LifecycleError>
+}
+
+/// Plays `script` by the rules. After its last run the worker's token is cancelled and it fails.
+priv fn expected_supervision(policy: RestartPolicy, script: [ScriptedRun]) -> Supervision {
+    let now: u64 = 0
+    let starts: Vec<u64> = Vec.new()
+    let recent: Vec<u8> = Vec.new()
+    let streak: u64 = 0
+    for i in 0u64..script.len() {
+        starts.push(now)
+        now = now + script[i].takes.to_u64()
+        for _ in 0u8..script[i].takes {
+            recent = aged(recent)
+        }
+        if recent.is_empty() {
+            streak = 0u64
+        }
+        match expected_decision(policy, script[i].failed, recent.len(), streak) {
+            .StopClean => return Supervision { starts, result: .Ok(i) }
+            .Escalate { restarts_in_window } => {
+                return Supervision { starts, result: .Err(.RestartIntensityExceeded {
+                    worker: "w",
+                    restarts: restarts_in_window,
+                    window_ms: MODEL_WINDOW.to_u64() * UNIT_NS / 1_000_000u64,
+                }) }
+            }
+            .RestartAfter { delay_ns, .. } => {
+                recent.push(0u8)
+                streak = streak + 1u64
+                for _ in 0u64..delay_ns / UNIT_NS {
+                    recent = aged(recent)
+                }
+                now = now + delay_ns / UNIT_NS
+            }
+        }
+    }
+    starts.push(now)
+    Supervision { starts, result: .Err(.Cancelled { worker: "w" }) }
+}
+
+/// One run of the scripted worker. It notes when it started, takes its time and ends as told.
+priv fn play(
+    mut starts: Vec<u64>,
+    source: std.tasks.CancelSource,
+    began: u64,
+    script: [ScriptedRun],
+    attempt: u64,
+) -> Result<(), SampleWorkerErr> needs { std.sys.Clock } {
+    starts.push((std.sys.Clock.now() - began) / UNIT_NS)
+    if attempt >= script.len() {
+        source.cancel()
+        return .Err(.Boom)
+    }
+    std.sys.Clock.sleep(std.time.nanos(script[attempt].takes.to_u64() * UNIT_NS))
+    if script[attempt].failed { .Err(.Boom) } else { .Ok(()) }
+}
+
+/// Plays `script` on the real runner.
+priv fn real_supervision(policy: RestartPolicy, script: [ScriptedRun], in_context: bool) -> Supervision
+    needs { heme.plasma.Ctx, std.tasks.Tasks, std.sys.Clock } {
+    let cfg = supervisor_model_cfg(policy)
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let token = source.token()
+    let starts: Vec<u64> = Vec.new()
+    let began = std.sys.Clock.now()
+    let result = if in_context {
+        try supervise_in_context<SampleWorkerErr>("w", cfg, token, |n| play(mut starts, source, began, script, n))
+    } else {
+        try supervise_worker<SampleWorkerErr>("w", cfg, token, |n| play(mut starts, source, began, script, n))
+    }
+    Supervision { starts, result }
+}
+
+test "model: supervise_worker and supervise_in_context play every short script by the same rules" {
+    let choices: [ScriptedRun; 6] = [
+        ScriptedRun { takes: 0u8, failed: true }, ScriptedRun { takes: 0u8, failed: false },
+        ScriptedRun { takes: 2u8, failed: true }, ScriptedRun { takes: 2u8, failed: false },
+        ScriptedRun { takes: 6u8, failed: true }, ScriptedRun { takes: 6u8, failed: false },
+    ]
+    let ctx = heme.plasma.RequestContext.new(heme.core.CorrelationId.parse("model")?, test_sip_key())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            let played: u64 = 0
+            for policy in [RestartPolicy.Permanent, .Transient, .Temporary] {
+                for code in 0u64..1_296u64 {
+                    let script = [
+                        choices[code % 6u64], choices[(code / 6u64) % 6u64],
+                        choices[(code / 36u64) % 6u64], choices[code / 216u64],
+                    ]
+                    let want = expected_supervision(policy, script)
+                    for in_context in [false, true] {
+                        let got = real_supervision(policy, script, in_context)
+                        if got.starts != want.starts || got.result != want.result {
+                            std.test.fail_msg("$policy ${script.to_vec()} (in context: $in_context): started at ${got.starts}, expected ${want.starts}")
+                        }
+                        played = played + 1u64
+                    }
+                }
+            }
+            assert played == 7_776u64
+        }
+    }
+}

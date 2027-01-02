@@ -1,13 +1,15 @@
 # Project HEME — Verification & Test Reports Log
 
-> **Last Updated:** `2026-12-31`  
+> **Last Updated:** `2027-01-02`  
 > **Pinned Toolchain:** `blood 0.0.28 (#905363dd, store vintage #b6a0044a)`  
 > **Honesty Rule:** Every entry below records **only** real commands executed directly against the Blood toolchain, GitHub Actions CI, or `tools/verify_workspace.py`, with exact exit codes and counts. Zero synthetic or projected results.
 
 
 > **Package boundary review (2027-01-02, branch `review3/a`, Windows x86-64, verdict cache off):** 721/721 on auto, native and `--guard`. The VM list and outside installs were not repeated.
 >
-> **Latest (2027-01-02, commit `8bc9a2c`, Windows x86-64, verdict cache off):** 730/730 on auto, native and `--guard`; 235/235 on the pure VM list. CI on [pull request 10](https://github.com/DuhItzAniket/HEME/pull/10) runs Linux, Windows, ASan, TSan, fuzzing and the installs from outside. Everything below is older.
+> **Latest (2027-01-02, commit `b8d7dab`, Windows x86-64, verdict cache off):** 772/772 on auto, native and `--guard`; 237/237 on the pure VM list; the crash program passes its 25 scenarios. The auto run was repeated in two halves (342 and 430 tests), because the first one reached a 9-minute limit while three other runs shared the machine.
+>
+> **Before the last fixes (2027-01-02, commit `8bc9a2c`, Windows x86-64, verdict cache off):** 730/730 on auto, native and `--guard`; 235/235 on the pure VM list. CI on [pull request 10](https://github.com/DuhItzAniket/HEME/pull/10) runs Linux, Windows, ASan, TSan, fuzzing and the installs from outside. Everything below is older.
 
 ---
 

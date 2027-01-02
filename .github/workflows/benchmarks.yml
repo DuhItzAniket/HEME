@@ -180,6 +180,37 @@ jobs:
         if: steps.bench.outputs.has_benchmarks == 'true'
         run: python3 tools/format_benchmarks.py target/bench/benchmark-results.json target/bench/binary-sizes.txt
 
+      - name: Build and run the load benchmark (latency percentiles, throughput, contention, HTTP, CPU time)
+        shell: bash
+        timeout-minutes: 20
+        env:
+          # The runner may have fewer CPUs than the 8 threads the program needs at once.
+          BLOOD_THREADS: "8"
+        run: |
+          set -euo pipefail
+          mkdir -p target/bench/load-bins
+          LOG="target/bench/load-build.log"
+          for entry in load_bench hello_heme http_service; do
+            blood build --release "heme.${entry}.main" -o "target/bench/load-bins/${entry}" 2>&1 | tee -a "$LOG"
+          done
+          if grep -qi "loop-vectorization miscompile" "$LOG"; then
+            echo "::error::Clang BLK-001 miscompile warning emitted: these figures would be worthless"
+            exit 1
+          fi
+          rm "$LOG"
+          # Prints readable tables and the Markdown for RESULTS.md; fails if a check fails.
+          ./target/bench/load-bins/load_bench | tee target/bench/load.txt
+
+      - name: Measure cold start
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 tools/measure_startup.py --runs 50 \
+            target/bench/load-bins/hello_heme \
+            "target/bench/load-bins/http_service --serve 0" | tee target/bench/startup.md
+          rm -rf target/bench/load-bins
+
       - name: Upload benchmark report artifact
         uses: actions/upload-artifact@v4
         with:
@@ -207,4 +238,10 @@ jobs:
               cat target/bench/binary-sizes.txt
               echo '```'
             fi
+            echo ""
+            echo "### Load"
+            # From the table with the CPU on, without the readable tables before it.
+            sed '1,/^## Markdown/d' target/bench/load.txt
+            echo ""
+            cat target/bench/startup.md
           } >> "$GITHUB_STEP_SUMMARY"

@@ -12,5 +12,7 @@ Package {
         Dep { name: "heme.workflow" }
         Dep { name: "heme.workflow_fs", caps: [.Fs] }
     ]
-    test_deps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
 }

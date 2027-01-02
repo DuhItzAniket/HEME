@@ -1,7 +1,7 @@
 # `heme.mcp` — Capability-Sandboxed MCP Server & Tool Security Guard
 
 > **Package Path:** [`packages/mcp`](../../packages/mcp/package.blood) | **Namespace:** `heme.mcp` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: []` (strictly pure, sans-I/O, zero host capabilities) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []` (strictly pure, sans-I/O, zero host capabilities), `test_caps: [.Scheduler]` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Dependencies:** [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.capabilities`](./capabilities.md), [`heme.immune`](./immune.md), [`heme.neutrophil`](./neutrophil.md), [`heme.t_reg`](./t_reg.md), official Blood `mcp` (`caps: []`), official Blood `jsonrpc` (`caps: []`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
 > **Normative Specs:** [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) (`INV-MCP-01`–`08`, `ADV-MCP-01`–`06`) · [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) (§2)
@@ -126,7 +126,7 @@ Package {
 | Requirement | Value |
 |---|---|
 | **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
-| **Package Capabilities** | `caps: []`, `test_caps: []` (strictly pure, sans-I/O; zero `.Net`, `.Fs`, `.Stdio`) |
+| **Package Capabilities** | `caps: []` (strictly pure, sans-I/O; zero `.Net`, `.Fs`, `.Stdio`); `test_caps: [.Scheduler]` (to run two tools at once) |
 | **Runtime Dependencies** | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.immune`, `heme.neutrophil`, `heme.t_reg`, locked official Blood `mcp` (`caps: []`), `jsonrpc` (`caps: []`) |
 | **Test Dependencies** | None (`test_deps: []`) |
 | **Native FFI / `std.Unsafe`** | None (`allow_ffi: false`, zero `ffi:`, zero `std.Unsafe`) |
@@ -184,8 +184,14 @@ All public symbols below match live `blood map --docs packages/mcp` output on `b
   - `McpGuard.new(config, move registry, move rate_guard, move policy_engine) -> McpGuard fails { McpError }`
   - Accessors: `config`, `registry`, `policy_engine`, `rate_guard`, `total_allowed`, `total_denied`, `evict_idle_clients(mut g, now_ns, idle_ttl_ns) -> u64`
   - `authorize_and_validate(mut g, call_ctx, req, now_ns) -> McpCapabilitiesWitness fails { McpError }`
+  - One call in two steps, for a guard that several sessions share (see "Sharing one guard"):
+    - `begin_tool(mut g, call_ctx, req, tool_budget, now_ns) -> McpToolCall fails { McpError }`
+    - `finish_tool(mut g, move call, tool_budget, move result: Result<mcp.Tool.Result, McpError>) -> McpDispatchOutcome fails { McpError }`
+    - `abandon_tool(mut g, move call, tool_budget)`
+    - `begin_tool_governed`, `finish_tool_governed`, `abandon_tool_governed`: the same with `mut governor` after `tool_budget`, and `McpGovernedToolCall`
   - `@inline dispatch_tool(mut g, call_ctx, req, tool_budget, now_ns, handler) -> McpDispatchOutcome fails { McpError }` *(fails closed with `QuotaExceeded` if `policy.requires_tenant_quota == true`; reserves `arg_bytes + estimated_cost_units`, then charges the real argument and output bytes: see "What a call costs")*
   - `@inline dispatch_tool_governed(mut g, call_ctx, req, tool_budget, mut governor, now_ns, handler) -> McpDispatchOutcome fails { McpError }` *(bills caller's `principal.tenant`, never `target_tenant`)*
+- **`pub linear struct McpToolCall`**, **`McpGovernedToolCall`**: an admitted call, with `witness(c) -> view McpCapabilitiesWitness`. The compiler makes you give it back.
 - **`reply_to_session(mut session: mcp.Session, id: mcp.CallId, move outcome: Result<McpDispatchOutcome, McpError>) -> mcp.ReplyStatus`**
 
 ---
@@ -240,6 +246,30 @@ pub fn handle_mcp_call(
 }
 ```
 
+### Example 2: Sharing One Guard
+
+`dispatch_tool` and `dispatch_tool_governed` borrow the guard until the tool returns. Behind one lock, a slow tool would make every other session wait. Take the two steps yourself and hold the lock only for them:
+
+```blood
+pub fn call_shared(
+    guard: std.sync.Shared<std.sync.Mutex<heme.mcp.McpGuard>>,
+    call_ctx: heme.mcp.McpCallContext,
+    req: heme.mcp.McpDispatchRequest,
+    budget: heme.capabilities.ToolBudget,
+    now_ns: u64,
+    tool: (heme.mcp.McpCapabilitiesWitness) -> Result<mcp.Tool.Result, heme.mcp.McpError>,
+) -> heme.mcp.McpDispatchOutcome fails { heme.mcp.McpError } {
+    let call = guard.with_mutex { mut g => g.begin_tool(call_ctx, req, budget, now_ns)? }
+    let result = tool(call.witness())
+    guard.with_mutex { mut g => g.finish_tool(move call, budget, move result)? }
+}
+```
+
+- `begin_tool` runs every check and reserves the budget; `finish_tool` charges for what was used. `dispatch_tool` is these two steps around the handler, so all rules are the same.
+- Use `abandon_tool` if nobody waits for the tool any longer. It may have run, so this costs the same as a failed call.
+- Give `finish_tool` the same budget and governor as `begin_tool`. Another budget is charged nothing, and output beyond the reservation is then withheld. Another governor ignores the call, and the tenant's slot stays taken.
+- `total_allowed` and `total_denied` count a call when it ends.
+
 ---
 
 ## 8. Error Handling
@@ -290,7 +320,6 @@ Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 ## 11. Compatibility
 
 - **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, and all tests passing on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
-- **A guard runs one call at a time.** `dispatch_tool` and `dispatch_tool_governed` borrow the guard until the handler returns. Behind one lock for several clients, a client that calls a slow tool makes all others wait. Give every session its own `McpGuard`, or hold the lock for `authorize_and_validate` only, run the handler outside it, and account for the call with `ToolBudget.acquire_lease`, `commit_and_refund` and `charge_overrun` yourself.
 - **MCP:** behaviour checked against the `2025-11-25` specification (tools, annotations, error handling, tool names).
 - **Since 0.1.0**, callers must account for:
   - `McpGuardConfig.input_limits` and `max_message_bytes` are gone; nothing ever read them.

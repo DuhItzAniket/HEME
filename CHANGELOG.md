@@ -2,11 +2,17 @@
 
 All notable changes to **Project HEME** are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and future tagged releases will follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-`1.0` `0.x` releases align with pinned `anomalyco/blood` `0.0.x` compiler milestones).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-`1.0` `0.x` releases align with pinned `anomalyco/blood` `0.0.x` compiler milestones).
 
 ---
 
 ## [Unreleased]
+
+Nothing yet.
+
+## [0.1.0] - 2027-01-02
+
+First version, published as a pre-release. 27 libraries for Blood `0.0.28`.
 
 ### Audit fixes (2027-01-02, `feat/independent-audit-hardening`)
 
@@ -21,6 +27,13 @@ Details per defect are in [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) sect
   - `heme.core.is_sensitive_key` and `value_has_credentials` take linear time on names made of digit words.
 - **Added:** `heme.ai.ProviderRouter.refill_tokens`. Nothing refilled a router's token budget, so it refused every call once the budget was used up.
 - **Fixed:** `heme.platelets.execute_resilient*` returns the downstream's error, not `Timeout`, when the next retry would not fit the deadline.
+- **Fixed after the final review:**
+  - `heme.vascular`: a failed call keeps the upstream's last answer, and passes `Retry-After` on as the retry hint. **Breaking:** `UpstreamFailed` has a new field `answer` and `AllAttemptsExhausted` has `last_answer`; a failure status with a body over the limit is now `UpstreamFailed`.
+  - `heme.vascular`: a 4xx answer closes a half-open breaker. A closed breaker still does not count it.
+  - `heme.mcp`: tools behind one shared `McpGuard` can run at the same time, with `begin_tool`, `finish_tool` and `abandon_tool` and their governed versions.
+  - `heme.ai`: an absurd token count from a provider can no longer use up the budget for everyone.
+  - `heme.lifecycle`: `wait_drained` no longer reports a successful drain as failed, or uses a full CPU core while it waits.
+- **Added for quality:** exhaustive models of drain, supervision, workflow crash replay and the containment cascade, and a load benchmark with tail latency, contention, CPU time and cold start.
 - **Removed:** `.Path` dependencies in libraries, `FsScope.allow_symlinks`, and the integer "connection pool" in `heme.vascular`.
 
 ### Added — Wave 7: Complete 25/25 Architecture Libraries & Blood-Themed Static Docs Site (`feat/wave7-complete-ecosystem`)
