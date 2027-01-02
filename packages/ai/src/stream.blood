@@ -1,0 +1,247 @@
+/// Bounded assembly of a streamed completion, text and tool calls, into one `ChatResponse`
+/// (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: `StreamAccumulator` takes provider-neutral `StreamChunk`s in
+/// any split, holds at most `max_bytes` of them, and only yields a response once the provider said
+/// why it stopped. `WireStream` (`wire_stream.blood`) produces the chunks from server-sent events.
+namespace heme.ai
+
+/// Part of one streamed tool call. Parts with the same `index` belong to the same call.
+@derive(Eq, Show)
+pub struct ToolCallDelta {
+    pub index: u64
+    /// Present in the first part.
+    pub call_id: Option<str> = .None
+    /// Present in the first part.
+    pub tool_name: Option<str> = .None
+    /// Next piece of the arguments, which are JSON only once complete.
+    pub arguments_fragment: str = ""
+}
+
+/// Single incremental delta frame received from a streaming LLM completion.
+@derive(Eq, Show)
+pub struct StreamChunk {
+    pub delta_text: str = ""
+    pub finish_reason: Option<FinishReason> = .None
+    /// Token counts so far. Counts are cumulative: the highest seen counts.
+    pub usage: Option<TokenUsage> = .None
+    pub tool_deltas: Vec<ToolCallDelta> = Vec.new()
+}
+
+priv struct PartialCall {
+    pub index: u64
+    pub call_id: str
+    pub tool_name: str
+    pub arguments: std.bytes.Bytes
+}
+
+/// Bounded streaming response accumulator enforcing `max_bytes <= MAX_RESPONSE_BYTES` over text and
+/// tool calls together, and `max_chunks <= MAX_STREAM_CHUNKS`.
+///
+/// Text is cleaned like any model output: `\r\n` and `\r` become `\n`, and characters that are
+/// refused in prompts (control characters, bidi overrides) are left out.
+pub struct StreamAccumulator {
+    priv text: std.bytes.Bytes
+    priv after_cr: bool
+    priv calls: Vec<PartialCall>
+    priv held_bytes: u64
+    priv max_bytes: u64
+    priv max_chunks: u64
+    priv chunks_received: u64
+    priv finish_reason: Option<FinishReason>
+    priv usage: TokenUsage
+}
+
+/// Constructs a `StreamAccumulator` with strict ceilings `1 <= max_bytes <= MAX_RESPONSE_BYTES`
+/// and `1 <= max_chunks <= MAX_STREAM_CHUNKS`.
+pub fn StreamAccumulator.new(
+    max_bytes: u64,
+    max_chunks: u64,
+) -> StreamAccumulator fails { AiError } {
+    if max_bytes == 0u64
+        || max_bytes > MAX_RESPONSE_BYTES
+        || max_chunks == 0u64
+        || max_chunks > MAX_STREAM_CHUNKS
+    {
+        fail AiError.InvalidConfig
+    }
+    let acc = StreamAccumulator.with_defaults()
+    acc.max_bytes = max_bytes
+    acc.max_chunks = max_chunks
+    acc
+}
+
+/// Constructs a `StreamAccumulator` using default ceilings (`MAX_RESPONSE_BYTES`, `MAX_STREAM_CHUNKS`).
+pub fn StreamAccumulator.with_defaults() -> StreamAccumulator {
+    StreamAccumulator {
+        text: std.bytes.Bytes.new(),
+        after_cr: false,
+        calls: Vec.new(),
+        held_bytes: 0u64,
+        max_bytes: MAX_RESPONSE_BYTES,
+        max_chunks: MAX_STREAM_CHUNKS,
+        chunks_received: 0u64,
+        finish_reason: .None,
+        usage: TokenUsage.new(0u64, 0u64),
+    }
+}
+
+/// Bytes held: text and tool calls.
+pub fn StreamAccumulator.bytes_len(acc: StreamAccumulator) -> u64 { acc.held_bytes }
+pub fn StreamAccumulator.chunks_received(acc: StreamAccumulator) -> u64 { acc.chunks_received }
+pub fn StreamAccumulator.is_finished(acc: StreamAccumulator) -> bool { acc.finish_reason is .Some(_) }
+
+/// Token counts so far: what the provider reported, or an estimate of the output from its size. If
+/// the stream breaks off, report `usage().total_tokens` as spent (`AttemptOutcome.failed`).
+pub fn StreamAccumulator.usage(acc: StreamAccumulator) -> TokenUsage {
+    if acc.usage.completion_tokens > 0u64 || acc.usage.total_tokens > acc.usage.prompt_tokens || acc.held_bytes == 0u64 {
+        acc.usage
+    } else {
+        TokenUsage.new(acc.usage.prompt_tokens, estimate_min_tokens(acc.held_bytes))
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+/// Appends one `StreamChunk`. A chunk over a ceiling is refused before any of it is stored.
+///
+/// After the chunk with `finish_reason`, only chunks without text, tool parts and another
+/// `finish_reason` are accepted: some providers send `usage` last. Anything else fails
+/// `InvalidRequest`. Exceeding a ceiling fails `PromptTooLarge`.
+pub fn StreamAccumulator.push(mut acc: StreamAccumulator, chunk: StreamChunk) fails { AiError } {
+    let _ = push_chunk(mut acc, chunk)?
+}
+
+/// `push` returning the text as it was kept.
+priv fn push_chunk(mut acc: StreamAccumulator, chunk: StreamChunk) -> str fails { AiError } {
+    if acc.is_finished()
+        && (chunk.delta_text.len() > 0u64 || chunk.tool_deltas.len() > 0u64 || chunk.finish_reason is .Some(_))
+    {
+        fail AiError.InvalidRequest
+    }
+    let added = chunk.delta_text.len()
+    for i in 0u64..chunk.tool_deltas.len() {
+        let d = chunk.tool_deltas[i]
+        added = heme.core.saturating_add_u64(added, d.arguments_fragment.len())
+        added = heme.core.saturating_add_u64(added, (d.call_id ?? "").len() + (d.tool_name ?? "").len())
+    }
+    let next_len = heme.core.saturating_add_u64(acc.held_bytes, added)
+    if acc.chunks_received >= acc.max_chunks || next_len > acc.max_bytes {
+        fail AiError.PromptTooLarge { max_bytes: acc.max_bytes, actual_bytes: next_len }
+    }
+    acc.chunks_received = acc.chunks_received + 1u64
+    for i in 0u64..chunk.tool_deltas.len() {
+        acc.push_tool_delta(chunk.tool_deltas[i])?
+    }
+    let text = clean_model_text(chunk.delta_text, mut acc.after_cr)
+    acc.text.push_str(text)
+    acc.held_bytes = next_len - (chunk.delta_text.len() - text.len())
+    match chunk.usage {
+        .Some(u) => {
+            let prompt = max_u64(acc.usage.prompt_tokens, u.prompt_tokens)
+            let completion = max_u64(acc.usage.completion_tokens, u.completion_tokens)
+            let sum = heme.core.saturating_add_u64(prompt, completion)
+            acc.usage = TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: max_u64(sum, max_u64(acc.usage.total_tokens, u.total_tokens)),
+            }
+        }
+        .None => ()
+    }
+    if chunk.finish_reason is .Some(reason) {
+        acc.finish_reason = .Some(reason)
+    }
+    text
+}
+
+priv fn StreamAccumulator.push_tool_delta(mut acc: StreamAccumulator, d: ToolCallDelta) fails { AiError } {
+    let at = acc.calls.len()
+    for i in 0u64..acc.calls.len() {
+        if acc.calls[i].index == d.index {
+            at = i
+        }
+    }
+    if at == acc.calls.len() {
+        if at >= MAX_TOOL_CALLS_PER_RESPONSE {
+            fail AiError.InvalidRequest
+        }
+        acc.calls.push(PartialCall {
+            index: d.index,
+            call_id: "",
+            tool_name: "",
+            arguments: std.bytes.Bytes.new(),
+        })
+    }
+    // Some servers repeat the id and name in every part. Different ones would merge two calls.
+    if d.call_id is .Some(id) && id.len() > 0u64 {
+        if acc.calls[at].call_id.len() > 0u64 && acc.calls[at].call_id != id {
+            fail AiError.InvalidRequest
+        }
+        acc.calls[at].call_id = id.clone()
+    }
+    if d.tool_name is .Some(name) && name.len() > 0u64 {
+        if acc.calls[at].tool_name.len() > 0u64 && acc.calls[at].tool_name != name {
+            fail AiError.InvalidRequest
+        }
+        acc.calls[at].tool_name = name.clone()
+    }
+    acc.calls[at].arguments.push_str(d.arguments_fragment)
+}
+
+/// Finalizes the accumulated stream into a validated `ChatResponse`.
+///
+/// Fails `MalformedResponse` if the provider never sent a `finish_reason`: the connection broke and
+/// the text is not a complete answer. Tool calls are dropped unless the finish reason
+/// `allows_tool_calls`, because a cut-off call may be incomplete.
+pub fn StreamAccumulator.finish(
+    acc: StreamAccumulator,
+    provider_id: str,
+    model: str,
+    latency_ns: u64,
+    attempts: u64,
+) -> ChatResponse fails { AiError } {
+    validate_model_name(model)?
+    let resp = assemble_response(acc)?
+    resp.provider_id = provider_id.clone()
+    resp.model = model.clone()
+    resp.latency_ns = latency_ns
+    resp.attempts = attempts
+    ChatResponse.validate(resp)?
+    resp
+}
+
+/// `StreamAccumulator.finish` without validating the response, and without its names and numbers.
+priv fn assemble_response(acc: StreamAccumulator) -> ChatResponse fails { AiError } {
+    let finish_reason = match acc.finish_reason {
+        .Some(r) => r
+        .None => fail AiError.MalformedResponse
+    }
+    let tool_calls: Vec<ToolCallRequest> = Vec.new()
+    if finish_reason.allows_tool_calls() {
+        for i in 0u64..acc.calls.len() {
+            tool_calls.push(ToolCallRequest {
+                call_id: acc.calls[i].call_id.clone(),
+                tool_name: acc.calls[i].tool_name.clone(),
+                arguments_json: arguments_or_empty(acc.calls[i].arguments.clone().into_str_lossy()),
+            })
+        }
+    }
+    ChatResponse {
+        provider_id: "",
+        model: "",
+        content: acc.text.clone().into_str_lossy(),
+        tool_calls,
+        finish_reason,
+        usage: acc.usage(),
+        latency_ns: 0u64,
+        attempts: 1u64,
+    }
+}
+
+/// A call without arguments may arrive as an empty string; its JSON is `{}`.
+priv fn arguments_or_empty(raw: str) -> str {
+    if raw.trim().len() == 0u64 { "{}" } else { raw.clone() }
+}

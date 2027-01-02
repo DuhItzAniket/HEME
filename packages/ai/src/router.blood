@@ -5,8 +5,11 @@
 /// zone preference), `heme.platelets.BreakerRegistry` (per-provider 3-state circuit breakers),
 /// `heme.t_reg.AimdLimiter` (linear `ConcurrencyLease` load control), `ratelimit.Limiter`
 /// (outbound QPS ceiling), `schedule.RetryBudget` (failover storm damper), `heme.core.TokenBudget`,
-/// and `heme.neutrophil.validate_json_object_no_dup_keys` into `@inline complete_resilient` and
-/// `@inline complete_structured<T>` without `dyn Trait`, stored closures, or ambient network I/O.
+/// and `heme.neutrophil.validate_json_object_no_dup_keys` without doing any network I/O itself.
+///
+/// A provider call takes seconds, so the router is not borrowed during it: `ProviderRouter.begin`
+/// admits an attempt, the caller runs it, and `ProviderRouter.finish` accounts for it. `complete_*`
+/// wrap that loop.
 namespace heme.ai
 
 priv const MAX_URL_BYTES: u64 = 2_048u64
@@ -279,6 +282,7 @@ pub struct ProviderRouter {
     priv total_succeeded: u64
     priv total_failovers: u64
     priv total_rejected: u64
+    priv total_tokens_billed: u64
 }
 
 /// Constructs a validated `ProviderRouter` keyed by `sip_key`.
@@ -374,6 +378,7 @@ pub fn ProviderRouter.new(
         total_succeeded: 0u64,
         total_failovers: 0u64,
         total_rejected: 0u64,
+        total_tokens_billed: 0u64,
     }
 }
 
@@ -381,7 +386,10 @@ pub fn ProviderRouter.config(r: ProviderRouter) -> view RouterConfig from { r } 
 pub fn ProviderRouter.provider_count(r: ProviderRouter) -> u64 { r.metadata.len() }
 pub fn ProviderRouter.healthy_provider_count(r: ProviderRouter) -> u64 { r.endpoints.healthy_count() }
 pub fn ProviderRouter.tokens_remaining(r: ProviderRouter) -> u64 { r.token_budget.remaining() }
+/// Tokens taken from the budget, including those reserved for calls in flight.
 pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.spent() }
+/// Tokens used by all finished calls. Exceeds the budget's capacity if the last calls overdrew it.
+pub fn ProviderRouter.tokens_billed(r: ProviderRouter) -> u64 { r.total_tokens_billed }
 pub fn ProviderRouter.in_flight(r: ProviderRouter) -> u64 { r.limiter.in_flight() }
 pub fn ProviderRouter.total_requests(r: ProviderRouter) -> u64 { r.total_requests }
 pub fn ProviderRouter.total_succeeded(r: ProviderRouter) -> u64 { r.total_succeeded }
@@ -639,13 +647,332 @@ priv fn pick_next_provider(
     .None
 }
 
-/// Executes a validated `ChatRequest` across `router`'s registered LLM providers with automatic
-/// multi-provider failover, P2C EWMA routing, per-provider circuit breakers, adaptive AIMD
-/// concurrency leasing, QPS rate limiting, failover budget damping, and cumulative `TokenBudget`
-/// enforcement.
+/// Bookkeeping of one logical completion across its provider attempts: what it may cost, when it must
+/// end, and which providers have failed it. Create one per request and pass it to every
+/// `ProviderRouter.begin` and `finish` of that request.
+pub struct Completion {
+    priv prompt_tokens: u64
+    priv max_output_tokens: u64
+    priv deadline_ns: Option<u64>
+    priv tried: Vec<str>
+    priv attempts: u64
+    priv rate_checked: bool
+    priv saw_retryable: bool
+    priv last_class: heme.core.ErrorClass
+}
+
+/// Validates `req` (see `ChatRequest.validate`), which needs no router and so no lock.
+pub fn Completion.new(req: ChatRequest, deadline_ns: Option<u64>) -> Completion fails { AiError } {
+    let prompt_bytes = ChatRequest.validate(req)?
+    Completion {
+        prompt_tokens: estimate_min_tokens(prompt_bytes),
+        max_output_tokens: req.max_output_tokens,
+        deadline_ns,
+        tried: Vec.new(),
+        attempts: 0u64,
+        rate_checked: false,
+        saw_retryable: false,
+        last_class: .Transient,
+    }
+}
+
+/// Provider attempts started so far.
+pub fn Completion.attempts(c: Completion) -> u64 { c.attempts }
+pub fn Completion.deadline_ns(c: Completion) -> Option<u64> { c.deadline_ns }
+
+/// The error of a completion that no provider served: retryable if any of the failures was.
+priv fn Completion.exhausted(c: Completion) -> AiError {
+    if c.attempts == 0u64 {
+        .ProviderUnavailable
+    } else if c.saw_retryable {
+        .AllProvidersExhausted { attempts: c.attempts }
+    } else {
+        .ProviderFailed { class: c.last_class }
+    }
+}
+
+/// One admitted provider call, from `ProviderRouter.begin`. It borrows nothing, so the router is free
+/// while the call runs. `linear`: give it back to the router that made it with `finish` or
+/// `abandon`, or its concurrency slot, breaker probe and token reservation stay taken.
+pub linear struct ProviderAttempt {
+    priv endpoint: ProviderEndpoint
+    priv router_id: u64
+    priv number: u64
+    priv started_at_ns: u64
+    priv reserved_tokens: u64
+    priv ticket: heme.platelets.BreakerTicket
+    priv slot: heme.t_reg.ConcurrencyLease
+    priv endpoint_lease: heme.chemokine.EndpointLease
+}
+
+/// The provider to call.
+pub fn ProviderAttempt.endpoint(a: ProviderAttempt) -> view ProviderEndpoint from { a } { a.endpoint }
+/// `1` for the first provider tried, `2` after one failover, and so on.
+pub fn ProviderAttempt.number(a: ProviderAttempt) -> u64 { a.number }
+/// Tokens of the budget held for this call.
+pub fn ProviderAttempt.reserved_tokens(a: ProviderAttempt) -> u64 { a.reserved_tokens }
+
+/// What a provider call came to. Building one cleans and validates the response, outside any lock.
+pub struct AttemptOutcome {
+    priv answer: Result<ChatResponse, heme.core.ErrorClass>
+    /// Why the answer cannot be used although the provider delivered it.
+    priv unusable: Option<AiError>
+    /// Tokens used at least: what was reported, or the size of the output.
+    priv output_tokens: u64
+    priv reported_tokens: u64
+}
+
+/// The provider answered with `resp`. Its text is made safe to show (see `StreamAccumulator`).
+pub fn AttemptOutcome.completed(move resp: ChatResponse) -> AttemptOutcome {
+    let answer = resp
+    let after_cr = false
+    answer.content = clean_model_text(answer.content, mut after_cr)
+    let unusable: Option<AiError> = match try ChatResponse.validate(answer) {
+        .Ok(_) => .None
+        .Err(err) => .Some(err)
+    }
+    let output_tokens = estimate_min_tokens(output_bytes(answer))
+    let reported_tokens = TokenUsage.effective_total(answer.usage, 0u64)
+    AttemptOutcome { answer: .Ok(answer), unusable, output_tokens, reported_tokens }
+}
+
+/// The call failed with `class` after using `tokens_used` tokens. Pass `0` if the provider refused
+/// the request, and `StreamAccumulator.usage().total_tokens` if a stream broke off.
 ///
-/// Never retries caller faults (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`)
-/// or client cancellations, and never leaks `BreakerTicket`, `ConcurrencyLease`, or `active_requests`.
+/// `.InvalidInput` and `.Cancelled` are the caller's and end the completion. Every other class is
+/// held against this provider, and the next one is tried. So report a check of your own that
+/// refuses the call as `.InvalidInput`, not as `.Forbidden`.
+pub fn AttemptOutcome.failed(class: heme.core.ErrorClass, tokens_used: u64) -> AttemptOutcome {
+    AttemptOutcome { answer: .Err(class), unusable: .None, output_tokens: 0u64, reported_tokens: tokens_used }
+}
+
+/// `completed` or `failed` from the result of a call; a failure counts as having used no tokens.
+pub fn AttemptOutcome.from_result<E: heme.core.ClassifyError>(
+    move res: Result<ChatResponse, E>,
+) -> AttemptOutcome {
+    match move res {
+        .Ok(resp) => AttemptOutcome.completed(resp)
+        .Err(err) => AttemptOutcome.failed(heme.core.ClassifyError.error_class(err), 0u64)
+    }
+}
+
+/// What to do after `ProviderRouter.finish`.
+@derive(Eq, Show)
+pub enum AttemptStep {
+    /// The completion is done.
+    Done { response: ChatResponse }
+    /// This provider failed. Call `begin` again with the same `Completion`.
+    TryNext
+}
+
+priv fn ProviderRouter.reject(mut r: ProviderRouter, err: AiError) -> AiError {
+    r.total_rejected = heme.core.saturating_add_u64(r.total_rejected, 1u64)
+    err
+}
+
+/// Takes `billed` tokens out of the budget after giving back `reserved`. If less is left, the budget
+/// goes to zero: the tokens are used either way, and a budget that forgot them would never end.
+priv fn ProviderRouter.settle_tokens(mut r: ProviderRouter, reserved: u64, billed: u64) {
+    r.token_budget.refund(reserved)
+    let left = r.token_budget.remaining()
+    let _ = r.token_budget.try_spend(if billed < left { billed } else { left })
+    r.total_tokens_billed = heme.core.saturating_add_u64(r.total_tokens_billed, billed)
+}
+
+/// Admits the next provider attempt of `c` at `now_ns`: checks the deadline, the token budget and the
+/// request rate, picks a provider whose breaker admits it, and takes a concurrency slot. Does no
+/// I/O and keeps no borrow: hold the router's lock for this call only.
+///
+/// Reserves the prompt estimate plus `max_output_tokens` from the token budget, or all that is left
+/// if that is less but covers the prompt. So with calls in flight, others may be refused although
+/// the budget is not used up yet.
+///
+/// Fails `DeadlineExceeded` also before a failover, and with the error of the whole completion once
+/// no provider is left. After a failure `c` is over.
+pub fn ProviderRouter.begin(
+    mut r: ProviderRouter,
+    mut c: Completion,
+    now_ns: u64,
+) -> ProviderAttempt fails { AiError } {
+    let is_first = c.attempts == 0u64
+    if is_first {
+        r.total_requests = heme.core.saturating_add_u64(r.total_requests, 1u64)
+    }
+    if c.deadline_ns is .Some(dl) && heme.core.is_expired(now_ns, dl) {
+        fail r.reject(.DeadlineExceeded)
+    }
+    let left = r.token_budget.remaining()
+    if left < c.prompt_tokens {
+        fail r.reject(.TokenBudgetExceeded { requested: c.prompt_tokens, remaining: left })
+    }
+    if !c.rate_checked {
+        match r.rate_limiter.check_n(now_ns, 1u64) {
+            .Allowed => ()
+            .Denied { retry_after_ns } => fail r.reject(.RateLimited { retry_after_ns })
+            .ExceedsBurst => fail r.reject(.RateLimited { retry_after_ns: std.u64.MAX })
+        }
+        c.rate_checked = true
+    }
+    if c.attempts >= r.cfg.max_failover_attempts {
+        fail r.reject(c.exhausted())
+    }
+
+    let (ep, ticket) = match pick_next_provider(mut r, c.max_output_tokens, c.tried, now_ns) {
+        .Some((ep_val, ticket_val)) => (ep_val, move ticket_val)
+        .None => fail r.reject(c.exhausted())
+    }
+    let id = ep.id.as_str().to_owned()
+    // `schedule.RetryBudget` keeps a broad outage from multiplying the traffic.
+    if !is_first && !r.failover_budget.try_spend(r.cfg.failover_cost) {
+        r.breakers.record_ignored(id, move ticket)
+        fail r.reject(c.exhausted())
+    }
+    let slot = match r.limiter.try_acquire() {
+        .Ok(l) => l
+        .Err(_) => {
+            r.breakers.record_ignored(id, move ticket)
+            fail r.reject(.Overloaded)
+        }
+    }
+    let endpoint_lease = match try r.endpoints.acquire_lease(ep.id) {
+        .Ok(l) => l
+        .Err(_) => {
+            r.breakers.record_ignored(id, move ticket)
+            r.limiter.cancel(move slot)
+            fail r.reject(c.exhausted())
+        }
+    }
+    let wanted = heme.core.saturating_add_u64(c.prompt_tokens, c.max_output_tokens)
+    let reserved_tokens = if wanted < left { wanted } else { left }
+    let _ = r.token_budget.try_spend(reserved_tokens)
+    if !is_first {
+        r.total_failovers = heme.core.saturating_add_u64(r.total_failovers, 1u64)
+    }
+    c.attempts = c.attempts + 1u64
+    ProviderAttempt {
+        endpoint: ep,
+        router_id: r.limiter.limiter_id(),
+        number: c.attempts,
+        started_at_ns: now_ns,
+        reserved_tokens,
+        ticket: move ticket,
+        slot: move slot,
+        endpoint_lease: move endpoint_lease,
+    }
+}
+
+/// Accounts for `attempt` at `now_ns`: bills its tokens, gives back the rest of the reservation, the
+/// concurrency slot and the breaker ticket, and says whether the completion is done.
+///
+/// An answer is billed whatever becomes of it, and returned even if the deadline has passed or the
+/// budget is overdrawn: it is paid for. One that fails `ChatResponse.validate` ends the completion
+/// with that error, without counting against the provider's breaker.
+///
+/// Fails `InvalidRequest` without billing anything if another router made `attempt`.
+pub fn ProviderRouter.finish(
+    mut r: ProviderRouter,
+    mut c: Completion,
+    move attempt: ProviderAttempt,
+    move outcome: AttemptOutcome,
+    now_ns: u64,
+) -> AttemptStep fails { AiError } {
+    let ProviderAttempt {
+        endpoint, router_id, number, started_at_ns, reserved_tokens, ticket, slot, endpoint_lease,
+    } = move attempt
+    let id = endpoint.id.as_str().to_owned()
+    if router_id != r.limiter.limiter_id() {
+        r.give_back(id, move ticket, move slot, move endpoint_lease)
+        fail AiError.InvalidRequest
+    }
+    let AttemptOutcome { answer, unusable, output_tokens, reported_tokens } = move outcome
+    match move answer {
+        .Ok(resp) => {
+            let min_total = heme.core.saturating_add_u64(c.prompt_tokens, output_tokens)
+            r.settle_tokens(reserved_tokens, if reported_tokens > min_total { reported_tokens } else { min_total })
+            let elapsed = heme.core.elapsed_ns(started_at_ns, now_ns)
+            let rtt = if resp.latency_ns > 0u64 {
+                resp.latency_ns
+            } else if elapsed > 0u64 {
+                elapsed
+            } else {
+                1u64
+            }
+            let _ = r.endpoints.complete_lease(move endpoint_lease, rtt)
+            match try r.limiter.complete_ok(move slot, rtt) {
+                .Ok(_) | .Err(_) => ()
+            }
+            if unusable is .Some(err) {
+                r.breakers.record_ignored(id, move ticket)
+                fail r.reject(err)
+            }
+            let _ = r.breakers.record_success(id, move ticket, now_ns)
+            let _ = r.failover_budget.record_success()
+            r.total_succeeded = heme.core.saturating_add_u64(r.total_succeeded, 1u64)
+            let out = resp
+            out.provider_id = id
+            out.attempts = number
+            .Done { response: out }
+        }
+        .Err(class) => {
+            r.settle_tokens(reserved_tokens, reported_tokens)
+            let _ = r.endpoints.release_lease(move endpoint_lease)
+            match class {
+                .InvalidInput | .Cancelled => {
+                    r.breakers.record_ignored(id, move ticket)
+                    r.limiter.cancel(move slot)
+                    fail r.reject(.ProviderFailed { class })
+                }
+                // This provider's key, quota or model is at fault, not its load.
+                .Unauthorized | .Forbidden | .NotFound | .Conflict | .BudgetExceeded => {
+                    let _ = r.breakers.record_failure(id, move ticket, now_ns)
+                    r.limiter.cancel(move slot)
+                }
+                .Transient | .Timeout | .Overloaded | .Internal => {
+                    let _ = r.breakers.record_failure(id, move ticket, now_ns)
+                    r.limiter.complete_dropped(move slot)
+                }
+            }
+            c.saw_retryable = c.saw_retryable || class.is_retryable()
+            c.last_class = class
+            c.tried.push(id)
+            .TryNext
+        }
+    }
+}
+
+/// Gives `attempt` back without a result, when the caller stops waiting for it. Counts neither for
+/// nor against the provider. Bills `tokens_used`, which for a call that reached the provider should
+/// be at least the prompt: see `StreamAccumulator.usage`.
+pub fn ProviderRouter.abandon(mut r: ProviderRouter, move attempt: ProviderAttempt, tokens_used: u64) {
+    let ProviderAttempt {
+        endpoint, router_id, number: _, started_at_ns: _, reserved_tokens, ticket, slot, endpoint_lease,
+    } = move attempt
+    if router_id == r.limiter.limiter_id() {
+        r.settle_tokens(reserved_tokens, tokens_used)
+    }
+    r.give_back(endpoint.id.as_str(), move ticket, move slot, move endpoint_lease)
+}
+
+/// Returns everything `begin` took, without a verdict on the provider. What another router handed
+/// out is consumed without effect, except that the load of an endpoint with the same id may drop.
+priv fn ProviderRouter.give_back(
+    mut r: ProviderRouter,
+    id: str,
+    move ticket: heme.platelets.BreakerTicket,
+    move slot: heme.t_reg.ConcurrencyLease,
+    move endpoint_lease: heme.chemokine.EndpointLease,
+) {
+    r.breakers.record_ignored(id, move ticket)
+    r.limiter.cancel(move slot)
+    let _ = r.endpoints.release_lease(move endpoint_lease)
+}
+
+/// Runs `req` against `router`, failing over between providers until one answers, and returns the
+/// answer. Holds `router` for the whole time, so one request runs at once; to run several, share
+/// the router and use `complete_shared`.
+///
+/// `now_ns` stands for the whole call, so a deadline cannot pass while it runs. Use
+/// `complete_resilient_with_clock` or `complete_resilient_in_ctx` for calls that take time.
 @inline
 pub fn complete_resilient<E: heme.core.ClassifyError>(
     mut router: ProviderRouter,
@@ -654,170 +981,64 @@ pub fn complete_resilient<E: heme.core.ClassifyError>(
     now_ns: u64,
     invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
 ) -> ChatResponse fails { AiError } {
-    router.total_requests = heme.core.saturating_add_u64(router.total_requests, 1u64)
-
-    // 1. Validate prompt bounds, message hygiene, and tool schemas BEFORE touching budgets/limiters
-    let prompt_bytes = match try ChatRequest.validate(req) {
-        .Ok(b) => b
-        .Err(err) => {
-            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-            fail err
-        }
-    }
-
-    // 2. Monotonic deadline check
-    match deadline_ns {
-        .Some(dl) => {
-            if heme.core.is_expired(now_ns, dl) {
-                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                fail AiError.DeadlineExceeded
-            }
-        }
-        .None => ()
-    }
-
-    // 3. TokenBudget pre-flight floor check (prevents dispatching when already out of tokens)
-    let min_prompt_tokens = estimate_min_tokens(prompt_bytes)
-    let rem_tokens = router.token_budget.remaining()
-    if rem_tokens < min_prompt_tokens {
-        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-        fail AiError.TokenBudgetExceeded { requested: min_prompt_tokens, remaining: rem_tokens }
-    }
-
-    // 4. Outbound QPS token-bucket check (exhaustive match: ExceedsBurst fails closed!)
-    match router.rate_limiter.check_n(now_ns, 1u64) {
-        .Allowed => ()
-        .Denied { retry_after_ns } => {
-            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-            fail AiError.RateLimited { retry_after_ns }
-        }
-        .ExceedsBurst => {
-            router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-            fail AiError.RateLimited { retry_after_ns: std.u64.MAX }
-        }
-    }
-
-    let n_providers = router.metadata.len()
-    if n_providers == 0u64 {
-        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-        fail AiError.ProviderUnavailable
-    }
-    let max_attempts = if router.cfg.max_failover_attempts < n_providers {
-        router.cfg.max_failover_attempts
-    } else {
-        n_providers
-    }
-
-    let tried: Vec<str> = Vec.with_capacity(max_attempts)
-    let attempts = 0u64
-
-    while attempts < max_attempts {
-        // Gate failover retries (attempt >= 1) via `schedule.RetryBudget` to prevent retry storms
-        if attempts > 0u64 {
-            if !router.failover_budget.try_spend(router.cfg.failover_cost) {
-                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                fail AiError.AllProvidersExhausted { attempts }
-            }
-            router.total_failovers = heme.core.saturating_add_u64(router.total_failovers, 1u64)
-        }
-
-        let picked = pick_next_provider(mut router, req.max_output_tokens, tried, now_ns)
-        let (ep, ticket) = match move picked {
-            .Some((ep_val, ticket_val)) => (ep_val, move ticket_val)
-            .None => {
-                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                if attempts == 0u64 {
-                    fail AiError.ProviderUnavailable
-                }
-                fail AiError.AllProvidersExhausted { attempts }
-            }
-        }
-
-        let ep_id_str = ep.id.as_str().to_owned()
-
-        // Acquire adaptive `linear ConcurrencyLease` from `heme.t_reg.AimdLimiter`
-        let lease = match router.limiter.try_acquire() {
-            .Ok(l) => l
-            .Err(_) => {
-                router.breakers.record_ignored(ep_id_str, move ticket)
-                router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                fail AiError.Overloaded
-            }
-        }
-
-        match try router.endpoints.acquire_request(ep.id) {
-            .Ok(_) | .Err(_) => ()
-        }
-        attempts = attempts + 1u64
-
-        // Single call site for `@inline` provider callback `invoke`
-        let call_res = invoke(ep.clone(), req)
-
-        match try router.endpoints.release_request(ep.id) {
-            .Ok(_) | .Err(_) => ()
-        }
-
-        match move call_res {
-            .Ok(resp) => {
-                let valid_resp = try ChatResponse.validate(resp)
-                match valid_resp {
-                    .Err(verr) => {
-                        let _ = router.breakers.record_failure(ep_id_str, move ticket, now_ns)
-                        router.limiter.complete_dropped(move lease)
-                        router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                        fail verr
-                    }
-                    .Ok(_) => ()
-                }
-
-                let obs_rtt = if resp.latency_ns > 0u64 { resp.latency_ns } else { 1u64 }
-                match try router.endpoints.record_rtt(ep.id, obs_rtt) {
-                    .Ok(_) | .Err(_) => ()
-                }
-                let _ = router.breakers.record_success(ep_id_str, move ticket, now_ns)
-                match try router.limiter.complete_ok(move lease, obs_rtt) {
-                    .Ok(_) | .Err(_) => ()
-                }
-                let _ = router.failover_budget.record_success()
-
-                let min_total = heme.core.saturating_add_u64(
-                    min_prompt_tokens,
-                    estimate_min_tokens(resp.content.len()),
-                )
-                let billed = TokenUsage.effective_total(resp.usage, min_total)
-                let rem_now = router.token_budget.remaining()
-                if !router.token_budget.try_spend(billed) {
-                    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                    fail AiError.TokenBudgetExceeded { requested: billed, remaining: rem_now }
-                }
-
-                router.total_succeeded = heme.core.saturating_add_u64(router.total_succeeded, 1u64)
-                let out = resp
-                out.provider_id = ep_id_str
-                out.attempts = attempts
-                return out
-            }
-            .Err(err) => {
-                let cls = heme.core.ClassifyError.error_class(err)
-                if cls.is_caller_fault() || cls == .Cancelled || cls == .BudgetExceeded {
-                    // Never trip shared provider breaker or failover on caller faults / cancellations!
-                    router.breakers.record_ignored(ep_id_str, move ticket)
-                    router.limiter.cancel(move lease)
-                    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-                    fail AiError.ProviderFailed { class: cls }
-                }
-                let _ = router.breakers.record_failure(ep_id_str, move ticket, now_ns)
-                router.limiter.complete_dropped(move lease)
-                tried.push(move ep_id_str)
-            }
-        }
-    }
-
-    router.total_rejected = heme.core.saturating_add_u64(router.total_rejected, 1u64)
-    fail AiError.AllProvidersExhausted { attempts }
+    complete_resilient_with_clock(mut router, req, deadline_ns, || now_ns, |ep, r| invoke(ep, r))?
 }
 
-/// Executes `complete_resilient` using the ambient `heme.plasma.Ctx` deadline and `std.sys.Clock.now()`.
+/// `complete_resilient` reading `clock_now_ns` before and after every provider call, so that no call
+/// starts after the deadline. It cannot stop a call that is running: give `invoke` a timeout.
+pub fn complete_resilient_with_clock<E: heme.core.ClassifyError>(
+    mut router: ProviderRouter,
+    req: ChatRequest,
+    deadline_ns: Option<u64>,
+    clock_now_ns: () -> u64,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> ChatResponse fails { AiError } {
+    let c = match try Completion.new(req, deadline_ns) {
+        .Ok(v) => v
+        .Err(err) => {
+            router.total_requests = heme.core.saturating_add_u64(router.total_requests, 1u64)
+            fail router.reject(err)
+        }
+    }
+    while true {
+        let attempt = router.begin(mut c, clock_now_ns())?
+        let res = invoke(attempt.endpoint(), req)
+        let outcome = AttemptOutcome.from_result(move res)
+        match router.finish(mut c, move attempt, move outcome, clock_now_ns())? {
+            .Done { response } => return response
+            .TryNext => ()
+        }
+    }
+    fail AiError.ProviderUnavailable
+}
+
+/// `complete_resilient_with_clock` for a router shared by many tasks. The lock is held for `begin` and
+/// `finish` only, never while `invoke` runs, so requests run side by side up to the adaptive
+/// concurrency limit (`Overloaded` beyond it).
+pub fn complete_shared<E: heme.core.ClassifyError>(
+    router: std.sync.Shared<std.sync.Mutex<ProviderRouter>>,
+    req: ChatRequest,
+    deadline_ns: Option<u64>,
+    clock_now_ns: () -> u64,
+    invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
+) -> ChatResponse fails { AiError } {
+    let c = Completion.new(req, deadline_ns)?
+    while true {
+        let started = clock_now_ns()
+        let attempt = router.with_mutex { mut r => r.begin(mut c, started)? }
+        let res = invoke(attempt.endpoint(), req)
+        let outcome = AttemptOutcome.from_result(move res)
+        let ended = clock_now_ns()
+        let step = router.with_mutex { mut r => r.finish(mut c, move attempt, move outcome, ended)? }
+        match step {
+            .Done { response } => return response
+            .TryNext => ()
+        }
+    }
+    fail AiError.ProviderUnavailable
+}
+
+/// `complete_resilient_with_clock` using the ambient `heme.plasma.Ctx` deadline and `std.sys.Clock`.
 @inline
 pub fn complete_resilient_in_ctx<E: heme.core.ClassifyError>(
     mut router: ProviderRouter,
@@ -825,8 +1046,7 @@ pub fn complete_resilient_in_ctx<E: heme.core.ClassifyError>(
     invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
 ) -> ChatResponse needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError } {
     let ctx = heme.plasma.Ctx.current()
-    let now_ns = std.sys.Clock.now()
-    complete_resilient(mut router, req, ctx.deadline_ns, now_ns, |ep, r| invoke(ep, r))?
+    complete_resilient_with_clock(mut router, req, ctx.deadline_ns, || std.sys.Clock.now(), |ep, r| invoke(ep, r))?
 }
 
 /// Runs `complete_resilient`, validates the model's JSON text against `router.config().json_guard`
@@ -852,7 +1072,7 @@ pub fn complete_structured_in_ctx<T: std.Json, E: heme.core.ClassifyError>(
     req: ChatRequest,
     invoke: (ProviderEndpoint, ChatRequest) -> Result<ChatResponse, E>,
 ) -> (T, ChatResponse) needs { heme.plasma.Ctx, std.sys.Clock } fails { AiError } {
-    let ctx = heme.plasma.Ctx.current()
-    let now_ns = std.sys.Clock.now()
-    complete_structured<T, E>(mut router, req, ctx.deadline_ns, now_ns, |ep, r| invoke(ep, r))?
+    let resp = complete_resilient_in_ctx(mut router, req, |ep, r| invoke(ep, r))?
+    let parsed = parse_structured_output<T>(resp.content, router.cfg.json_guard)?
+    (parsed, resp)
 }

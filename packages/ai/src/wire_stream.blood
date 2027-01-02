@@ -1,0 +1,345 @@
+/// Streamed answers of the supported provider APIs, from bytes to `ChatResponse`
+/// (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: feed a `WireStream` the response body as it arrives. It hands
+/// back text to show at once, assembles text and tool calls within `StreamAccumulator`'s bounds, and
+/// at the end yields the same `ChatResponse` a non-streamed call would have given.
+namespace heme.ai
+
+/// A content block of a streamed Messages answer, kept to send it back unchanged.
+priv struct EchoBlock {
+    pub index: u64
+    /// `text`, `tool_use`, `thinking`, or `""` for a block that arrived whole.
+    pub kind: str
+    /// The whole block, or the JSON of its fixed fields (`"id":..,"name":..`).
+    pub head: str
+    /// Accumulated text, thinking or arguments.
+    pub body: std.bytes.Bytes
+    pub signature: std.bytes.Bytes
+}
+
+/// Decoder state of one streamed answer.
+pub struct WireStream {
+    priv format: WireFormat
+    priv sse: SseDecoder
+    priv acc: StreamAccumulator
+    priv done: bool
+    priv failure: Option<heme.core.ErrorClass>
+    priv refused: bool
+    // The Messages API reports these in several events, each time the count so far.
+    priv input_tokens: u64
+    priv output_tokens: u64
+    priv blocks: Vec<EchoBlock>
+    priv block_bytes: u64
+    /// There is a block that `ChatMessage` cannot express.
+    priv needs_echo: bool
+    /// The blocks cannot be rebuilt exactly.
+    priv echo_lost: bool
+}
+
+pub fn WireStream.new(format: WireFormat) -> WireStream {
+    WireStream {
+        format,
+        sse: SseDecoder.with_defaults(),
+        acc: StreamAccumulator.with_defaults(),
+        done: false,
+        failure: .None,
+        refused: false,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+        blocks: Vec.new(),
+        block_bytes: 0u64,
+        needs_echo: false,
+        echo_lost: false,
+    }
+}
+
+/// `true` once the provider said the stream is over. Stop reading then; later bytes are ignored.
+pub fn WireStream.is_done(s: WireStream) -> bool { s.done }
+
+/// Tokens used so far, estimated where the provider has not reported them.
+pub fn WireStream.usage(s: WireStream) -> TokenUsage { s.acc.usage() }
+
+/// Takes the next `bytes` of the response body and returns what they add, in order. The text is
+/// safe to show (see `StreamAccumulator`). Tool call parts are only complete in `finish`.
+///
+/// Fails `ProviderFailed` if the provider reports an error in the stream, `MalformedResponse` if an
+/// event is not valid JSON, and like `StreamAccumulator.push`. The stream is over then; `outcome`
+/// still accounts for what it used.
+pub fn WireStream.push(mut s: WireStream, bytes: [u8]) -> Vec<StreamChunk> fails { AiError } {
+    match try push_bytes(mut s, bytes) {
+        .Ok(chunks) => chunks
+        .Err(err) => {
+            s.failure = .Some(heme.core.ClassifyError.error_class(err))
+            s.done = true
+            fail err
+        }
+    }
+}
+
+priv fn push_bytes(mut s: WireStream, bytes: [u8]) -> Vec<StreamChunk> fails { AiError } {
+    let out: Vec<StreamChunk> = Vec.new()
+    if s.done {
+        return out
+    }
+    let events = s.sse.push(bytes)?
+    for ev in events {
+        if s.done {
+            break
+        }
+        if s.format == .OpenAiChat && ev.data == "[DONE]" {
+            s.done = true
+            break
+        }
+        check_wire_json(ev.data)?
+        let doc = parse_wire_json(ev.data)?
+        let root = doc.root()
+        if error_class_of(s.format, root) is .Some(class) {
+            fail AiError.ProviderFailed { class }
+        }
+        let decoded = match s.format {
+            .AnthropicMessages => anthropic_event(mut s, root)?
+            .OpenAiChat => openai_event(mut s, root)
+        }
+        if decoded is .Some(chunk) {
+            let shown = chunk.clone()
+            shown.delta_text = push_chunk(mut s.acc, chunk)?
+            out.push(shown)
+        }
+    }
+    out
+}
+
+/// The finished answer, with `latency_ns` copied in. As with `WireFormat.decode_response`, tool calls
+/// are not checked yet.
+///
+/// Fails `MalformedResponse` if the stream broke off before the provider said why it stopped.
+pub fn WireStream.finish(s: WireStream, model: str, latency_ns: u64) -> ChatResponse fails { AiError } {
+    if s.failure is .Some(class) {
+        fail AiError.ProviderFailed { class }
+    }
+    let resp = assemble_response(s.acc)?
+    resp.model = model.clone()
+    resp.latency_ns = latency_ns
+    if s.needs_echo && !s.echo_lost && resp.finish_reason.allows_tool_calls() {
+        let echo = echo_json(s.blocks)
+        if echo.len() <= MAX_PROVIDER_ECHO_BYTES {
+            resp.provider_echo = .Some(echo)
+        }
+    }
+    resp
+}
+
+/// What the stream came to, for `ProviderRouter.finish`, also if it failed or broke off. In those
+/// cases the tokens it used so far are billed.
+pub fn WireStream.outcome(s: WireStream, model: str, latency_ns: u64) -> AttemptOutcome {
+    match try s.finish(model, latency_ns) {
+        .Ok(resp) => AttemptOutcome.completed(resp)
+        .Err(err) => AttemptOutcome.failed(
+            s.failure ?? heme.core.ClassifyError.error_class(err),
+            s.usage().total_tokens,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chat Completions chunks
+// ---------------------------------------------------------------------------
+
+priv fn openai_event(mut s: WireStream, root: std.json.DocNode) -> Option<StreamChunk> {
+    let chunk = StreamChunk { usage: openai_usage(root) }
+    let choices = match root.get("choices") {
+        .Some(c) => c
+        .None => return non_empty(chunk)
+    }
+    if first_choice_at(choices) is .Some(at) && choices.at(at) is .Some(choice) {
+        if choice.get("delta") is .Some(delta) {
+            let (parts, refused) = openai_chunk(delta)
+            chunk.delta_text = parts.delta_text
+            chunk.tool_deltas = parts.tool_deltas
+            s.refused = s.refused || refused
+        }
+        let reason = node_str(choice, "finish_reason")
+        // Some servers repeat the reason in the chunk that carries the usage.
+        if reason.len() > 0u64 && !s.acc.is_finished() {
+            chunk.finish_reason = .Some(if s.refused { .ContentFilter } else { openai_finish_reason(reason) })
+        }
+    }
+    non_empty(chunk)
+}
+
+priv fn non_empty(move chunk: StreamChunk) -> Option<StreamChunk> {
+    if chunk.delta_text.len() > 0u64
+        || chunk.tool_deltas.len() > 0u64
+        || chunk.finish_reason is .Some(_)
+        || chunk.usage is .Some(_)
+    {
+        .Some(chunk)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages events
+// ---------------------------------------------------------------------------
+
+/// Applies one event. Kinds and deltas this codec does not know are skipped, as the API asks.
+priv fn anthropic_event(mut s: WireStream, root: std.json.DocNode) -> Option<StreamChunk> fails { AiError } {
+    let kind = node_str(root, "type")
+    if kind == "message_start" {
+        match root.get("message") {
+            .Some(message) => anthropic_usage(mut s, message)
+            .None => .None
+        }
+    } else if kind == "content_block_start" {
+        match root.get("content_block") {
+            .Some(block) => anthropic_block_start(mut s, node_u64(root, "index"), block)
+            .None => fail AiError.MalformedResponse
+        }
+    } else if kind == "content_block_delta" {
+        match root.get("delta") {
+            .Some(delta) => anthropic_block_delta(mut s, node_u64(root, "index"), delta)
+            .None => fail AiError.MalformedResponse
+        }
+    } else if kind == "message_delta" {
+        let chunk = anthropic_usage(mut s, root) ?? StreamChunk {}
+        if root.get("delta") is .Some(delta) && !s.acc.is_finished() {
+            let reason = node_str(delta, "stop_reason")
+            if reason.len() > 0u64 {
+                chunk.finish_reason = .Some(anthropic_finish_reason(reason))
+            }
+        }
+        non_empty(chunk)
+    } else {
+        if kind == "message_stop" {
+            s.done = true
+        }
+        .None
+    }
+}
+
+priv fn anthropic_usage(mut s: WireStream, holder: std.json.DocNode) -> Option<StreamChunk> {
+    match holder.get("usage") {
+        .Some(u) if u.is_object() => {
+            s.input_tokens = max_u64(s.input_tokens, anthropic_input_tokens(u))
+            s.output_tokens = max_u64(s.output_tokens, node_u64(u, "output_tokens"))
+            .Some(StreamChunk { usage: .Some(TokenUsage.new(s.input_tokens, s.output_tokens)) })
+        }
+        _ => .None
+    }
+}
+
+/// Keeps `text` for the echo, or gives the echo up if it gets too large.
+priv fn keep_for_echo(mut s: WireStream, index: u64, text: str, is_signature: bool) {
+    s.block_bytes = heme.core.saturating_add_u64(s.block_bytes, text.len())
+    if s.block_bytes > MAX_PROVIDER_ECHO_BYTES {
+        s.echo_lost = true
+        s.blocks.clear()
+    }
+    if s.echo_lost {
+        return
+    }
+    for i in 0u64..s.blocks.len() {
+        if s.blocks[i].index == index {
+            if is_signature {
+                s.blocks[i].signature.push_str(text)
+            } else {
+                s.blocks[i].body.push_str(text)
+            }
+            return
+        }
+    }
+    s.echo_lost = true
+}
+
+priv fn anthropic_block_start(mut s: WireStream, index: u64, block: std.json.DocNode) -> Option<StreamChunk> {
+    let kind = node_str(block, "type")
+    let head = std.bytes.Bytes.new()
+    let initial = ""
+    let chunk = StreamChunk {}
+    if kind == "text" {
+        initial = node_str(block, "text")
+        chunk.delta_text = initial.clone()
+    } else if kind == "tool_use" {
+        let id = node_str(block, "id")
+        let name = node_str(block, "name")
+        push_field(mut head, "\"id\":", id)
+        push_field(mut head, ",\"name\":", name)
+        chunk.tool_deltas.push(ToolCallDelta { index, call_id: .Some(id), tool_name: .Some(name) })
+    } else if kind == "thinking" {
+        initial = node_str(block, "thinking")
+        s.needs_echo = true
+    } else {
+        // `redacted_thinking` and others arrive whole.
+        s.needs_echo = true
+        head.push_bytes(block.raw_bytes())
+        kind = ""
+    }
+    if s.blocks.len() >= MAX_MESSAGES {
+        s.echo_lost = true
+    }
+    if !s.echo_lost {
+        s.blocks.push(EchoBlock {
+            index,
+            kind,
+            head: head.clone().into_str_lossy(),
+            body: std.bytes.Bytes.new(),
+            signature: std.bytes.Bytes.new(),
+        })
+        s.block_bytes = heme.core.saturating_add_u64(s.block_bytes, head.len())
+        keep_for_echo(mut s, index, initial, false)
+    }
+    non_empty(chunk)
+}
+
+priv fn anthropic_block_delta(mut s: WireStream, index: u64, delta: std.json.DocNode) -> Option<StreamChunk> {
+    let kind = node_str(delta, "type")
+    if kind == "text_delta" {
+        let text = node_str(delta, "text")
+        keep_for_echo(mut s, index, text, false)
+        non_empty(StreamChunk { delta_text: text })
+    } else if kind == "input_json_delta" {
+        let part = node_str(delta, "partial_json")
+        keep_for_echo(mut s, index, part, false)
+        .Some(StreamChunk { tool_deltas: [ToolCallDelta { index, arguments_fragment: part }] })
+    } else if kind == "thinking_delta" {
+        keep_for_echo(mut s, index, node_str(delta, "thinking"), false)
+        .None
+    } else if kind == "signature_delta" {
+        keep_for_echo(mut s, index, node_str(delta, "signature"), true)
+        .None
+    } else {
+        s.echo_lost = true
+        .None
+    }
+}
+
+/// The `content` array the blocks were streamed from.
+priv fn echo_json(blocks: Vec<EchoBlock>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..blocks.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let body = blocks[i].body.clone().into_str_lossy()
+        if blocks[i].kind == "text" {
+            push_text_block(mut out, body)
+        } else if blocks[i].kind == "tool_use" {
+            out.push_str("{\"type\":\"tool_use\",")
+            out.push_str(blocks[i].head)
+            out.push_str(",\"input\":")
+            out.push_str(arguments_or_empty(body))
+            out.push_str("}")
+        } else if blocks[i].kind == "thinking" {
+            push_field(mut out, "{\"type\":\"thinking\",\"thinking\":", body)
+            push_field(mut out, ",\"signature\":", blocks[i].signature.clone().into_str_lossy())
+            out.push_str("}")
+        } else {
+            out.push_str(blocks[i].head)
+        }
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}

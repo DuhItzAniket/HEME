@@ -1,0 +1,71 @@
+/// Turns a `heme.agent` transcript into the messages a provider needs to continue the run
+/// (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: a provider keeps no state between calls, so every turn of an
+/// agent must send the whole conversation again, each tool call paired with its result.
+/// `chat_messages_from_transcript` rebuilds that from what `heme.agent` hands its model callback,
+/// also after a resume from the journal. The way back is `ChatResponse.to_agent_directive`.
+namespace heme.ai
+
+/// Stands in for a tool name that no provider would accept in the conversation history.
+priv const UNUSABLE_TOOL_NAME: str = "invalid_tool_name"
+
+priv fn failure_text(reason: heme.agent.ToolFailureReason, class: heme.core.ErrorClass) -> str {
+    let what = match reason {
+        .UnknownTool => "There is no tool with this name."
+        .InvalidArguments => "The arguments were not accepted. Send one JSON object."
+        .Denied => "This call is not allowed."
+        .ExecutionFailed => "The tool ran and failed."
+    }
+    "Error ($class): $what"
+}
+
+/// Appends one call and its result. What the model got wrong in the call is replaced, because a
+/// provider would refuse the whole conversation for it; the result tells the model.
+priv fn push_tool_turn(
+    mut out: Vec<ChatMessage>,
+    turn: u64,
+    tool_name: str,
+    args_json: str,
+    result: str,
+    is_error: bool,
+) fails { AiError } {
+    // The provider's own id may be missing, or foreign to the provider asked next.
+    let call_id = "call_t$turn"
+    let call = ToolCallRequest {
+        call_id: call_id.clone(),
+        tool_name: if (try check_tool_name_ai(tool_name)) is .Ok(_) { tool_name.clone() } else { UNUSABLE_TOOL_NAME.clone() },
+        arguments_json: args_json.clone(),
+    }
+    if (try ToolCallRequest.validate(call)) is .Err(_) {
+        call.arguments_json = "{}"
+    }
+    out.push(ChatMessage.assistant_tool_calls("", [call])?)
+    let after_cr = false
+    out.push(new_tool_message(call_id, clean_model_text(result, mut after_cr), is_error)?)
+}
+
+/// The conversation after the first prompt, as `.Assistant` tool calls and their `.Tool` results.
+/// Append it to the system and user messages of the run.
+///
+/// Calls get new ids (`call_t<turn>`), so the result suits any provider. Text the model wrote next
+/// to a call and `provider_echo` are not in a transcript and therefore not here. Characters that
+/// prompts refuse are removed from tool output; output over `MAX_MESSAGE_BYTES` fails
+/// `PromptTooLarge`, so limit it in the tool.
+pub fn chat_messages_from_transcript(
+    transcript: [heme.agent.TranscriptEntry],
+) -> Vec<ChatMessage> fails { AiError } {
+    let out: Vec<ChatMessage> = Vec.new()
+    for entry in transcript {
+        match entry {
+            .ToolObserved { turn, tool_name, args_json, output, .. } => {
+                push_tool_turn(mut out, turn, tool_name, args_json, output, false)?
+            }
+            .ToolFailed { turn, tool_name, args_json, reason, class, .. } => {
+                push_tool_turn(mut out, turn, tool_name, args_json, failure_text(reason, class), true)?
+            }
+            .FinalResponse { text, .. } => out.push(ChatMessage.assistant(text)?)
+        }
+    }
+    out
+}
