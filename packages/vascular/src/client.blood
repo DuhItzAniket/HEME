@@ -332,6 +332,9 @@ pub struct TransportError {
     /// Set when only this endpoint is at fault although `class` is not retryable, such as an expired
     /// certificate: the call then moves on to another endpoint and the breaker counts the failure.
     pub endpoint_fault: bool = false
+    /// Set when the endpoint did answer, with a status that is no failure, but the answer cannot be
+    /// used, such as a body over the limit. It counts on the breaker like a 4xx answer.
+    pub endpoint_answered: bool = false
 }
 
 /// Constructs a retryable `Timeout` `TransportError`.
@@ -1016,7 +1019,7 @@ priv linear struct AttemptGuard {
 priv enum AttemptVerdict {
     /// A 2xx or 3xx response.
     Succeeded
-    /// A 4xx response: the endpoint works, the request was refused. Lets a half-open breaker close, but
+    /// A 4xx response, or a body over the limit: the endpoint works, the call does not. Lets a half-open breaker close, but
     /// is no sample for a closed one.
     Answered
     /// No answer within a full attempt budget.
@@ -1182,6 +1185,8 @@ priv fn attempt_budget(cfg: VascularConfig, now_ns: u64, deadline_ns: u64) -> u6
 priv fn judge_error(err: TransportError, budget_ns: u64, full_budget_ns: u64) -> AttemptVerdict {
     if err.endpoint_fault {
         .Failed
+    } else if err.endpoint_answered {
+        .Answered
     } else if err.class == .Timeout {
         if budget_ns >= full_budget_ns - full_budget_ns / 10u64 { .TimedOut } else { .Unjudged }
     } else if err.class.is_retryable() {
@@ -1520,7 +1525,7 @@ priv fn map_http_client_error(err: http.ClientError) -> TransportError {
             .BodyTooLarge { seen, max } => {
                 // With a failure status, `http_attempt` returns the answer instead.
                 let message = "response body exceeds max_response_bytes (seen=$seen, max=$max, status=$status)"
-                TransportError { class: .BudgetExceeded, message }
+                TransportError { class: .BudgetExceeded, message, endpoint_answered: true }
             }
             .Status => TransportError {
                 class: classify_http_status(status),

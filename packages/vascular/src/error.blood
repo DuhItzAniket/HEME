@@ -102,7 +102,7 @@ pub fn VascularError.failed_answer(err: VascularError) -> Option<view FailedAnsw
 }
 
 /// How long the upstream asked callers to wait before they try again (see
-/// `FailedAnswer.retry_after_ns`). `.None` if a later attempt failed for a reason that waiting does not
+/// `FailedAnswer.retry_after_ns`). Given even if the error's class is not retryable, as for a 500. `.None` if a later attempt failed for a reason that waiting does not
 /// cure, such as a rejected certificate.
 pub fn VascularError.retry_after_ns(err: VascularError) -> Option<u64> {
     let class = heme.core.ClassifyError.error_class(err)

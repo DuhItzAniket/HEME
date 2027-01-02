@@ -1,5 +1,6 @@
 /// Regression tests for the independent audit of `heme.mcp` (AI-07, AI-09, AI-23, AI-29, AI-30), for
-/// per-file authorization, and for a guard shared by several tasks (BUG-0178). Strictly pure: the only disk is `std.sys.MemFs`, and zero `sleep()`.
+/// per-file authorization, and for a guard shared by several tasks (BUG-0178). The only disk is
+/// `std.sys.MemFs`, and zero `sleep()`.
 namespace heme.mcp
 
 priv fn run_ok(text: str) -> Result<mcp.Tool.Result, McpError> {

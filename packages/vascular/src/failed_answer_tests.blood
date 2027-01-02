@@ -88,6 +88,13 @@ test "BUG-0172: after failover the error has the last answer, also if the last a
         let cert = fail_over(.Ok(limited), .Err(TransportError.endpoint_fault(.Forbidden, "cert")))?
         assert cert.failed_answer() is .Some(_) && cert.to_heme_error().retry_after_ms is .None
 
+        // A 500 is not retryable, but the endpoint that sent it names the wait. Its first header counts.
+        let broken = answer_with(500u16, "Retry-After", "4", "")
+        broken.headers.push(("Retry-After", "9"))
+        let own = fail_over(.Err(TransportError.unavailable("x")), .Ok(broken))?
+        assert own is .AllAttemptsExhausted { last_class: .Internal, .. }
+        assert own.to_heme_error().retry_after_ms == .Some(4_000u64)
+
         let none = fail_over(.Err(TransportError.unavailable("x")), .Err(TransportError.unavailable("y")))?
         assert none.failed_answer() is .None && none.retry_after_ns() is .None
     }
@@ -155,6 +162,30 @@ test "BUG-0173: a 4xx answer closes a half-open breaker, a 5xx and a 429 reopen 
             let _ = call_with_status(client, status, 1i64)
             assert breaker_state(client, "a") == .Some(want)
             assert active_requests(client) == 0u64
+        }
+    }
+}
+
+test "BUG-0173: an answer over the size limit closes a half-open breaker, and is no sample for a closed one" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for status in [404u16, 200u16] {
+            let path = "/big-$status"
+            http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, status, Vec.filled<u8>(1_001u64, 0x61u8))
+            let client_owner = one_endpoint_client(
+                VascularConfig { max_attempts: 1u64, max_response_bytes: 1_000u64 }, "https://a.orders.example",
+            )?
+            defer { let _ = client_owner.close() }
+            let client = client_owner.handle()
+            let _ = call_with_status(client, 503u16, 1i64)
+            for _ in 0u64..50u64 {
+                assert outcome(client, OutboundRequest.get(path)) is .Err(.TransportFailed { class: .BudgetExceeded, .. })
+            }
+            let _ = call_with_status(client, 503u16, 1i64)
+            assert breaker_state(client, "a") == .Some(.Open)
+            advance_ms(10_000i64)
+            assert breaker_state(client, "a") == .Some(.HalfOpen)
+            let _ = outcome(client, OutboundRequest.get(path))
+            assert breaker_state(client, "a") == .Some(.Closed)
         }
     }
 }

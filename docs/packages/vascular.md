@@ -131,7 +131,7 @@ Set `attempt_timeout_ns` whenever there is more than one endpoint. With `0`, an 
   - `@inline execute_in_ctx_with_transport(req, drain_opt, bulkhead_opt, transport) needs { heme.plasma.Ctx, std.sys.Clock }`
 - `OutboundRequest`: `get`, `post`, `put`, `delete`, `with_query`, `with_header`, `with_priority`, `with_retry_non_idempotent`, `validate`
 - `OutboundResponse`: `status`, `headers`, `body`, `endpoint_id`, `canonical_url`, `attempts`, `elapsed_ns`, `is_ok`, `text`
-- `TransportOutput` (`status`, `headers`, `body`, `final_url`, `body_truncated`), `TransportError` (`timeout`, `unavailable`, `invalid_input`, `endpoint_fault`)
+- `TransportOutput` (`status`, `headers`, `body`, `final_url`, `body_truncated`), `TransportError` (`timeout`, `unavailable`, `invalid_input`, `endpoint_fault`, and the field `endpoint_answered`)
 - `VascularStats`: call counters and the current `in_flight`
 - Pure builders: `build_outbound_headers`, `build_http_client_request`
 
@@ -169,11 +169,12 @@ What an attempt's result does:
 | Timeout of an attempt cut short | ignored | unchanged | yes, if time is left |
 | Connection failure | failure | unchanged | yes |
 | Rejected certificate, TLS handshake failure, malformed response or redirect | failure | unchanged | yes, but the error class is not retryable |
-| Response too large (status not 5xx/408/425/429), private address, cancelled, invalid request | ignored | unchanged | no |
+| Response too large (status not 5xx/408/425/429) | closed: not counted; half-open: success | measured time | no |
+| Private address, cancelled, invalid request | ignored | unchanged | no |
 
 "Next endpoint" applies to idempotent methods and to requests with `with_retry_non_idempotent(true)`. One call holds one adaptive-concurrency lease for all of its attempts; its final result decides whether the limit grows, shrinks, or stays.
 
-**Why a 4xx counts only for a half-open breaker.** An endpoint that answers 4xx is alive, and that is what a half-open breaker wants to know, so the probe succeeds. A closed breaker watches the share of failures. Anyone who can send bad requests can cause 4xx; if they counted as successes, a stream of them would keep a failing endpoint in use. If a 4xx closes the breaker of an endpoint that is still broken for other requests, the breaker opens again after `min_calls` failures. 408, 425 and 429 are failures in both states.
+**Why a 4xx counts only for a half-open breaker.** An endpoint that answers 4xx is alive, and that is what a half-open breaker wants to know, so the probe succeeds. A closed breaker watches the share of failures. Anyone who can send bad requests can cause 4xx; if they counted as successes, a stream of them would keep a failing endpoint in use. If a 4xx closes the breaker of an endpoint that is still broken for other requests, the breaker opens again after `min_calls` failures. 408, 425 and 429 are failures in both states. An answer whose body is over `max_response_bytes` is treated like a 4xx: it proves that the endpoint works. A transport of your own says so with `TransportError { ..., endpoint_answered: true }`.
 
 An attempt counts as cut short if it got less than 90% of `attempt_timeout_ns`, or, when that is `0`, less than 90% of the time the call started with or of 0.5 s, whichever is more. So a standby that got only the leftover time is not blamed for it.
 

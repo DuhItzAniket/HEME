@@ -408,7 +408,8 @@ pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.sp
 /// Tokens used by all finished calls, whatever `refill_tokens` gave back since.
 pub fn ProviderRouter.tokens_billed(r: ProviderRouter) -> u64 { r.total_tokens_billed }
 /// Tokens that providers reported but the router did not bill, because the calls cannot have used
-/// them (see `ProviderRouter.finish`). Anything above `0` means that a provider counts wrongly.
+/// them (see `ProviderRouter.finish`). Anything above `0` means that a provider counts wrongly or adds
+/// a long prompt of its own.
 pub fn ProviderRouter.tokens_clamped(r: ProviderRouter) -> u64 { r.total_tokens_clamped }
 /// Calls whose reported token count was lowered before billing.
 pub fn ProviderRouter.total_clamped(r: ProviderRouter) -> u64 { r.total_clamped }
@@ -775,12 +776,14 @@ pub fn AttemptOutcome.completed(move resp: ChatResponse) -> AttemptOutcome {
         .Ok(_) => .None
         .Err(err) => .Some(err)
     }
-    let received = output_bytes(answer)
+    // Thinking is output too, and only the echo has it.
+    let visible = output_bytes(answer)
+    let received = max_u64(visible, (answer.provider_echo ?? "").len())
     let reported_tokens = TokenUsage.effective_total(answer.usage, 0u64)
     AttemptOutcome {
         answer: .Ok(answer),
         unusable,
-        output_tokens: estimate_min_tokens(received),
+        output_tokens: estimate_min_tokens(visible),
         reported_tokens,
         output_bytes: received,
     }
