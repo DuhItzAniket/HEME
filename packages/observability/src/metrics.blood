@@ -80,7 +80,7 @@ pub fn HemeMetrics.new(cfg: MetricsConfig) -> HemeMetrics fails { ObsError } {
 
     let reg = try {
         metrics.Registry.with_config(metrics.Registry.Config {
-            prefix: if cfg.prefix.is_empty() { .None } else { .Some(cfg.prefix.clone()) },
+            prefix: .Some(cfg.prefix.clone()),
             const_labels: move const_labels,
         })?
     } catch {
