@@ -7,7 +7,7 @@
 
 > **Package boundary review (2027-01-02, branch `review3/a`, Windows x86-64, verdict cache off):** 721/721 on auto, native and `--guard`. The VM list and outside installs were not repeated.
 >
-> **Latest (2027-01-02, commit before `c1d1ccf`, Windows x86-64, verdict cache off):** 709/709 on auto, native and `--guard`; 234/234 on the pure VM list; 27/27 libraries installed from outside. [CI run 53230436039](https://github.com/DuhItzAniket/HEME/actions/runs/53230436039) passed Linux, ASan, TSan, fuzzing and outside installs. Everything below is older.
+> **Latest (2027-01-02, commit `8bc9a2c`, Windows x86-64, verdict cache off):** 730/730 on auto, native and `--guard`; 235/235 on the pure VM list. CI on [pull request 10](https://github.com/DuhItzAniket/HEME/pull/10) runs Linux, Windows, ASan, TSan, fuzzing and the installs from outside. Everything below is older.
 
 ---
 
