@@ -144,7 +144,18 @@ blood build --dev heme.event_pipeline.main -o target/event_pipeline && ./target/
 
 ## Performance
 
-Most in-memory checks take nanoseconds to a few microseconds. This branch was measured on Linux in [run 53230438868](https://github.com/DuhItzAniket/HEME/actions/runs/53230438868) (AMD EPYC 7763, median of 20 samples): a closed circuit breaker adds 3.1 ns, an AIMD limit 2.1 ns, a full MCP tool check 2.2 µs, and a CRC-32 over 1 KiB takes 83 ns. These are uncontended microbenchmarks, not tail latency or network throughput. [RESULTS.md](./docs/performance/RESULTS.md) still holds an older run, from before most of this code changed.
+Most in-memory checks take nanoseconds to about two microseconds. Medians on an AMD EPYC 9V74 with one thread:
+
+| What a call pays for | Time | Allocations |
+|---|---:|---:|
+| Concurrency limit (AIMD), acquire and release | 2.1 ns | 0 |
+| Closed circuit breaker, allow and record | 2.7 ns | 0 |
+| Per-client rate limit | 20 ns | 0 |
+| Authorization decision | 108 ns | 0 |
+| Every check of the security gate | 595 ns | 2 |
+| Every check before an agent's tool call | 1.9 µs | 16 |
+
+These are microbenchmarks without contention; tail latency and HTTP throughput have not been measured. [RESULTS.md](./docs/performance/RESULTS.md) has all 43, the baselines, and what they don't show.
 
 ## Work on HEME
 

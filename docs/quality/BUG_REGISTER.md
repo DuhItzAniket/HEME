@@ -1,7 +1,7 @@
 # Project HEME — Bug & Defect Register
 
 > **Last Updated:** `2027-01-02`  
-> **Open:** `9` of the 136 defects an AI audit confirmed on 2027-01-02 (section 4).  
+> **Open:** `6` of the 136 defects an AI audit confirmed on 2027-01-02 (section 4).  
 > **Upstream Toolchain / Platform Risks:** Tracked separately in [docs/project/BLOCKERS.md](../project/BLOCKERS.md) (`BLK-001`–`BLK-005`).
 
 ---
@@ -158,7 +158,7 @@ An audit by AI agents confirmed 136 defects in commit `d106b5e`. It also found e
 | `BUG-0112` | SEC-13 | Medium | `packages/neutrophil/src/rate_guard.blood` | Once the client table is full, every unseen key triggers a full O(n) scan, and new legitimate clients are locked out | Each such request examines at most 64 entries (RECLAIM_SCAN_PER_CALL) and the next one continues from there. | **Resolved** |
 | `BUG-0113` | SEC-14 | Medium | `packages/antibody/src/verifier.blood` | Common subject formats fail: Auth0, e-mail and SPIFFE subjects cannot log in, and cannot be denied by policy | One rule, heme.immune.validate_subject, is used by requests, SubjectMatcher.subject and the token sub claim: 1 to 128 visible ASCII bytes without '*' or '..'. | **Resolved** |
 | `BUG-0114` | SEC-15 | Medium | `packages/capabilities/src/fs_scope.blood` | The mandatory symlink defence names an API that does not exist, and allow_symlinks can never change | Shipped SafePath.verify_resolved, verify_on_disk and read_text_verified over a caller-provided std.sys.Fs, so caps stay []. | **Resolved** |
-| `BUG-0115` | SPEC-02 | Medium | `README.md` | README 'Authoritative' benchmark numbers are from before the security rewrite and are wrong for current main | README numbers replaced; RESULTS.md is marked out of date and still needs the new run. | Open |
+| `BUG-0115` | SPEC-02 | Medium | `README.md` | README 'Authoritative' benchmark numbers are from before the security rewrite and are wrong for current main | README and RESULTS.md hold numbers from a run of the current code. | **Resolved** |
 | `BUG-0116` | SPEC-03 | Medium | `.github/workflows/compatibility.yml` | Compatibility workflow reports green even when the newer Blood release fails, and it never reaches HEME code | The compatibility job fails when a step fails. | **Resolved** |
 | `BUG-0117` | SPEC-04 | Medium | `packages/platelets/src/breaker.blood` | Tests miss 17 of 41 deliberately planted bugs, including a circuit breaker that can no longer trip once its window is full | Most listed gaps have tests; not every one of the 17 planted bugs was re-run. | Open |
 | `BUG-0118` | SPEC-05 | Medium | `docs/project/IMPLEMENTATION_STATUS.md` | 'Independent' audits and verifier sign-offs have no outside reviewer behind them, and AI authorship is not disclosed | Disclosed in README and SECURITY.md; older documents still say "independent". | Open |
@@ -191,7 +191,7 @@ An audit by AI agents confirmed 136 defects in commit `d106b5e`. It also found e
 | `BUG-0145` | EDGE-21 | Low | `examples/event_pipeline/src/main.blood` | The printed crash_replay_duplicates=0 is a hard-coded string, and the test asserts on it | Computed from the step counters with saturating subtraction. | **Resolved** |
 | `BUG-0146` | EDGE-22 | Low | `examples/http_service/src/main.blood` | No example does real I/O; http_service never listens and reports webhooks as dispatched without sending anything | Real servers on system-chosen ports, peer lookup, an upstream call, drain on SIGINT or SIGTERM, a self-check as the default mode and --serve for people. | **Resolved** |
 | `BUG-0147` | EDGE-23 | Low | `benchmarks/phase3_bench/src/bench.blood` | ID-parse benchmark reports 0 allocations only because its input is a string literal | Input is built at run time, the baseline also keeps a copy, and divisor and threshold are opaque to the compiler. | **Resolved** |
-| `BUG-0148` | EDGE-24 | Low | `docs/performance/RESULTS.md` | Benchmark coverage statement is out of date | RESULTS.md is marked out of date. | Open |
+| `BUG-0148` | EDGE-24 | Low | `docs/performance/RESULTS.md` | Benchmark coverage statement is out of date | RESULTS.md lists every library without a benchmark. | **Resolved** |
 | `BUG-0149` | RESIL-12 | Low | `packages/platelets/src/breaker.blood` | Old tickets can open a re-created breaker, and any breaker accepts another breaker's ticket (BUG-0008/CORE-25 fix incomplete) | Every breaker has a unique breaker_id stored in its tickets, and mismatches are ignored. | **Resolved** |
 | `BUG-0150` | RESIL-17 | Low | `packages/t_reg/src/aimd.blood` | The default AIMD config grows to max_limit under purely sequential traffic, so it gives no protection when a burst arrives | New constant DEFAULT_MIN_UTILIZATION_BPS = 5000, used by the struct default and AimdConfig.new. | **Resolved** |
 | `BUG-0151` | RESIL-18 | Low | `packages/chemokine/src/registry.blood` | Requests from a removed endpoint decrement the counter of its replacement with the same id | Endpoints have a registration generation. | **Resolved** |
@@ -205,4 +205,4 @@ An audit by AI agents confirmed 136 defects in commit `d106b5e`. It also found e
 | `BUG-0159` | SPEC-12 | Low | `docs/tutorials/GETTING_STARTED.md` | Getting Started describes an old version: 17 libraries and 236 tests instead of 25 and 349 | Removed hard-coded counts. | **Resolved** |
 | `BUG-0160` | SPEC-13 | Low | `docs/packages/plasma.md` | The first example in the plasma guide does not compile | Fixed the sample; `tools/check_doc_snippets.py` type-checks complete samples in CI. | **Resolved** |
 | `BUG-0161` | SPEC-14 | Low | `CHANGELOG.md` | No release, tag, milestone, issue or project board; main is unprotected | Releases and branch protection are the maintainer's decision. | Open |
-| `BUG-0162` | SPEC-15 | Low | `docs/performance/RESULTS.md` | The explanation for core's ratio check beating plain division is not supported by the benchmark | RESULTS.md now calls the explanation unproven; re-measured figures are not yet published there. | Open |
+| `BUG-0162` | SPEC-15 | Low | `docs/performance/RESULTS.md` | The explanation for core's ratio check beating plain division is not supported by the benchmark | Both benchmarks hide divisor and threshold from the compiler; the explanation was removed. | **Resolved** |
