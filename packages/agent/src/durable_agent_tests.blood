@@ -1121,4 +1121,19 @@ test "a full concurrency limiter refuses an agent start with a retryable error" 
     }
     limiter.cancel(move lease)
     assert refused == .Some(.AdmissionRejected { class: .Overloaded })
+    assert heme.core.ClassifyError.fault_origin(AgentError.AdmissionRejected { class: .Overloaded }) == .Local
+}
+
+test "a used up tenant quota refuses an agent start as a spent budget" {
+    let runner = heme.workflow.SagaRunner.new(dagent_wf_cfg(), agent_test_key())?
+    let gov = heme.t_reg.QuotaGovernor.new(agent_test_key(), 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 10u64)?)?
+    let refused: Option<AgentError> = match move (try start_agent_workflow_quota(runner, mut gov, "acme", 11u64, "wf-big", 1u64)) {
+        .Ok((_, lease)) => {
+            gov.cancel(move lease)
+            .None
+        }
+        .Err(err) => .Some(err)
+    }
+    assert refused == .Some(.AdmissionRejected { class: .BudgetExceeded })
 }

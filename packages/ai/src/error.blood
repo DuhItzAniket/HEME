@@ -48,8 +48,8 @@ pub const DEFAULT_MAX_FAILOVER_ATTEMPTS: u64 = 3u64
 /// Hard ceiling on `RouterConfig.max_failover_attempts`.
 pub const MAX_FAILOVER_ATTEMPTS_CEILING: u64 = 16u64
 
-/// Default `RouterConfig.min_judged_timeout_ns` (10 seconds).
-pub const DEFAULT_MIN_JUDGED_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// Default `RouterConfig.min_judged_timeout_ns` (half a second): no model answers reliably in less.
+pub const DEFAULT_MIN_JUDGED_TIMEOUT_NS: u64 = 500_000_000u64
 
 /// Maximum byte length of a provider's response body or of one server-sent event (`4 MiB`).
 pub const MAX_WIRE_RESPONSE_BYTES: u64 = 4_194_304u64
@@ -103,6 +103,15 @@ impl heme.core.ClassifyError for AiError {
             .TokenBudgetExceeded { .. } => .BudgetExceeded
             .DeadlineExceeded => .Timeout
             .ProviderFailed { class } => class
+        }
+    }
+
+    /// The router's own limits are `.Local`: no provider was asked.
+    fn fault_origin(e: AiError) -> heme.core.FaultOrigin {
+        if e is .RateLimited { .. } || e is .Overloaded {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
         }
     }
 }

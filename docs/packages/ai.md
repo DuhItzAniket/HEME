@@ -125,7 +125,7 @@ Every public symbol lives in `namespace heme.ai` (verified live against `blood c
 | `MAX_WIRE_REQUEST_BYTES` | `u64` | `8_388_608` | Maximum encoded request body. |
 | `MAX_TOOL_CALLS_PER_RESPONSE` | `u64` | `32` | Maximum tool calls accepted in a single `ChatResponse`. |
 | `DEFAULT_MAX_FAILOVER_ATTEMPTS` | `u64` | `3` | Default maximum attempts (initial + failovers) per `complete_resilient` call. |
-| `DEFAULT_MIN_JUDGED_TIMEOUT_NS` | `u64` | `10_000_000_000` | Default `RouterConfig.min_judged_timeout_ns` (10 s). |
+| `DEFAULT_MIN_JUDGED_TIMEOUT_NS` | `u64` | `500_000_000` | Default `RouterConfig.min_judged_timeout_ns` (0.5 s). |
 | `MAX_FAILOVER_ATTEMPTS_CEILING` | `u64` | `16` | Hard ceiling on `RouterConfig.max_failover_attempts`. |
 
 ### 5.2 Errors (`packages/ai/src/error.blood`)
@@ -222,8 +222,8 @@ flowchart LR
 
 Two kinds of `Transient`, `Timeout` or `Overloaded` failure move on to the next provider but leave breaker and limit unchanged:
 
-- The call ran until the completion's deadline and had less than `RouterConfig.min_judged_timeout_ns` (default 10 s). Callers in a hurry must not take a healthy provider away from everyone. Keep this value at or below your usual deadline, or a provider that hangs is never noticed.
-- The callback's error has `FaultOrigin.Local`: a limit in this process refused the call, for example `heme.vascular.VascularError.ConcurrencyLimited`. This works with the wrappers below and with `AttemptOutcome.from_result`.
+- The call ran until the completion's deadline and had less than `RouterConfig.min_judged_timeout_ns` (default 0.5 s). Callers in a hurry must not take a healthy provider away from everyone. Raise it if callers with deadlines of a few seconds share the router with patient ones, but keep it well below your usual deadline: otherwise a provider that hangs is never noticed and may get most requests.
+- The callback's error has `FaultOrigin.Local`: a limit in this process refused the call, for example `heme.vascular.VascularError.ConcurrencyLimited`. `AiError.Overloaded` and `RateLimited`, the router's own limits, are `Local` too. This works with the wrappers below and with `AttemptOutcome.from_result`.
 
 Report a cancelled call as `Cancelled`, not as a broken connection. Otherwise the next provider is called for nobody, and `heme.agent` rolls back a run it could have continued.
 

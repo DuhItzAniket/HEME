@@ -99,9 +99,7 @@ pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
 pub fn CapillaryError.to_heme_error(e: CapillaryError, move detail: str) -> heme.core.HemeError {
     match e {
         .RateLimited { code, retry_after_ns, .. } => {
-            let ms = heme.core.saturating_add_u64(retry_after_ns, 999_999u64) / 1_000_000u64
-            let clamped_ms = if ms == 0u64 && retry_after_ns > 0u64 { 1u64 } else { ms }
-            heme.core.HemeError.overloaded(code.clone(), move detail, .Some(clamped_ms))
+            heme.core.HemeError.overloaded(code.clone(), move detail, .None).with_retry_after_ns(retry_after_ns)
         }
         _ => {
             let cls = heme.core.ClassifyError.error_class(e)

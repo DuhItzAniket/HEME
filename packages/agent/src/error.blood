@@ -92,6 +92,15 @@ impl heme.core.ClassifyError for AgentError {
             .CompensationFailed { .. } | .ReplayDiverged { .. } => .Internal
         }
     }
+
+    /// A limiter or quota of this process that refused the run is `.Local`.
+    fn fault_origin(e: AgentError) -> heme.core.FaultOrigin {
+        if e is .AdmissionRejected { .. } {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
+        }
+    }
 }
 
 /// Stable machine-readable error code for `AgentError`.

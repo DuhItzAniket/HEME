@@ -181,8 +181,9 @@ pub struct RouterConfig {
     pub json_guard: heme.neutrophil.JsonGuardConfig = strict_ai_json_guard()
     /// A call that ran until the completion's deadline and failed with `.Timeout` or `.Transient`
     /// counts against its provider only if it had at least this long. Otherwise callers in a hurry
-    /// could open a healthy provider's breaker for everyone. `0` counts every such call. Set it no
-    /// higher than the deadlines you use, or a provider that hangs is never noticed.
+    /// could open a healthy provider's breaker for everyone. `0` counts every such call. Keep it well
+    /// below the deadlines you use: a provider that hangs for longer than all of them is otherwise
+    /// never noticed, and most requests may go to it.
     pub min_judged_timeout_ns: u64 = DEFAULT_MIN_JUDGED_TIMEOUT_NS
 }
 

@@ -252,6 +252,8 @@ test "treg_error ClassifyError mapping, codes, and HemeError conversion" {
     let he_att = e_att.to_heme_error("widening denied")
     assert he_att.class == .Forbidden
     assert he_att.origin == .Security
+    // A breaker around the call must not hold our own limit against the service called.
+    assert TregError.LimitReached { limit: 1u64, in_flight: 1u64 }.to_heme_error("full").origin == .Local
     assert he_att.http_status() == 403u16
 }
 

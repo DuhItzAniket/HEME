@@ -350,7 +350,7 @@ Every failure returns a `Copy`, secret-free `AgentError` mapped onto `heme.core.
 | `InvalidConfig` | `AGENT_INVALID_CONFIG` | `InvalidInput` | `400` | Invalid `AgentConfig`, `ToolSpec`, or `ToolRegistry` limit/duplicate |
 | `ToolInputUnsafe` | `AGENT_TOOL_INPUT_UNSAFE` | `InvalidInput` | `400` | Invalid `call_id`, oversized `args_json`, or `heme.neutrophil` JSON complexity bomb rejection |
 | `ToolAuthDenied` | `AGENT_TOOL_AUTH_DENIED` | `Forbidden` | `403` | `heme.immune.PolicyEngine` denied `(principal, roles, action, resource, tenant)` for the tool or for the file it names, or missing principal |
-| `ToolCapabilityDenied` | `AGENT_TOOL_CAPABILITY_DENIED` | `Forbidden` | `403` | `FsScope` traversal/ADS, `NetScope` SSRF/scheme/host denial, `ToolBudget` exhaustion/revocation, or `heme.t_reg` admission refusal |
+| `ToolCapabilityDenied` | `AGENT_TOOL_CAPABILITY_DENIED` | `Forbidden` | `403` | `FsScope` traversal/ADS, `NetScope` SSRF/scheme/host denial, or `ToolBudget` exhaustion/revocation |
 | `ToolNotRegistered` | `AGENT_TOOL_NOT_REGISTERED` | `NotFound` | `404` | Model emitted an undeclared `tool_name` once more than `max_tool_errors` allows |
 | `DeadlineExceeded` | `AGENT_DEADLINE_EXCEEDED` | `Timeout` | `408` | `now_ns >= sandbox.deadline_ns` or workflow deadline elapsed |
 | `MaxTurnsExceeded { max_turns }` | `AGENT_MAX_TURNS_EXCEEDED` | `BudgetExceeded` | `429` | Agent reached `max_turns` without emitting `ModelDirective.FinalAnswer` |

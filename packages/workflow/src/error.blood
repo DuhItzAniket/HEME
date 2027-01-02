@@ -102,6 +102,14 @@ impl heme.core.ClassifyError for WorkflowError {
             .AdmissionRejected { cause } => heme.core.ClassifyError.error_class(cause)
         }
     }
+
+    fn fault_origin(e: WorkflowError) -> heme.core.FaultOrigin {
+        if e is .AdmissionRejected { cause } {
+            heme.core.ClassifyError.fault_origin(cause)
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
+        }
+    }
 }
 
 /// Stable machine-readable error code for `WorkflowError`.
@@ -128,15 +136,7 @@ pub fn WorkflowError.code(e: WorkflowError) -> str {
 /// Converts a `WorkflowError` into a canonical cross-module `heme.core.HemeError`.
 pub fn WorkflowError.to_heme_error(e: WorkflowError, move detail: str) -> heme.core.HemeError {
     let code = WorkflowError.code(e)
-    let class = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.detailed(
-        class,
-        class.default_severity(),
-        class.default_origin(),
-        move code,
-        move detail,
-        .None,
-    )
+    heme.core.HemeError.from_classified(e, move code, move detail)
 }
 
 /// Secret-free canonical error code recorded in `JournalEvent` for classified domain failures.
