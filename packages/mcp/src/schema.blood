@@ -1,0 +1,453 @@
+/// Checks tool arguments against the JSON Schema a tool advertises (`namespace heme.mcp`).
+///
+/// Plain-English engineering summary: the MCP specification requires servers to validate tool
+/// inputs, and `pkg/mcp` leaves that to its caller. This is a deliberately small JSON Schema
+/// (2020-12) subset: everything `std.JsonSchema` derives, plus the common length and bound
+/// keywords. A schema that uses a validation keyword outside the subset is refused when the tool is
+/// registered, so no constraint is ever advertised and then silently skipped.
+namespace heme.mcp
+
+/// What is wrong with tool arguments that do not match the tool's input schema. Carries no
+/// argument data, so it is safe to log and to show to the client.
+@derive(Copy, Eq, Show)
+pub enum McpArgumentFault {
+    /// A `required` property is absent.
+    MissingProperty
+    /// A property the schema does not allow (`additionalProperties: false`).
+    UnknownProperty
+    /// A value has the wrong JSON `type`.
+    WrongType
+    /// A value is not one of those the schema lists (`enum`, `const`), or is forbidden outright.
+    ValueNotAllowed
+    /// A number, string length or array length is outside its bounds.
+    OutOfRange
+    /// A value matches none, or more than one, of the schema's alternatives (`anyOf`, `oneOf`).
+    NoMatchingVariant
+}
+
+/// Short explanation for a model that should correct its call.
+pub fn McpArgumentFault.message(f: McpArgumentFault) -> str {
+    match f {
+        .MissingProperty => "a required property is missing"
+        .UnknownProperty => "a property is not defined by the tool's input schema"
+        .WrongType => "a value has the wrong JSON type"
+        .ValueNotAllowed => "a value is not one of the allowed values"
+        .OutOfRange => "a number, string length or array length is out of range"
+        .NoMatchingVariant => "a value does not match exactly the alternatives the schema allows"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum NumberOrder {
+    Less
+    Equal
+    Greater
+}
+
+/// A JSON number as `0.digits * 10^point`. `digits` neither starts nor ends with `0`, so equal
+/// numbers have equal parts, and zero is the empty string.
+priv struct Decimal {
+    pub negative: bool
+    pub digits: str
+    pub point: i64
+}
+
+priv const MAX_EXPONENT: i64 = 1_000_000_000i64
+
+/// Splits a JSON number without rounding it, or `.None` if `v` is not a number or its exponent is
+/// beyond a thousand million.
+priv fn to_decimal(v: std.json.Value) -> Option<Decimal> {
+    let text = match v {
+        .Number { value } => value.text
+        _ => return .None
+    }
+    let digits = std.bytes.Bytes.new()
+    let point = 0i64
+    let in_fraction = false
+    let in_exponent = false
+    let exponent = 0i64
+    let exponent_negative = false
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            in_fraction = true
+        } else if b == 'e' || b == 'E' {
+            in_exponent = true
+        } else if in_exponent {
+            if b == '-' {
+                exponent_negative = true
+            } else if b != '+' {
+                exponent = exponent * 10i64 + (b - '0').to_i64()
+                if exponent > MAX_EXPONENT {
+                    return .None
+                }
+            }
+        } else if b != '-' {
+            if b == '0' && digits.len() == 0u64 {
+                // A leading zero only counts after the decimal point.
+                if in_fraction {
+                    point = point - 1i64
+                }
+            } else {
+                digits.push_byte(b)
+                if !in_fraction {
+                    point = point + 1i64
+                }
+            }
+        }
+    }
+    let raw = digits.into_str_lossy()
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '0' {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return .Some(Decimal { negative: false, digits: "", point: 0i64 })
+    }
+    .Some(Decimal {
+        negative: text.byte(0u64) == '-',
+        digits: raw[0u64..end].clone(),
+        point: if exponent_negative { point - exponent } else { point + exponent },
+    })
+}
+
+priv fn compare_magnitudes(a: Decimal, b: Decimal) -> NumberOrder {
+    if a.digits.is_empty() || b.digits.is_empty() {
+        return if a.digits.len() == b.digits.len() { .Equal } else if a.digits.is_empty() { .Less } else { .Greater }
+    }
+    if a.point != b.point {
+        return if a.point < b.point { .Less } else { .Greater }
+    }
+    let shared = if a.digits.len() < b.digits.len() { a.digits.len() } else { b.digits.len() }
+    for i in 0u64..shared {
+        let (x, y) = (a.digits.byte(i), b.digits.byte(i))
+        if x != y {
+            return if x < y { .Less } else { .Greater }
+        }
+    }
+    if a.digits.len() == b.digits.len() { .Equal } else if a.digits.len() < b.digits.len() { .Less } else { .Greater }
+}
+
+/// Compares two JSON numbers exactly, whatever their size. `.None` if `to_decimal` refuses one.
+priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> Option<NumberOrder> {
+    let (x, y) = match (to_decimal(a), to_decimal(b)) {
+        (.Some(x), .Some(y)) => (x, y)
+        _ => return .None
+    }
+    if x.negative != y.negative {
+        return .Some(if x.negative { .Less } else { .Greater })
+    }
+    .Some(if x.negative { compare_magnitudes(y, x) } else { compare_magnitudes(x, y) })
+}
+
+priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() {
+        return compare_numbers(a, b) is .Some(.Equal)
+    }
+    a == b
+}
+
+/// JSON Schema counts a number without a fractional part, such as `1.0`, as an integer.
+priv fn is_integer(v: std.json.Value) -> bool {
+    match to_decimal(v) {
+        .Some(d) => d.digits.is_empty() || (d.point > 0i64 && d.digits.len() <= d.point.to_u64())
+        .None => false
+    }
+}
+
+priv fn is_type_name(name: str) -> bool {
+    name == "object" || name == "array" || name == "string" || name == "integer"
+        || name == "number" || name == "boolean" || name == "null"
+}
+
+priv fn has_type(v: std.json.Value, name: str) -> bool {
+    match v {
+        .Null => name == "null"
+        .Bool { .. } => name == "boolean"
+        .Number { .. } => name == "number" || (name == "integer" && is_integer(v))
+        .Str { .. } => name == "string"
+        .List { .. } => name == "array"
+        .Object { .. } => name == "object"
+    }
+}
+
+/// Unicode code points in `s`, which is how JSON Schema measures a string.
+priv fn code_points(s: str) -> u64 {
+    let n = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+priv fn all_supported(schemas: std.json.Value) -> bool {
+    match schemas {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if !is_supported_schema(items[i]) {
+                    return false
+                }
+            }
+            items.len() > 0u64
+        }
+        _ => false
+    }
+}
+
+priv fn is_supported_keyword(key: str, arg: std.json.Value) -> bool {
+    match key {
+        // Annotations: they describe and never constrain. `format` is one of them in 2020-12.
+        "$$schema" | "$$comment" | "$$id" | "title" | "description" | "default" | "examples"
+        | "deprecated" | "readOnly" | "writeOnly" | "format" => true
+        "type" => match arg {
+            .Str { value } => is_type_name(value)
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !(items[i] is .Str { value } && is_type_name(value)) {
+                        return false
+                    }
+                }
+                items.len() > 0u64
+            }
+            _ => false
+        }
+        // Scalars only: comparing containers needs order-independent deep equality.
+        "const" => !arg.is_array() && !arg.is_object()
+        "enum" => match arg {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if items[i].is_array() || items[i].is_object() {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        "required" => match arg {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    if !items[i].is_str() {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        "properties" => match arg {
+            .Object { values, .. } => {
+                for i in 0u64..values.len() {
+                    if !is_supported_schema(values[i]) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        "additionalProperties" | "items" => is_supported_schema(arg)
+        "anyOf" | "oneOf" | "allOf" => all_supported(arg)
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => to_decimal(arg) is .Some(_)
+        "minLength" | "maxLength" | "minItems" | "maxItems" => arg.as_u64() is .Some(_)
+        _ => false
+    }
+}
+
+/// `true` iff `check_arguments` enforces everything `schema` says.
+priv fn is_supported_schema(schema: std.json.Value) -> bool {
+    match schema {
+        .Bool { .. } => true
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if !is_supported_keyword(keys[i], values[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Parses `schema` for `check_arguments`, or fails `McpError.InvalidConfig` if it uses a keyword
+/// that would not be enforced.
+priv fn parse_enforceable_schema(schema: mcp.Schema) -> std.json.Value fails { McpError } {
+    let parsed = try {
+        std.json.Value.parse(schema.as_str())?
+    } catch {
+        std.json.Bad { .. } => fail McpError.InvalidConfig
+    }
+    if !is_supported_schema(parsed) {
+        fail McpError.InvalidConfig
+    }
+    parsed
+}
+
+priv fn exceeds(v: std.json.Value, bound: std.json.Value, upper: bool, exclusive: bool) -> bool {
+    match compare_numbers(v, bound) {
+        .Some(.Equal) => exclusive
+        .Some(.Greater) => upper
+        .Some(.Less) => !upper
+        .None => true
+    }
+}
+
+priv fn check_keyword(
+    schema: std.json.Value,
+    key: str,
+    arg: std.json.Value,
+    v: std.json.Value,
+) -> Option<McpArgumentFault> {
+    match key {
+        "type" => {
+            let ok = match arg {
+                .Str { value } => has_type(v, value)
+                .List { items } => {
+                    let any = false
+                    for i in 0u64..items.len() {
+                        if items[i] is .Str { value } && has_type(v, value) {
+                            any = true
+                        }
+                    }
+                    any
+                }
+                _ => false
+            }
+            if ok { .None } else { .Some(.WrongType) }
+        }
+        "const" => if same_scalar(arg, v) { .None } else { .Some(.ValueNotAllowed) }
+        "enum" => {
+            if arg is .List { items } {
+                for i in 0u64..items.len() {
+                    if same_scalar(items[i], v) {
+                        return .None
+                    }
+                }
+            }
+            .Some(.ValueNotAllowed)
+        }
+        "required" => {
+            if v.is_object() && arg is .List { items } {
+                for i in 0u64..items.len() {
+                    if items[i] is .Str { value } && v.get_view(value) is .None {
+                        return .Some(.MissingProperty)
+                    }
+                }
+            }
+            .None
+        }
+        "properties" => {
+            if v is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    if arg.get_view(keys[i]) is .Some(sub) && check_value(sub, values[i]) is .Some(fault) {
+                        return .Some(fault)
+                    }
+                }
+            }
+            .None
+        }
+        "additionalProperties" => {
+            if v is .Object { keys, values } {
+                for i in 0u64..keys.len() {
+                    let declared = match schema.get_view("properties") {
+                        .Some(props) => props.get_view(keys[i]) is .Some(_)
+                        .None => false
+                    }
+                    if declared {
+                        continue
+                    }
+                    if arg.as_bool() == .Some(false) {
+                        return .Some(.UnknownProperty)
+                    }
+                    if check_value(arg, values[i]) is .Some(fault) {
+                        return .Some(fault)
+                    }
+                }
+            }
+            .None
+        }
+        "items" => {
+            if v is .List { items } {
+                for i in 0u64..items.len() {
+                    if check_value(arg, items[i]) is .Some(fault) {
+                        return .Some(fault)
+                    }
+                }
+            }
+            .None
+        }
+        "allOf" => {
+            if arg is .List { items } {
+                for i in 0u64..items.len() {
+                    if check_value(items[i], v) is .Some(fault) {
+                        return .Some(fault)
+                    }
+                }
+            }
+            .None
+        }
+        "anyOf" | "oneOf" => {
+            let matched = 0u64
+            if arg is .List { items } {
+                for i in 0u64..items.len() {
+                    if check_value(items[i], v) is .None {
+                        matched = matched + 1u64
+                    }
+                }
+            }
+            if matched == 1u64 || (matched > 1u64 && key == "anyOf") { .None } else { .Some(.NoMatchingVariant) }
+        }
+        "minimum" if v.is_number() && exceeds(v, arg, false, false) => .Some(.OutOfRange)
+        "maximum" if v.is_number() && exceeds(v, arg, true, false) => .Some(.OutOfRange)
+        "exclusiveMinimum" if v.is_number() && exceeds(v, arg, false, true) => .Some(.OutOfRange)
+        "exclusiveMaximum" if v.is_number() && exceeds(v, arg, true, true) => .Some(.OutOfRange)
+        "minLength" | "maxLength" => match (v.as_str_view(), arg.as_u64()) {
+            (.Some(s), .Some(limit)) => length_fault(code_points(s), limit, key == "maxLength")
+            _ => .None
+        }
+        "minItems" | "maxItems" => match arg.as_u64() {
+            .Some(limit) if v.is_array() => length_fault(v.len(), limit, key == "maxItems")
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn length_fault(len: u64, limit: u64, upper: bool) -> Option<McpArgumentFault> {
+    let bad = if upper { len > limit } else { len < limit }
+    if bad { .Some(.OutOfRange) } else { .None }
+}
+
+/// First way in which `v` breaks `schema`, or `.None`. Recursion follows the schema, which has no
+/// references, so its depth is bounded by the schema's own nesting.
+priv fn check_value(schema: std.json.Value, v: std.json.Value) -> Option<McpArgumentFault> {
+    match schema {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if check_keyword(schema, keys[i], values[i], v) is .Some(fault) {
+                    return .Some(fault)
+                }
+            }
+            .None
+        }
+        .Bool { value } if value => .None
+        _ => .Some(.ValueNotAllowed)
+    }
+}
+
+/// Checks `args_json`, already accepted by the JSON guard, against a schema from
+/// `parse_enforceable_schema`.
+priv fn check_arguments(schema: std.json.Value, args_json: str) fails { McpError } {
+    let args = try {
+        std.json.Value.parse(args_json)?
+    } catch {
+        std.json.Bad { .. } => fail McpError.InputUnsafe
+    }
+    match check_value(schema, args) {
+        .Some(fault) => fail McpError.ArgumentsInvalid { fault }
+        .None => ()
+    }
+}

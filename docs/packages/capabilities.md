@@ -170,7 +170,8 @@ All public symbols below match live `blood map --docs packages/capabilities` out
   - `CapabilityLease.expires_ns(lease: CapabilityLease) -> Option<i64>`
   - `CapabilityLease.is_expired(lease: CapabilityLease, now_ns: i64) -> bool`
   - `CapabilityLease.commit(move lease: CapabilityLease, actual_bytes: u64) -> u64`
-  - `CapabilityLease.commit_and_refund(move lease: CapabilityLease, b: ToolBudget, actual_bytes: u64) -> u64` / `commit_and_refund_scoped`
+  - `CapabilityLease.commit_and_refund(move lease: CapabilityLease, b: ToolBudget, actual_bytes: u64) -> u64` / `commit_and_refund_scoped` *(never charges more than the reservation)*
+  - `ToolBudget.charge_overrun(b: ToolBudget, bytes: u64) -> u64` / `ScopedToolBudget.charge_overrun` *(charges what finished work used beyond its lease, stopping at zero, and returns what was charged; less than `bytes` means the budget is now empty and the output should be withheld; a `narrow_scoped` child never takes more from its parent than its own balance)*
   - `CapabilityLease.release(move lease: CapabilityLease, b: ToolBudget)` / `release_scoped`
   - `CapabilityLease.revoke(move lease: CapabilityLease, b: ToolBudget)` / `revoke_scoped`
 

@@ -468,6 +468,50 @@ pub struct ToolExecutionWitness {
     pub safe_target: Option<heme.capabilities.SafeTarget>
 }
 
+/// The path to open for a tool that writes or opens its file itself, after checking on disk that
+/// no symlink or junction redirects it. Call it immediately before the open.
+///
+/// The loop only checks the path's text, because a library with `caps: []` has no disk. This
+/// method borrows the filesystem that the application root provides. Fails
+/// `AgentError.ToolCapabilityDenied` if the path is redirected or the call named no file, and
+/// `AgentError.ToolExecutionFailed` if the disk cannot be read. The limits of the check, notably the
+/// race between it and the open, are those of `heme.capabilities.SafePath.verify_on_disk`.
+pub fn ToolExecutionWitness.verified_path(
+    w: ToolExecutionWitness,
+) -> str needs { std.sys.Fs } fails { AgentError } {
+    let path = match w.safe_path {
+        .Some(p) => p
+        .None => fail AgentError.ToolCapabilityDenied
+    }
+    try {
+        path.verify_on_disk()?
+    } catch {
+        std.sys.IoError { .. } => fail AgentError.ToolExecutionFailed { class: .Internal }
+        _ => fail AgentError.ToolCapabilityDenied
+    }
+    path.as_str().to_owned()
+}
+
+/// Reads the call's file as UTF-8 text after the same check as `verified_path`, up to the
+/// `max_file_bytes` of the `FsScope`. A missing or unreadable file fails
+/// `AgentError.ToolExecutionFailed`, and a redirected or oversized one
+/// `AgentError.ToolCapabilityDenied`.
+pub fn ToolExecutionWitness.read_text(
+    w: ToolExecutionWitness,
+) -> str needs { std.sys.Fs } fails { AgentError } {
+    let path = match w.safe_path {
+        .Some(p) => p
+        .None => fail AgentError.ToolCapabilityDenied
+    }
+    try {
+        path.read_text_verified()?
+    } catch {
+        std.sys.IoError { .. } => fail AgentError.ToolExecutionFailed { class: .Internal }
+        std.Malformed { .. } => fail AgentError.ToolExecutionFailed { class: .InvalidInput }
+        _ => fail AgentError.ToolCapabilityDenied
+    }
+}
+
 priv fn spend_tokens(mut budget: heme.core.TokenBudget, tokens_used: u64) fails { AgentError } {
     let rem = budget.remaining()
     if !budget.try_spend(tokens_used) {
@@ -542,9 +586,49 @@ pub struct ToolInvocation {
     pub attempt: u64
 }
 
+/// Authorizes `spec.action` on the file `rel_path`, whose policy resource is `resource`.
+priv fn authorize_file(
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    spec: ToolSpec,
+    fs: heme.capabilities.FsScope,
+    rel_path: str,
+    resource: str,
+) -> heme.capabilities.SafePath fails { AgentError } {
+    try {
+        let req = heme.immune.AuthzRequest.new(
+            sandbox.principal.clone(),
+            sandbox.roles.clone(),
+            spec.action,
+            resource,
+            sandbox.target_tenant.clone(),
+        )?
+        let (_, safe_path) = if spec.fs_write {
+            heme.immune.authorize_fs_write(policy, req, fs, rel_path)?
+        } else {
+            heme.immune.authorize_fs_read(policy, req, fs, rel_path)?
+        }
+        safe_path
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => fail AgentError.ToolAuthDenied
+        _ => fail AgentError.ToolCapabilityDenied
+    }
+}
+
 /// Validates a tool invocation's arguments (strict JSON object with zero duplicate keys, valid
 /// UTF-8, valid UTF-16 surrogates, and bounded complexity), authorization policy, and attenuated
 /// filesystem/network scopes fail-closed, returning the minted `ToolExecutionWitness` (`SEC-10`).
+///
+/// A call that names a file needs two permissions for `spec.action`: on `spec.resource`, and on the
+/// file itself. The resource of the file is its path below the root the `FsScope` was constructed
+/// with (`SafePath.policy_relative`).
 pub fn check_tool_preconditions_witnessed(
     spec: ToolSpec,
     args_json: str,
@@ -648,7 +732,7 @@ pub fn check_tool_preconditions_witnessed(
             | heme.capabilities.CapError.InvalidConfig { .. } => .None
         }
         match resolved {
-            .Some(sp) => .Some(sp)
+            .Some(sp) => .Some(authorize_file(policy, sandbox, spec, fs, rel_path, sp.policy_relative())?)
             .None => fail AgentError.ToolCapabilityDenied
         }
     } else {
@@ -771,25 +855,56 @@ priv fn ask_model<ME: heme.core.ClassifyError>(
     .Err(.ModelFailed { class: .Internal })
 }
 
-/// Runs or replays one tool call as a durable workflow step, leaving the size of a successful
-/// handler's output in `produced`.
+/// Ends a tool output that was cut because the `ToolBudget` ran out. The rest of the output is gone,
+/// but the call took effect.
+pub const TRUNCATED_OUTPUT_MARKER: str = "[truncated: tool byte budget used up]"
+
+/// The first `granted` bytes of `out`, or fewer to end on a character, and the marker. The result
+/// stays within `max_output_bytes`, which the workflow would otherwise fail the step for.
+priv fn truncate_output(out: str, granted: u64, max_output_bytes: u64) -> str {
+    let room = heme.core.saturating_sub_u64(max_output_bytes, TRUNCATED_OUTPUT_MARKER.len())
+    let kept = out[0u64..out.floor_char_boundary(if granted < room { granted } else { room })]
+    std.text.concat(kept, TRUNCATED_OUTPUT_MARKER)
+}
+
+/// Runs or replays one tool call as a durable workflow step. If the handler ran, `used` is left with
+/// the bytes of its arguments and real output.
+///
+/// The output is charged and, if the budget cannot cover it, cut before it is journaled. What the
+/// model sees, what a resume replays and what a compensator gets are therefore the same text.
 priv fn run_tool_step<TE: heme.core.ClassifyError>(
     mut run: heme.workflow.WorkflowRun,
     step_name: str,
     now_ns: u64,
     opts: heme.workflow.StepOptions,
     mut invocation: ToolInvocation,
-    mut produced: Option<u64>,
+    budget: heme.capabilities.ToolBudget,
+    reserved_bytes: u64,
+    mut used: Option<u64>,
     exec_tool: (ToolInvocation) -> Result<str, TE>,
 ) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    let max_output_bytes = run.config().max_output_bytes
     heme.workflow.execute_step_durable(mut run, step_name, now_ns, opts, |at| {
         invocation.idempotency_key = at.idempotency_key.clone()
         invocation.attempt = at.attempt
-        let res = exec_tool(invocation)
-        if res is .Ok(out) {
-            produced = .Some(out.len())
+        let arg_bytes = invocation.args_json.len()
+        match exec_tool(invocation) {
+            .Ok(out) => {
+                let total = heme.core.saturating_add_u64(arg_bytes, out.len())
+                used = .Some(total)
+                let overrun = heme.core.saturating_sub_u64(total, reserved_bytes)
+                let uncovered = overrun - budget.charge_overrun(overrun)
+                if uncovered > 0u64 {
+                    Result<str, TE>.Ok(truncate_output(out, out.len() - uncovered, max_output_bytes))
+                } else {
+                    Result<str, TE>.Ok(out)
+                }
+            }
+            .Err(err) => {
+                used = .Some(arg_bytes)
+                Result<str, TE>.Err(err)
+            }
         }
-        res
     })
 }
 
@@ -804,6 +919,10 @@ priv fn run_tool_step<TE: heme.core.ClassifyError>(
 ///
 /// `clock_now_ns` is read before and after every live model call, so a tool never starts on a
 /// clock reading from before the model answered. Replayed turns are not subject to the deadline.
+///
+/// Every live call that reaches its handler spends one call and its real argument and output bytes
+/// of `sandbox.tool_budget`. Output the budget cannot cover is cut, ends with
+/// `TRUNCATED_OUTPUT_MARKER`, and is journaled that way; the next tool call then ends the run.
 ///
 /// A fatal error rolls back committed `compensatable` tools (`compensate_on_fatal`), except when
 /// the run and its journal disagree (`ReplayDiverged`) or the journal cannot be written
@@ -1012,11 +1131,15 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                 per_tool_counts.insert(tool_name.clone(), seen_tool + 1u64)
 
                 // Budget is debited for live calls only, so replay never pays twice.
+                let reserved_bytes = 0u64
                 let lease_opt: Option<heme.capabilities.CapabilityLease> = if outcome_replayed {
                     .None
                 } else {
                     match try acquire_tool_lease(tools, sandbox, turn, tool_name, args_json, now_ns) {
-                        .Ok(l) => .Some(move l)
+                        .Ok(l) => {
+                            reserved_bytes = l.reserved_bytes()
+                            .Some(move l)
+                        }
                         .Err(err) => {
                             fatal_err = .Some(err)
                             break
@@ -1038,27 +1161,30 @@ pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.Classif
                     recoverable: true,
                     deadline_ns: sandbox.deadline_ns,
                 }
-                // Bytes returned by a handler that succeeded, whatever happened to them afterwards.
-                let produced: Option<u64> = .None
+                // Set once the handler has run, whatever happened to its outcome afterwards.
+                let used: Option<u64> = .None
                 let step_out = run_tool_step(
                     mut workflow_run,
                     step_name,
                     now_ns,
                     opts,
                     mut invocation,
-                    mut produced,
+                    sandbox.tool_budget,
+                    reserved_bytes,
+                    mut used,
                     |call| exec_tool(call),
                 )
 
-                // A handler that succeeded has used its budget even if its output was refused or
-                // could not be journaled. One that failed, or never ran, gets the lease back.
+                // A handler that ran has used its call, even if it failed or its output could not be
+                // journaled: it may have had its effect. Only one that never ran gets the lease back.
+                // Output beyond the reservation has been charged already.
                 match lease_opt {
-                    .Some(lease) => match produced {
+                    .Some(lease) => match used {
                         .Some(bytes) => {
                             let _ = heme.capabilities.CapabilityLease.commit_and_refund(
                                 move lease,
                                 sandbox.tool_budget,
-                                heme.core.saturating_add_u64(args_json.len(), bytes),
+                                bytes,
                             )
                         }
                         .None => heme.capabilities.CapabilityLease.release(move lease, sandbox.tool_budget)

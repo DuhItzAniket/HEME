@@ -859,3 +859,196 @@ test "after a failed write, the same handle stores the tool's result without run
     }
     assert execs == 1u64
 }
+
+// ---------------------------------------------------------------------------
+// AI-07 / AI-30: what a tool call costs
+// ---------------------------------------------------------------------------
+
+test "AI-07: output is charged by its real size" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 8u64, 200u64)?
+    let run = new_run("wf-ai07")?
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, sb, mut run, 1u64,
+        |turn, _tr| if turn < 2u64 { call("a", "charge", "{\"n\":$turn}") } else { answer("ok") },
+        |_tool, _args| Result<str, FakeErr>.Ok(std.text.repeat("x", 60u64)),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res is .Ok(_)
+    // Two calls of 7 argument and 60 output bytes, against a declared cost of 8.
+    assert sb.tool_budget.remaining_bytes() == 200u64 - 2u64 * 67u64
+}
+
+test "AI-07: output over the budget is cut, and a resume replays the cut text without a second run" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let seen: Vec<str> = Vec.new()
+    let execs = 0u64
+    provide { heme.workflow.MemoryJournal(agent_test_key(), 4u64) } {
+        // 30 bytes: 2 of arguments, so 28 of the 60 output bytes fit. Byte 28 is inside an `é`.
+        let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 8u64, 30u64)?
+        let run = heme.workflow.WorkflowRun.open_durable("wf-cut-out", dagent_wf_cfg(), agent_test_key(), 1u64)?
+        let res1 = run_agent_loop_durable(
+            AgentConfig { compensate_on_fatal: false }, tools, policy, sb, mut run, || 1u64,
+            |turn, _tr| if turn == 0u64 { call("a", "charge", "{}") } else { Result<ModelDirective, FakeErr>.Err(.Down) },
+            |_inv| { execs = execs + 1u64; Result<str, FakeErr>.Ok("x${std.text.repeat("é", 29u64)}x") },
+            |_step| Result<(), FakeErr>.Ok(()),
+        )
+        assert res1 == .Err(.ModelFailed { class: .Transient })
+        assert sb.tool_budget.remaining_bytes() == 0u64 && sb.tool_budget.remaining_calls() == 7u64
+
+        let again = heme.workflow.WorkflowRun.open_durable("wf-cut-out", dagent_wf_cfg(), agent_test_key(), 2u64)?
+        let res2 = run_agent_loop_durable(
+            AgentConfig {}, tools, policy, sb, mut again, || 1u64,
+            |_turn, tr| {
+                if tr[0u64] is .ToolObserved { output, replayed, .. } && replayed {
+                    seen.push(output.clone())
+                }
+                answer("done")
+            },
+            |_inv| { execs = execs + 1u64; Result<str, FakeErr>.Ok("again") },
+            |_step| Result<(), FakeErr>.Ok(()),
+        )
+        assert res2 is .Ok(_)
+    }
+    assert execs == 1u64
+    let expected = "x${std.text.repeat("é", 13u64)}$TRUNCATED_OUTPUT_MARKER"
+    assert seen == [expected].to_vec()
+}
+
+test "AI-07: a cut output with its marker still fits the workflow's output limit" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    // 62 of the 64 output bytes are covered: with the marker that would be over the limit of 64.
+    let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 8u64, 64u64)?
+    let cfg = heme.workflow.WorkflowConfig.new(16u64, 64u64, .None)?
+    let run = heme.workflow.WorkflowRun.new("wf-cut-limit", cfg, agent_test_key(), 1u64)?
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, sb, mut run, 1u64,
+        |turn, _tr| if turn == 0u64 { call("a", "charge", "{}") } else { answer("ok") },
+        |_tool, _args| Result<str, FakeErr>.Ok(std.text.repeat("x", 64u64)),
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res is .Ok(_)
+    let kept = std.text.repeat("x", 64u64 - TRUNCATED_OUTPUT_MARKER.len())
+    assert run.output_of("charge:t0") is .Some(out) && out == std.text.concat(kept, TRUNCATED_OUTPUT_MARKER)
+}
+
+test "AI-07: after a cut output the next tool call ends the run and the first can still be undone" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 8u64, 10u64)?
+    let run = new_run("wf-cut-undo")?
+    let execs = 0u64
+    let undone: Vec<str> = Vec.new()
+    let res = run_agent_loop(
+        AgentConfig {}, tools, policy, sb, mut run, 1u64,
+        |turn, _tr| call("a", "charge", "{\"n\":$turn}"),
+        |_tool, _args| { execs = execs + 1u64; Result<str, FakeErr>.Ok("receipt-0001") },
+        |step, out| {
+            assert out == std.text.concat("rec", TRUNCATED_OUTPUT_MARKER)
+            undone.push(step.clone())
+            Result<(), FakeErr>.Ok(())
+        },
+    )
+    assert res == .Err(.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Forbidden })
+    assert execs == 1u64 && undone == ["charge:t0"].to_vec()
+}
+
+test "AI-30: a tool that runs and fails spends its call, so failures cannot go on forever" {
+    let tools = dagent_tools()?
+    let policy = build_standard_policy(agent_test_key())?
+    let sb = build_standard_sandbox(agent_test_key(), "acme", "acme", .None, 2u64, 4_096u64)?
+    let run = new_run("wf-ai30")?
+    let execs = 0u64
+    let res = run_agent_loop(
+        AgentConfig { max_tool_errors: 8u64 }, tools, policy, sb, mut run, 1u64,
+        |turn, _tr| call("a", "charge", "{\"n\":$turn}"),
+        |_tool, _args| { execs = execs + 1u64; Result<str, FakeErr>.Err(.Down) },
+        |_step, _out| Result<(), FakeErr>.Ok(()),
+    )
+    assert res == .Err(.ToolCapabilityDenied)
+    assert execs == 2u64
+    assert sb.tool_budget.remaining_bytes() == 4_096u64 - 14u64
+}
+
+// ---------------------------------------------------------------------------
+// Files: a permission on the file, and the check on disk
+// ---------------------------------------------------------------------------
+
+priv fn file_sandbox() -> AgentSandbox fails { heme.plasma.PlasmaError, heme.capabilities.CapError } {
+    dagent_sandbox(.None)?
+}
+
+/// Policy that lets the agent read every document except those under `secrets/`.
+priv fn file_policy() -> heme.immune.PolicyEngine fails { heme.immune.ImmuneError } {
+    let eng = heme.immune.PolicyEngine.with_defaults(agent_test_key())
+    eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-docs", role: "agent-worker", action: "docs:read", resource: "*",
+    })?)?
+    eng.add_rule(heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+        rule_id: "deny-secrets", role: "agent-worker", action: "docs:read", resource: "secrets/*",
+    })?)?
+    eng
+}
+
+test "a Deny rule on a file stops the tool, also through a narrowed scope" {
+    let spec = ToolSpec.new("read_doc", "docs:read", "docs/public", 64u64, ToolCapabilities { requires_fs_scope: true }, 8u64)?
+    let policy = file_policy()?
+    let sb = file_sandbox()?
+    let guard = heme.neutrophil.JsonGuardConfig {}
+    assert (try check_tool_preconditions(spec, "{}", .Some("public/a.txt"), .None, guard, policy, sb)) is .Ok(_)
+    for path in ["secrets/key", "Secrets/key", "./secrets/key"] {
+        let res = try check_tool_preconditions(spec, "{}", .Some(path.clone()), .None, guard, policy, sb)
+        assert res == .Err(.ToolAuthDenied)
+    }
+    let whole = heme.capabilities.FsScope.read_only("/srv/workspace", 4_096u64)?
+    sb.fs_scope = .Some(whole.subscope("secrets")?)
+    assert (try check_tool_preconditions(spec, "{}", .Some("key"), .None, guard, policy, sb)) == .Err(.ToolAuthDenied)
+
+    // A permission on the tool alone is not one on the file.
+    let tool_only = heme.immune.PolicyEngine.with_defaults(agent_test_key())
+    tool_only.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+        rule_id: "allow-tool", role: "agent-worker", action: "docs:read", resource: "docs/*",
+    })?)?
+    let other = file_sandbox()?
+    assert (try check_tool_preconditions(spec, "{}", .Some("public/a.txt"), .None, guard, tool_only, other)) == .Err(.ToolAuthDenied)
+}
+
+test "an Allow on a file holds through a narrowed scope, and a write gets a writable witness" {
+    let spec = ToolSpec.new("put_doc", "docs:read", "docs/public", 64u64, ToolCapabilities { fs_write: true }, 8u64)?
+    let policy = heme.immune.PolicyEngine.with_defaults(agent_test_key())
+    for (id, resource) in [("tool", "docs/public"), ("files", "out/*")] {
+        policy.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: id.clone(), role: "agent-worker", action: "docs:read", resource: resource.clone(),
+        })?)?
+    }
+    let sb = file_sandbox()?
+    sb.fs_scope = .Some(heme.capabilities.FsScope.read_write("/srv/workspace", 64u64)?.subscope("out")?)
+    let w = check_tool_preconditions_witnessed(
+        spec, "{}", .Some("a.txt"), .None, heme.neutrophil.JsonGuardConfig {}, policy, sb,
+    )?
+    assert w.safe_path is .Some(p) && p.mode() == .ReadWrite && p.as_str() == "/srv/workspace/out/a.txt"
+}
+
+test "ToolExecutionWitness.read_text refuses a symlink that the path check cannot see" {
+    let spec = ToolSpec.new("read_doc", "docs:read", "docs/public", 64u64, ToolCapabilities { requires_fs_scope: true }, 8u64)?
+    let policy = file_policy()?
+    let sb = file_sandbox()?
+    let guard = heme.neutrophil.JsonGuardConfig {}
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/workspace/secrets")?
+        std.sys.Fs.write("/srv/workspace/a.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("/srv/workspace/secrets/key", std.bytes.of_str("TOPSECRET"))?
+        std.sys.Fs.symlink("/srv/workspace/secrets/key", "/srv/workspace/link")?
+
+        let good = check_tool_preconditions_witnessed(spec, "{}", .Some("a.txt"), .None, guard, policy, sb)?
+        assert good.read_text()? == "hello" && good.verified_path()? == "/srv/workspace/a.txt"
+        let link = check_tool_preconditions_witnessed(spec, "{}", .Some("link"), .None, guard, policy, sb)?
+        assert (try link.read_text()) == .Err(.ToolCapabilityDenied)
+        assert (try link.verified_path()) == .Err(.ToolCapabilityDenied)
+        let gone = check_tool_preconditions_witnessed(spec, "{}", .Some("gone"), .None, guard, policy, sb)?
+        assert (try gone.read_text()) is .Err(.ToolExecutionFailed { .. })
+    }
+}

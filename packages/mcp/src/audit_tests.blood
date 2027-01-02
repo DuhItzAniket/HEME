@@ -1,0 +1,459 @@
+/// Regression tests for the independent audit of `heme.mcp` (AI-07, AI-09, AI-23, AI-29, AI-30) and
+/// for per-file authorization. Strictly pure: the only disk is `std.sys.MemFs`, and zero `sleep()`.
+namespace heme.mcp
+
+priv fn run_ok(text: str) -> Result<mcp.Tool.Result, McpError> {
+    .Ok(mcp.Tool.Result.text(text.clone()))
+}
+
+priv fn sum_request(args: str) -> McpDispatchRequest {
+    McpDispatchRequest { call_id: "call-1", tool_name: "math.sum", arguments_json: args.clone() }
+}
+
+priv fn file_request(path: str) -> McpDispatchRequest {
+    McpDispatchRequest {
+        call_id: "call-f",
+        tool_name: "fs.read",
+        arguments_json: "{}",
+        target_path: .Some(path.clone()),
+    }
+}
+
+/// Like `build_guard`, with one more policy rule and one more tool.
+priv fn guard_with(
+    rule: Option<heme.immune.PolicyRule>,
+    tool: Option<McpToolPolicy>,
+) -> McpGuard fails { McpError, heme.immune.ImmuneError, heme.neutrophil.NeutrophilError } {
+    let key = test_sip_key()
+    let reg = build_standard_registry(key)?
+    if tool is .Some(t) {
+        reg.register(t.clone())?
+    }
+    let eng = build_standard_policy(key)?
+    if rule is .Some(r) {
+        eng.add_rule(r.clone())?
+    }
+    let rate = heme.neutrophil.BoundaryRateGuard.per_second(key, 10u64, 100u64, 16u64)?
+    McpGuard.new(McpGuardConfig {}, move reg, move rate, move eng)?
+}
+
+priv fn policy_named(
+    name: str,
+    caps: McpToolCapabilities,
+) -> McpToolPolicy fails { McpError } {
+    McpToolPolicy.new(name, "db.delete", "db/prod", 1_024u64, caps, 1u64)?
+}
+
+// ---------------------------------------------------------------------------
+// AI-09: annotations
+// ---------------------------------------------------------------------------
+
+priv fn hints(p: McpToolPolicy) -> (Option<bool>, Option<bool>, Option<bool>) {
+    match p.to_mcp_tool("d", mcp.Schema.empty_object()).annotations {
+        .Some(a) => (a.read_only_hint, a.destructive_hint, a.open_world_hint)
+        .None => (.None, .None, .None)
+    }
+}
+
+test "AI-09: a hint is sent only when declared or implied by a capability" {
+    assert hints(policy_named("db.drop_table", McpToolCapabilities {})?) == (.None, .None, .None)
+    assert hints(policy_named("db.read", McpToolCapabilities { effect: .ReadOnly })?) == (.Some(true), .Some(false), .None)
+    assert hints(policy_named("db.add", McpToolCapabilities { effect: .Additive })?) == (.Some(false), .Some(false), .None)
+    assert hints(policy_named("db.drop", McpToolCapabilities { effect: .Destructive })?) == (.Some(false), .Some(true), .None)
+    assert hints(policy_named("fs.put", McpToolCapabilities { fs_write: true })?) == (.Some(false), .None, .None)
+    assert hints(policy_named("net.post", McpToolCapabilities { requires_net_scope: true })?) == (.None, .None, .Some(true))
+}
+
+test "AI-09: a tool that writes files cannot be declared read-only" {
+    assert (try policy_named("fs.lie", McpToolCapabilities { fs_write: true, effect: .ReadOnly })) is .Err(.InvalidConfig)
+    let reader = policy_named("fs.any", McpToolCapabilities { effect: .ReadOnly })?
+    let writer = reader.with_fs_write(true)
+    assert writer.effect == .Undeclared
+    writer.effect = .ReadOnly
+    let reg = McpToolRegistry.with_defaults(test_sip_key())
+    assert (try reg.register(writer.clone())) is .Err(.InvalidConfig)
+}
+
+// ---------------------------------------------------------------------------
+// AI-07: the byte budget covers the output
+// ---------------------------------------------------------------------------
+
+test "AI-07: output is charged by its real size, structured content included" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(8u64, 1_000u64, .None)
+    let out = guard.dispatch_tool(ctx, sum_request("{}"), budget, 1u64, |_w| run_ok(std.text.repeat("x", 500u64)))?
+    assert out.bytes_used == 502u64 && out.bytes_charged == 502u64 && !out.output_withheld
+    assert budget.remaining_bytes() == 498u64
+
+    let payload = mcp.JsonValue.parse("{\"n\":12345}")?
+    let out2 = guard.dispatch_tool(ctx, sum_request("{}"), budget, 1u64, |_w| {
+        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result { content: Vec.new(), structured: .Some(payload) })
+    })?
+    assert out2.bytes_charged == 13u64
+}
+
+priv fn of(n: u64) -> str {
+    std.text.repeat("x", n)
+}
+
+test "AI-07: every field of a result is counted once" {
+    // Each field has its own power of two, so a missing or doubled one changes the sum.
+    let meta = mcp.JsonObject.parse("{\"k\":1}")?
+    let text_item = mcp.Resource.Contents.Text { uri: of(64u64), text: of(128u64), mime_type: .Some(of(256u64)), meta: .Some(meta.clone()) }
+    let blob_item = mcp.Resource.Contents.Blob { uri: of(512u64), blob_base64: of(1_024u64), mime_type: .Some(of(2_048u64)), meta: .Some(meta.clone()) }
+    let res = mcp.Tool.Result {
+        content: [
+            .Image { data_base64: of(1u64), mime_type: of(2u64) },
+            .Audio { data_base64: of(4u64), mime_type: of(8u64) },
+            .Resource { resource: text_item },
+            .Resource { resource: blob_item },
+            .ResourceLink { uri: of(4_096u64), name: of(8_192u64), description: .Some(of(16_384u64)), mime_type: .Some(of(32_768u64)) },
+            .Text { text: of(16u64) },
+        ],
+        meta: .Some(meta.clone()),
+    }
+    // All powers of two up to 32_768 except 32, and three times the 7 bytes of `meta`.
+    assert tool_result_output_bytes(res) == 65_535u64 - 32u64 + 3u64 * 7u64
+}
+
+test "AI-07: output over the budget is withheld, reported as done, and empties the budget" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(8u64, 100u64, .None)
+    let out = guard.dispatch_tool(ctx, sum_request("{}"), budget, 1u64, |_w| run_ok(std.text.repeat("x", 1_000_000u64)))?
+    assert out.output_withheld && out.result.is_error()
+    assert out.bytes_used == 1_000_002u64 && out.bytes_charged == 100u64
+    assert budget.remaining_bytes() == 0u64 && budget.remaining_calls() == 7u64
+    let next = try guard.dispatch_tool(ctx, sum_request("{}"), budget, 1u64, |_w| run_ok("never"))
+    assert match next { .Ok(_) => false, .Err(e) => e == .BudgetExhausted }
+
+    // The tenant-governed path settles the same way, and the tenant still pays.
+    let gov = heme.t_reg.QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let small = heme.capabilities.ToolBudget.new(8u64, 50u64, .None)
+    let governed = guard.dispatch_tool_governed(ctx, file_request("a.txt"), small, mut gov, 1u64, |_w| run_ok(std.text.repeat("x", 99u64)))?
+    assert governed.output_withheld && governed.quota_charged == 10u64
+    assert small.remaining_bytes() == 0u64 && gov.global_in_flight() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// AI-23: input schema, error channels, names
+// ---------------------------------------------------------------------------
+
+priv fn fault_of(schema: str, args: str) -> Option<McpArgumentFault> fails { McpError, mcp.Error } {
+    let parsed = parse_enforceable_schema(mcp.Schema.parse(schema)?)?
+    match try check_arguments(parsed, args) {
+        .Ok(_) => .None
+        .Err(.ArgumentsInvalid { fault }) => .Some(fault)
+        .Err(e) => fail e
+    }
+}
+
+test "AI-23: the schema subset accepts and refuses what JSON Schema does" {
+    let s = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1,\"exclusiveMaximum\":10},\"u\":{\"enum\":[\"C\",\"F\",1]},\"t\":{\"type\":[\"string\",\"null\"],\"maxLength\":2},\"l\":{\"type\":\"array\",\"items\":{\"type\":\"boolean\"},\"minItems\":1}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    for good in [
+        "{\"a\":1}", "{\"a\":9.0}", "{\"a\":2,\"u\":1.0}", "{\"a\":2,\"u\":\"F\"}",
+        "{\"a\":2,\"t\":null}", "{\"a\":2,\"t\":\"éé\"}", "{\"a\":2,\"l\":[true]}",
+    ] {
+        assert fault_of(s, good)? == .None
+    }
+    assert fault_of(s, "{}")? == .Some(.MissingProperty)
+    assert fault_of(s, "{\"a\":1,\"evil\":1}")? == .Some(.UnknownProperty)
+    for bad in ["{\"a\":\"1\"}", "{\"a\":1.5}", "{\"a\":1,\"t\":3}", "{\"a\":1,\"l\":[0]}", "{\"a\":1,\"l\":{}}"] {
+        assert fault_of(s, bad)? == .Some(.WrongType)
+    }
+    assert fault_of(s, "{\"a\":1,\"u\":\"K\"}")? == .Some(.ValueNotAllowed)
+    for bad in ["{\"a\":0}", "{\"a\":10}", "{\"a\":1,\"t\":\"abc\"}", "{\"a\":1,\"l\":[]}"] {
+        assert fault_of(s, bad)? == .Some(.OutOfRange)
+    }
+    let t = "{\"type\":\"object\",\"properties\":{\"x\":{\"exclusiveMinimum\":1},\"s\":{\"minLength\":2},\"l\":{\"maxItems\":1}}}"
+    assert fault_of(t, "{\"x\":2,\"s\":\"ab\",\"l\":[1]}")? == .None
+    for bad in ["{\"x\":1}", "{\"s\":\"é\"}", "{\"l\":[1,2]}"] {
+        assert fault_of(t, bad)? == .Some(.OutOfRange)
+    }
+}
+
+test "AI-23: integers beyond f64 precision are compared exactly" {
+    let s = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"maximum\":9007199254740992}}}"
+    assert fault_of(s, "{\"n\":9007199254740992}")? == .None
+    assert fault_of(s, "{\"n\":9007199254740993}")? == .Some(.OutOfRange)
+}
+
+test "AI-23: numbers are compared exactly at any size and precision" {
+    let u64s = "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":18446744073709551615}}}"
+    for good in ["18446744073709551615", "1.8446744073709551615e19", "0", "-0", "-0.0", "0e5", "1e2", "120e-1", "100"] {
+        assert fault_of(u64s, "{\"n\":$good}")? == .None
+    }
+    for bad in ["18446744073709551616", "1e400", "-1", "-1e-0"] {
+        assert fault_of(u64s, "{\"n\":$bad}")? == .Some(.OutOfRange)
+    }
+    for bad in ["9007199254740993.5", "1.00000000000000000001", "0.5", "5e-1", "1e-2", "1e9999999999"] {
+        assert fault_of(u64s, "{\"n\":$bad}")? == .Some(.WrongType)
+    }
+    let band = "{\"type\":\"object\",\"properties\":{\"n\":{\"minimum\":-2.5,\"exclusiveMaximum\":0.01}}}"
+    for good in ["-2.5", "-25e-1", "-2.49", "-0.001", "0", "0.009", "0.00999999999999999999999"] {
+        assert fault_of(band, "{\"n\":$good}")? == .None
+    }
+    for bad in ["-2.51", "-10", "-2.50000000000000000000001", "0.01", "0.010", "0.011", "0.1", "1"] {
+        assert fault_of(band, "{\"n\":$bad}")? == .Some(.OutOfRange)
+    }
+}
+
+test "AI-23: alternatives and typed additional properties" {
+    let one = "{\"type\":\"object\",\"oneOf\":[{\"required\":[\"x\"]},{\"required\":[\"y\"]}]}"
+    assert fault_of(one, "{\"x\":1}")? == .None
+    assert fault_of(one, "{\"x\":1,\"y\":1}")? == .Some(.NoMatchingVariant)
+    let any = "{\"type\":\"object\",\"anyOf\":[{\"required\":[\"x\"]},{\"required\":[\"y\"]}]}"
+    assert fault_of(any, "{\"x\":1,\"y\":1}")? == .None
+    assert fault_of(any, "{}")? == .Some(.NoMatchingVariant)
+    let map = "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"number\"},\"allOf\":[{\"properties\":{\"no\":false}}]}"
+    assert fault_of(map, "{\"k\":1}")? == .None
+    assert fault_of(map, "{\"k\":\"1\"}")? == .Some(.WrongType)
+    assert fault_of(map, "{\"no\":1}")? == .Some(.ValueNotAllowed)
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+priv enum ProbeShape { Dot, Line { len: u32 } }
+
+@derive(std.Json, std.JsonSchema)
+priv struct ProbeArgs { id: u64, tags: Vec<str>, note: Option<str>, shape: ProbeShape, scale: f64 }
+
+test "AI-23: every schema std.JsonSchema derives can be enforced" {
+    let schema = mcp.Schema.from_value(std.JsonSchema.json_schema<ProbeArgs>())?
+    let parsed = parse_enforceable_schema(schema)?
+    let good = std.json.encode<ProbeArgs>(ProbeArgs {
+        id: std.u64.MAX, tags: ["a"], note: .None, shape: .Line { len: 3u32 }, scale: 0.5,
+    })
+    check_arguments(parsed, good)?
+    let bad = try check_arguments(parsed, "{\"id\":-1,\"tags\":[],\"shape\":\"Dot\",\"scale\":1}")
+    assert bad == .Err(.ArgumentsInvalid { fault: .OutOfRange })
+}
+
+test "AI-23: a schema the guard cannot enforce is refused, not ignored" {
+    let p = policy_named("find", McpToolCapabilities {})?
+    for schema in [
+        "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"pattern\":\"^a\"}}}",
+        "{\"type\":\"object\",\"properties\":{\"q\":{\"$$ref\":\"#/$$defs/x\"}}}",
+        "{\"type\":\"object\",\"properties\":{\"q\":{\"enum\":[{}]}}}",
+        "{\"type\":\"object\",\"dependentRequired\":{}}",
+        "{\"type\":\"object\",\"additionalProperties\":{\"pattern\":\"^a\"}}",
+        "{\"type\":\"object\",\"properties\":{\"l\":{\"items\":{\"pattern\":\"^a\"}}}}",
+        "{\"type\":\"object\",\"anyOf\":[{},{\"pattern\":\"^a\"}]}",
+        "{\"type\":\"object\",\"properties\":{\"c\":{\"const\":[1]}}}",
+    ] {
+        assert (try p.with_input_schema(mcp.Schema.parse(schema)?)) is .Err(.InvalidConfig)
+    }
+    // The registry checks a struct literal too.
+    p.input = .Guard { schema: mcp.Schema.parse("{\"type\":\"object\",\"not\":{}}")? }
+    let reg = McpToolRegistry.with_defaults(test_sip_key())
+    assert (try reg.register(p.clone())) is .Err(.InvalidConfig)
+}
+
+test "AI-23: a tool registered again is not held to its old schema" {
+    let guard_reg = McpToolRegistry.with_defaults(test_sip_key())
+    let p = McpToolPolicy.new("again", "tool.compute", "compute/one", 64u64, McpToolCapabilities {}, 1u64)?
+    guard_reg.register(p.with_input_schema(mcp.Schema.parse("{\"type\":\"object\",\"required\":[\"a\"]}")?)?)?
+    assert guard_reg.deregister("again") is .Some(_)
+    guard_reg.register(p.with_handler_validation())?
+    let rate = heme.neutrophil.BoundaryRateGuard.per_second(test_sip_key(), 10u64, 100u64, 16u64)?
+    let guard = McpGuard.new(McpGuardConfig {}, move guard_reg, move rate, build_standard_policy(test_sip_key())?)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    // Exactly `max_arg_bytes` is allowed, one more is not.
+    for pad in [56u64, 57u64] {
+        let args = "{\"b\":\"${std.text.repeat("x", pad)}\"}"
+        let req = McpDispatchRequest { call_id: "r", tool_name: "again", arguments_json: args }
+        let res = try guard.authorize_and_validate(ctx, req, 1u64)
+        assert match res { .Ok(_) => pad == 56u64, .Err(e) => pad == 57u64 && e == .InputUnsafe }
+    }
+}
+
+test "AI-23: the catalog refuses a schema that nobody enforces" {
+    let strict = mcp.Schema.parse("{\"type\":\"object\",\"additionalProperties\":false}")?
+    let plain = policy_named("t", McpToolCapabilities {})?
+    let policies: Vec<McpToolPolicy> = [
+        plain.clone(),
+        plain.with_input_schema(strict.clone())?,
+        plain.with_handler_validation(),
+    ]
+    for who in 0u64..3u64 {
+        let p = policies[who]
+        let reg = McpToolRegistry.with_defaults(test_sip_key())
+        let advertised: Vec<mcp.Tool> = [p.to_mcp_tool("d", strict.clone())]
+        let other: Vec<mcp.Tool> = [p.to_mcp_tool("d", mcp.Schema.empty_object())]
+        reg.register(p.clone())?
+        let same = try reg.build_catalog(move advertised)
+        let loose = try reg.build_catalog(move other)
+        // Undeclared: only the empty schema. Guard: only its own. Handler: any.
+        assert same.is_ok() == (who != 0u64)
+        assert loose.is_ok() == (who != 1u64)
+    }
+}
+
+test "AI-23: over the wire, bad arguments and failed tools are isError results, denials are not" {
+    let key = test_sip_key()
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}")?
+    let p = McpToolPolicy.new("addOne", "tool.compute", "compute/one", 64u64, McpToolCapabilities {}, 1u64)?.with_input_schema(schema.clone())?
+    let guard = guard_with(.None, .Some(p.clone()))?
+    let tools: Vec<mcp.Tool> = [p.to_mcp_tool("Adds one", schema)]
+    let session = mcp.Session.new(strict_session_config("s", "1", 32_768u64)?, guard.registry().build_catalog(move tools)?)?
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}")
+    let _ = session.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.take_outbound()
+
+    let runs = 0u64
+    let budget = heme.capabilities.ToolBudget.new(8u64, 4_096u64, .None)
+    let args: [str; 3] = ["{\"evil\":\"not an int\"}", "{\"a\":1}", "{\"a\":1}"]
+    let tenants: [str; 3] = ["acme", "acme", "other"]
+    let wire: [str; 3] = [
+        "\"text\":\"invalid arguments: a required property is missing\"}],\"isError\":true",
+        "\"text\":\"the tool failed\"}],\"isError\":true",
+        "\"code\":-32003",
+    ]
+    for i in 0u64..3u64 {
+        let id = i + 2u64
+        let ev = session.feed("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"addOne\",\"arguments\":${args[i]}}}")
+        match move ev {
+            .Some(.CallTool { call }) => {
+                let ctx = build_call_ctx(key, "c", "acme", tenants[i], false)?
+                let call_id = call.id
+                let req = McpDispatchRequest.from_mcp_call(call, "call-x", .None, .None)
+                let res = try guard.dispatch_tool(ctx, req, budget, 1u64, |_w| {
+                    runs = runs + 1u64
+                    Result<mcp.Tool.Result, McpError>.Err(.ToolExecutionFailed)
+                })
+                assert reply_to_session(mut session, call_id, move res) == .Queued
+            }
+            _ => assert false
+        }
+        let out = session.take_outbound()
+        assert out.len() == 1u64
+        assert out[0u64].bytes.to_str()?.contains(wire[i])
+    }
+    assert runs == 1u64
+}
+
+test "AI-23: tool names follow the specification, and an unknown tool is invalid params" {
+    for good in ["getWeather", "DATA_EXPORT_v2", "admin.tools.list", "3d-view"] {
+        validate_mcp_tool_name(good)?
+    }
+    validate_mcp_tool_name(std.text.repeat("t", 128u64))?
+    for bad in ["", "a b", "a/b", "a,b", "né"] {
+        assert (try validate_mcp_tool_name(bad)) is .Err(.InvalidConfig)
+    }
+    assert (try validate_mcp_tool_name(std.text.repeat("t", 129u64))) is .Err(.InvalidConfig)
+    assert McpError.to_rpc_error(.ToolNotRegistered).code == -32602i32
+}
+
+// ---------------------------------------------------------------------------
+// AI-30: failures and probes cost something
+// ---------------------------------------------------------------------------
+
+test "AI-30: a handler that fails spends its call" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let budget = heme.capabilities.ToolBudget.new(2u64, 100u64, .None)
+    let runs = 0u64
+    for _ in 0u64..50u64 {
+        let _ = try guard.dispatch_tool(ctx, sum_request("{}"), budget, 1u64, |_w| {
+            runs = runs + 1u64
+            Result<mcp.Tool.Result, McpError>.Err(.ToolExecutionFailed)
+        })
+    }
+    assert runs == 2u64
+    assert budget.remaining_calls() == 0u64 && budget.remaining_bytes() == 96u64
+}
+
+test "AI-30: probing for tool names is rate limited" {
+    let guard = build_guard(test_sip_key(), 1u64, 16u64)?
+    let ctx = build_call_ctx(test_sip_key(), "prober", "acme", "acme", false)?
+    let unknown = 0u64
+    for i in 0u64..30u64 {
+        let req = McpDispatchRequest { call_id: "p", tool_name: "guess$i", arguments_json: "{}" }
+        match try guard.authorize_and_validate(ctx, req, 1u64) {
+            .Err(.ToolNotRegistered) => { unknown = unknown + 1u64 }
+            .Err(.RateLimited { .. }) => ()
+            _ => assert false
+        }
+    }
+    assert unknown == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Files and hosts: policy on the real target, and the check on disk
+// ---------------------------------------------------------------------------
+
+priv fn deny(action: str, resource: str) -> Option<heme.immune.PolicyRule> fails { heme.immune.ImmuneError } {
+    .Some(heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
+        rule_id: "deny-it", role: "mcp.operator", action: action.clone(), resource: resource.clone(),
+    })?)
+}
+
+test "a Deny rule on a file stops the tool, also through a narrowed scope" {
+    let guard = guard_with(deny("tool.read", "secrets/*")?, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let ok = guard.authorize_and_validate(ctx, file_request("public/a.txt"), 1u64)?
+    assert match ok.file_audit { .Some(a) => a.resource == "public/a.txt" && a.correlation_id is .Some(_), .None => false }
+    assert ok.audit.resource == "workspace/docs"
+    for path in ["secrets/key", "Secrets/key", "./secrets/key"] {
+        let res = try guard.authorize_and_validate(ctx, file_request(path), 1u64)
+        assert match res { .Ok(_) => false, .Err(e) => e == .AccessDenied }
+    }
+    ctx.fs_scope = .Some(heme.capabilities.FsScope.read_only("/srv/tenant-sandbox", 64u64)?.subscope("secrets")?)
+    let narrowed = try guard.authorize_and_validate(ctx, file_request("key"), 1u64)
+    assert match narrowed { .Ok(_) => false, .Err(e) => e == .AccessDenied }
+}
+
+test "an Allow on a file holds through a narrowed scope, and a write gets a writable witness" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", true)?
+    ctx.fs_scope = .Some(heme.capabilities.FsScope.read_write("/srv/tenant-sandbox", 64u64)?.subscope("out")?)
+    let req = McpDispatchRequest {
+        call_id: "w", tool_name: "fs.write", arguments_json: "{}", target_path: .Some("a.txt"),
+    }
+    let w = guard.authorize_and_validate(ctx, req, 1u64)?
+    assert w.safe_path is .Some(p) && p.mode() == .ReadWrite && p.as_str() == "/srv/tenant-sandbox/out/a.txt"
+    assert w.file_audit is .Some(a) && a.resource == "out/a.txt"
+}
+
+test "a Deny rule on a host stops the tool" {
+    let guard = guard_with(deny("tool.fetch", "api.example.com")?, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let req = McpDispatchRequest {
+        call_id: "n", tool_name: "net.fetch", arguments_json: "{}", target_url: .Some("https://API.example.com/v1"),
+    }
+    let res = try guard.authorize_and_validate(ctx, req, 1u64)
+    assert match res { .Ok(_) => false, .Err(e) => e == .AccessDenied }
+}
+
+test "McpCapabilitiesWitness.read_text refuses a symlink that the path check cannot see" {
+    let guard = guard_with(.None, .None)?
+    let ctx = build_call_ctx(test_sip_key(), "c", "acme", "acme", false)?
+    let gov = heme.t_reg.QuotaGovernor.new(test_sip_key(), 8u64, 4u64)?
+    gov.register_tenant("acme", heme.t_reg.TenantPolicy.new(2u64, 100u64)?)?
+    let budget = heme.capabilities.ToolBudget.new(8u64, 4_096u64, .None)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/tenant-sandbox")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/srv/tenant-sandbox/a.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root"))?
+        std.sys.Fs.symlink("/etc/passwd", "/srv/tenant-sandbox/link")?
+        let names: [str; 3] = ["a.txt", "link", "gone"]
+        for i in 0u64..3u64 {
+            let res = try guard.dispatch_tool_governed(ctx, file_request(names[i]), budget, mut gov, 1u64, |w| {
+                match try w.read_text() {
+                    .Ok(text) => Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text(text))
+                    .Err(e) => Result<mcp.Tool.Result, McpError>.Err(e)
+                }
+            })
+            assert match res {
+                .Ok(done) => i == 0u64 && done.result == mcp.Tool.Result.text("hello")
+                .Err(e) => if i == 1u64 { e == .CapabilityDenied } else { i == 2u64 && e == .ToolExecutionFailed }
+            }
+        }
+        let w = guard.authorize_and_validate(ctx, file_request("link"), 1u64)?
+        assert (try w.verified_path()) == .Err(.CapabilityDenied)
+        let fine = guard.authorize_and_validate(ctx, file_request("new.txt"), 1u64)?
+        assert fine.verified_path()? == "/srv/tenant-sandbox/new.txt"
+    }
+}

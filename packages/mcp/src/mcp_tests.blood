@@ -119,7 +119,7 @@ test "mcp_error classifies via heme.core.ClassifyError and maps cleanly to jsonr
     assert heme.core.ClassifyError.error_class(McpError.ToolExecutionFailed) == .Internal
 
     assert McpError.code(.CapabilityDenied) == "MCP_CAPABILITY_DENIED"
-    assert McpError.to_rpc_error(.ToolNotRegistered).code == -32601i32
+    assert McpError.to_rpc_error(.ToolNotRegistered).code == -32602i32
     assert McpError.to_rpc_error(.CapabilityDenied).code == -32003i32
     assert McpError.to_rpc_error(.BudgetExhausted).code == -32029i32
     let he = McpError.to_heme_error(.InputUnsafe, "json depth exceeded")
@@ -382,9 +382,10 @@ test "ADV-MCP-03 blocks 2048-deep JSON nesting bomb and oversized args before Au
     })
     assert match r_bomb { .Ok(_) => false, .Err(e) => e == .InputUnsafe }
     assert runs == 0u64
-    // Oversized args (> math.sum max_arg_bytes=2048) rejected in O(1) BEFORE rate limiter or ToolBudget!
+    // Oversized args (> math.sum max_arg_bytes=2048) rejected in O(1), before ToolBudget, and they
+    // cost the client a rate-limit token like any other request.
     assert budget.remaining_calls() == 5u64
-    assert !guard.rate_guard().contains_client("client-bomb")
+    assert guard.rate_guard().contains_client("client-bomb")
 
     // SEC-08: Smaller-than-max_arg_bytes JSON nesting bomb (depth=40 > 32, len=81 <= 2048) consumes
     // a rate-limit token BEFORE O(n) JSON scanning, preventing unthrottled CPU DoS!
@@ -480,7 +481,7 @@ test "ADV-MCP-04 rejects cross-tenant invocation, missing principal, and undecla
 // 6. ADV-MCP-05: Rate-limit flood, QuotaGovernor exhaustion, and failed-handler lease refund
 // ---------------------------------------------------------------------------
 
-test "ADV-MCP-05 enforces rate limits, QuotaGovernor, and refunds linear leases on handler error" {
+test "ADV-MCP-05 enforces rate limits, QuotaGovernor, and settles linear leases on handler error" {
     let key = test_sip_key()
     // Tight burst = 2, max_clients = 2
     let guard = build_guard(key, 2u64, 2u64)?
@@ -498,27 +499,27 @@ test "ADV-MCP-05 enforces rate limits, QuotaGovernor, and refunds linear leases 
         target_url: .None,
     }
 
-    // (a) Handler fails -> BOTH CapabilityLease AND TenantLease MUST refund completely!
+    // (a) Handler fails -> it ran, so the call, its 13 argument bytes and its tenant cost stay spent
     let r_fail = try guard.dispatch_tool_governed(call_ctx, req, budget, mut gov, 100u64, |_w| {
         Result<mcp.Tool.Result, McpError>.Err(McpError.ToolExecutionFailed)
     })
     assert match r_fail { .Ok(_) => false, .Err(e) => e == .ToolExecutionFailed }
-    assert budget.remaining_calls() == 2u64
-    assert budget.remaining_bytes() == 1_024u64
+    assert budget.remaining_calls() == 1u64
+    assert budget.remaining_bytes() == 1_011u64
     assert gov.global_in_flight() == 0u64
-    let stats_after_refund = match gov.tenant_stats("acme") {
+    let stats_after_failure = match gov.tenant_stats("acme") {
         .Some(s) => s
         .None => fail McpError.InvalidConfig
     }
-    assert stats_after_refund.budget_remaining == 25u64
-    assert stats_after_refund.total_cancelled == 1u64
+    assert stats_after_failure.budget_remaining == 15u64
+    assert stats_after_failure.total_cancelled == 0u64 && stats_after_failure.total_completed == 1u64
 
     // (b) Second call succeeds (burst=2 now exhausted at t=100ns); spends 10 quota units & 1 call
     let ok = guard.dispatch_tool_governed(call_ctx, req, budget, mut gov, 100u64, |_w| {
         Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("data"))
     })?
     assert ok.quota_charged == 10u64
-    assert budget.remaining_calls() == 1u64
+    assert budget.remaining_calls() == 0u64
     assert gov.global_in_flight() == 0u64
 
     // (c) Immediate 3rd call at t=100ns exceeds rate limit burst=2 -> RateLimited
@@ -527,19 +528,15 @@ test "ADV-MCP-05 enforces rate limits, QuotaGovernor, and refunds linear leases 
     })
     assert match r_rl { .Ok(_) => false, .Err(e) => e is .RateLimited { .. } }
 
-    // (d) At t=2s, token refills, run 2nd success (20/25 quota spent), then 3rd fails QuotaExceeded
-    // (only 5 quota left < 10 cost) AND refunds ToolBudget CapabilityLease!
+    // (d) At t=3s, tokens have refilled and 20/25 quota is spent, so the next call fails
+    // QuotaExceeded (5 left < 10 cost) before its handler AND refunds the ToolBudget lease!
     let budget2 = heme.capabilities.ToolBudget.new(4u64, 4_096u64, .None)
-    let _ = guard.dispatch_tool_governed(call_ctx, req, budget2, mut gov, 2_000_000_000u64, |_w| {
-        Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok2"))
-    })?
-    assert budget2.remaining_calls() == 3u64
     let r_quota = try guard.dispatch_tool_governed(call_ctx, req, budget2, mut gov, 3_000_000_000u64, |_w| {
         Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("never"))
     })
     assert match r_quota { .Ok(_) => false, .Err(e) => e == .QuotaExceeded }
     // CapabilityLease was refunded when QuotaGovernor rejected!
-    assert budget2.remaining_calls() == 3u64
+    assert budget2.remaining_calls() == 4u64
     assert gov.global_in_flight() == 0u64
 }
 
@@ -606,7 +603,7 @@ test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and te
     let ok_ctx = build_call_ctx(key, "tape-client", "acme", "acme", false)?
     let bad_ctx = build_call_ctx(key, "tape-client", "acme", "evil", false)?
 
-    let succeeded = 0u64
+    let ran = 0u64
     let now_ns = 1_000_000_000u64
     for i in 0u64..12u64 {
         let mode = tape.pick(4u64)
@@ -624,14 +621,12 @@ test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and te
                 target_path: .Some("doc.txt"),
                 target_url: .None,
             }
-            let r = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+            let _ = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+                ran = ran + 1u64
                 Result<mcp.Tool.Result, McpError>.Ok(mcp.Tool.Result.text("ok"))
             })
-            if r.is_ok() {
-                succeeded = succeeded + 1u64
-            }
         } else if mode == 1u64 {
-            // Valid fs.read whose handler fails -> must refund BOTH leases
+            // Valid fs.read whose handler fails -> settles BOTH leases as spent
             let req = McpDispatchRequest {
                 call_id: cid,
                 tool_name: "fs.read",
@@ -640,6 +635,7 @@ test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and te
                 target_url: .None,
             }
             let _ = try guard.dispatch_tool_governed(ok_ctx, req, budget, mut gov, now_ns, |_w| {
+                ran = ran + 1u64
                 Result<mcp.Tool.Result, McpError>.Err(McpError.ToolExecutionFailed)
             })
         } else if mode == 2u64 {
@@ -672,10 +668,10 @@ test "ADV-MCP-06 property (std.Tape): McpGuard conserves leases, budgets, and te
 
         // Strict conservation invariants after EVERY step
         assert gov.global_in_flight() == 0u64
-        assert budget.remaining_calls() == max_calls - succeeded
+        assert budget.remaining_calls() == max_calls - ran
     }
-    assert succeeded <= max_calls
-    assert succeeded * 10u64 <= quota_cap
+    assert ran <= max_calls
+    assert ran * 10u64 <= quota_cap
 }
 
 // ---------------------------------------------------------------------------
