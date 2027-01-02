@@ -47,6 +47,18 @@ Project HEME adopts a **Five-Tier Verification & Performance Pyramid** enforced 
 
 ---
 
+## What Is and Isn't Done (2027-01-02)
+
+An audit found several rules above stated as mandatory but never followed. Their state now:
+
+| Rule | State |
+|---|---|
+| `--fuzz` runs in CI | **Done.** Every pull request fuzzes each property test with 300 cases, or 100 seeds for those that need native execution. |
+| `--asan` and `--tsan` on Linux | **Done.** Both run the whole workspace on every pull request. |
+| `pkg/verify` models for `platelets`, `lifecycle`, `workflow`, `coagulation` | **Only `platelets` has one.** The other three have closed-loop simulations or process-crash tests, which cover chosen histories and not all of them. |
+| `std.sim.SimHost` fault injection in integration tests | **Not done.** |
+| p99 latency, throughput and CPU cost per benchmark | **Not done.** `blood bench` reports the spread of batch averages, which hides slow individual calls. |
+
 ## Alternatives Considered
 
 ### Alternative A: Standard Unit Tests Only (Skip `pkg/verify` Model Checking & VM Determinism)
