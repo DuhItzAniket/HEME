@@ -1045,3 +1045,27 @@ test "a request finishing as a drain begins does not wake waiters while another 
     let _ = run_work(c, .Release)
     assert c.is_drained() && c.drained_flag.is_set()
 }
+
+test "a waiter that looks while the service drains and stops still hears that it drained" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    // The waiter reads the phase and is held up. Meanwhile an idle service drains and stops.
+    let at = wait_step(c, .Look)
+    c.begin_drain()?
+    c.mark_stopped()?
+    assert wait_step(c, at) == .Wait
+    assert drain_verdict(c) == .Some(true)
+}
+
+test "wait_drained that runs out of time while work is in flight returns false" {
+    let c = DrainCoordinator.new()
+    c.mark_starting()?
+    c.mark_ready()?
+    assert run_work(c, .Check)
+    c.begin_drain()?
+    provide { std.sys.Clock.Test } {
+        assert !c.wait_drained(1u64)
+    }
+    let _ = run_work(c, .Release)
+}

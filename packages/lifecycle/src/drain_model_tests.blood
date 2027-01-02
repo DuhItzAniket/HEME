@@ -4,7 +4,7 @@
 /// The callers are an owner that starts, serves and drains, a signal handler calling
 /// `request_drain`, three requests that enter and finish work again and again, one `wait_drained`
 /// waiter, and a failure at any moment. They run the real code: each step puts a real coordinator
-/// into the current state and calls the same `drain_step`, `work_step`, `drain_verdict` and
+/// into the current state and calls the same `drain_step`, `work_step`, `wait_step` and
 /// `transition_phase` that the public functions run in a loop. In every state reached, the public
 /// functions are also called once, uninterrupted, and compared with what they promise.
 ///
@@ -27,9 +27,10 @@ priv enum OwnerAt {
 
 @derive(Copy, Eq, Hash, Show)
 priv enum WaiterAt {
-    Looking
+    Looking { at: WaitStep }
     Parked
-    Answered { drained: bool }
+    /// `right` is `false` if it gave up although the drain had not failed and nothing was in flight.
+    Answered { drained: bool, right: bool }
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -96,7 +97,7 @@ priv fn read_back(s: DrainModelState, c: DrainCoordinator) -> DrainModelState {
 
 priv fn is_over(at: DrainStep) -> bool { at is .Done { .. } }
 
-priv fn step_owner(c: DrainCoordinator, owner: OwnerAt, waiter: WaiterAt) -> Option<OwnerAt> {
+priv fn step_owner(c: DrainCoordinator, owner: OwnerAt) -> Option<OwnerAt> {
     match owner {
         .Created => .Some(match try transition_phase(c, .Starting) {
             .Ok(_) => .AfterStarting { at: .CheckRequest }
@@ -112,9 +113,10 @@ priv fn step_owner(c: DrainCoordinator, owner: OwnerAt, waiter: WaiterAt) -> Opt
             let next = drain_step(c, at)
             .Some(if is_over(next) { .Ending } else { .Closing { at: next } })
         }
-        // Stops as the guide says to: once `wait_drained` has returned `true`.
+        // Stops as the guide says to, once drained. It does not know of the waiter, who may be in the
+        // middle of looking.
         .Ending => {
-            if waiter != (.Answered { drained: true }) || c.phase() != .Draining {
+            if !c.is_drained() || c.phase() != .Draining {
                 return .None
             }
             let _ = try c.mark_stopped()
@@ -133,12 +135,12 @@ impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
             owner: .Created,
             signal: .None,
             workers: [.Out, .Out, .Out],
-            waiter: .Looking,
+            waiter: .Looking { at: .Look },
         })
     }
 
     fn actions(_m: DrainModel, s: DrainModelState, mut out: Vec<DrainModelAction>) {
-        if step_owner(drain_coordinator_of(s), s.owner, s.waiter) is .Some(_) {
+        if step_owner(drain_coordinator_of(s), s.owner) is .Some(_) {
             out.push(.Owner)
         }
         if s.owner == .Serving {
@@ -152,7 +154,7 @@ impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
             out.push(if s.workers[i] == .Out { .Arrives { worker: i } } else { .Works { worker: i } })
         }
         // A parked waiter runs again only once the flag is set.
-        if s.waiter == .Looking || (s.waiter == .Parked && s.woken) {
+        if s.waiter is .Looking { .. } || (s.waiter == .Parked && s.woken) {
             out.push(.Waiter)
         }
         if !s.phase.is_terminal() {
@@ -164,7 +166,7 @@ impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
         let c = drain_coordinator_of(s)
         let next = s
         match a {
-            .Owner => { next.owner = step_owner(c, s.owner, s.waiter)? }
+            .Owner => { next.owner = step_owner(c, s.owner)? }
             .OwnerDrains => {
                 let began = (try transition_phase(c, .Draining)) is .Ok(_)
                 next.owner = if began { .Closing { at: .WakeIfIdle } } else { .Ending }
@@ -178,11 +180,12 @@ impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
             }
             .Waiter => {
                 next.waiter = match s.waiter {
-                    .Looking => match drain_verdict(c) {
-                        .Some(drained) => .Answered { drained }
-                        .None => .Parked
+                    .Looking { at } => match wait_step(c, at) {
+                        .Answer { drained } => .Answered { drained, right: drained || s.phase == .Failed || s.in_flight > 0u8 }
+                        .Wait => .Parked
+                        next_look => .Looking { at: next_look }
                     }
-                    _ => .Looking
+                    _ => .Looking { at: .Look }
                 }
             }
             .Fails => { let _ = try c.mark_failed() }
@@ -204,11 +207,11 @@ impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
         if counted != s.in_flight {
             broken.push(verify.FailureId.invariant("count", .Custom("in_flight is not the number of slots taken")))
         }
-        if s.waiter == (.Answered { drained: true }) && admitted != 0u8 {
+        if s.waiter is .Answered { drained: true, .. } && admitted != 0u8 {
             broken.push(verify.FailureId.invariant("drained", .Custom("work runs after wait_drained returned true")))
         }
-        if s.waiter == (.Answered { drained: false }) && s.phase != .Failed {
-            broken.push(verify.FailureId.invariant("drained", .Custom("wait_drained gave up on a drain that goes on")))
+        if s.waiter is .Answered { right: false, .. } {
+            broken.push(verify.FailureId.invariant("drained", .Custom("wait_drained gave up although nothing was left to wait for")))
         }
         // The flag never goes off again, so a waiter woken too early would spin.
         if s.woken && s.phase != .Failed && admitted != 0u8 {

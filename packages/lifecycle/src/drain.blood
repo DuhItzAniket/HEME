@@ -222,15 +222,43 @@ priv fn release_slot(c: DrainCoordinator) -> bool {
     }
 }
 
+/// Steps of one look by a waiter.
+@derive(Copy, Eq, Hash, Show)
+priv enum WaitStep {
+    Look
+    /// Read the count, after the phase. With both reads the other way round, or a second read of the
+    /// phase, a drain that ends in between would be taken for one that was given up.
+    Count { phase: LifecyclePhase }
+    Wait
+    Answer { drained: bool }
+}
+
+priv fn wait_step(c: DrainCoordinator, at: WaitStep) -> WaitStep {
+    match at {
+        .Look => .Count { phase: c.phase() }
+        .Count { phase } => {
+            let idle = c.in_flight() == 0u64
+            if idle && (phase == .Draining || phase == .Stopped) {
+                .Answer { drained: true }
+            } else if phase.is_terminal() {
+                .Answer { drained: false }
+            } else {
+                .Wait
+            }
+        }
+        .Wait | .Answer { .. } => at
+    }
+}
+
 /// What a waiter learns when it looks: `.Some(true)` once drained, `.Some(false)` if the
 /// coordinator ended with work still in flight, `.None` while it must keep waiting.
 priv fn drain_verdict(c: DrainCoordinator) -> Option<bool> {
-    if c.is_drained() {
-        .Some(true)
-    } else if c.phase().is_terminal() {
-        .Some(false)
-    } else {
-        .None
+    loop (at: WaitStep = .Look) {
+        match wait_step(c, at) {
+            .Answer { drained } => break .Some(drained)
+            .Wait => break .None
+            next => continue(next)
+        }
     }
 }
 
@@ -393,20 +421,15 @@ pub fn DrainCoordinator.wait_drained_clock(
     poll_step_ns: u64,
 ) needs { std.sys.Clock } fails { LifecycleError } {
     let start = std.sys.Clock.now()
-    if c.is_drained() {
-        return
-    }
-    if c.phase().is_terminal() {
-        fail LifecycleError.DrainTimeout { stage: stage.clone(), elapsed_ms: 0u64 }
-    }
     let step = if poll_step_ns == 0u64 { 1_000_000u64 } else { poll_step_ns }
     let deadline = heme.core.deadline_at(start, timeout_ns)
     loop {
-        if c.is_drained() {
+        let verdict = drain_verdict(c)
+        if verdict == .Some(true) {
             return
         }
         let now = std.sys.Clock.now()
-        if c.phase().is_terminal() || heme.core.is_expired(now, deadline) {
+        if verdict == .Some(false) || heme.core.is_expired(now, deadline) {
             let elapsed_ms = heme.core.elapsed_ns(start, now) / 1_000_000u64
             fail LifecycleError.DrainTimeout { stage: stage.clone(), elapsed_ms }
         }
