@@ -83,5 +83,15 @@ blood bench --samples 20 --warmup-ms 100 --min-ms 100 --json
 blood bench benchmarks/phase6_bench/src/bench.blood --samples 3 --warmup-ms 10 --min-ms 10
 ```
 
-## Planned Suites (Future)
-- End-to-end multi-threaded service contention throughput / p95 / p99 latency benchmarks (`heme.capillary` + `pkg/http` pipeline) and automated `--release` ELF / freestanding `wasm32-wasip1` size regression tracking.
+## Load benchmark (`benchmarks/load`, `namespace heme.load_bench`)
+
+A program, not a `blood bench` suite, because it needs threads, sockets and a real clock. It measures p50 to p99.9, throughput and CPU time of a shared circuit breaker, bulkhead, tool budget, event bus and outbound client at 1, 2, 4 and 8 threads, and of `heme.capillary` over loopback HTTP, each beside plain Blood.
+
+```bash
+blood build --release heme.load_bench.main -o target/load   # --dev with Clang 23.1.0..=23.1.6
+./target/load --quick                                        # about 3 seconds, smoke test
+./target/load                                                # about 50 seconds
+python tools/measure_startup.py "target/hello_heme" "target/http_service --serve 0"
+```
+
+It exits with a code other than 0 if anything was lost or failed. Set `BLOOD_THREADS=8` on machines with fewer CPUs. What the columns mean: [BENCHMARK_METHODOLOGY.md](../docs/performance/BENCHMARK_METHODOLOGY.md#3-the-load-benchmark).

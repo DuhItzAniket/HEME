@@ -1,0 +1,352 @@
+/// The shared objects under test, each beside plain Blood doing the same job without HEME.
+namespace heme.load_bench
+
+/// A shared object and the work done with it in one operation.
+@derive(Copy, Eq, Show)
+pub enum Subject {
+    Breaker
+    Bulkhead
+    ToolBudget
+    Bus
+    Vascular
+}
+
+pub const SUBJECTS: [Subject; 5] = [.Breaker, .Bulkhead, .ToolBudget, .Bus, .Vascular]
+
+pub fn Subject.label(s: Subject, heme: bool) -> str {
+    match s {
+        .Breaker => if heme { "circuit breaker in a Mutex" } else { "counter in a Mutex" }
+        .Bulkhead => if heme { "bulkhead" } else { "Channel of permits" }
+        .ToolBudget => if heme { "tool budget" } else { "two Atomic counters" }
+        .Bus => if heme { "event bus, 1 subscriber" } else { "Channel" }
+        .Vascular => if heme { "vascular handle, in-memory transport" } else { "the transport alone" }
+    }
+}
+
+/// A run and what was wrong with it.
+pub struct Checked {
+    pub measured: Measured
+    pub problems: Vec<str>
+}
+
+priv fn checked(move m: Measured) -> Checked {
+    let problems: Vec<str> = []
+    if m.failures > 0u64 {
+        let n = m.failures
+        let all = m.all_ops
+        problems.push("$n of $all operations failed")
+    }
+    if m.timed_ops == 0u64 {
+        problems.push("nothing was measured")
+    }
+    if !m.overlapped {
+        problems.push("the threads did not run at the same time")
+    }
+    Checked { measured: move m, problems: move problems }
+}
+
+priv fn expect(mut c: Checked, what: str, got: u64, want: u64) {
+    if got != want {
+        c.problems.push("$what: got $got, want $want")
+    }
+}
+
+/// A fixed key: nothing hostile reaches these tables, and runs stay comparable.
+pub fn fixed_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x12u8, 0x23u8, 0x34u8, 0x45u8, 0x56u8, 0x67u8, 0x78u8, 0x89u8,
+        0x9Au8, 0xABu8, 0xBCu8, 0xCDu8, 0xDEu8, 0xEFu8, 0xF0u8, 0x01u8,
+    ])
+}
+
+/// Runs one subject, or its plain counterpart, and checks the object afterwards.
+pub fn run_subject(s: Subject, heme: bool, threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.sys.Clock, std.tasks.Tasks } fails { SetupFailed } requires threads > 0u64 {
+    match s {
+        .Breaker => if heme { run_breaker(threads, batch, window_ns)? } else { run_mutex(threads, batch, window_ns) }
+        .Bulkhead => if heme { run_bulkhead(threads, batch, window_ns)? } else { run_permits(threads, batch, window_ns) }
+        .ToolBudget => if heme { run_budget(threads, batch, window_ns) } else { run_atomics(threads, batch, window_ns) }
+        .Bus => if heme { run_bus(threads, batch, window_ns)? } else { run_channel(threads, batch, window_ns) }
+        .Vascular => if heme { run_vascular(threads, batch, window_ns)? } else { run_transport(threads, batch, window_ns) }
+    }
+}
+
+/// An object under test could not be built.
+@derive(Eq, Show)
+pub struct SetupFailed { pub what: str }
+
+/// Permits of the bulkhead and its counterpart. With at most this many threads none is refused.
+pub const PERMITS: u64 = 8u64
+
+/// `allow`, then `record_success`, each under the lock, as a caller does around its call.
+priv fn run_breaker(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.sys.Clock, std.tasks.Tasks } fails { SetupFailed } requires threads > 0u64 {
+    let now = std.sys.Clock.now()
+    let built = match move (try heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {})) {
+        .Ok(b) => b
+        .Err(e) => fail SetupFailed { what: "breaker: $e" }
+    }
+    let shared = std.sync.Mutex.new<heme.platelets.CircuitBreaker>(move built)
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        let admitted = std.sync.Mutex.with(shared) { mut cb => try cb.allow(now) }
+        match move admitted {
+            .Ok((ticket, _)) => {
+                let _ = std.sync.Mutex.with(shared) { mut cb => cb.record_success(move ticket, now) }
+                true
+            }
+            .Err(_) => false
+        }
+    }))
+    let st = std.sync.Mutex.into_inner(move shared).stats()
+    let c = checked(collect(batch, parts))
+    if st.state != .Closed {
+        c.problems.push("breaker did not stay closed")
+    }
+    expect(mut c, "breaker refusals", st.total_rejected, 0u64)
+    expect(mut c, "breaker failures", st.window_failures, 0u64)
+    c
+}
+
+/// The same two lock round trips around a plain counter.
+priv fn run_mutex(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let shared = std.sync.Mutex.new<u64>(0u64)
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        let seen = std.sync.Mutex.with<u64, u64>(shared) { mut n => n }
+        std.sync.Mutex.with<u64, ()>(shared) { mut n => n = n + 1u64 }
+        seen < std.u64.MAX
+    }))
+    let count = std.sync.Mutex.into_inner(move shared)
+    let c = checked(collect(batch, parts))
+    let want = c.measured.all_ops
+    expect(mut c, "counter", count, want)
+    c
+}
+
+/// `try_acquire`, then `release`.
+priv fn run_bulkhead(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } fails { SetupFailed } requires threads > 0u64 {
+    let owner = match move (try heme.platelets.Bulkhead.new(PERMITS)) {
+        .Ok(b) => b
+        .Err(e) => fail SetupFailed { what: "bulkhead: $e" }
+    }
+    let bh = owner.handle()
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        match move (try bh.try_acquire()) {
+            .Ok(permit) => {
+                bh.release(move permit)
+                true
+            }
+            .Err(_) => false
+        }
+    }))
+    let c = checked(collect(batch, parts))
+    expect(mut c, "bulkhead permits left", owner.available(), PERMITS)
+    expect(mut c, "bulkhead permits in use", owner.in_flight(), 0u64)
+    expect(mut c, "bulkhead refusals", owner.rejected(), 0u64)
+    heme.platelets.Bulkhead.close(move owner)
+    c
+}
+
+/// Permits as items of a bounded channel.
+priv fn run_permits(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let slots = std.sync.Channel.new<()>(PERMITS)
+    for _i in 0u64..PERMITS {
+        let _ = slots.try_send(())
+    }
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        if slots.try_recv() is .Ok(_) { slots.try_send(()) is .Ok(_) } else { false }
+    }))
+    let left = 0u64
+    while slots.try_recv() is .Ok(_) { left = left + 1u64 }
+    std.sync.Channel.release(move slots)
+    let c = checked(collect(batch, parts))
+    expect(mut c, "channel permits left", left, PERMITS)
+    c
+}
+
+priv const BUDGET_CALLS: u64 = 1_000_000u64
+priv const BUDGET_BYTES: u64 = 1_000_000_000u64
+priv const LEASE_BYTES: u64 = 64u64
+
+/// `acquire_lease`, then `release`, which gives the whole lease back.
+priv fn run_budget(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let budget = heme.capabilities.ToolBudget.new(BUDGET_CALLS, BUDGET_BYTES, .None)
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        match move (try budget.acquire_lease(1u64, LEASE_BYTES, 0i64)) {
+            .Ok(lease) => {
+                heme.capabilities.CapabilityLease.release(move lease, budget)
+                true
+            }
+            .Err(_) => false
+        }
+    }))
+    let c = checked(collect(batch, parts))
+    expect(mut c, "budget calls left", budget.remaining_calls(), BUDGET_CALLS)
+    expect(mut c, "budget bytes left", budget.remaining_bytes(), BUDGET_BYTES)
+    c
+}
+
+/// Takes from two counters and gives back. Unlike the budget it does not check for zero.
+priv fn run_atomics(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let calls = std.sync.Atomic.new<u64>(BUDGET_CALLS)
+    let bytes = std.sync.Atomic.new<u64>(BUDGET_BYTES)
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        let had = calls.fetch_sub(1u64, .AcqRel)
+        let _ = bytes.fetch_sub(LEASE_BYTES, .AcqRel)
+        let _ = bytes.fetch_add(LEASE_BYTES, .AcqRel)
+        let _ = calls.fetch_add(1u64, .AcqRel)
+        had > 0u64
+    }))
+    let c = checked(collect(batch, parts))
+    expect(mut c, "calls left", calls.load(.Acquire), BUDGET_CALLS)
+    expect(mut c, "bytes left", bytes.load(.Acquire), BUDGET_BYTES)
+    c
+}
+
+priv const QUEUE: u64 = 256u64
+
+/// `publish` to one subscriber, then `try_recv`. Every thread publishes before it takes, so there
+/// is always an event to take.
+priv fn run_bus(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } fails { SetupFailed } requires threads > 0u64 {
+    let bus = match move (try heme.cytokine.TopicBus.new<u64>("load.events", heme.cytokine.TopicConfig { subscriber_capacity: QUEUE })) {
+        .Ok(b) => b
+        .Err(e) => fail SetupFailed { what: "bus: $e" }
+    }
+    defer heme.cytokine.TopicBus.close(move bus)
+    let sub = match move (try bus.subscribe()) {
+        .Ok(s) => s
+        .Err(e) => fail SetupFailed { what: "subscription: $e" }
+    }
+    defer heme.cytokine.Subscription.close(move sub)
+    let tx = bus.handle()
+    let rx = sub.handle()
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        let sent = match try tx.publish(7u64, 0u64) {
+            .Ok(r) => r.delivered == 1u64
+            .Err(_) => false
+        }
+        sent && (try rx.try_recv()) is .Ok(.Some(_))
+    }))
+    let st = bus.stats()
+    let c = checked(collect(batch, parts))
+    let want = c.measured.all_ops
+    expect(mut c, "events published", st.total_published, want)
+    expect(mut c, "events delivered", st.total_delivered, want)
+    expect(mut c, "events dropped", st.total_dropped, 0u64)
+    expect(mut c, "events left over", sub.buffered(), 0u64)
+    c
+}
+
+priv fn run_channel(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let ch = std.sync.Channel.new<u64>(QUEUE)
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        if ch.try_send(7u64) is .Ok(_) { ch.try_recv() is .Ok(_) } else { false }
+    }))
+    let left = 0u64
+    while ch.try_recv() is .Ok(_) { left = left + 1u64 }
+    std.sync.Channel.release(move ch)
+    let c = checked(collect(batch, parts))
+    expect(mut c, "items left over", left, 0u64)
+    c
+}
+
+/// The transport of both vascular rows: no I/O, just a small answer.
+priv fn answer_from_memory(url: str) -> heme.vascular.TransportOutput {
+    let status: u16 = if url.len().black_box() == 0u64 { 500u16 } else { 200u16 }
+    heme.vascular.TransportOutput { status, body: std.bytes.of_str("{\"ok\":true}") }
+}
+
+priv fn build_limiter() -> heme.t_reg.AimdLimiter fails { SetupFailed } {
+    let backoff = match try heme.core.BasisPoints.new(5_000u64) {
+        .Ok(b) => b
+        .Err(e) => fail SetupFailed { what: "ratio: $e" }
+    }
+    match move (try heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig {
+        // Never below the number of threads: a slow moment must not turn into refused calls.
+        min_limit: 16u64,
+        initial_limit: 64u64,
+        max_limit: 64u64,
+        backoff_bps: backoff,
+        rtt_threshold_ns: 10_000_000_000u64,
+    })) {
+        .Ok(l) => l
+        .Err(e) => fail SetupFailed { what: "limiter: $e" }
+    }
+}
+
+priv fn build_scope() -> heme.capabilities.NetScope fails { SetupFailed } {
+    match move (try heme.capabilities.NetScope.https_only(["api.example.com"])) {
+        .Ok(n) => n
+        .Err(e) => fail SetupFailed { what: "net scope: $e" }
+    }
+}
+
+priv fn build_client(now: u64) -> heme.vascular.VascularClient fails { SetupFailed } {
+    let key = fixed_key()
+    let breakers = match move (try heme.platelets.BreakerRegistry.new(key, heme.platelets.BreakerConfig {}, 16u64)) {
+        .Ok(b) => b
+        .Err(e) => fail SetupFailed { what: "breakers: $e" }
+    }
+    match move (try heme.vascular.VascularClient.new(
+        heme.vascular.VascularConfig {},
+        build_scope()?,
+        heme.chemokine.EndpointRegistry.with_defaults(key),
+        move breakers,
+        build_limiter()?,
+        heme.coagulation.CascadeCoordinator.with_defaults(now),
+    )) {
+        .Ok(c) => c
+        .Err(e) => fail SetupFailed { what: "vascular: $e" }
+    }
+}
+
+/// A whole outbound call on two endpoints, except that the transport answers from memory.
+priv fn run_vascular(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.sys.Clock, std.tasks.Tasks } fails { SetupFailed } requires threads > 0u64 {
+    let owner = build_client(std.sys.Clock.now())?
+    let client = owner.handle()
+    let registered = try {
+        client.register_endpoint("a", "https://api.example.com/a", "z1", 100u64)?
+        client.register_endpoint("b", "https://api.example.com/b", "z1", 100u64)?
+    }
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || {
+        let req = heme.vascular.OutboundRequest.get("/v1/orders")
+        match try client.execute_with_transport(req, .None, .None, .None, |_ep, url, _hs, _b, _t| .Ok(answer_from_memory(url))) {
+            .Ok(res) => res.is_ok()
+            .Err(_) => false
+        }
+    }))
+    let st = heme.vascular.VascularClient.close(move owner)
+    if registered is .Err(e) {
+        fail SetupFailed { what: "endpoints: $e" }
+    }
+    let c = checked(collect(batch, parts))
+    let want = c.measured.all_ops
+    expect(mut c, "client calls", st.total_requests, want)
+    expect(mut c, "client successes", st.total_succeeded, want)
+    expect(mut c, "client calls in flight", st.in_flight, 0u64)
+    c
+}
+
+priv fn run_transport(threads: u64, batch: u64, window_ns: u64) -> Checked
+    needs { std.tasks.Tasks } requires threads > 0u64 {
+    let url = "https://api.example.com/a/v1/orders"
+    let start = std.sync.Barrier.new(threads)
+    let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, batch, window_ns, || answer_from_memory(url).status == 200u16))
+    checked(collect(batch, parts))
+}
