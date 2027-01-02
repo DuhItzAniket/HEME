@@ -80,6 +80,9 @@ pub fn inventory_client(port: u16, now_ns: u64) -> heme.vascular.VascularClient 
 
 /// Reserves stock for `order`, carrying the deadline, correlation ID and baggage of `ctx`.
 /// Returns the upstream status and body, or the failure in HEME's common error type.
+///
+/// The client is locked for the whole call because it takes the call mutably, so calls to the
+/// inventory go out one at a time, however many orders are in progress.
 pub fn reserve(
     client: std.sync.Shared<std.sync.Mutex<heme.vascular.VascularClient>>,
     ctx: heme.plasma.RequestContext,
