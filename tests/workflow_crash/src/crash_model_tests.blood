@@ -10,8 +10,9 @@
 /// and is retried) and `c`, and completes. In some scenarios `c` is refused; then, or after `stop`,
 /// it rolls back. Each effect and each undo checks for itself that it was allowed to run.
 ///
-/// Bounds: this saga, `MODEL_TROUBLES` crashes or outages in any order, one process at a time. A
-/// crash keeps any prefix of the events being written, as the `JournalWriter` contract allows. It
+/// Bounds: this saga, `MODEL_TROUBLES` crashes or outages in any order, one process at a time. One
+/// life has at most one outage and then one crash. Either keeps any prefix of the events being
+/// written, as the `JournalWriter` contract allows: a store may report a failure and have them. It
 /// lives here and not in `packages/workflow` because that package is tested on the VM, which has no
 /// layers with state.
 namespace heme.workflow_crash
@@ -56,6 +57,8 @@ priv struct Life {
     /// How many events of the write at `crash_at` are stored.
     pub kept: u64 = 0
     pub outage_at: u64 = 0
+    /// How many events of the write at `outage_at` are stored although it reports a failure.
+    pub outage_kept: u64 = 0
 }
 
 /// Everything outside the process.
@@ -63,9 +66,11 @@ priv struct World {
     pub scenario: Scenario
     pub life: Life
     pub stored: Vec<heme.workflow.JournalEvent>
-    pub writes: u64
-    pub longest_write: u64
+    /// How many events each write of this life had.
+    pub writes: Vec<u64>
     pub dead: bool
+    /// The store kept events of a write that it reported as failed.
+    pub lost_answer: bool
     pub stands: [bool; 3]
     pub undo_failed_once: bool
     pub broke: str
@@ -97,21 +102,27 @@ priv fn write_events(mut w: World, commit: heme.workflow.JournalCommit) -> Resul
         return .Err(down)
     }
     if commit.expected_len() != w.stored.len() {
-        w.blame("the only writer got its own stored length wrong")
+        if !w.lost_answer {
+            w.blame("the only writer got its own stored length wrong")
+        }
         return .Err(.JournalConflict { expected_len: commit.expected_len(), actual_len: w.stored.len() })
     }
     let events = commit.events()
-    w.writes = w.writes + 1u64
-    w.longest_write = std.num.max(w.longest_write, events.len())
-    if w.writes == w.life.outage_at {
-        return .Err(down)
+    w.writes.push(events.len())
+    let refused = w.writes.len() == w.life.outage_at
+    w.dead = w.writes.len() == w.life.crash_at
+    let kept = if refused {
+        std.num.min(w.life.outage_kept, events.len())
+    } else if w.dead {
+        std.num.min(w.life.kept, events.len())
+    } else {
+        events.len()
     }
-    w.dead = w.writes == w.life.crash_at
-    let kept = if w.dead { std.num.min(w.life.kept, events.len()) } else { events.len() }
+    w.lost_answer = w.lost_answer || (refused && kept > 0u64)
     for i in 0u64..kept {
         w.stored.push(events[i].clone())
     }
-    if w.dead { .Err(down) } else { .Ok(w.stored.len()) }
+    if refused || w.dead { .Err(down) } else { .Ok(w.stored.len()) }
 }
 
 @derive(Copy, Eq, Show)
@@ -387,8 +398,8 @@ priv fn write_journal(events: [heme.workflow.JournalEvent]) -> str {
 /// What one life did.
 priv struct Lived {
     pub next: CrashModelState
-    pub writes: u64
-    pub longest_write: u64
+    /// How many events each write had.
+    pub writes: Vec<u64>
 }
 
 /// Runs one life of the process from state `s`.
@@ -401,9 +412,9 @@ priv fn live(s: CrashModelState, life: Life) -> Option<Lived> {
         scenario: s.scenario,
         life,
         stored: before.clone(),
-        writes: 0u64,
-        longest_write: 0u64,
+        writes: [],
         dead: false,
+        lost_answer: false,
         stands: s.stands,
         undo_failed_once: s.undo_failed_once,
         broke: "",
@@ -412,21 +423,28 @@ priv fn live(s: CrashModelState, life: Life) -> Option<Lived> {
     let end: Result<LifeEnd, heme.workflow.WorkflowError> = provide { MortalJournal(world) } { try saga(world, life.go) }
     .Some(std.sync.Shared.with_mutex<World, Lived>(world, |mut w: World| {
         judge_life(mut w, end, before.len())
-        let troubled = life.crash_at != 0u64 || life.outage_at != 0u64
+        let troubles: u8 = (if life.crash_at != 0u64 { 1u8 } else { 0u8 }) + if life.outage_at != 0u64 { 1u8 } else { 0u8 }
         Lived {
             next: CrashModelState {
                 scenario: s.scenario,
                 journal: write_journal(w.stored),
                 stands: w.stands,
                 undo_failed_once: w.undo_failed_once,
-                troubles_left: if troubled { s.troubles_left - 1u8 } else { s.troubles_left },
+                troubles_left: s.troubles_left - troubles,
                 reported: s.reported || end is .Ok(.Ended { .. }),
                 broke: w.broke.clone(),
             },
-            writes: w.writes,
-            longest_write: w.longest_write,
+            writes: w.writes.clone(),
         }
     }))
+}
+
+/// How many events each write of this life has.
+priv fn writes_of(s: CrashModelState, life: Life) -> Vec<u64> {
+    match live(s, life) {
+        .Some(l) => l.writes
+        .None => []
+    }
 }
 
 /// Compares what the caller was told, what is stored and what stands in the outside world.
@@ -435,7 +453,9 @@ priv fn judge_life(mut w: World, end: Result<LifeEnd, heme.workflow.WorkflowErro
         .Ok(.Ended { status }) => status
         .Ok(.Unfinished) => return
         .Err(err) => {
-            if !w.dead || !(err is .JournalUnavailable { .. }) {
+            // After a lost answer the run no longer knows what is stored, and must be loaded again.
+            let expected = (w.dead && err is .JournalUnavailable { .. }) || (w.lost_answer && err is .JournalConflict { .. })
+            if !expected {
                 w.blame("a life failed with ${err.code()}")
             }
             return
@@ -449,7 +469,7 @@ priv fn judge_life(mut w: World, end: Result<LifeEnd, heme.workflow.WorkflowErro
     if stored_status != .Some(status) {
         w.blame("an outcome was reported before it was stored")
     }
-    if stored_before == n && w.writes != 0u64 {
+    if stored_before == n && !w.writes.is_empty() {
         w.blame("a finished workflow was written to")
     }
     let (a, b, c) = (w.stands[0u64], w.stands[1u64], w.stands[2u64])
@@ -491,15 +511,22 @@ impl verify.Model<CrashModelState, Life> for CrashModel {
             if s.troubles_left == 0u8 {
                 continue
             }
-            // A first, untroubled life says how many writes there are to interrupt.
-            let (writes, longest) = match live(s, Life { go }) {
-                .Some(l) => (l.writes, l.longest_write)
-                .None => (0u64, 0u64)
-            }
-            for at in 1u64..writes + 1u64 {
-                out.push(Life { go, outage_at: at })
-                for kept in 0u64..longest + 1u64 {
+            // A first, untroubled life says which writes there are to interrupt.
+            let writes = writes_of(s, Life { go })
+            for at in 1u64..writes.len() + 1u64 {
+                for kept in 0u64..writes[at - 1u64] + 1u64 {
                     out.push(Life { go, crash_at: at, kept })
+                    out.push(Life { go, outage_at: at, outage_kept: kept })
+                }
+                if s.troubles_left == 1u8 {
+                    continue
+                }
+                // The process rides out the outage, and dies later in the same life.
+                let later = writes_of(s, Life { go, outage_at: at })
+                for crash_at in at + 1u64..later.len() + 1u64 {
+                    for kept in 0u64..later[crash_at - 1u64] + 1u64 {
+                        out.push(Life { go, crash_at, kept, outage_at: at })
+                    }
                 }
             }
         }
@@ -553,6 +580,8 @@ priv fn explain_crashes(found: verify.Proof<Life>) needs { std.test.Asserts } {
     }
 }
 
+// Takes under a second natively, but far longer with `--guard` or a sanitizer on a slow machine.
+@timeout(ms: 180_000)
 test "model: whenever the process dies, the saga ends complete or undone, and nothing stored runs again" {
     let sp = verify.spec<CrashModel, CrashModelState, Life>(CrashModel {})
     let found = sp.try_explore(.{ name: "saga", max_states: .Some(50_000u64) })
