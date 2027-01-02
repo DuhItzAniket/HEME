@@ -741,7 +741,7 @@ test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero 
 
     // AIMD concurrency cap = 1
     let bp = heme.core.BasisPoints.new(8_000u64)?
-    let aimd = heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(1u64, 1u64, 4u64, bp, 10_000u64)?)?
+    let aimd = heme.t_reg.AimdLimiter.with_id(heme.t_reg.AimdConfig.new(1u64, 1u64, 4u64, bp, 10_000u64)?, 1u64)?
 
     // Invalid workflow_id after lease acquisition MUST cancel lease automatically (in_flight stays 0!)
     let bad_aimd_start = try {
@@ -783,7 +783,7 @@ test "saga_runner integrates heme.t_reg AimdLimiter and QuotaGovernor with zero 
     assert comp_ok && aimd.in_flight() == 0u64
 
     // QuotaGovernor tenant isolation & rollback on invalid workflow ID
-    let gov = heme.t_reg.QuotaGovernor.new(key, 4u64, 4u64)?
+    let gov = heme.t_reg.QuotaGovernor.with_id(key, 4u64, 4u64, 2u64)?
     gov.register_tenant("tenant-x", heme.t_reg.TenantPolicy.new(1u64, 50u64)?)?
 
     let bad_q_start = try {
