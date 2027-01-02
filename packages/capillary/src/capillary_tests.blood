@@ -2,6 +2,8 @@
 /// `http.call_req` and `http.call_raw`, zero listening ports, zero wall-clock `sleep()`).
 namespace heme.capillary
 
+priv const TEST_PEER: str = "192.0.2.10"
+
 priv fn cap_sip_key() -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes([
         0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
@@ -20,7 +22,6 @@ priv fn make_test_gate(
     heme.capabilities.CapError,
     heme.chemokine.ChemokineError,
     heme.t_reg.TregError,
-    heme.platelets.PlateletError,
 } {
     let key = cap_sip_key()
     let rl = heme.neutrophil.BoundaryRateGuard.per_second(key, 2u64, burst, 64u64)?
@@ -56,14 +57,14 @@ priv fn make_test_gate(
     let lcfg = heme.t_reg.AimdConfig.new(1u64, 8u64, 32u64, backoff, 50_000_000u64)?
     let limiter = heme.t_reg.AimdLimiter.new(lcfg)?
 
-    let breaker = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+    let breaker_cfg = heme.platelets.BreakerConfig {
         window_size: 8u64,
         min_calls: 2u64,
         failure_rate_bps: 5_000u64,
         open_duration_ns: 10_000_000_000u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }
 
     let cfg = CapillaryConfig {
         sip_key: key,
@@ -86,7 +87,7 @@ priv fn make_test_gate(
         move net_scope,
         move eps,
         move limiter,
-        move breaker,
+        breaker_cfg,
         heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
     )?
 }
@@ -123,7 +124,7 @@ priv layer TestCapillaryApp(
         let now_ns = std.sys.Clock.now()
         let pre_res: Result<ExtractedContext, CapillaryError> = std.sync.Shared.with_mutex<CapillaryGate, Result<ExtractedContext, CapillaryError>>(store, |mut g: CapillaryGate| -> Result<ExtractedContext, CapillaryError> {
             try {
-                .Ok(g.preflight_http(req, now_ns, true)?)
+                .Ok(g.preflight_http(req, TEST_PEER, now_ns, true)?)
             } catch {
                 e => .Err(e)
             }
@@ -421,19 +422,22 @@ test "regression CORE-04/CORE-22/CORE-D4/BB-05: Recovering canary distribution, 
         .Some(ep) => assert ep.active_requests == 0u64
         .None => assert false
     }
-    // Second failure trips breaker (min_calls = 2, failure_rate_bps = 5_000)
-    let d_guard2 = gate2.begin_dispatch(.Normal, 1_020u64)?
-    let _ = gate2.finish_dispatch(move d_guard2, false, 5_000_000u64, 1_030u64)
-    assert gate2.breaker.stats().state == .Open
-    let open_blocked = try {
-        let g3 = gate2.begin_dispatch(.Normal, 1_040u64)?
-        gate2.cancel_dispatch(move g3)
-        false
-    } catch {
-        CapillaryError.ServiceUnavailable { code, .. } => code == "PLT_CIRCUIT_OPEN"
-        _ => ?
+    // Two failures open that endpoint's breaker (min_calls = 2, failure_rate_bps = 5_000). Before
+    // EDGE-01 the gate had one breaker, so this took the healthy endpoint down too.
+    for _ in 0u64..8u64 {
+        if gate2.breaker_state(ep_id, 1_030u64) == .Some(.Open) {
+            break
+        }
+        let g = gate2.begin_dispatch(.Normal, 1_020u64)?
+        let failed = g.upstream_str() == ep_id.as_str()
+        let _ = gate2.finish_dispatch(move g, !failed, 5_000_000u64, 1_030u64)
     }
-    assert open_blocked
+    assert gate2.breaker_state(ep_id, 1_030u64) == .Some(.Open)
+    for _ in 0u64..20u64 {
+        let g = gate2.begin_dispatch(.Normal, 1_040u64)?
+        assert g.upstream_str() != ep_id.as_str()
+        gate2.cancel_dispatch(move g)
+    }
 
     // 3. CORE-22: case-insensitive X-Priority, comma-split X-Role, and distinct BulkheadClosed code
     assert parse_priority_header(.Some("CRITICAL")) == .Critical
