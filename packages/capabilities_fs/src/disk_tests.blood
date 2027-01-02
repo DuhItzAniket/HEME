@@ -76,3 +76,63 @@ test "read_text_verified and verify_on_disk refuse links and oversized files ove
         }
     }
 }
+
+/// A tenant who replaces a file in the jail right after it was checked: with a link out of the jail,
+/// or with a file that reports a small size and keeps growing.
+priv layer SwapAfterCheck(grows: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let at = std.sys.Fs.resolve(path)?
+        if path == "/srv/app/up/a.txt" {
+            std.sys.Fs.remove(path)?
+            if grows {
+                std.sys.Fs.write(path, std.bytes.of_str(std.text.repeat("x", 4_096u64)))?
+            } else {
+                std.sys.Fs.symlink("/etc/passwd", path)?
+            }
+        }
+        at
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let seen = std.sys.Fs.stat(path)?
+        seen.len = 5u64
+        seen
+    }
+    /// What reading all of an endless file comes to.
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if grows { fail std.sys.io_of(std.os.ENOMEM, path) } else { std.sys.Fs.read_text(path)? }
+    }
+    ..
+}
+
+test "a file swapped after the check is not followed out of the jail" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/app/up")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root"))?
+        std.sys.Fs.write("/srv/app/up/a.txt", std.bytes.of_str("hello"))?
+        let sp = heme.capabilities.FsScope.read_only("/srv/app", 64u64)?.resolve_read("up/a.txt")?
+        let got = provide { SwapAfterCheck(false) } {
+            try { Option<str>.Some(read_text_verified(sp)?) } catch { std.sys.IoError { .. } => Option<str>.None, _ => ? }
+        }
+        assert got == .None
+    }
+}
+
+test "read_text_verified never reads past the scope's limit, whatever size was reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/srv/app/up")?
+        std.sys.Fs.write("/srv/app/up/a.txt", std.bytes.of_str("hello"))?
+        let scope = heme.capabilities.FsScope.read_only("/srv/app", 64u64)?
+        let sp = scope.resolve_read("up/a.txt")?
+        let over = provide { SwapAfterCheck(true) } {
+            try {
+                let _ = read_text_verified(sp)?
+                false
+            } catch {
+                heme.capabilities.CapError.BudgetExhausted { resource } => resource == "file_bytes"
+                _ => ?
+            }
+        }
+        assert over
+    }
+}

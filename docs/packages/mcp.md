@@ -291,6 +291,7 @@ Per [THREAT_MODEL_AUTH_MCP.md](../security/THREAT_MODEL_AUTH_MCP.md) §4:
 ## 11. Compatibility
 
 - **Blood Compiler:** Checked on `blood 0.0.28 (#905363dd)`, Windows x86-64: `0` check errors, `0` lint findings, `31/31` tests on the auto and native engines. Tests that use `heme.capabilities.ToolBudget`'s atomics need the native engine.
+- **A guard runs one call at a time.** `dispatch_tool` and `dispatch_tool_governed` borrow the guard until the handler returns. Behind one lock for several clients, a client that calls a slow tool makes all others wait. Give every session its own `McpGuard`, or hold the lock for `authorize_and_validate` only, run the handler outside it, and account for the call with `ToolBudget.acquire_lease`, `commit_and_refund` and `charge_overrun` yourself.
 - **MCP:** behaviour checked against the `2025-11-25` specification (tools, annotations, error handling, tool names).
 - **Since 0.1.0**, callers must account for:
   - `McpGuardConfig.input_limits` and `max_message_bytes` are gone; nothing ever read them.

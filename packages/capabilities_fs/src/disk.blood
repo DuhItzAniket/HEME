@@ -8,13 +8,16 @@
 /// including a directory that `subscope` narrowed into.
 ///
 /// Limits, all from using only the portable `std.sys.Fs` service:
-/// - The check and the open are two steps. Someone who can swap directory entries inside the jail
-///   between them can still win the race. Only `O_NOFOLLOW`-style descriptor traversal closes that.
+/// - The check and the open are two steps. `read_text_verified` refuses to open a link that replaced
+///   the file itself in between, but someone who can swap a directory above it can still win the
+///   race. Only `O_NOFOLLOW`-style descriptor traversal of every component closes that.
 /// - `std.sys.Fs.resolve` returns the caller's spelling, not the stored one, so case variants and
 ///   Windows 8.3 short names are not detected here. They cannot leave the jail; policy rules handle
 ///   them in `heme.immune`.
 /// - Hard links are not links as far as path resolution is concerned.
 namespace heme.capabilities_fs
+
+priv const READ_CHUNK_BYTES: u64 = 65_536u64
 
 /// Resolves the policy root and `p` and requires that no component between them is a link. Call it
 /// immediately before opening or creating the file.
@@ -29,17 +32,29 @@ pub fn verify_on_disk(p: heme.capabilities.SafePath) needs { std.sys.Fs } fails 
 }
 
 /// Reads `p` as UTF-8 text after `verify_on_disk`, enforcing the scope's `max_file_bytes`.
-/// Fails `heme.capabilities.CapError.BudgetExhausted` for a larger file.
+/// Fails `heme.capabilities.CapError.BudgetExhausted` for a larger file, also for one that grows
+/// while it is read, and `InvalidPath` for anything but a regular file: a pipe or device in the jail
+/// would otherwise block the caller or never end.
 pub fn read_text_verified(
     p: heme.capabilities.SafePath,
 ) -> str needs { std.sys.Fs } fails { heme.capabilities.CapError, std.sys.IoError, std.Malformed } {
     verify_on_disk(p)?
-    if std.sys.Fs.stat(p.as_str().to_owned())?.len > p.max_file_bytes() {
-        fail heme.capabilities.CapError.BudgetExhausted { resource: "file_bytes" }
+    // From here on only the open file counts, not what its name refers to.
+    let fd = std.sys.Fs.open(p.as_str().to_owned(), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File {
+        fail heme.capabilities.CapError.InvalidPath { reason: "not a regular file" }
     }
-    let text = std.sys.Fs.read_text(p.as_str().to_owned())?
-    if text.len() > p.max_file_bytes() {
-        fail heme.capabilities.CapError.BudgetExhausted { resource: "file_bytes" }
+    let max = p.max_file_bytes()
+    let data = std.bytes.Bytes.new()
+    while stat.len <= max && data.len() <= max {
+        let at = data.len()
+        // One byte past the limit tells a file that fits from one that does not.
+        let want = if max - at < READ_CHUNK_BYTES { max - at + 1u64 } else { READ_CHUNK_BYTES }
+        if std.sys.Fs.read_at(fd, at, want, mut data)? == 0u64 {
+            return data.into_str()?
+        }
     }
-    text
+    fail heme.capabilities.CapError.BudgetExhausted { resource: "file_bytes" }
 }

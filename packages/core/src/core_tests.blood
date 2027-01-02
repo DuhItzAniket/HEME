@@ -1425,3 +1425,17 @@ test "CORE-01: the scan for an unescaped URL password is long enough and bounded
     assert value_has_credentials("postgres://app:x1<y@db")
     assert !value_has_credentials("kill sig=TERM") && !value_has_credentials("sig=abc")
 }
+
+@budget(max_steps: 32_000_000)
+priv fn credentials_within_steps(value: str) -> bool {
+    value_has_credentials(value)
+}
+
+test "the secret classifiers stay linear on 8 KiB of hostile words" {
+    // An inbound `baggage` value reaches them before the rate limiter does. Rescanning the rest of the
+    // name for each all-digit word took 16 million byte comparisons here.
+    for word in ["1-", "pin1-"] {
+        let hostile = std.text.concat(std.text.repeat(word, 8_192u64 / word.len()), "=x")
+        assert credentials_within_steps(hostile) == (word == "pin1-")
+    }
+}

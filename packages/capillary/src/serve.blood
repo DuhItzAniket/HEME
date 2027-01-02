@@ -31,6 +31,11 @@ pub struct ServeLimits {
     pub http: http.Config = http.Config { idle_ms: 5_000u64, read_progress_ms: 2_000u64, write_ms: 10_000u64 }
     /// How long a connection may go on once the server is stopping.
     pub drain_ms: u64 = 5_000u64
+    /// How old a connection may get. After that it closes as soon as it is idle, and a request under
+    /// way is answered with `Connection: close`, within the usual limits of `http`. Without this a
+    /// client that sends one request before every `idle_ms` keeps its task for good, and as many such
+    /// clients as there are tasks take the service from everybody else.
+    pub max_conn_ms: u64 = 60_000u64
 }
 
 /// Waits for the next connection on the non-blocking `listener`. Returns `.None` once `stopping()`
@@ -89,9 +94,10 @@ priv fn is_dead_listener(err: std.sys.IoError) -> bool {
 /// Serves `fd` until the peer leaves, a limit in `limits` ends it, or the server stops, and closes
 /// it. Requests go through `router` (from `http.compile_app`) to the provided `http.App`.
 ///
-/// Once `stopping()` is true an idle connection closes, and a request already under way is answered
-/// with `Connection: close`. Nothing is read or written later than `limits.drain_ms` after that; only
-/// a handler that is still running can take longer. Socket errors end the connection quietly.
+/// Once `stopping()` is true or the connection is `limits.max_conn_ms` old, an idle connection
+/// closes, and a request already under way is answered with `Connection: close`. When the server
+/// stops, nothing is read or written later than `limits.drain_ms` after that; only a handler that is
+/// still running can take longer. Socket errors end the connection quietly.
 pub fn serve_connection(
     move fd: std.os.Fd,
     router: http.Router,
@@ -119,13 +125,17 @@ priv fn drive_connection(
     std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = Vec.new()
     let dates = http.DateCache.new()
-    let c = http.Conn.open(limits.http, dates.now().ms)
+    let opened_ms = dates.now().ms
+    let c = http.Conn.open(limits.http, opened_ms)
+    let too_old_ms = heme.core.saturating_add_u64(opened_ms, limits.max_conn_ms)
     let drain_until: Option<u64> = .None
     let half_closed = false
     loop {
         let now = dates.now()
-        let stop = stopping()
-        if stop && drain_until is .None {
+        let stopped = stopping()
+        // Age sets no `drain_until`: that would cut off a slow client in the middle of an answer.
+        let last = stopped || now.ms >= too_old_ms
+        if stopped && drain_until is .None {
             drain_until = .Some(heme.core.saturating_add_u64(now.ms, limits.drain_ms))
         }
         if drain_until is .Some(until) && now.ms >= until {
@@ -140,7 +150,7 @@ priv fn drive_connection(
                     // A long pipeline is answered in parts. No further read announces the rest, so
                     // look once more after each batch of answers is out.
                     if c.tx.len() == 0u64 && c.owed() && c.phase() is .Reading { .. } {
-                        answer(mut c, router, limits.http, now, stop)
+                        answer(mut c, router, limits.http, now, last)
                     }
                 }
                 .Err(err) => {
@@ -158,13 +168,16 @@ priv fn drive_connection(
 
         match c.phase() {
             .Reading { .. } => {
-                if stop && c.rx.len() == c.at {
+                if last && c.rx.len() == c.at {
                     return
                 }
                 if wait_slice(mut poller, mut events, c.phase().deadline(), now.ms)? {
                     match read_some(fd, mut c.rx)? {
                         .Some(0u64) => return
-                        .Some(_) => answer(mut c, router, limits.http, dates.now(), stopping())
+                        .Some(_) => {
+                            let read_at = dates.now()
+                            answer(mut c, router, limits.http, read_at, stopping() || read_at.ms >= too_old_ms)
+                        }
                         .None => ()
                     }
                 } else {

@@ -94,6 +94,7 @@
 
 **Defense-in-Depth Mitigation Contract for Downstream `.Fs` Adapters (`heme.vascular`, `heme.mcp`, app roots):**
 1. OS file-open adapters MUST call `heme.capabilities_fs.verify_on_disk` (or `read_text_verified`, or `verify_resolved` with paths they resolved themselves) immediately before opening. This stops links that already exist. Against someone who swaps entries during the call, prefer `DirFd` + `O_NOFOLLOW` step-by-step traversal (`std.os.DirFd`) on POSIX. (Earlier versions of this document named `std.sys.Fs.physical_path`, which does not exist in Blood `0.0.28`. `std.os.physical_path` does, but needs `ffi`.)
+   `read_text_verified` opens the file itself with `O_NOFOLLOW`, so only a swapped directory above it is left to an attacker.
    As of this writing no other HEME package opens a `SafePath`: `heme.mcp` and `heme.agent` hand the witness to the application's tool handler, so that handler carries this obligation.
 2. On Windows, use `FsScope.on_drive`, and combine it with OS ACLs / AppContainer / container mount isolation when untrusted local processes share the host filesystem.
 3. Never treat pure lexical `FsScope` as a substitute for OS kernel isolation against local untrusted binaries (`SECURITY.md` §3).

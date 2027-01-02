@@ -617,3 +617,35 @@ test "a hung provider is taken out of use when every caller gives up after a few
     // Two to open the breaker, then one probe each time it half-opens.
     assert lost <= 10u64
 }
+
+test "callers with tiny deadlines cannot open a healthy provider's breaker for everybody" {
+    let clock = std.sync.Atomic.new(0u64)
+    let hurried = build_two_provider_router(100_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let before = hurried.limiter.limit()
+    // 1 ms each, as `X-Timeout-Ms: 1` would leave. Healthy providers need longer than that.
+    for _ in 0u64..50u64 {
+        let _ = try complete_resilient_with_clock(mut hurried, req, .Some(clock.load(.SeqCst) + 1_000_000u64), || clock.load(.SeqCst), |_ep, _r| {
+            let _ = clock.fetch_add(1_000_000u64, .SeqCst)
+            Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+        })
+    }
+    assert hurried.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Closed)
+    assert hurried.breaker_state("fallback-eu", clock.load(.SeqCst)) == .Some(.Closed)
+    assert hurried.limiter.limit() == before && hurried.in_flight() == 0u64
+
+    // A provider that hangs for a whole attempt is at fault, and so is one that fails early,
+    // whatever the caller's deadline.
+    for (left_ns, took_ns) in [(20_000_000_000u64, 20_000_000_000u64), (1_000_000_000u64, 1_000_000u64)] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..2u64 {
+            let _ = try complete_resilient_with_clock(mut router, req, .Some(clock.load(.SeqCst) + left_ns), || clock.load(.SeqCst), |ep, _r| {
+                if ep.id.as_str() == "primary-us" {
+                    let _ = clock.fetch_add(took_ns, .SeqCst)
+                    Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+                } else { rt_ok(1u64) }
+            })
+        }
+        assert router.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Open)
+    }
+}

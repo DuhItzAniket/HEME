@@ -186,3 +186,60 @@ test "accept_next survives clients that vanish and fails at once on a dead liste
         assert got && dead && dead_tries == 1u64
     }
 }
+
+/// A client that sends one complete request every four seconds, for as long as anyone reads.
+priv layer PatientClient(sent: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, _max: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(4_000_000_000u64))
+        // Gives up after an hour, so that a server that never closes fails the test instead of hanging it.
+        if (sent.with { a => a.fetch_add(1u64, .SeqCst) }) >= 900u64 {
+            return 0u64
+        }
+        into.push_str(ONE)
+        ONE.len()
+    }
+    ..
+}
+
+test "one client cannot keep a task for good by sending a request now and then" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, HelloApp } {
+        let router = http.compile_app()?
+        let (client, server) = std.sim.SimNet.pair()?
+        let sent = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        // Keeps the socket readable; the layer makes up what is read.
+        let _ = try std.sys.Net.send(client, std.bytes.of_str("x").view_of())
+        provide { PatientClient(sent) } {
+            serve_connection(move server, router, ServeLimits {}, || false)
+        }
+        let got = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(client, mut got, 65_536u64) ?? 0u64) > 0u64 {}
+        std.sys.Net.close_quiet(move client)
+        let requests = sent.with { a => a.load(.SeqCst) }
+        std.sync.Shared.release(move sent)
+        let reply = got.into_str_lossy()
+        assert requests < 100u64
+        // Every request was answered, and the last answer says that the connection ends.
+        assert count(reply, "HTTP/1.1 200") >= 2u64 && count(reply, "Connection: close") == 1u64
+    }
+}
+
+/// A client on a slow link: it takes 20 bytes of an answer per second.
+priv layer SlowLink: std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(1_000_000_000u64))
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(tx.view_of()[from..std.num.min(tx.len(), from + 20u64)])
+        std.sys.Net.send_from(fd, some, 0u64)?
+    }
+    ..
+}
+
+test "a connection that gets too old during an answer still sends all of it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, HelloApp } {
+        // The answer takes about 8 s, within `write_ms`, and the age limit falls in the middle.
+        let limits = ServeLimits { drain_ms: 1_000u64, max_conn_ms: 2_000u64 }
+        let slow = provide { SlowLink } { exchange(ONE, false, limits, || false)? }
+        assert slow.reply.ends_with("got 2") && slow.closed
+        assert slow.took_ms > 4_000u64 && slow.took_ms <= 15_000u64
+    }
+}
