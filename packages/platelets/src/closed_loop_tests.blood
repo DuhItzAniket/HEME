@@ -330,10 +330,10 @@ test "RESIL-13: a late success is returned, runs once, and counts as a slow call
 }
 
 // ---------------------------------------------------------------------------
-// RESIL-14: an error that cannot be retried in time is returned, not replaced by `Timeout`
+// An error that cannot be retried in time is returned, not replaced by `Timeout`
 // ---------------------------------------------------------------------------
 
-test "RESIL-14: a retry that does not fit the deadline returns the downstream's error" {
+test "a retry that does not fit the deadline returns the downstream's error" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
         let cb = std.sync.Shared.new_mutex<CircuitBreaker>(CircuitBreaker.new(sim_breaker_cfg())?)
         defer std.sync.Shared.release_mutex(move cb)

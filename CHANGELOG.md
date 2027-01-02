@@ -14,6 +14,8 @@ Details per defect are in [BUG_REGISTER.md](./docs/quality/BUG_REGISTER.md) sect
 
 - **Added:** `heme.workflow_fs` (file-backed workflow journals), `heme.capabilities_fs` (link checks before opening a file), Anthropic and OpenAI-compatible message formats in `heme.ai`, `examples/ai_chat`, and CI jobs for outside installs, documentation samples, fuzzing, ASan and TSan.
 - **Breaking:** `heme.vascular` calls go through `VascularClient.handle()` and no longer take `now_ns`; `heme.capillary` takes the peer address and a `BreakerConfig`; `heme.antibody` refuses a `TokenPolicy` without a stated provenance; `heme.mcp` and `heme.agent` need an `Allow` for each file a tool opens; `heme.cytokine` declares `caps: [.Scheduler]`; `heme.plasma.current_is_cancelled_with` takes a `bool`; new error variants in `heme.workflow`, `heme.agent`, `heme.ai`, `heme.mcp`, `heme.memory`, `heme.antibody` and `heme.capillary`; agent journals from before this change cannot be resumed.
+- **Added:** `heme.ai.ProviderRouter.refill_tokens`. Nothing refilled a router's token budget, so it refused every call once the budget was used up.
+- **Fixed:** `heme.platelets.execute_resilient*` returns the downstream's error, not `Timeout`, when the next retry would not fit the deadline.
 - **Removed:** `.Path` dependencies in libraries, `FsScope.allow_symlinks`, and the integer "connection pool" in `heme.vascular`.
 
 ### Added — Wave 7: Complete 25/25 Architecture Libraries & Blood-Themed Static Docs Site (`feat/wave7-complete-ecosystem`)

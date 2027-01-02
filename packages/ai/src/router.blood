@@ -392,7 +392,8 @@ pub fn ProviderRouter.config(r: ProviderRouter) -> view RouterConfig from { r } 
 pub fn ProviderRouter.provider_count(r: ProviderRouter) -> u64 { r.metadata.len() }
 pub fn ProviderRouter.healthy_provider_count(r: ProviderRouter) -> u64 { r.endpoints.healthy_count() }
 pub fn ProviderRouter.tokens_remaining(r: ProviderRouter) -> u64 { r.token_budget.remaining() }
-/// Tokens taken from the budget, including those reserved for calls in flight.
+/// Tokens missing from the full budget, including those reserved for calls in flight. `refill_tokens`
+/// lowers it; `tokens_billed` only grows.
 pub fn ProviderRouter.tokens_spent(r: ProviderRouter) -> u64 { r.token_budget.spent() }
 /// Tokens used by all finished calls, whatever `refill_tokens` gave back since.
 pub fn ProviderRouter.tokens_billed(r: ProviderRouter) -> u64 { r.total_tokens_billed }
