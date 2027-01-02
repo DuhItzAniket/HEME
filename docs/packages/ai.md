@@ -61,7 +61,7 @@ The `grants` are required: Blood refuses capabilities of indirect dependencies u
 
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies in your workspace member's `package.blood` (note: Blood `v0.0.28` requires `.Path` dependencies to share a common ancestor `Workspace`; external repositories should depend on HEME via pinned `.Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit>" }`):
+In your `package.blood`:
 
 ```blood
 Package {

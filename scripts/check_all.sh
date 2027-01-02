@@ -62,7 +62,7 @@ echo "==> [7/9] Blood Test (--guard)"
 "$BLOOD" test --guard
 
 echo "==> [8/9] Build and run every example, and the crash-recovery program"
-for app in hello_heme resilient_worker event_pipeline http_service sandboxed_agent workflow_crash; do
+for app in hello_heme resilient_worker event_pipeline http_service ai_chat sandboxed_agent workflow_crash; do
     echo "--> heme.$app.main ($MODE)"
     "$BLOOD" build "--$MODE" "heme.$app.main" -o "$TMP_DIR/$app"
     "$TMP_DIR/$app"

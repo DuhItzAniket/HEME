@@ -1,7 +1,7 @@
 # `heme.complement` — Fail-Closed Multi-Stage Security Cascade & Quarantine Escalation
 
 > **Package Path:** [`packages/complement`](../../packages/complement/package.blood) | **Namespace:** `heme.complement` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma`, `heme.immune`, `heme.neutrophil`, `heme.macrophage` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma`, `heme.immune`, `heme.neutrophil`, `heme.macrophage` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -51,7 +51,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` (`heme.complement` requires `caps: []` — zero host capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {

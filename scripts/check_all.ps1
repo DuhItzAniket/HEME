@@ -71,7 +71,7 @@ try {
 
     Write-Host "==> [8/9] Build and run every example, and the crash-recovery program"
     $BuildMode = if ($Release) { '--release' } else { '--dev' }
-    foreach ($App in 'hello_heme', 'resilient_worker', 'event_pipeline', 'http_service', 'sandboxed_agent', 'workflow_crash') {
+    foreach ($App in 'hello_heme', 'resilient_worker', 'event_pipeline', 'http_service', 'ai_chat', 'sandboxed_agent', 'workflow_crash') {
         Write-Host "--> heme.$App.main ($BuildMode)"
         $Bin = Join-Path $TempDir "$App.exe"
         & $Blood build $BuildMode "heme.$App.main" -o $Bin

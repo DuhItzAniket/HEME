@@ -33,7 +33,7 @@
       <p class="lead">
         All 27 shipped HEME library packages form a provably acyclic, capability-monotonic DAG
         (<code>rank(consumer) &gt; rank(dep)</code> and <code>caps(consumer) &supe; caps(dep)</code>).
-        All 18 pure <code>caps: []</code> packages form a closed subgraph free of ambient host I/O.
+        All 17 pure <code>caps: []</code> packages form a closed subgraph free of ambient host I/O.
       </p>
     </section>
 
@@ -92,11 +92,6 @@
         <div class="rank-label">RANK 2 · 11 PACKAGES</div>
         <div class="dag-row">
           <div class="dag-node pure">
-            <div class="dag-title"><code>heme.capabilities_fs</code></div>
-            <div class="dag-cap">caps: []</div>
-            <div class="dag-deps">deps: capabilities</div>
-          </div>
-          <div class="dag-node pure">
             <div class="dag-title"><code>heme.immune</code></div>
             <div class="dag-cap">caps: []</div>
             <div class="dag-deps">deps: core, plasma, capabilities</div>
@@ -130,6 +125,11 @@
             <div class="dag-title"><code>heme.workflow</code></div>
             <div class="dag-cap">caps: []</div>
             <div class="dag-deps">deps: core, plasma, t_reg</div>
+          </div>
+          <div class="dag-node eff">
+            <div class="dag-title"><code>heme.capabilities_fs</code></div>
+            <div class="dag-cap">caps: [.Fs]</div>
+            <div class="dag-deps">deps: capabilities</div>
           </div>
           <div class="dag-node eff">
             <div class="dag-title"><code>heme.cytokine</code></div>

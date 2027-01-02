@@ -154,6 +154,9 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev
           ./target/ci/sandboxed_agent-dev
 
+          blood build --dev heme.ai_chat.main -o target/ci/ai_chat-dev
+          ./target/ci/ai_chat-dev
+
           # Kills real processes at every step boundary and checks that each resume is correct.
           blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev
           ./target/ci/workflow_crash-dev
@@ -392,6 +395,11 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\ci\sandboxed_agent-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          blood build --dev heme.ai_chat.main -o target/ci/ai_chat-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\ai_chat-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev.exe

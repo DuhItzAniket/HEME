@@ -187,7 +187,7 @@ def parse_workspace(root: pathlib.Path) -> tuple[str, list[PackageInfo], dict[st
         txt = manifest.read_text(encoding="utf-8")
         name_m = re.search(r'name:\s*"([^"]+)"', txt)
         ver_m = re.search(r'version:\s*"([^"]+)"', txt)
-        caps_m = re.search(r"caps:\s*\[([^\]]*)\]", txt)
+        caps_m = re.search(r"^\s*caps:\s*\[([^\]]*)\]", txt, re.M)
         caps = tuple(
             c.strip() for c in (caps_m.group(1).split(",") if caps_m and caps_m.group(1).strip() else []) if c.strip()
         )

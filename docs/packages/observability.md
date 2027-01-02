@@ -49,7 +49,7 @@ Package {
 
 <!-- END GENERATED INSTALL -->
 
-Add a `.Path` dependency in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {

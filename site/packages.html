@@ -28,7 +28,7 @@
 
   <main class="container page-main">
     <section class="page-head">
-      <div class="kicker">COMPLETE ARCHITECTURE CATALOG · 27 LIBRARIES · 18 PURE CAPS: []</div>
+      <div class="kicker">COMPLETE ARCHITECTURE CATALOG · 27 LIBRARIES · 17 PURE CAPS: []</div>
       <h1>HEME Library Packages</h1>
       <p class="lead">
         Every library package is 100% pure Blood (<code>allow_ffi: false</code>, zero <code>std.Unsafe</code>)
@@ -42,8 +42,8 @@
         <input id="pkg-search" type="search" class="search-input" placeholder="Search by name, capability, or keyword (e.g., circuit, ssrf, jwt, mcp, vegas)..." />
         <div class="btn-group" role="group" aria-label="Capability filter">
           <button type="button" class="cap-btn active" data-cap="ALL">All (27)</button>
-          <button type="button" class="cap-btn" data-cap="pure">Pure <code>caps: []</code> (18)</button>
-          <button type="button" class="cap-btn" data-cap="effectful">Effectful (9)</button>
+          <button type="button" class="cap-btn" data-cap="pure">Pure <code>caps: []</code> (17)</button>
+          <button type="button" class="cap-btn" data-cap="effectful">Effectful (10)</button>
         </div>
       </div>
       <div class="btn-group domain-group" role="group" aria-label="Domain filter">
@@ -98,13 +98,13 @@
           </div>
           <div class="pkg-links"><a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/packages/config.md" target="_blank" rel="noopener noreferrer">Guide</a> · <a href="https://github.com/DuhItzAniket/HEME/blob/main/packages/config/package.blood" target="_blank" rel="noopener noreferrer">Manifest</a></div>
         </article>
-        <article class="pkg-card" data-domain="A" data-cap="pure" data-search="heme.capabilities_fs capabilities_fs domain a pure disk checks for `heme.capabilities.safepath` (`namespace heme.capabilities_fs`): refuses files reached through a symlink or junction and enforces the scope&#x27;s size limit. separate from `heme.capabilities` so that the... heme.capabilities none">
+        <article class="pkg-card" data-domain="A" data-cap="effectful" data-search="heme.capabilities_fs capabilities_fs domain a effectful disk checks for `heme.capabilities.safepath` (`namespace heme.capabilities_fs`): refuses files reached through a symlink or junction and enforces the scope&#x27;s size limit. separate from `heme.capabilities` so that the... heme.capabilities none">
           <div class="pkg-top">
             <div>
               <span class="pkg-name"><code>heme.capabilities_fs</code></span>
               <span class="pkg-meta">Domain A · Rank 2 · 1 tests</span>
             </div>
-            <div><span class="badge badge-pure">caps: []</span></div>
+            <div><span class="badge badge-eff">caps: [.Fs]</span></div>
           </div>
           <p class="pkg-desc">Disk checks for `heme.capabilities.SafePath` (`namespace heme.capabilities_fs`): refuses files reached through a symlink or junction and enforces the scope&#x27;s size limit. Separate from `heme.capabilities` so that the...</p>
           <div class="pkg-deps">

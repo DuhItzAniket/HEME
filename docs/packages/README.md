@@ -32,7 +32,7 @@ One guide per library. Each starts with the manifest to install it, then covers 
 | [`heme.workflow`](./workflow.md) | Workflows that resume after a crash, and undo steps on failure | none |
 | [`heme.workflow_fs`](./workflow_fs.md) | Stores workflow journals in files | `Fs` |
 | **AI** | | |
-| [`heme.ai`](./ai.md) | LLM provider routing, budgets, and message formats | `Clock` `Scheduler` |
+| [`heme.ai`](./ai.md) | LLM provider routing, budgets, and the Anthropic and OpenAI-compatible message formats. Your application supplies the HTTP connection | `Clock` `Scheduler` |
 | [`heme.agent`](./agent.md) | Agent loop with sandboxed tools that can resume after a crash | none |
 | [`heme.mcp`](./mcp.md) | Guard for Model Context Protocol tool servers | none |
 | [`heme.memory`](./memory.md) | Bounded per-tenant memory for agents | none |

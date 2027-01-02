@@ -1,7 +1,7 @@
 # `heme.lifecycle` — Application Lifecycle, Graceful Drain & Bounded Supervision
 
 > **Package Path:** [`packages/lifecycle`](../../packages/lifecycle/package.blood) | **Namespace:** `heme.lifecycle` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: [.Clock, .Process, .Scheduler]`, `test_caps: [.Clock, .Process, .Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: [.Clock, .Process, .Scheduler]`, `test_caps: [.Clock, .Process, .Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -49,7 +49,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` with explicit capability propagation (`caps` MUST be a superset of `[.Clock, .Process, .Scheduler]`):
+In your `package.blood`:
 
 ```blood
 Package {

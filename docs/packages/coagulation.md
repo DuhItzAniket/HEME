@@ -57,7 +57,7 @@ The `grants` are required: Blood refuses capabilities of indirect dependencies u
 
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {

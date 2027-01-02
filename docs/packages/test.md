@@ -73,7 +73,6 @@ Package {
 
 ### External Consumers
 
-`blood 0.0.28` requires `.Path` dependencies to reside inside a shared ancestor `Workspace`. External projects outside the HEME repository should depend on `heme.test` via a pinned `.Git` dependency referencing a tagged release commit.
 
 ---
 

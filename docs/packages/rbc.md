@@ -1,7 +1,7 @@
 # `heme.rbc` — Bounded Length-Prefixed Wire Framing, Checksummed Envelopes & Chunk Reassembly
 
 > **Package Path:** [`packages/rbc`](../../packages/rbc/package.blood) | **Namespace:** `heme.rbc` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -46,7 +46,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` (`heme.rbc` requires `caps: []`—zero host capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {

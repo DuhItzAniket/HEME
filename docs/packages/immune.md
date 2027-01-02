@@ -1,7 +1,7 @@
 # `heme.immune` — Default-Deny Policy Authorization & Trust-Boundary Engine
 
 > **Package Path:** [`packages/immune`](../../packages/immune/package.blood) | **Namespace:** `heme.immune` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma`, `heme.capabilities` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core`, `heme.plasma`, `heme.capabilities` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)  
 > **Threat Model:** [docs/security/THREAT_MODEL_IMMUNE.md](../security/THREAT_MODEL_IMMUNE.md)
 
@@ -54,7 +54,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` (`heme.immune` requires `caps: []`—zero host capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {

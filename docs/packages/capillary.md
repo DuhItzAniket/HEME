@@ -49,7 +49,7 @@ Package {
 The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
 <!-- END GENERATED INSTALL -->
 
-Declare `.Path` and `.Blood` dependencies in your service's `package.blood` (note Blood's strict capability monotonicity requires your package to grant `pkg/http`'s capabilities):
+In your `package.blood`:
 
 ```blood
 Package {

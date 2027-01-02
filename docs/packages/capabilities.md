@@ -51,7 +51,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Add a `.Path` dependency in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -70,7 +70,7 @@ Package {
 
 ### From an External Blood Workspace
 
-In Blood `v0.0.28`, `.Path` dependencies must share a common ancestor `Workspace` (pointing `.Path` across unrelated workspace roots is rejected by the compiler). External workspaces should reference `heme.capabilities` and `heme.core` via pinned `.Git` dependencies (`source: .Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit-sha>" }`) with `caps: []` and `allow_ffi: false` (default). Reference all symbols by dot-qualified path (`heme.capabilities.FsScope`, `heme.capabilities.NetScope`, `heme.capabilities.ToolBudget`, `heme.capabilities.CapabilityLease`).
+Reference all symbols by dot-qualified path (`heme.capabilities.FsScope`, `heme.capabilities.NetScope`, `heme.capabilities.ToolBudget`, `heme.capabilities.CapabilityLease`).
 
 ---
 

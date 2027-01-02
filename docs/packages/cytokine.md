@@ -1,7 +1,7 @@
 # `heme.cytokine` — Bounded Typed In-Process Pub/Sub Event Bus & Signaling
 
 > **Package Path:** [`packages/cytokine`](../../packages/cytokine/package.blood) | **Namespace:** `heme.cytokine` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: [.Scheduler]`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -46,7 +46,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies to your member's `package.blood` (note `heme.cytokine` requires `caps: []`—zero capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {

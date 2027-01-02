@@ -59,7 +59,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` and `.Blood` dependencies in your member `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {

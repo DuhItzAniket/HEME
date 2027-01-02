@@ -1,7 +1,7 @@
 # `heme.plasma` — Typed Execution & Request Context Propagation
 
 > **Package Path:** [`packages/plasma`](../../packages/plasma/package.blood) | **Namespace:** `heme.plasma` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -52,7 +52,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, zero `import`/`use` statements, and dot-qualified cross-package paths):
+In your `package.blood`:
 
 ```blood
 Package {

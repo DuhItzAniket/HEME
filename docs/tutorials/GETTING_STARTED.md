@@ -3,7 +3,7 @@
 > **Verified Toolchain:** `anomalyco/blood` `v0.0.28` (`blood 0.0.28`)  
 > **To use a library** in your own project, start with the [README](../../README.md#use-a-library-in-your-project). This page is for building and testing HEME itself.
 
-This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running all five included Blood applications (`hello_heme`, `resilient_worker`, `event_pipeline`, `http_service`, and `sandboxed_agent`).
+This tutorial walks you through installing the Blood `v0.0.28` compiler, cloning HEME, running the full workspace verification suite, and running the example applications.
 
 ---
 
@@ -61,7 +61,7 @@ Every step must end with `ok` or `failed=0`, and the last line is `ALL CHECKS PA
 
 ---
 
-## 4. Build & Run All Five Examples
+## 4. Build & Run the Examples
 
 Always direct compiled binaries into `target/` (gitignored) so the workspace stays clean.
 
@@ -100,7 +100,14 @@ Read the full annotated guide in [EVENT_PIPELINE_WALKTHROUGH.md](./EVENT_PIPELIN
 
 ### 4.4 HTTP Service (`examples/http_service`)
 
-HTTP_SERVICE_PLACEHOLDER
+Listens on a real socket, calls a second server through `heme.vascular`, and drains on a signal. Without arguments it checks itself and exits; `--serve` keeps it running:
+
+```sh
+blood test examples/http_service
+blood build --dev heme.http_service.main -o target/http_service
+./target/http_service            # opens loopback sockets, checks every answer, exits 0 or 1
+./target/http_service --serve    # prints its address; stop it with Ctrl+C
+```
 
 ### 4.5 Sandboxed AI Agent Demo (`examples/sandboxed_agent` — `caps: [.Stdio]`)
 
@@ -114,7 +121,16 @@ blood build --dev heme.sandboxed_agent.main -o target/sandboxed_agent
 
 See [docs/packages/agent.md](../packages/agent.md) and [docs/security/THREAT_MODEL_AGENT.md](../security/THREAT_MODEL_AGENT.md) for the full agent safety model.
 
-### 4.6 Inspect Live Package Docs Offline
+### 4.6 Chat With Tools and Failover (`examples/ai_chat`)
+
+Runs a conversation with a tool call against two fake providers on loopback sockets. It never contacts a real one:
+
+```sh
+blood build --dev heme.ai_chat.main -o target/ai_chat
+./target/ai_chat
+```
+
+### 4.7 Inspect Live Package Docs Offline
 
 ```sh
 blood map packages/platelets

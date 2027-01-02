@@ -119,7 +119,7 @@ Most names borrow from blood and the immune system. The table says what each one
 | [`heme.workflow`](./docs/packages/workflow.md) | Workflows that resume after a crash, and undo steps on failure | none |
 | [`heme.workflow_fs`](./docs/packages/workflow_fs.md) | Stores workflow journals in files | `Fs` |
 | **AI** | | |
-| [`heme.ai`](./docs/packages/ai.md) | LLM provider routing, budgets, and message formats | `Clock` `Scheduler` |
+| [`heme.ai`](./docs/packages/ai.md) | LLM provider routing, budgets, and the Anthropic and OpenAI-compatible message formats. Your application supplies the HTTP connection | `Clock` `Scheduler` |
 | [`heme.agent`](./docs/packages/agent.md) | Agent loop with sandboxed tools that can resume after a crash | none |
 | [`heme.mcp`](./docs/packages/mcp.md) | Guard for Model Context Protocol tool servers | none |
 | [`heme.memory`](./docs/packages/memory.md) | Bounded per-tenant memory for agents | none |
@@ -133,8 +133,9 @@ Blood already ships HTTP, TLS, JSON, JWT parsing, SQL, metrics and more. HEME bu
 | [`hello_heme`](./examples/hello_heme/src/main.blood) | The smallest project layout: one service, one layer, one test |
 | [`resilient_worker`](./examples/resilient_worker/src/main.blood) | A worker with retries, a breaker, a file jail and clean shutdown |
 | [`event_pipeline`](./examples/event_pipeline/src/main.blood) | Order processing across 13 libraries ([walkthrough](./docs/tutorials/EVENT_PIPELINE_WALKTHROUGH.md)) |
-| [`http_service`](./examples/http_service/src/main.blood) | HTTP_SERVICE_PLACEHOLDER |
+| [`http_service`](./examples/http_service/src/main.blood) | Listens on a real socket, calls a second server through `heme.vascular`, and drains on a signal. Without arguments it checks itself and exits; `--serve` keeps it running |
 | [`sandboxed_agent`](./examples/sandboxed_agent/src/main.blood) | An agent whose tools are refused when a prompt injection misuses them |
+| [`ai_chat`](./examples/ai_chat/src/main.blood) | A chat with a tool call and failover between two fake LLM providers on the loopback interface |
 | [`workflow_crash`](./tests/workflow_crash/src/main.blood) | A workflow killed at every step and resumed in a new process |
 
 ```bash

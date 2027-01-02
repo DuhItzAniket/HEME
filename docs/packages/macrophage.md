@@ -1,7 +1,7 @@
 # `heme.macrophage` — Bounded Resource Reclamation & Escalating Subject Quarantine
 
 > **Package Path:** [`packages/macrophage`](../../packages/macrophage/package.blood) | **Namespace:** `heme.macrophage` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: []`, `test_caps: []` | **Dependencies:** `heme.core` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -48,7 +48,7 @@ Package {
 
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` (`heme.macrophage` declares `caps: []` — zero host capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {

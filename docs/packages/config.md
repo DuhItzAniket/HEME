@@ -45,13 +45,12 @@ Package {
 The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
 <!-- END GENERATED INSTALL -->
 
-Inside the HEME workspace (`workspace.blood`), add `heme.config` as a `.Path` dependency with explicit capabilities:
+Inside the HEME workspace (`workspace.blood`), add:
 
 ```blood
 Dep { name: "heme.config", caps: [.Env, .Fs] }
 ```
 
-*(Note: Blood `v0.0.28` requires `.Path` dependencies to live inside a shared ancestor `workspace.blood`; external repositories consume HEME packages via a pinned `.Git` dependency.)*
 
 ---
 
