@@ -12,7 +12,7 @@ Package {
     caps: []
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: []
 }

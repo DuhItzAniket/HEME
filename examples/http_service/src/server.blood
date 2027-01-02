@@ -1,0 +1,117 @@
+/// Listening: the accept loops, the peer lookup, and the drain on a signal.
+namespace heme.http_service
+
+/// Connections served at the same time, one task each. More wait in the listen backlog.
+pub const WORKERS: u64 = 16u64
+
+/// A listener on `127.0.0.1:port`; port `0` lets the system choose. Returns it with its real port.
+pub fn listen_loopback(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { ServiceError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = match move (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+        .Ok(f) => f
+        .Err(err) => fail io_failure("listen on port $port", err)
+    }
+    let bound: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match bound {
+        .Ok(p) => (fd, p)
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_failure("listen", err)
+        }
+    }
+}
+
+/// The address at the other end of `fd`, or `.None` if the client is already gone.
+priv fn peer_of(fd: std.os.Fd) -> Option<str> needs { std.os.Libc } {
+    match try std.os.peer_addr(fd) {
+        .Ok(bits) => .Some(std.sys.Ipv4Addr.from_bits(bits).text())
+        .Err(_) => .None
+    }
+}
+
+/// Runs the API on `listener` until `watcher` reports SIGINT or SIGTERM, then drains: no new
+/// connections, requests under way are finished, idle connections close. Returns the signal, or
+/// `.None` if accepting failed for good. The caller keeps `listener` and `watcher`.
+pub fn run_api(
+    listener: std.os.Fd,
+    watcher: std.sys.SignalWatcher,
+    state: ServiceState,
+    bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
+) -> Option<std.sys.Signal>
+    needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { ServiceError } {
+    let router = match provide { HemeHttpApp(state, bh, inv, "") } { try http.compile_app() } {
+        .Ok(r) => r
+        .Err(err) => fail ServiceError { stage: "routes", detail: "$err" }
+    }
+    scope {
+        let workers = fork {
+            std.tasks.for_n_unordered(WORKERS, WORKERS, |_i: u64| { api_worker(listener, router, state, bh, inv) })
+        }
+        // Looks up regularly because the workers, too, can end the service.
+        let ended: Result<Option<std.sys.Signal>, ServiceError> = loop {
+            match move (try std.sys.Signals.wait(watcher, .Some(250_000_000u64))) {
+                .Ok(.Some(sig)) => {
+                    state.stop()
+                    break .Ok(.Some(sig))
+                }
+                .Ok(.None) => {
+                    if state.is_stopping() {
+                        break .Ok(.None)
+                    }
+                }
+                .Err(err) => {
+                    state.stop()
+                    break .Err(io_failure("wait for a signal", err))
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move workers)
+        ended?
+    }
+}
+
+priv fn api_worker(
+    listener: std.os.Fd,
+    router: http.Router,
+    state: ServiceState,
+    bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
+) needs { Dial, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    loop {
+        match move (try heme.capillary.accept_next(listener, || state.is_stopping())) {
+            .Ok(.Some(fd)) => match peer_of(fd) {
+                .Some(peer) => provide { HemeHttpApp(state, bh, inv, peer) } {
+                    heme.capillary.serve_connection(move fd, router, heme.capillary.ServeLimits {}, || state.is_stopping())
+                }
+                .None => std.sys.Net.close_quiet(move fd)
+            }
+            .Ok(.None) => return
+            .Err(_) => {
+                state.stop()
+                return
+            }
+        }
+    }
+}
+
+/// Serves the provided `http.App` with Blood's single-threaded server until `stop` is set. Enough
+/// for the inventory, whose handler never waits.
+pub fn run_inventory(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+) needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { ServiceError } {
+    let options = http.ServeOptions { tick_ms: .Some(20u64), drain_ms: 1_000u64 }
+    try {
+        http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+            if stop.load(.Acquire) { .Stop } else { .Continue }
+        })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ServiceError { stage: "inventory", detail: std.sys.IoKind.message(kind) }
+        _ => fail ServiceError { stage: "inventory", detail: "conflicting routes" }
+    }
+}

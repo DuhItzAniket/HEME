@@ -98,7 +98,7 @@ Every new library package under `packages/<leaf>/` MUST follow [ADR-0001](../dec
          caps: []
          test_caps: []
          deps: [
-             Dep { name: "heme.core", source: .Path { path: "../core" } }
+             Dep { name: "heme.core" }
          ]
      }
      ```

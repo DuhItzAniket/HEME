@@ -1,0 +1,232 @@
+/// Tests of the figures' arithmetic and of the checks that make a run fail.
+namespace heme.load_bench
+
+/// Nearest-rank percentile of a sorted list, straight from the definition.
+priv fn exact_percentile(sorted: Vec<u64>, permille: u64) -> u64 {
+    for i in 0u64..sorted.len() {
+        if (i + 1u64) * 1_000u64 >= sorted.len() * permille {
+            return sorted[i]
+        }
+    }
+    0u64
+}
+
+test "percentiles of 1..=1000 are the nearest ranks, within one bucket" {
+    let h = Histogram.new()
+    for v in 1u64..1_001u64 { h.record(v) }
+    assert h.count() == 1_000u64 && h.max() == 1_000u64
+    assert h.percentile(0u64) == 1u64
+    assert h.percentile(100u64) == 100u64
+    // 500 lies in the bucket 500..=503, 900 in 896..=903, 990 in 984..=991, 999 in 992..=999.
+    assert h.percentile(500u64) == 503u64
+    assert h.percentile(900u64) == 903u64
+    assert h.percentile(990u64) == 991u64
+    assert h.percentile(999u64) == 999u64
+    // Never beyond the largest sample, although its bucket goes on to 1007.
+    assert h.percentile(1_000u64) == 1_000u64
+}
+
+test "percentiles of random samples are never below the exact one and at most 1/64 above it" {
+    let rng = std.rand.seeded(0x10AD_BE4Cu64)
+    for _round in 0u64..12u64 {
+        let n = rng.range_u64(1u64, 1_500u64)
+        let h = Histogram.new()
+        let all: Vec<u64> = []
+        for _i in 0u64..n {
+            // A random number of bits, so that every size from 1 ns to hours occurs.
+            let bits = rng.range_u64(1u64, 45u64)
+            let v = rng.next() >> (64u64 - bits)
+            h.record(v)
+            all.push(v)
+        }
+        all.sort()
+        for p in [0u64, 1u64, 250u64, 500u64, 900u64, 990u64, 999u64, 1_000u64] {
+            let want = exact_percentile(all, p)
+            let got = h.percentile(p)
+            assert got >= want && got <= want + want / 64u64
+        }
+    }
+}
+
+test "every value lands in a bucket that holds it, up to the largest" {
+    for shift in 0u64..64u64 {
+        let power = 1u64 << shift
+        for v in [power - 1u64, power, power + power / 2u64] {
+            let b = bucket_of(v)
+            assert b < BUCKETS
+            assert bucket_top(b) >= v
+            assert b == 0u64 || bucket_top(b - 1u64) < v
+        }
+    }
+    assert bucket_of(std.u64.MAX) == BUCKETS - 1u64
+    assert bucket_top(BUCKETS - 1u64) == std.u64.MAX
+}
+
+test "merging two histograms equals recording everything in one; an empty one changes nothing" {
+    let a = Histogram.new()
+    let b = Histogram.new()
+    let whole = Histogram.new()
+    for i in 0u64..300u64 {
+        let v = i * i
+        if i % 3u64 == 0u64 { a.record(v) } else { b.record(v) }
+        whole.record(v)
+    }
+    a.merge(b)
+    a.merge(Histogram.new())
+    assert a.count() == 300u64 && a.max() == 299u64 * 299u64
+    for p in [1u64, 500u64, 900u64, 999u64] {
+        assert a.percentile(p) == whole.percentile(p)
+    }
+    let none = Histogram.new()
+    assert none.percentile(500u64) == 0u64 && none.max() == 0u64
+}
+
+priv fn thread_part(started_ns: u64, ended_ns: u64, ops: u64, failures: u64) -> ThreadSamples {
+    let samples = Histogram.new()
+    samples.record(ended_ns - started_ns)
+    ThreadSamples { samples, timed_ops: ops, all_ops: ops + 5u64, failures, started_ns, ended_ns }
+}
+
+test "a run reports throughput over the whole time and fails on lost overlap, failed work and wrong totals" {
+    let good = collect(4u64, [thread_part(100u64, 1_100u64, 40u64, 0u64), thread_part(200u64, 2_100u64, 60u64, 0u64)])
+    assert good.wall_ns == 2_000u64 && good.timed_ops == 100u64 && good.all_ops == 110u64
+    assert good.ops_per_second() == 50_000_000u64
+    assert good.samples.count() == 2u64
+    let fine = checked(move good)
+    assert fine.problems.is_empty()
+
+    expect(mut fine, "permits left", 8u64, 8u64)
+    assert fine.problems.is_empty()
+    expect(mut fine, "permits left", 7u64, 8u64)
+    assert fine.problems == ["permits left: got 7, want 8"]
+
+    // The second thread began after the first had finished: that was no contention.
+    let serial = checked(collect(1u64, [thread_part(0u64, 10u64, 1u64, 0u64), thread_part(20u64, 30u64, 1u64, 0u64)]))
+    assert serial.problems == ["the threads did not run at the same time"]
+    let broken = checked(collect(1u64, [thread_part(0u64, 10u64, 1u64, 2u64)]))
+    let idle = checked(collect(1u64, [thread_part(0u64, 10u64, 0u64, 0u64)]))
+    assert idle.problems == ["nothing was measured"]
+    assert broken.problems == ["2 of 6 operations failed"]
+}
+
+test "batches are long enough for the timer, and close pairs share one size" {
+    let fine = Timer { cost_hundredths: 2_500u64, step_ns: 1u64 }
+    assert batch_for(fine, 250.0) == 1u64
+    assert batch_for(fine, 249.0) == 2u64
+    assert batch_for(fine, 4.0) == 64u64
+    assert batch_for(fine, 0.0) == MAX_BATCH
+    // A coarse clock counts for more than a cheap one.
+    assert batch_for(Timer { cost_hundredths: 2_500u64, step_ns: 100u64 }, 250.0) == 4u64
+    assert pair_batches(64u64, 16u64) == (64u64, 64u64)
+    assert pair_batches(64u64, 8u64) == (64u64, 8u64)
+}
+
+test "numbers, rows and tables are written as documented" {
+    assert grouped(7u64) == "7" && grouped(1_000u64) == "1,000" && grouped(1_234_056u64) == "1,234,056"
+    assert short_number(0.04) == "0.0" && short_number(12.34) == "12.3" && short_number(99.96) == "100"
+    assert short_number(1_234.5) == "1,235"
+    let run = checked(collect(4u64, [thread_part(0u64, 100u64, 4u64, 0u64)]))
+    let row = Row { label: "thing", heme: true, run: move run, cpu_ns_per_op: .None }
+    // One sample says something about the median and nothing about the tail.
+    assert cells(row, .Nanos) == ["thing", "1", "40,000,000", "25.0", "-", "-", "-", "4", "100", "n/a"]
+    // The same run in microseconds: percentiles, longest batch and CPU time all change.
+    let slow = Row { label: "web", heme: false, run: checked(collect(1u64, [thread_part(0u64, 2_500u64, 1u64, 0u64)])), cpu_ns_per_op: .Some(7_500.0) }
+    assert cells(slow, .Micros) == ["web", "1", "400,000", "2.5", "-", "-", "-", "1", "2.5", "7.5"]
+    let table = markdown_table(header("object", "threads", .Nanos), [move row], .Nanos)
+    assert table.lines().len() == 3u64
+    assert table.contains("|---|---:|") && table.contains("| **thing** | 1 |")
+}
+
+test "Linux process and processor files are read by field" {
+    let stat = "4242 (a) b) (c) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"
+    assert parse_stat_cpu_ns(stat) == .Some(230_000_000u64)
+    assert parse_stat_cpu_ns("4242 (x) R 1") == .None && parse_stat_cpu_ns("") == .None
+    let info = "processor\t: 0\nmodel name\t: Fast CPU 9000\nflags\t: a\nprocessor\t: 1\nmodel name\t: Fast CPU 9000\n"
+    assert Machine.from_cpuinfo(info) == Machine { cpu: "Fast CPU 9000", logical_cpus: "2" }
+}
+
+test "only --quick is accepted, and it is much shorter" {
+    assert parse_args([]) == .Some(Plan {})
+    let quick = Plan.quick()
+    assert parse_args(["--quick"]) == .Some(quick) && quick.object_ns * 10u64 < (Plan {}).object_ns
+    assert parse_args(["--fast"]) == .None && parse_args(["--quick", "--quick"]) == .None
+}
+
+test "an answer counts only when it is whole, a 200, and the expected one" {
+    let n = ANSWER.len()
+    let good = "HTTP/1.1 200 OK\r\ncontent-length: $n\r\n\r\n$ANSWER"
+    let bytes = std.bytes.of_str(good)
+    for cut in 0u64..bytes.len() {
+        assert is_whole_answer(bytes[0u64..cut], false) == .None
+    }
+    assert is_whole_answer(bytes, false) == .Some(true)
+    assert is_whole_answer(std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\n\r\n"), false) == .Some(false)
+    assert is_whole_answer(std.bytes.of_str(good.replace("widget", "gadget")), false) == .Some(false)
+    // The row of the gate means nothing if the requests went past the gate, and the other way round.
+    assert is_whole_answer(bytes, true) == .Some(false)
+    let traced = std.bytes.of_str(good.replace("content-length", "x-correlation-id: load-bench-1\r\ncontent-length"))
+    assert is_whole_answer(traced, true) == .Some(true) && is_whole_answer(traced, false) == .Some(false)
+}
+
+test "a thread counts its warm-up and failures, but times only whole batches inside the window" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let window = 2_000_000u64
+    let part = sample_loop(StartLine.new(1u64), 4u64, window, || {
+        // Every third operation fails, and each takes at least a microsecond.
+        let n = calls.fetch_add(1u64, .AcqRel)
+        let end = std.perf.now_ns() + 1_000u64
+        while std.perf.now_ns() < end {}
+        n % 3u64 != 0u64
+    })
+    let all = calls.load(.Acquire)
+    assert part.all_ops == all && part.failures == (all + 2u64) / 3u64
+    assert part.timed_ops == part.samples.count() * 4u64
+    assert part.timed_ops > 0u64 && part.timed_ops < part.all_ops
+    // A sample is the time of a whole batch, not of one operation.
+    assert part.samples.percentile(0u64) >= 4_000u64
+    assert part.ended_ns - part.started_ns >= window
+}
+
+test "the timer reports hundredths of a nanosecond" {
+    let timer = Timer.measure()
+    // A reading takes longer than 1 ns and less than 10 us on any machine.
+    assert timer.cost_hundredths > 100u64 && timer.cost_hundredths < 1_000_000u64
+    assert timer.step_ns > 0u64 && timer.step_ns < 1_000_000_000u64
+}
+
+test "CPU time is the difference of two readings per operation, or unknown" {
+    assert cpu_per_op(.Some(1_000u64), .Some(3_000u64), 10u64) == .Some(200.0)
+    assert cpu_per_op(.Some(1_000u64), .Some(1_000u64), 10u64) == .None
+    assert cpu_per_op(.Some(1_000u64), .Some(3_000u64), 0u64) == .None
+    assert cpu_per_op(.None, .Some(3_000u64), 10u64) == .None
+}
+
+test "every object and server passes its own checks on real threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Threads that take turns on one CPU slot would wait for each other for good.
+        let threads = std.num.min(std.tasks.Tasks.width(), 2u64)
+        for i in 0u64..SUBJECTS.len() {
+            for heme in [false, true] {
+                let run = run_subject(SUBJECTS[i], heme, threads, 4u64, 2_000_000u64)?
+                assert run.problems.is_empty()
+                assert run.measured.timed_ops > 0u64
+            }
+        }
+        for i in 0u64..SERVERS.len() {
+            let run = run_http(SERVERS[i], threads, 5_000_000u64)?
+            assert run.problems.is_empty()
+        }
+    }
+}
+
+test "no thread stops before the last one has begun, however short the run" {
+    provide { std.tasks.PoolTasks } {
+        let threads = std.num.min(std.tasks.Tasks.width(), 2u64)
+        for _round in 0u64..200u64 {
+            // Waking up from the barrier takes longer than this window.
+            let start = StartLine.new(threads)
+            let parts = std.tasks.for_n_bounded<ThreadSamples>(threads, threads, |_i: u64| sample_loop(start, 1u64, 1_000u64, || true))
+            assert collect(1u64, parts).overlapped
+        }
+    }
+}

@@ -5,8 +5,8 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.capabilities" }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
     test_deps: []

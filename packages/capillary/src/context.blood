@@ -19,6 +19,12 @@ pub struct ExtractedContext {
     pub roles: Vec<str>
     pub priority: heme.coagulation.PriorityTier
     pub traceparent_echo: Option<str>
+    /// Inbound `baggage` members left out (credentials, malformed or over a limit).
+    pub baggage_dropped: u64
+    /// `X-Timeout-Ms` left less time than the service itself allows. An upstream that runs out of
+    /// such a deadline has not failed: settle that call with `cancel_dispatch`, or callers could open
+    /// the breaker of a healthy endpoint by asking for a millisecond.
+    pub deadline_from_caller: bool
 }
 
 /// Builds a standard `/healthz` liveness JSON response (`200` while `drain.is_live()`, else `503`).
@@ -50,40 +56,82 @@ pub fn readyz_response(
     })
 }
 
-/// Validates an optional inbound HTTP header via `heme.neutrophil.validate_header_value`,
-/// blocking CRLF injection, NUL/control characters, UTF-8 bidi overrides, and oversized values.
+priv fn header_rejected(move detail: str) -> CapillaryError {
+    .HeaderRejected { code: "NEU_HEADER_REJECTED", detail }
+}
+
+/// Returns the value of every header line named `name`, in order.
+///
+/// `http.Request.header` answers only the first line, and `.None` for one that is not UTF-8. Both
+/// hide a header from a security decision, so this reads them all and rejects what is not text.
+priv fn header_lines(req: http.Request, name: str) -> Vec<str> fails { CapillaryError } {
+    let out: Vec<str> = Vec.new()
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off + lines.len
+    let pos = lines.off
+    while pos < end {
+        let rest = std.bytes.Span { off: pos, len: end - pos }
+        let hit = match try http.header_in(rx, rest, name) {
+            .Ok(span) => span
+            .Err(_) => break
+        }
+        let lo = hit.off.to_u64()
+        let hi = lo + hit.len.to_u64()
+        match try http.text(rx, lo, hi) {
+            .Ok(text) => out.push(text)
+            .Err(_) => fail header_rejected("header value is not valid UTF-8")
+        }
+        // Continue on the line after this value.
+        pos = hi.to_u32()
+        while pos < end && rx[pos.to_u64()] != '\n' {
+            pos = pos + 1u32
+        }
+        pos = pos + 1u32
+    }
+    out
+}
+
+priv fn check_header_value(v: str, max_bytes: u64) fails { CapillaryError } {
+    match try heme.neutrophil.validate_header_value(v, max_bytes) {
+        .Ok(_) => ()
+        .Err(_) => fail header_rejected("invalid or unsafe HTTP header")
+    }
+}
+
+/// Validates an optional single-valued inbound HTTP header via
+/// `heme.neutrophil.validate_header_value`, blocking CRLF injection, NUL/control characters, UTF-8
+/// bidi overrides, and oversized values.
+///
+/// A header sent on more than one line is rejected, as is one that is not UTF-8: picking a line, or
+/// treating it as absent, would let a client's line win over the one a proxy appended.
 pub fn validate_optional_header(
     req: http.Request,
     name: str,
     max_bytes: u64,
 ) -> Option<str> fails { CapillaryError } {
-    match req.header(name) {
-        .None => .None
-        .Some(v) => {
-            try {
-                heme.neutrophil.validate_header_value(v, max_bytes)?
-                .Some(v)
-            } catch {
-                heme.neutrophil.NeutrophilError.InvalidConfig
-                | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
-                | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
-                | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
-                | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
-                | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
-                | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
-                | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
-                | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
-                | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
-                | heme.neutrophil.NeutrophilError.RateLimited { .. }
-                | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => {
-                    fail CapillaryError.HeaderRejected {
-                        code: "NEU_HEADER_REJECTED",
-                        detail: "invalid or unsafe HTTP header",
-                    }
-                }
-            }
-        }
+    let lines = header_lines(req, name)?
+    if lines.len() == 0u64 {
+        return .None
     }
+    if lines.len() > 1u64 {
+        fail header_rejected("repeated $name header")
+    }
+    check_header_value(lines[0u64], max_bytes)?
+    .Some(lines[0u64].clone())
+}
+
+/// Joins every `name` line into one comma-separated value (RFC 9110 section 5.3), or `.None` if the
+/// header is absent. Each line is validated on its own against `max_bytes`.
+priv fn joined_list_header(req: http.Request, name: str, max_bytes: u64) -> Option<str> fails { CapillaryError } {
+    let lines = header_lines(req, name)?
+    if lines.len() == 0u64 {
+        return .None
+    }
+    for i in 0u64..lines.len() {
+        check_header_value(lines[i], max_bytes)?
+    }
+    .Some(std.text.join(lines, ","))
 }
 
 /// Pre-screens a raw JSON request body in O(N) with zero heap allocations BEFORE DOM parsing
@@ -193,31 +241,88 @@ pub fn parse_roles_header(raw: str) -> Vec<str> {
     roles
 }
 
+/// 128-bit keyed digest of `text` as 32 hex digits: unpredictable and, in practice, collision-free
+/// for anyone without `key`.
+priv fn keyed_digest(key: std.crypto.SipKey, text: str) -> str {
+    let hi = std.SipHash.sip_hash(text, key)
+    let lo = std.SipHash.sip_hash("$text/2", key)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for word in [hi, lo] {
+        for i in 0u64..16u64 {
+            let nib = ((word >> (60u64 - i * 4u64)) & 15u64).to_u8()
+            out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + nib - 10u8 })
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A correlation ID for a request that brought none. The process-wide counter makes it unique in
+/// this process, the clock and the keyed digest across restarts and replicas that share `key`.
+priv fn generated_correlation_id(key: std.crypto.SipKey, now_ns: u64) -> str {
+    let serial = std.sync.next_unique_id()
+    std.text.concat(GENERATED_CORRELATION_PREFIX, keyed_digest(key, "cid:$serial:$now_ns"))
+}
+
+/// Parses `X-Timeout-Ms`: 1 to 20 ASCII digits, saturating. `.None` if it is anything else.
+priv fn parse_timeout_ms(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n == 0u64 || n > 20u64 {
+        return .None
+    }
+    let ms = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        ms = heme.core.saturating_add_u64(heme.core.saturating_mul_u64(ms, 10u64), (b - '0').to_u64())
+    }
+    .Some(ms)
+}
+
 /// Extracts and validates HEME HTTP headers into a bounded `heme.plasma.RequestContext`.
 ///
-/// Security (`CORE-D4`): `X-Subject`, `X-Tenant`, and `X-Role` identity headers are promoted into
-/// `RequestContext.principal` and `roles` ONLY when `trust_proxy_headers == true` (for services
-/// behind a verified mTLS/gateway terminator); when `false` (default), callers must authenticate
-/// explicitly (e.g. via `heme.antibody`).
+/// `peer` names whoever opened the connection, usually its IP address. It is the rate-limit key
+/// unless a trusted proxy names the client, and must not be empty.
+///
+/// Set `trust_proxy_headers` only if every connection comes from a proxy that removes these headers
+/// from client requests before setting its own. What each setting accepts:
+///
+/// | Header | `false` (default) | `true` |
+/// |---|---|---|
+/// | `X-Subject`, `X-Tenant`, `X-Role` | ignored | become `ctx.principal` and `roles` |
+/// | `X-Client-Key` | ignored, key is `peer` | the key; without it, the subject, then `peer` |
+/// | `X-Priority` | can only lower it | can raise it if `X-Subject` is present |
+/// | `baggage` | ignored | accepted members are kept |
+/// | `X-Timeout-Ms` | can only shorten the deadline | same |
+/// | `X-Correlation-Id`, `traceparent` | accepted as labels | same |
+///
+/// Except for `baggage`, all of them are validated either way, and a repeated single-valued one is
+/// rejected.
 pub fn extract_request_context_with_policy(
     req: http.Request,
+    peer: str,
     sip_key: std.crypto.SipKey,
     now_ns: u64,
     default_timeout_ns: u64,
     max_header_bytes: u64,
     trust_proxy_headers: bool,
 ) -> ExtractedContext fails { CapillaryError } {
+    if peer.len() == 0u64 {
+        fail CapillaryError.InvalidConfig { detail: "peer identity must not be empty" }
+    }
     let client_hdr = validate_optional_header(req, "X-Client-Key", max_header_bytes)?
     let corr_hdr = validate_optional_header(req, "X-Correlation-Id", max_header_bytes)?
     let tp_hdr = validate_optional_header(req, "traceparent", max_header_bytes)?
     let subj_hdr = validate_optional_header(req, "X-Subject", max_header_bytes)?
     let tenant_hdr = validate_optional_header(req, "X-Tenant", max_header_bytes)?
-    let role_hdr = validate_optional_header(req, "X-Role", max_header_bytes)?
+    let role_hdr = joined_list_header(req, "X-Role", max_header_bytes)?
     let prio_hdr = validate_optional_header(req, "X-Priority", max_header_bytes)?
+    let timeout_hdr = validate_optional_header(req, "X-Timeout-Ms", max_header_bytes)?
 
     let cid_str = match corr_hdr {
         .Some(v) => v
-        .None => DEFAULT_CORRELATION_ID
+        .None => generated_correlation_id(sip_key, now_ns)
     }
     let cid = try {
         heme.core.CorrelationId.parse(cid_str)?
@@ -240,6 +345,23 @@ pub fn extract_request_context_with_policy(
 
     let ctx = heme.plasma.RequestContext.new(move cid, sip_key)
         .with_tighter_deadline(heme.core.deadline_at(now_ns, default_timeout_ns))
+    let deadline_from_caller = false
+    match timeout_hdr {
+        .None => ()
+        .Some(raw) => match parse_timeout_ms(raw) {
+            .Some(ms) => {
+                let left_ns = heme.core.saturating_mul_u64(ms, 1_000_000u64)
+                deadline_from_caller = left_ns < default_timeout_ns
+                ctx = ctx.with_tighter_deadline(heme.core.deadline_at(now_ns, left_ns))
+            }
+            .None => {
+                fail CapillaryError.InvalidContext {
+                    code: "CAPILLARY_INVALID_TIMEOUT",
+                    detail: "malformed X-Timeout-Ms",
+                }
+            }
+        }
+    }
 
     let tp_echo: Option<str> = match tp_hdr {
         .None => .None
@@ -270,6 +392,13 @@ pub fn extract_request_context_with_policy(
     }
 
     let roles: Vec<str> = Vec.new()
+    let baggage_dropped = 0u64
+    let client_key = peer.clone()
+    let requested = parse_priority_header(prio_hdr)
+    let priority: heme.coagulation.PriorityTier = match requested {
+        .Critical | .High => if trust_proxy_headers && subj_hdr is .Some(_) { requested } else { .Normal }
+        .Normal | .BestEffort => requested
+    }
     if trust_proxy_headers {
         match subj_hdr {
             .Some(subj) => {
@@ -294,6 +423,11 @@ pub fn extract_request_context_with_policy(
                     }
                 }
                 ctx = ctx.with_principal(move princ)
+                // Users behind one proxy share its address, so they get a bucket each instead.
+                // The length prefix keeps (tenant, subject) pairs apart.
+                let tenant = tenant_hdr ?? ""
+                let tenant_len = tenant.len()
+                client_key = std.text.concat("subject-", keyed_digest(sip_key, "$tenant_len:$tenant$subj"))
             }
             .None => ()
         }
@@ -303,33 +437,43 @@ pub fn extract_request_context_with_policy(
             }
             .None => ()
         }
-    }
-
-    let client_key = match client_hdr {
-        .Some(k) => k
-        .None => "default-client"
+        match client_hdr {
+            .Some(k) => {
+                client_key = k
+            }
+            .None => ()
+        }
+        // `parse_inbound_baggage` bounds and screens the members itself, and never fails.
+        let bag_lines = header_lines(req, "baggage")?
+        if bag_lines.len() > 0u64 {
+            let inbound = heme.plasma.parse_inbound_baggage(std.text.join(bag_lines, ","), sip_key)
+            baggage_dropped = inbound.dropped()
+            ctx.baggage = inbound.baggage
+        }
     }
 
     ExtractedContext {
         ctx,
         client_key,
         roles,
-        priority: parse_priority_header(prio_hdr),
+        priority,
         traceparent_echo: tp_echo,
+        baggage_dropped,
+        deadline_from_caller,
     }
 }
 
-/// Safe-by-default context extractor (`trust_proxy_headers == false`): validates headers,
-/// `X-Correlation-Id`, `traceparent`, and `X-Priority` without promoting unsigned proxy identity
-/// headers into `PrincipalRef`.
+/// `extract_request_context_with_policy` with `trust_proxy_headers == false`: nothing in the request
+/// decides who the caller is.
 pub fn extract_request_context(
     req: http.Request,
+    peer: str,
     sip_key: std.crypto.SipKey,
     now_ns: u64,
     default_timeout_ns: u64,
     max_header_bytes: u64,
 ) -> ExtractedContext fails { CapillaryError } {
-    extract_request_context_with_policy(req, sip_key, now_ns, default_timeout_ns, max_header_bytes, false)?
+    extract_request_context_with_policy(req, peer, sip_key, now_ns, default_timeout_ns, max_header_bytes, false)?
 }
 
 /// Attaches `X-Correlation-Id` and (when present on `ctx`) formatted W3C `traceparent` headers

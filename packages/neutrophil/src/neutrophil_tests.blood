@@ -111,6 +111,7 @@ test "NeutrophilError classification, error codes, and HemeError bridge" {
     assert NeutrophilError.code(.ClientRegistryFull { max_clients: 1u64 }) == "NEU_CLIENT_REGISTRY_FULL"
 
     let he = NeutrophilError.to_heme_error(.RateLimited { retry_after_ns: 1_000u64 }, "client burst exhausted")
+    assert he.retry_after_ms == .Some(1u64)
     assert he.class == .Overloaded
     assert he.code == "NEU_RATE_LIMITED"
     assert he.is_retryable()

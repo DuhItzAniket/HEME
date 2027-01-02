@@ -1,0 +1,15 @@
+/// Disk checks for `heme.capabilities.SafePath` (`namespace heme.capabilities_fs`): refuses files
+/// reached through a symlink or junction and enforces the scope's size limit. Separate from
+/// `heme.capabilities` so that the policy library itself keeps `caps: []`.
+/// Minimal capabilities (`caps: [.Fs]`), zero FFI, zero `std.Unsafe`, zero external dependencies.
+Package {
+    name: "heme.capabilities_fs"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "heme.capabilities" }
+    ]
+    test_deps: []
+}

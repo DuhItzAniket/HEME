@@ -77,8 +77,9 @@ pub fn ImmuneError.to_heme_error(e: ImmuneError, move detail: str) -> heme.core.
     heme.core.HemeError.from_classified(e, move code, move detail)
 }
 
-/// Explicit provenance witness distinguishing audited production crypto/TLS backends
-/// (`pkg/crypto/awslc` + `pkg/tls/awslc`) from unaudited test-only implementations (`ADR-0006`).
+/// Statement by the application root about its crypto/TLS backend, distinguishing audited
+/// production backends (`pkg/crypto/awslc` + `pkg/tls/awslc`) from unaudited test-only
+/// implementations (`ADR-0006`).
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum CryptoProvenance {
     /// Audited production cryptographic backend (e.g., AWS-LC FFI wired at application root).
@@ -88,6 +89,8 @@ pub enum CryptoProvenance {
 }
 
 /// Fail-closed production guard rejecting `CryptoProvenance.UnauditedTestOnly` (`ADR-0006`).
+/// It checks the caller's statement. Blood offers no way to ask which `crypto.Crypto` layer is wired,
+/// so a root that wires `crypto.Unaudited` and still says `.AuditedProduction` is not detected.
 pub fn require_audited_crypto(provenance: CryptoProvenance) fails { ImmuneError } {
     match provenance {
         .AuditedProduction => ()

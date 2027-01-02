@@ -6,6 +6,10 @@ namespace heme.coagulation
 /// Validated hysteresis and fibrinolysis configuration for `CascadeCoordinator`.
 /// Enforces `deescalate_bps < degraded_bps < shedding_bps < isolated_bps <= 10_000` so
 /// oscillating telemetry signals can never cause rapid stage flapping.
+///
+/// The four `*_bps` thresholds apply to fault pressure (`CascadeSignal.pressure_bps`). Concurrency
+/// utilization only has `saturation_bps`: reaching it sheds `BestEffort` traffic (`Degraded`), and
+/// nothing more, however full the limiter is.
 @derive(Eq, Show)
 pub struct CascadeConfig {
     pub deescalate_bps: u64 = 750u64
@@ -17,6 +21,7 @@ pub struct CascadeConfig {
     pub recovery_step_bps: u64 = DEFAULT_RECOVERY_STEP_BPS
     pub allow_critical_when_isolated: bool = false
     pub max_incident_history: u64 = DEFAULT_MAX_INCIDENT_HISTORY
+    pub saturation_bps: u64 = DEFAULT_SATURATION_BPS
 }
 
 /// Validates `cfg`, failing `CoagulationError.InvalidConfig` if hysteresis ordering or bounds fail.
@@ -30,6 +35,8 @@ pub fn CascadeConfig.validate(cfg: CascadeConfig) fails { CoagulationError } {
         || cfg.recovery_step_bps > heme.core.BPS_SCALE
         || cfg.max_incident_history == 0u64
         || cfg.max_incident_history > MAX_INCIDENT_HISTORY
+        || cfg.saturation_bps == 0u64
+        || cfg.saturation_bps > heme.core.BPS_SCALE
     {
         fail CoagulationError.InvalidConfig
     }
@@ -66,6 +73,7 @@ pub struct CascadeCoordinator {
     priv cfg: CascadeConfig
     priv stage: ContainmentStage
     priv recovering_from: ContainmentStage
+    priv manual_hold: bool
     priv stage_entered_ns: u64
     priv recovery_canary_raw: u64
     priv next_seq: u64
@@ -82,6 +90,7 @@ pub fn CascadeCoordinator.new(
         cfg: cfg.clone(),
         stage: .Normal,
         recovering_from: .Normal,
+        manual_hold: false,
         stage_entered_ns: initial_now_ns,
         recovery_canary_raw: heme.core.BPS_SCALE,
         next_seq: 1u64,
@@ -95,6 +104,7 @@ pub fn CascadeCoordinator.with_defaults(initial_now_ns: u64) -> CascadeCoordinat
         cfg: CascadeConfig {},
         stage: .Normal,
         recovering_from: .Normal,
+        manual_hold: false,
         stage_entered_ns: initial_now_ns,
         recovery_canary_raw: heme.core.BPS_SCALE,
         next_seq: 1u64,
@@ -112,6 +122,11 @@ pub fn CascadeCoordinator.config(coord: CascadeCoordinator) -> CascadeConfig {
 
 pub fn CascadeCoordinator.stage_entered_ns(coord: CascadeCoordinator) -> u64 {
     coord.stage_entered_ns
+}
+
+/// Returns `true` while an operator's `force_isolate` pins the stage against automatic recovery.
+pub fn CascadeCoordinator.is_manually_held(coord: CascadeCoordinator) -> bool {
+    coord.manual_hold
 }
 
 /// Current fibrinolysis canary admission percentage in basis points (`0..=10_000`):
@@ -195,19 +210,39 @@ priv fn escalation_reason(from: ContainmentStage, to: ContainmentStage) -> str {
 
 /// Evaluates `signal` at monotonic timestamp `now_ns` with optional `correlation_id`:
 /// - Escalates immediately whenever `signal.pressure_bps()` crosses a stricter stage threshold
-///   (including immediate abort & re-escalation if fault recurs mid-`Recovering`).
+///   (including immediate abort & re-escalation if fault recurs mid-`Recovering`). A fault that
+///   returns while recovering from `Shedding` or `Isolated` re-escalates to at least `Shedding`:
+///   `Degraded` would admit more `Normal` traffic than the canary it replaces.
+/// - Utilization at or above `saturation_bps` moves `Normal` (or a recovery from `Degraded`) to
+///   `Degraded` and keeps it there. It neither escalates further nor delays a recovery from
+///   `Shedding` or `Isolated`.
 /// - De-escalates and steps the fibrinolysis canary ramp ONLY when `pressure <= deescalate_bps`,
 ///   `elapsed_ns(stage_entered_ns, now_ns) >= min_dwell_ns`, AND
-///   `consecutive_healthy_probes >= healthy_probes_to_recover`.
+///   `consecutive_healthy_probes >= healthy_probes_to_recover`. Nothing is admitted while
+///   `Isolated`, so those probes must come from a health check outside the gated traffic.
+/// - Does nothing while an operator's `force_isolate` is in force.
 pub fn CascadeCoordinator.evaluate_with_correlation(
     mut coord: CascadeCoordinator,
     signal: CascadeSignal,
     now_ns: u64,
     move correlation_id: Option<heme.core.CorrelationId>,
 ) -> Option<IncidentEvent> {
+    if coord.manual_hold {
+        return .None
+    }
     let pressure = signal.pressure_bps()
     let cur = coord.stage
-    let esc = target_escalation_stage(coord.cfg, pressure)
+    let fault_stage = target_escalation_stage(coord.cfg, pressure)
+    let saturated = signal.concurrency_utilization_bps.raw() >= coord.cfg.saturation_bps
+    // `Recovering` admits all `Normal` traffic only if it started from `Degraded`.
+    let ramps_normal = cur == .Recovering && coord.recovering_from != .Degraded
+    let esc: ContainmentStage = if fault_stage == .Degraded && ramps_normal {
+        .Shedding
+    } else if fault_stage == .Normal && saturated && !ramps_normal {
+        .Degraded
+    } else {
+        fault_stage
+    }
 
     // 1. Prompt escalation (zero dwell lag for containment safety)
     if esc != .Normal && esc.severity_rank() > cur.severity_rank() {
@@ -226,7 +261,9 @@ pub fn CascadeCoordinator.evaluate_with_correlation(
 
     // 3. Hysteresis dwell & healthy-probe gate before de-escalation / fibrinolysis step
     let dwell = heme.core.elapsed_ns(coord.stage_entered_ns, now_ns)
+    let saturation_holds = saturated && (cur == .Degraded || (cur == .Recovering && !ramps_normal))
     if pressure > coord.cfg.deescalate_bps
+        || saturation_holds
         || dwell < coord.cfg.min_dwell_ns
         || signal.consecutive_healthy_probes < coord.cfg.healthy_probes_to_recover
     {
@@ -290,7 +327,9 @@ pub fn CascadeCoordinator.evaluate_in_ctx(
     coord.evaluate_with_correlation(signal, std.sys.Clock.now(), .Some(move cid))
 }
 
-/// Operator emergency override forcing immediate `ContainmentStage.Isolated`.
+/// Operator emergency override forcing immediate `ContainmentStage.Isolated` and holding it there:
+/// healthy signals do not end it, because the operator may be reacting to something the metrics do
+/// not show. End it with `release_manual_hold` (gradual) or `reset` (at once).
 pub fn CascadeCoordinator.force_isolate(
     mut coord: CascadeCoordinator,
     now_ns: u64,
@@ -298,14 +337,27 @@ pub fn CascadeCoordinator.force_isolate(
 ) -> IncidentEvent {
     let cur = coord.stage
     coord.stage = .Isolated
+    coord.manual_hold = true
     coord.recovering_from = .Normal
     coord.stage_entered_ns = now_ns
     coord.recovery_canary_raw = 0u64
     record_transition(mut coord, now_ns, cur, .Isolated, "FORCE_ISOLATED", move correlation_id)
 }
 
-/// Operator override resetting the coordinator back to `ContainmentStage.Normal`.
-/// Returns `.None` if already `Normal`.
+/// Hands a manually isolated coordinator back to automatic control: the stage stays `Isolated`, its
+/// dwell time restarts at `now_ns`, and healthy signals then ramp traffic up through `Recovering`.
+/// Returns `false` if no manual hold was in force.
+pub fn CascadeCoordinator.release_manual_hold(mut coord: CascadeCoordinator, now_ns: u64) -> bool {
+    if !coord.manual_hold {
+        return false
+    }
+    coord.manual_hold = false
+    coord.stage_entered_ns = now_ns
+    true
+}
+
+/// Operator override resetting the coordinator back to `ContainmentStage.Normal`, ending any manual
+/// hold. All traffic is admitted again at once. Returns `.None` if already `Normal`.
 pub fn CascadeCoordinator.reset(
     mut coord: CascadeCoordinator,
     now_ns: u64,
@@ -316,6 +368,7 @@ pub fn CascadeCoordinator.reset(
         return .None
     }
     coord.stage = .Normal
+    coord.manual_hold = false
     coord.recovering_from = .Normal
     coord.stage_entered_ns = now_ns
     coord.recovery_canary_raw = heme.core.BPS_SCALE
@@ -378,7 +431,8 @@ pub fn CascadeCoordinator.admit(
 /// 2. If shed or isolated, skips `primary` and invokes `fallback()` directly.
 /// 3. If admitted, invokes `primary()`; on a retryable (`ClassifyError.is_retryable`) transient
 ///    primary failure, seamlessly invokes `fallback()`.
-/// 4. On a non-retryable caller fault from `primary()`, returns
+/// 4. On any error from `primary()` that is not retryable (caller faults, but also `Internal`,
+///    `BudgetExceeded` and `Cancelled`), does not run `fallback()` and returns
 ///    `.Err(CoagulationError.PrimaryRejected { class })` preserving the exact `ErrorClass`
 ///    (never misclassifying `400`/`401`/`403`/`404` as retryable `.Transient`, `CORE-08`).
 @inline

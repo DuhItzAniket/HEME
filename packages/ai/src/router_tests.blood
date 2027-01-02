@@ -1,0 +1,827 @@
+/// Tests of the split router call (`begin` / `finish`), budget, failover and deadline behaviour.
+/// `ProviderRouter` mints unique breaker ids and holds atomics, so these run natively.
+namespace heme.ai
+
+priv fn rt_ok(tokens: u64) -> Result<ChatResponse, MockProviderErr> {
+    .Ok(make_ok_resp("m", "ok", tokens, 0u64, 1_000u64))
+}
+
+/// The error `begin` fails with, `.None` if it admits the attempt.
+priv fn rt_begin_error(mut r: ProviderRouter, mut c: Completion, now_ns: u64) -> Option<AiError> {
+    match try r.begin(mut c, now_ns) {
+        .Ok(a) => {
+            r.abandon(move a, 0u64)
+            .None
+        }
+        .Err(err) => .Some(err)
+    }
+}
+
+priv fn rt_attempt_id(a: ProviderAttempt) -> str { a.endpoint().id.as_str().to_owned() }
+
+test "AI-04: answers that exceed the budget are debited and returned, and then spending stops" {
+    let router = build_two_provider_router(1_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let paid = 0u64
+    let served = 0u64
+    for _ in 0u64..50u64 {
+        match try complete_resilient(mut router, req, .None, 1_000u64, |_ep, _r| {
+            paid = paid + 400u64
+            rt_ok(400u64)
+        }) {
+            .Ok(_) => { served = served + 1u64 }
+            .Err(err) => { assert err is .TokenBudgetExceeded { .. } }
+        }
+    }
+    assert paid == 1_200u64 && served == 3u64
+    assert router.tokens_remaining() == 0u64
+    assert router.tokens_billed() == 1_200u64
+}
+
+test "a spent budget serves again after refill_tokens, which settles the overdraft first" {
+    let router = build_two_provider_router(1_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    // Two calls in flight hold the whole budget, and the first uses more than all of it.
+    let c1 = Completion.new(req, .None)?
+    let c2 = Completion.new(req, .None)?
+    let a = router.begin(mut c1, 1_000u64)?
+    let b = match try router.begin(mut c2, 1_000u64) {
+        .Ok(v) => v
+        .Err(err) => {
+            router.abandon(move a, 0u64)
+            fail err
+        }
+    }
+    router.abandon(move a, 1_300u64)
+    router.abandon(move b, 0u64)
+    assert router.tokens_remaining() == 0u64 && router.tokens_billed() == 1_300u64
+    let c3 = Completion.new(req, .None)?
+    assert rt_begin_error(mut router, mut c3, 2_000u64) is .Some(.TokenBudgetExceeded { .. })
+
+    // 300 tokens are still owed from the overdraft.
+    router.refill_tokens(200u64)
+    assert router.tokens_remaining() == 0u64
+    router.refill_tokens(600u64)
+    assert router.tokens_remaining() == 500u64
+    let c4 = Completion.new(req, .None)?
+    assert rt_begin_error(mut router, mut c4, 3_000u64) is .None
+    // Never above the capacity.
+    router.refill_tokens(std.u64.MAX)
+    assert router.tokens_remaining() == 1_000u64 && router.tokens_spent() == 0u64
+}
+
+test "AI-04: the budget is reserved while a call runs and refunded however it ends" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let floor = ChatRequest.estimated_prompt_tokens(req)
+    assert a.reserved_tokens() == floor + 512u64
+    assert router.tokens_remaining() == 10_000u64 - floor - 512u64
+
+    // A refusal costs nothing, a broken stream what it used.
+    assert router.finish(mut c, move a, AttemptOutcome.failed(.Overloaded, 0u64), 2_000u64)? == .TryNext
+    assert router.tokens_remaining() == 10_000u64
+    let b = router.begin(mut c, 3_000u64)?
+    assert router.finish(mut c, move b, AttemptOutcome.failed(.Transient, 70u64), 4_000u64)? == .TryNext
+    assert router.tokens_remaining() == 9_930u64
+    assert rt_begin_error(mut router, mut c, 5_000u64) == .Some(.AllProvidersExhausted { attempts: 2u64 })
+
+    let c2 = Completion.new(req, .None)?
+    let d = router.begin(mut c2, 6_000u64)?
+    router.abandon(move d, 30u64)
+    assert router.tokens_remaining() == 9_900u64 && router.in_flight() == 0u64
+    assert router.tokens_spent() + router.tokens_remaining() == 10_000u64
+}
+
+test "AI-04: a stream that breaks off before reporting usage is billed for prompt and output" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req(std.text.repeat("word ", 400u64))?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let stream = WireStream.new(.OpenAiChat)
+    let pushed = try stream.push(std.bytes.of_str(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"eight ch\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+    ))
+    assert router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)? == .TryNext
+    assert pushed is .Ok(_)
+    assert router.tokens_spent() == ChatRequest.estimated_prompt_tokens(req) + 2u64
+}
+
+test "AI-05: a provider with a bad key, no quota or an unknown model does not stop the others" {
+    for class in [heme.core.ErrorClass.Unauthorized, .Forbidden, .NotFound, .BudgetExceeded] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        let req = make_simple_req("Hello")?
+        let primary_calls = 0u64
+        for i in 0u64..20u64 {
+            let r = complete_resilient(mut router, req, .None, 1_000u64 + i, |ep, _r| {
+                if ep.id.as_str() == "primary-us" {
+                    primary_calls = primary_calls + 1u64
+                    Result<ChatResponse, AiError>.Err(.ProviderFailed { class })
+                } else {
+                    Result<ChatResponse, AiError>.Ok(make_ok_resp(ep.model, "ok", 1u64, 1u64, 1_000u64))
+                }
+            })?
+            assert r.provider_id == "fallback-eu"
+        }
+        // The breaker opens, so the bad provider is not asked again every time.
+        assert router.breaker_state("primary-us", 2_000u64) == .Some(.Open)
+        assert primary_calls == 2u64
+    }
+}
+
+test "AI-05: when every provider refuses for good, the caller is not told to retry" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let r = try complete_resilient(mut router, req, .None, 1_000u64, |_ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Err(.InvalidApiKey)
+    })
+    assert match r { .Ok(_) => false, .Err(e) => e == .ProviderFailed { class: .Unauthorized } }
+    assert router.in_flight() == 0u64
+}
+
+test "AI-17: no provider call starts after the deadline" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let clock = std.sync.Atomic.new(0u64)
+    let calls = 0u64
+    let r = try complete_resilient_with_clock(
+        mut router, req, .Some(100u64),
+        || clock.load(.SeqCst),
+        |_ep, _r| {
+            calls = calls + 1u64
+            let _ = clock.fetch_add(500u64, .SeqCst)
+            Result<ChatResponse, MockProviderErr>.Err(.Upstream503)
+        },
+    )
+    assert match r { .Ok(_) => false, .Err(e) => e == .DeadlineExceeded }
+    assert calls == 1u64
+    // The failure is dated when it happened, so the breaker's cool-down starts there.
+    assert router.in_flight() == 0u64
+}
+
+test "AI-17: complete_resilient_in_ctx follows the clock while it runs" {
+    provide { std.sys.Clock.Test } {
+        let router = build_two_provider_router(10_000u64, "us-east")?
+        let req = make_simple_req("Hello")?
+        let cid = heme.core.CorrelationId.parse("corr-ai-17")?
+        let ctx = heme.plasma.RequestContext.new(move cid, ai_test_key()).with_tighter_deadline(1_000u64)
+        let calls = 0u64
+        let r = provide { heme.plasma.Ctx.Scoped(move ctx) } {
+            try complete_resilient_in_ctx(mut router, req, |_ep, _r| {
+                calls = calls + 1u64
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 60_000i64 })
+                Result<ChatResponse, MockProviderErr>.Err(.Upstream503)
+            })
+        }
+        assert match r { .Ok(_) => false, .Err(e) => e == .DeadlineExceeded }
+        assert calls == 1u64
+    }
+}
+
+test "AI-18: calls overlap, the limiter counts them, and load balancing sees them" {
+    let cfg = RouterConfig.with_defaults()?
+    cfg.aimd_cfg.initial_limit = 2u64
+    cfg.aimd_cfg.max_limit = 2u64
+    let router = ProviderRouter.new(ai_test_key(), cfg)?
+    for id in ["a", "b"] {
+        router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+            id: id.clone(), provider_kind: "openai", model: "m", base_url: "https://x.example/", zone: "z",
+        })?)?
+    }
+    let req = make_simple_req("Hello")?
+    let c1 = Completion.new(req, .None)?
+    let c2 = Completion.new(req, .None)?
+    let c3 = Completion.new(req, .None)?
+    let a1 = router.begin(mut c1, 1_000u64)?
+    let a2 = match try router.begin(mut c2, 1_000u64) {
+        .Ok(a) => a
+        .Err(_) => {
+            router.abandon(move a1, 0u64)
+            assert false
+            return
+        }
+    }
+    assert router.in_flight() == 2u64
+    // With equal latency the second call goes to the provider that is not busy.
+    assert rt_attempt_id(a1) != rt_attempt_id(a2)
+    assert rt_begin_error(mut router, mut c3, 1_000u64) == .Some(.Overloaded)
+    let done = try router.finish(mut c1, move a1, AttemptOutcome.completed(make_ok_resp("m", "one", 1u64, 1u64, 0u64)), 2_000u64)
+    assert done is .Ok(.Done { .. })
+    assert router.in_flight() == 1u64
+    let _ = router.finish(mut c2, move a2, AttemptOutcome.completed(make_ok_resp("m", "two", 1u64, 1u64, 0u64)), 2_000u64)?
+    assert router.in_flight() == 0u64
+}
+
+test "AI-18: tasks sharing one router have their provider calls in flight at the same time" {
+    provide { std.tasks.PoolTasks } {
+        let shared = std.sync.Shared.new_mutex(build_two_provider_router(100_000u64, "us-east")?)
+        defer std.sync.Shared.release_mutex(move shared)
+        let req = make_simple_req("Hello")?
+        let inside = std.sync.Atomic.new(0u64)
+        let served = std.sync.Atomic.new(0u64)
+        let met = std.sync.Atomic.new(0u64)
+        let arrived = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move arrived)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..3u64 {
+                let t = fork {
+                    let r = try complete_shared(shared, req, .None, || 1_000u64, |ep, _r| {
+                        // Nobody answers before all three are here.
+                        if inside.fetch_add(1u64, .SeqCst) == 2u64 {
+                            arrived.notify_all()
+                        }
+                        if arrived.wait_timeout(20_000_000_000u64) {
+                            let _ = met.fetch_add(1u64, .SeqCst)
+                        }
+                        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "ok", 1u64, 1u64, 1_000u64))
+                    })
+                    if r is .Ok(_) {
+                        let _ = served.fetch_add(1u64, .SeqCst)
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        assert met.load(.SeqCst) == 3u64 && served.load(.SeqCst) == 3u64
+        assert std.sync.Shared.with_mutex(shared, |mut r| r.in_flight()) == 0u64
+    }
+}
+
+test "AI-21: a paid answer is cleaned, billed and never held against the provider" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let r = complete_resilient(mut router, req, .None, 1_000u64, |ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "a,b\r\n1,\u{202E}2\r\n", 50u64, 10u64, 1_000u64))
+    })?
+    assert r.content == "a,b\n1,2\n"
+    assert router.tokens_spent() == 60u64
+
+    // An answer no caller can use fails, but it was paid for and the provider is up.
+    for i in 0u64..4u64 {
+        let bad = try complete_resilient(mut router, req, .None, 2_000u64 + i, |ep, _r| {
+            let resp = make_ok_resp(ep.model, "", 50u64, 10u64, 1_000u64)
+            resp.tool_calls.push(ToolCallRequest { call_id: "c", tool_name: "read", arguments_json: "{broken" })
+            Result<ChatResponse, MockProviderErr>.Ok(resp)
+        })
+        assert match bad { .Ok(_) => false, .Err(e) => e == .StructuredOutputInvalid }
+    }
+    assert router.tokens_spent() == 300u64
+    assert router.breaker_state("primary-us", 3_000u64) == .Some(.Closed)
+    assert router.in_flight() == 0u64
+}
+
+test "an attempt given to another router is refused there and leaves its books alone" {
+    let one = build_two_provider_router(10_000u64, "us-east")?
+    let two = build_two_provider_router(10_000u64, "us-east")?
+    let c = Completion.new(make_simple_req("Hello")?, .None)?
+    let a = one.begin(mut c, 1_000u64)?
+    assert (try two.finish(mut c, move a, AttemptOutcome.failed(.Transient, 5_000u64), 2_000u64)) is .Err(.InvalidRequest)
+    assert two.tokens_remaining() == 10_000u64 && two.in_flight() == 0u64
+}
+
+test "review: what one call overdraws comes out of what calls in flight give back" {
+    let router = build_two_provider_router(2_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let c1 = Completion.new(req, .None)?
+    let c2 = Completion.new(req, .None)?
+    let a1 = router.begin(mut c1, 1_000u64)?
+    let a2 = match try router.begin(mut c2, 1_000u64) {
+        .Ok(a) => a
+        .Err(err) => {
+            router.abandon(move a1, 0u64)
+            fail err
+        }
+    }
+    // 1,900 tokens, of which the other call's reservation leaves fewer than that.
+    let first = try router.finish(mut c1, move a1, AttemptOutcome.completed(make_ok_resp("m", "ok", 1_900u64, 0u64, 1u64)), 2_000u64)
+    let left = router.tokens_remaining()
+    let _ = router.finish(mut c2, move a2, AttemptOutcome.completed(make_ok_resp("m", "ok", 60u64, 0u64, 1u64)), 2_000u64)?
+    assert first is .Ok(_) && left == 0u64
+    assert router.tokens_billed() == 1_960u64
+    assert router.tokens_spent() == 1_960u64 && router.tokens_remaining() == 40u64
+}
+
+test "review: a broken stream is billed for the output seen, not for the count sent at its start" {
+    let router = build_two_provider_router(100_000u64, "us-east")?
+    let c = Completion.new(make_simple_req("Hello")?, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let text = std.text.repeat("word ", 1_600u64)
+    let stream = WireStream.new(.AnthropicMessages)
+    let pushed = try stream.push(std.bytes.of_str(std.text.join([
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"", text.clone(), "\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"", text, "\"}}\n\n",
+    ], "")))
+    assert router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)? == .TryNext
+    assert pushed is .Ok(_)
+    // 16,000 bytes of output are at least 4,000 tokens.
+    assert router.tokens_spent() == 4_100u64
+}
+
+test "review: a failure for good is not the last word while another provider was not asked" {
+    let cfg = RouterConfig.with_defaults()?
+    cfg.max_failover_attempts = 1u64
+    let router = ProviderRouter.new(ai_test_key(), cfg)?
+    for (id, max) in [("a", 4_096u64), ("b", 4_096u64), ("small", 10u64)] {
+        router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+            id: id.clone(), provider_kind: "openai", model: "m", base_url: "https://x.example/", zone: "z", max_tokens_per_req: max,
+        })?)?
+    }
+    let req = make_simple_req("Hello")?
+    let r = try complete_resilient(mut router, req, .None, 1_000u64, |_ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Err(.InvalidApiKey)
+    })
+    assert match r { .Ok(_) => false, .Err(e) => e == .AllProvidersExhausted { attempts: 1u64 } }
+    // One that cannot serve the request does not count.
+    assert router.deregister_provider("b")
+    let r2 = try complete_resilient(mut router, req, .None, 1_000u64, |_ep, _r| {
+        Result<ChatResponse, MockProviderErr>.Err(.InvalidApiKey)
+    })
+    assert match r2 { .Ok(_) => false, .Err(e) => e == .ProviderFailed { class: .Unauthorized } }
+}
+
+test "review: long answers are not congestion, so they do not shrink the default concurrency limit" {
+    let router = ProviderRouter.new(ai_test_key(), RouterConfig.with_defaults()?)?
+    router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "a", provider_kind: "openai", model: "m", base_url: "https://x.example/", zone: "z",
+    })?)?
+    let req = make_simple_req("Hello")?
+    let before = router.limiter.limit()
+    for i in 0u64..20u64 {
+        let _ = complete_resilient(mut router, req, .None, 1_000u64 + i, |_ep, _r| {
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp("m", "ok", 1u64, 1u64, 45_000_000_000u64))
+        })?
+    }
+    assert router.limiter.limit() >= before
+}
+
+test "review: a refusal under the lock leaves a shared router usable" {
+    let shared = std.sync.Shared.new_mutex(build_two_provider_router(600u64, "us-east")?)
+    defer std.sync.Shared.release_mutex(move shared)
+    let req = make_simple_req("Hello")?
+    let calls = 0u64
+    for _ in 0u64..3u64 {
+        let _ = try complete_shared(shared, req, .None, || 1_000u64, |ep, _r| {
+            calls = calls + 1u64
+            Result<ChatResponse, MockProviderErr>.Ok(make_ok_resp(ep.model, "ok", 700u64, 1u64, 1_000u64))
+        })
+    }
+    assert calls == 1u64
+    assert std.sync.Shared.with_mutex(shared, |mut r| r.in_flight() == 0u64 && r.total_rejected() == 2u64)
+}
+
+test "property: overlapping calls that end in any way and order leave no slot, load or debt behind" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let cap = 1_000u64 + tape.pick(4_000u64)
+    let router = build_two_provider_router(cap, "")?
+    let req = make_simple_req("Hello")?
+    let c = Completion.new(req, .None)?
+    let flying = Vec.new_linear<ProviderAttempt>()
+    let now = 1_000u64
+    for _ in 0u64..30u64 {
+        now = now + 1u64 + tape.pick(4_000_000_000u64)
+        if tape.pick(2u64) == 0u64 {
+            // A new request each time; the attempts end in reverse order, mixed with new ones.
+            let fresh = Completion { prompt_tokens: c.prompt_tokens, max_prompt_tokens: c.max_prompt_tokens, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 0u64, rate_checked: false, saw_retryable: false, last_class: .Transient }
+            if (try router.begin(mut fresh, now)) is .Ok(a) {
+                flying.push_linear(move a)
+            }
+        } else if (try flying.pop_linear()) is .Ok(a) {
+            rt_end(mut router, move a, now, mut tape)
+        }
+        assert router.in_flight() == flying.len()
+        assert router.tokens_spent() + router.tokens_remaining() == cap
+    }
+    Vec.drain_with(move flying) { move a => rt_end(mut router, move a, now, mut tape) }
+    assert router.in_flight() == 0u64
+    assert router.tokens_spent() == std.num.min(cap, router.tokens_billed())
+    let eps = router.endpoints.endpoints_view()
+    for i in 0u64..eps.len() {
+        assert eps[i].active_requests == 0u64
+    }
+    // No probe of a half-open breaker got lost: after the cool-down each provider is asked again.
+    for id in ["primary-us", "fallback-eu"] {
+        let (ticket, _) = router.breakers.allow(id, now + 20_000_000_000u64)?
+        router.breakers.record_ignored(id, move ticket)
+    }
+}
+
+/// Ends `a` in one of the ways a call can end.
+priv fn rt_end(mut r: ProviderRouter, move a: ProviderAttempt, now: u64, mut tape: std.Tape) {
+    let used = tape.pick(1_500u64)
+    let c = Completion { prompt_tokens: 12u64, max_prompt_tokens: 3_000u64, max_output_tokens: 512u64, deadline_ns: .None, tried: Vec.new(), attempts: 1u64, rate_checked: true, saw_retryable: false, last_class: .Transient }
+    let outcome = match tape.pick(6u64) {
+        0u64 => {
+            r.abandon(move a, used)
+            return
+        }
+        1u64 => AttemptOutcome.failed(.Transient, used)
+        2u64 => AttemptOutcome.failed(.Unauthorized, 0u64)
+        3u64 => AttemptOutcome.failed(.Cancelled, used)
+        4u64 => AttemptOutcome.completed(make_ok_resp("m", "ok", used, 1u64, 0u64))
+        _ => {
+            let resp = make_ok_resp("m", "", used, 1u64, 0u64)
+            resp.tool_calls.push(ToolCallRequest { call_id: "", tool_name: "read", arguments_json: "{}" })
+            AttemptOutcome.completed(resp)
+        }
+    }
+    let _ = try r.finish(mut c, move a, move outcome, now)
+}
+
+test "review: which failures shrink the concurrency limit, and that being full blames nobody" {
+    let req = make_simple_req("Hello")?
+    for (class, shrinks) in [(heme.core.ErrorClass.Unauthorized, false), (.BudgetExceeded, false), (.Timeout, true), (.Overloaded, true)] {
+        let router = build_two_provider_router(10_000u64, "us-east")?
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64)?
+        let _ = router.finish(mut c, move a, AttemptOutcome.failed(class, 0u64), 2_000u64)?
+        assert (router.limiter.limit() < 16u64) == shrinks
+    }
+    let cfg = RouterConfig.with_defaults()?
+    cfg.aimd_cfg.initial_limit = 1u64
+    cfg.aimd_cfg.max_limit = 1u64
+    let full = ProviderRouter.new(ai_test_key(), cfg)?
+    full.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+        id: "a", provider_kind: "openai", model: "m", base_url: "https://x.example/", zone: "z",
+    })?)?
+    let c = Completion.new(req, .None)?
+    let held = full.begin(mut c, 1_000u64)?
+    let refusals = 0u64
+    for _ in 0u64..8u64 {
+        if rt_begin_error_of(mut full, req) == .Some(.Overloaded) {
+            refusals = refusals + 1u64
+        }
+    }
+    let state = full.breaker_state("a", 1_000u64)
+    full.abandon(move held, 0u64)
+    assert refusals == 8u64 && state == .Some(.Closed)
+}
+
+priv fn rt_begin_error_of(mut r: ProviderRouter, req: ChatRequest) -> Option<AiError> {
+    match try Completion.new(req, .None) {
+        .Ok(c) => rt_begin_error(mut r, mut c, 1_000u64)
+        .Err(err) => .Some(err)
+    }
+}
+
+test "review: a failover is not charged to the request rate" {
+    let cfg = RouterConfig.with_defaults()?
+    cfg.rate_per_sec = 1u64
+    cfg.rate_burst = 1u64
+    let router = ProviderRouter.new(ai_test_key(), cfg)?
+    for id in ["a", "b"] {
+        router.register_provider(ProviderEndpoint.new(ProviderEndpointSpec {
+            id: id.clone(), provider_kind: "openai", model: "m", base_url: "https://x.example/", zone: "z",
+        })?)?
+    }
+    let calls = 0u64
+    let resp = complete_resilient(mut router, make_simple_req("Hello")?, .None, 1_000u64, |_ep, _r| {
+        calls = calls + 1u64
+        if calls == 1u64 { Result<ChatResponse, MockProviderErr>.Err(.Upstream503) } else { rt_ok(1u64) }
+    })?
+    assert resp.attempts == 2u64
+}
+
+test "review: the cool-down of a slow failing provider starts when it failed" {
+    let req = make_simple_req("Hello")?
+    let clock = std.sync.Atomic.new(0u64)
+    let one = build_two_provider_router(100_000u64, "us-east")?
+    let shared = std.sync.Shared.new_mutex(build_two_provider_router(100_000u64, "us-east")?)
+    defer std.sync.Shared.release_mutex(move shared)
+    for _ in 0u64..2u64 {
+        let _ = try complete_resilient_with_clock(mut one, req, .None, || clock.load(.SeqCst), |ep, _r| {
+            if ep.id.as_str() == "primary-us" {
+                let _ = clock.fetch_add(6_000_000_000u64, .SeqCst)
+                Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+            } else { rt_ok(1u64) }
+        })
+    }
+    // Two calls of 6 s each; the breaker opened at 12 s for 10 s.
+    assert one.breaker_state("primary-us", 21_000_000_000u64) == .Some(.Open)
+    clock.store(0u64, .SeqCst)
+    for _ in 0u64..2u64 {
+        let _ = try complete_shared(shared, req, .None, || clock.load(.SeqCst), |ep, _r| {
+            if ep.id.as_str() == "primary-us" {
+                let _ = clock.fetch_add(6_000_000_000u64, .SeqCst)
+                Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+            } else { rt_ok(1u64) }
+        })
+    }
+    assert std.sync.Shared.with_mutex(shared, |mut r| r.breaker_state("primary-us", 21_000_000_000u64)) == .Some(.Open)
+}
+
+test "review: the provider's own latency counts if it is known, and a foreign attempt is not billed" {
+    let router = build_two_provider_router(10_000u64, "us-east")?
+    let other = build_two_provider_router(10_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let _ = router.finish(mut c, move a, AttemptOutcome.completed(make_ok_resp("m", "ok", 1u64, 1u64, 77u64)), 5_000u64)?
+    assert router.limiter.stats().last_rtt_ns == 77u64
+    let c2 = Completion.new(req, .None)?
+    let b = router.begin(mut c2, 6_000u64)?
+    let _ = router.finish(mut c2, move b, AttemptOutcome.completed(make_ok_resp("m", "ok", 1u64, 1u64, 0u64)), 6_500u64)?
+    assert router.limiter.stats().last_rtt_ns == 500u64
+    let c3 = Completion.new(req, .None)?
+    let foreign = router.begin(mut c3, 7_000u64)?
+    other.abandon(move foreign, 400u64)
+    assert other.tokens_billed() == 0u64 && other.tokens_remaining() == 10_000u64
+}
+
+/// Here and not with the codec tests because bodies of this size are too much for the VM.
+test "review: very large provider bodies and thinking are bounded" {
+    let o = WireFormat.OpenAiChat
+    let huge = std.text.repeat(" ", MAX_WIRE_RESPONSE_BYTES + 1u64)
+    assert (try o.decode_response(wt_bytes(huge), 1u64)) is .Err(.PromptTooLarge { .. })
+    let busy = std.text.join(["{\"a\":[", std.text.repeat("1,", 140_000u64), "1],\"choices\":[{\"message\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}"], "")
+    assert (try o.decode_response(wt_bytes(busy), 1u64)) is .Err(.MalformedResponse)
+    let whole = wt_messages_stream()
+    let thinking = std.text.repeat("x", MAX_PROVIDER_ECHO_BYTES + 1u64)
+    let (_, long) = wt_run(.AnthropicMessages, wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")), |_i| 2_000_000u64)?
+    assert long.provider_echo is .None && long.content == "Ch\u{00E9}cking"
+    // Nor is it held in memory any longer.
+    let s = WireStream.new(.AnthropicMessages)
+    let _ = s.push(wt_bytes(whole.replace("\"thinking\":\"hm\"", "\"thinking\":\"$thinking\"")))?
+    assert s.blocks.len() == 0u64
+}
+
+/// Errors of an HTTP client under the router, as `heme.vascular` classifies them.
+@derive(Copy, Eq, Show)
+priv enum ClientErr {
+    /// Its own concurrency limit: the request never left.
+    OwnLimit
+    /// The provider answered 503.
+    Upstream
+}
+
+impl heme.core.ClassifyError for ClientErr {
+    fn error_class(_e: ClientErr) -> heme.core.ErrorClass { .Overloaded }
+    fn fault_origin(e: ClientErr) -> heme.core.FaultOrigin {
+        match e {
+            .OwnLimit => .Local
+            .Upstream => .Downstream
+        }
+    }
+}
+
+test "a call the HTTP client refused itself moves on without blaming the provider" {
+    let req = make_simple_req("Hello")?
+    for (err, blamed) in [(ClientErr.OwnLimit, false), (ClientErr.Upstream, true)] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..4u64 {
+            let resp = complete_resilient(mut router, req, .None, 1_000u64, |ep, _r| {
+                if ep.id.as_str() == "primary-us" {
+                    Result<ChatResponse, ClientErr>.Err(err)
+                } else {
+                    Result<ChatResponse, ClientErr>.Ok(make_ok_resp(ep.model, "ok", 1u64, 1u64, 1_000u64))
+                }
+            })?
+            assert resp.provider_id != "primary-us"
+        }
+        assert (router.breaker_state("primary-us", 1_000u64) == .Some(.Open)) == blamed
+        assert (router.limiter.limit() < 16u64) == blamed
+        assert router.in_flight() == 0u64
+    }
+}
+
+test "callers with short deadlines cannot open a provider's breaker, and a hung provider still does" {
+    let req = make_simple_req("Hello")?
+    let sec = 1_000_000_000u64
+    // (deadline, time the call took, class, whether the provider is blamed)
+    for (limit, took, class, blamed) in [
+        (sec / 1_000u64, sec / 1_000u64, heme.core.ErrorClass.Timeout, false),
+        // A cut-off stream is a broken one, and HTTP timeouts are rounded down to milliseconds.
+        (sec / 5u64, sec / 5u64 - 1_000_000u64, .Transient, false),
+        (30u64 * sec, 30u64 * sec, .Timeout, true),
+        // It failed long before the caller ran out of time.
+        (sec / 5u64, sec / 10u64, .Timeout, true),
+        (sec / 5u64, sec / 5u64, .Overloaded, true),
+    ] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..3u64 {
+            let c = Completion.new(req, .Some(limit))?
+            let a = router.begin(mut c, 0u64)?
+            if rt_attempt_id(a) == "primary-us" {
+                let _ = router.finish(mut c, move a, AttemptOutcome.failed(class, 0u64), took)?
+            } else {
+                router.abandon(move a, 0u64)
+            }
+        }
+        assert (router.breaker_state("primary-us", took) == .Some(.Open)) == blamed
+    }
+}
+
+test "the time after which a rate-limited caller may retry survives the conversion" {
+    assert AiError.RateLimited { retry_after_ns: 1_500_001u64 }.to_heme_error("busy").retry_after_ms == .Some(2u64)
+    assert AiError.RateLimited { retry_after_ns: std.u64.MAX }.to_heme_error("never").retry_after_ms == .None
+    assert AiError.Overloaded.to_heme_error("busy").retry_after_ms == .None
+}
+
+test "limits of the router itself are local faults" {
+    assert heme.core.ClassifyError.fault_origin(AiError.Overloaded) == .Local
+    assert heme.core.ClassifyError.fault_origin(AiError.RateLimited { retry_after_ns: 1u64 }) == .Local
+    assert heme.core.ClassifyError.fault_origin(AiError.AllProvidersExhausted { attempts: 1u64 }) == .Downstream
+}
+
+test "a hung provider is taken out of use when every caller gives up after a few seconds" {
+    let req = make_simple_req("Hello")?
+    let sec = 1_000_000_000u64
+    let router = build_two_provider_router(100_000u64, "us-east")?
+    let now = 1u64
+    let lost = 0u64
+    for _ in 0u64..50u64 {
+        let c = Completion.new(req, .Some(now + 3u64 * sec))?
+        let a = router.begin(mut c, now)?
+        if rt_attempt_id(a) == "primary-us" {
+            lost = lost + 1u64
+            now = now + 3u64 * sec
+            let _ = router.finish(mut c, move a, AttemptOutcome.failed(.Timeout, 0u64), now)?
+        } else {
+            now = now + sec
+            let _ = router.finish(mut c, move a, AttemptOutcome.completed(make_ok_resp("m", "ok", 1u64, 1u64, sec)), now)?
+        }
+    }
+    // Two to open the breaker, then one probe each time it half-opens.
+    assert lost <= 10u64
+}
+
+test "callers with tiny deadlines cannot open a healthy provider's breaker for everybody" {
+    let clock = std.sync.Atomic.new(0u64)
+    let hurried = build_two_provider_router(100_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let before = hurried.limiter.limit()
+    // 1 ms each, as `X-Timeout-Ms: 1` would leave. Healthy providers need longer than that.
+    for _ in 0u64..50u64 {
+        let _ = try complete_resilient_with_clock(mut hurried, req, .Some(clock.load(.SeqCst) + 1_000_000u64), || clock.load(.SeqCst), |_ep, _r| {
+            let _ = clock.fetch_add(1_000_000u64, .SeqCst)
+            Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+        })
+    }
+    assert hurried.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Closed)
+    assert hurried.breaker_state("fallback-eu", clock.load(.SeqCst)) == .Some(.Closed)
+    assert hurried.limiter.limit() == before && hurried.in_flight() == 0u64
+
+    // A provider that hangs for a whole attempt is at fault, and so is one that fails early,
+    // whatever the caller's deadline.
+    for (left_ns, took_ns) in [(20_000_000_000u64, 20_000_000_000u64), (1_000_000_000u64, 1_000_000u64)] {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        for _ in 0u64..2u64 {
+            let _ = try complete_resilient_with_clock(mut router, req, .Some(clock.load(.SeqCst) + left_ns), || clock.load(.SeqCst), |ep, _r| {
+                if ep.id.as_str() == "primary-us" {
+                    let _ = clock.fetch_add(took_ns, .SeqCst)
+                    Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+                } else { rt_ok(1u64) }
+            })
+        }
+        assert router.breaker_state("primary-us", clock.load(.SeqCst)) == .Some(.Open)
+    }
+}
+
+/// A prompt of 40 + 5 bytes and 512 output tokens: see `max_prompt_tokens`.
+priv const HELLO_MOST_TOKENS: u64 = 45u64 + 2_048u64 + 2u64 * 64u64 + 512u64
+
+test "BUG-0179: an absurd token count is billed as what the call can have used" {
+    let req = make_simple_req("Hello")?
+    for outcome_kind in 0u64..3u64 {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64)?
+        match outcome_kind {
+            0u64 => {
+                let resp = make_ok_resp("m", "ok", std.u64.MAX, std.u64.MAX, 1u64)
+                let _ = router.finish(mut c, move a, AttemptOutcome.completed(resp), 2_000u64)?
+            }
+            1u64 => {
+                // A stream that reports nonsense and breaks off.
+                let stream = WireStream.new(.OpenAiChat)
+                let pushed = try stream.push(std.bytes.of_str(
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9000000000,\"completion_tokens\":9000000000,\"total_tokens\":18000000000}}\n\n",
+                ))
+                let _ = router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)?
+                assert pushed is .Ok(_)
+            }
+            _ => router.abandon(move a, std.u64.MAX)
+        }
+        assert router.tokens_billed() == HELLO_MOST_TOKENS
+        assert router.tokens_remaining() == 100_000u64 - HELLO_MOST_TOKENS
+        assert router.total_clamped() == 1u64
+        let reported = if outcome_kind == 1u64 { 18_000_000_000u64 } else { std.u64.MAX }
+        assert router.tokens_clamped() == reported - HELLO_MOST_TOKENS
+        // Other users are still served.
+        let next = Completion.new(req, .None)?
+        assert rt_begin_error(mut router, mut next, 3_000u64) is .None
+    }
+}
+
+test "BUG-0179: a count that the call can explain is billed in full" {
+    let router = build_two_provider_router(1_000_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let _ = router.finish(mut c, move a, AttemptOutcome.completed(make_ok_resp("m", "ok", HELLO_MOST_TOKENS, 0u64, 1u64)), 2_000u64)?
+    assert router.tokens_billed() == HELLO_MOST_TOKENS && router.total_clamped() == 0u64
+
+    // A provider that ignores `max_output_tokens` is paid for the text it delivered.
+    let long = std.text.repeat("x", 20_000u64)
+    let c2 = Completion.new(req, .None)?
+    let b = router.begin(mut c2, 3_000u64)?
+    let _ = router.finish(mut c2, move b, AttemptOutcome.completed(make_ok_resp("m", long, 20u64, 15_000u64, 1u64)), 4_000u64)?
+    assert router.tokens_billed() == HELLO_MOST_TOKENS + 15_020u64 && router.total_clamped() == 0u64
+
+    // Thinking that is sent back is part of the prompt, although `validate` does not count it.
+    let echoed = ChatMessage.assistant("hm")?
+    echoed.provider_echo = .Some(std.text.repeat("t", 50_000u64))
+    req.messages.push(move echoed)
+    req.messages.push(ChatMessage.user("go on")?)
+    let c3 = Completion.new(req, .None)?
+    let d = router.begin(mut c3, 5_000u64)?
+    let _ = router.finish(mut c3, move d, AttemptOutcome.completed(make_ok_resp("m", "ok", 40_000u64, 1u64, 1u64)), 6_000u64)?
+    assert router.total_clamped() == 0u64
+}
+
+test "BUG-0179: names, call ids and tools are part of what a prompt can cost" {
+    let req = make_simple_req("Hello")?
+    let plain = max_prompt_tokens(req, 0u64)
+    req.messages.push(ChatMessage.tool_result("call-0001", "ok")?)
+    let with_result = max_prompt_tokens(req, 0u64)
+    assert with_result == plain + 64u64 + 9u64
+    req.tools.push(ToolSchemaSpec.new("lookup", "d", "{}")?)
+    assert max_prompt_tokens(req, 0u64) == with_result + 64u64 + 6u64
+}
+
+test "BUG-0179: output that the response leaves out still pays for an overrun" {
+    let req = make_simple_req("Hello")?
+    let part = std.text.repeat("x", 20_000u64)
+    let cases: Vec<(WireFormat, str)> = [
+        // Thinking of a finished answer.
+        (.AnthropicMessages, std.text.join([
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"", part.clone(), "\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":20,\"output_tokens\":15000}}\n\n",
+        ], "")),
+        // A tool call that was cut off, and so is dropped.
+        (.OpenAiChat, std.text.join([
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"f\",\"arguments\":\"", part.clone(), "\"}}]},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":15000,\"total_tokens\":15020}}\n\n",
+        ], "")),
+    ]
+    for (format, body) in cases {
+        let router = build_two_provider_router(100_000u64, "us-east")?
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64)?
+        let stream = WireStream.new(format)
+        let pushed = try stream.push(std.bytes.of_str(body))
+        let _ = router.finish(mut c, move a, stream.outcome("m", 1u64), 2_000u64)?
+        assert pushed is .Ok(_)
+        assert router.tokens_billed() == 15_020u64 && router.total_clamped() == 0u64
+    }
+
+    // The same for an answer that came whole.
+    let router = build_two_provider_router(100_000u64, "us-east")?
+    let c = Completion.new(req, .None)?
+    let a = router.begin(mut c, 1_000u64)?
+    let resp = make_ok_resp("m", "ok", 20u64, 15_000u64, 1u64)
+    resp.provider_echo = .Some(std.text.join(["[{\"type\":\"thinking\",\"thinking\":\"", part, "\"}]"], ""))
+    let _ = router.finish(mut c, move a, AttemptOutcome.completed(resp), 2_000u64)?
+    assert router.tokens_billed() == 15_020u64 && router.total_clamped() == 0u64
+}
+
+test "SPEC-04: a budget that covers exactly the prompt admits the call, one token less does not" {
+    let req = make_simple_req(std.text.repeat("word ", 100u64))?
+    let prompt = ChatRequest.estimated_prompt_tokens(req)
+    let exact = build_two_provider_router(prompt, "us-east")?
+    let c = Completion.new(req, .None)?
+    let a = exact.begin(mut c, 1_000u64)?
+    let held = a.reserved_tokens()
+    exact.abandon(move a, 0u64)
+    assert held == prompt
+
+    let short = build_two_provider_router(prompt - 1u64, "us-east")?
+    let c2 = Completion.new(req, .None)?
+    assert rt_begin_error(mut short, mut c2, 1_000u64)
+        == .Some(.TokenBudgetExceeded { requested: prompt, remaining: prompt - 1u64 })
+}
+
+test "SPEC-04: an unusable answer is no sample for the breaker, neither success nor failure" {
+    let router = build_two_provider_router(1_000_000u64, "us-east")?
+    let req = make_simple_req("Hello")?
+    for i in 0u64..6u64 {
+        let c = Completion.new(req, .None)?
+        let a = router.begin(mut c, 1_000u64 + i)?
+        assert rt_attempt_id(a) == "primary-us"
+        // Longer than `ChatResponse.validate` allows.
+        let bad = make_ok_resp("m", "ok", 1u64, 1u64, 1_000u64)
+        bad.content = std.text.repeat("x", MAX_RESPONSE_BYTES + 1u64)
+        assert (try router.finish(mut c, move a, AttemptOutcome.completed(move bad), 2_000u64 + i)) is .Err(_)
+    }
+    let samples = match router.breakers.stats("primary-us") {
+        .Some(s) => s.window_total
+        .None => std.u64.MAX
+    }
+    assert samples == 0u64
+    assert router.breaker_state("primary-us", 3_000u64) == .Some(.Closed)
+}

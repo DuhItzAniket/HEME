@@ -78,7 +78,7 @@ Blood **`v0.0.28`** compiles, typechecks, lints, executes unit/property/determin
 - **Verified Observations:**
   1. **PowerShell 5.1 Execution Policy:** `Get-ExecutionPolicy -List` reports `Undefined` across all scopes (effective `Restricted`). Invoking `.ps1` wrappers such as `npm.ps1` or Blood's `tools/install/install.ps1` fails with `PSSecurityException` / `UnauthorizedAccess`, and PowerShell 7 (`pwsh`) is not installed (needed only if running Blood's Windows ABI proof/packaging scripts).
      - *Workaround:* Blood was verified by SHA-256 and extracted natively using `tar.exe`, and `blood.exe` / `bdev.exe` run as native PE executables with no `.ps1` dependency.
-  2. **Inherited Process `PATH`:** `%LOCALAPPDATA%\Programs\Blood\bin` is registered in `HKCU\Environment\Path` (`REG_EXPAND_SZ`), which takes effect automatically for newly launched login shells, while already-running agent sessions call `C:\Users\Luikz\AppData\Local\Programs\Blood\bin\blood.exe` directly.
+  2. **Inherited Process `PATH`:** `%LOCALAPPDATA%\Programs\Blood\bin` is registered in `HKCU\Environment\Path` (`REG_EXPAND_SZ`), which takes effect automatically for newly launched login shells, while already-running agent sessions call `%USERPROFILE%\AppData\Local\Programs\Blood\bin\blood.exe` directly.
   3. **WSL2 Ubuntu Degraded:** `wsl -d Ubuntu` fails with `Wsl/Service/WSAETIMEDOUT` and `wsl: Failed to start the systemd user session for 'luikzd'`.
      - *Workaround:* Not needed for Blood development because native Windows `blood.exe` is operational and Docker Desktop Linux (`ServerVersion=29.8.2`, `OSType=linux`) is healthy and running.
 

@@ -52,6 +52,15 @@ impl heme.core.ClassifyError for TregError {
             .AttenuationWidening => .Forbidden
         }
     }
+
+    /// Limits of this process are `.Local`: hitting one says nothing about the service called.
+    fn fault_origin(e: TregError) -> heme.core.FaultOrigin {
+        if e is .LimitReached { .. } || e is .TenantRegistryFull { .. } {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
+        }
+    }
 }
 
 /// Stable machine-readable error code for `TregError`.
@@ -72,15 +81,7 @@ pub fn TregError.code(e: TregError) -> str {
 /// Converts a `TregError` into a canonical cross-module `heme.core.HemeError`.
 pub fn TregError.to_heme_error(e: TregError, move detail: str) -> heme.core.HemeError {
     let code = TregError.code(e)
-    let class = heme.core.ClassifyError.error_class(e)
-    heme.core.HemeError.detailed(
-        class,
-        class.default_severity(),
-        class.default_origin(),
-        move code,
-        move detail,
-        .None,
-    )
+    heme.core.HemeError.from_classified(e, move code, move detail)
 }
 
 /// Compiler-enforced non-leakable concurrency lease minted by `AimdLimiter` or `VegasLimiter`.
@@ -94,6 +95,7 @@ pub linear struct ConcurrencyLease {
     priv epoch: u64
     priv in_flight_at_acquire: u64
     priv limit_at_acquire: u64
+    priv generation: u64
 }
 
 /// Returns the originating limiter identifier stored on this lease.
@@ -134,14 +136,21 @@ pub struct LimiterStats {
     pub last_rtt_ns: u64
 }
 
-/// Internal deterministic 64-bit splitmix mixer used to derive distinct default limiter IDs
-/// without host effects (preserving 100% pure `--engine vm` compatibility).
+/// Internal 64-bit splitmix mixer spreading a raw identifier over the full `u64` range. The mixer
+/// is a bijection (apart from the reserved output `0`), so distinct inputs give distinct IDs.
 priv fn mix_limiter_id(seed: u64) -> u64 {
     let x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
     let y = (x ^ (x >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
     let z = (y ^ (y >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
     let out = z ^ (z >> 31u64)
     if out == 0u64 { 1u64 } else { out }
+}
+
+/// Mints a process-unique limiter identifier (`std.sync.next_unique_id`, no host capability).
+/// Two limiters built from the same configuration therefore never share an ID. The counter is
+/// mixed so a generated ID is not a small integer a caller is likely to pick for `with_id`.
+priv fn fresh_limiter_id() -> u64 {
+    mix_limiter_id(std.sync.next_unique_id())
 }
 
 /// Exact, overflow-free `floor((a * b) / d)` for any `a, b: u64` and `d > 0`, saturating at

@@ -48,7 +48,8 @@ test "full_13_package_event_pipeline_happy_path_and_secret_redaction" {
 
     // 6. Chemokine + T_Reg + Platelets + Coagulation
     assert report.routed_endpoint == "pay-east-1"
-    assert report.aimd_limit_after == 10u64
+    // Two sequential calls use 1 of 8 slots, too little to grow the limit.
+    assert report.aimd_limit_after == 8u64
     assert report.breaker_state == .Closed
     assert report.payment_attempts == 2u64
     assert report.bulkhead_available == 4u64
@@ -83,6 +84,12 @@ test "full_13_package_event_pipeline_happy_path_and_secret_redaction" {
     assert std.text.contains(rendered, "phase=Stopped")
     assert !std.text.contains(rendered, "heme-demo-payment-secret-99")
     assert !std.text.contains(rendered, "payment_token")
+
+    // EDGE-21: the printed number follows the step counters, and a step that never ran cannot trap.
+    let replayed = report.clone()
+    replayed.saga_a_replay_step1_execs = 3u64
+    replayed.saga_a_replay_step2_execs = 0u64
+    assert std.text.contains(format_pipeline_report(replayed), "exec_counts=[3,0,1] crash_replay_duplicates=2")
 }
 
 test "security_rejections_halt_before_topic_bus_publish_and_budget_debit" {

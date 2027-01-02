@@ -8,8 +8,9 @@ pub struct CapillaryConfig {
     pub max_header_value_bytes: u64 = DEFAULT_MAX_HEADER_VALUE_BYTES
     pub default_timeout_ns: u64 = DEFAULT_REQUEST_TIMEOUT_NS
     pub preferred_zone: str = ""
-    /// Explicit opt-in for promoting `X-Subject`/`X-Tenant`/`X-Role` proxy headers into
-    /// `RequestContext.principal` (default `false` to prevent untrusted header spoofing).
+    /// Opt-in for believing who a request says it is from: `X-Subject`, `X-Tenant`, `X-Role`,
+    /// `X-Client-Key`, `baggage` and a raised `X-Priority`. Enable it only behind a proxy that
+    /// strips these from client requests. See `extract_request_context_with_policy`.
     pub trust_proxy_headers: bool = false
     pub json_cfg: heme.neutrophil.JsonGuardConfig = heme.neutrophil.JsonGuardConfig {}
 }
@@ -62,6 +63,9 @@ pub struct EgressOutcome {
 /// (`heme.capabilities`), priority load-shedding (`heme.coagulation`), adaptive concurrency
 /// (`heme.t_reg`), EWMA P2C routing (`heme.chemokine`), and circuit breaking (`heme.platelets`).
 ///
+/// Every endpoint has its own circuit breaker, so one that keeps failing leaves rotation while the
+/// others serve on.
+///
 /// Designed to be wrapped in `std.sync.Shared.new_mutex<CapillaryGate>` inside any `http.App` layer.
 pub struct CapillaryGate {
     pub cfg: CapillaryConfig
@@ -70,13 +74,18 @@ pub struct CapillaryGate {
     pub net_scope: heme.capabilities.NetScope
     pub endpoints: heme.chemokine.EndpointRegistry
     pub limiter: heme.t_reg.AimdLimiter
-    pub breaker: heme.platelets.CircuitBreaker
     pub cascade: heme.coagulation.CascadeCoordinator
+    /// One breaker per endpoint registration, named by `Endpoint.generation`: an endpoint
+    /// registered again under the same ID starts with a fresh breaker.
+    priv breakers: heme.platelets.BreakerRegistry
+    /// The generations that have a breaker, never more than there are endpoints.
+    priv breaker_generations: Vec<u64>
     priv p2c_seed: u64
     pub accepted_dispatches: u64
 }
 
 /// Constructs a validated `CapillaryGate` from caller-configured HEME components.
+/// `breaker_cfg` configures the circuit breaker each endpoint gets.
 pub fn CapillaryGate.new(
     cfg: CapillaryConfig,
     move rate_guard: heme.neutrophil.BoundaryRateGuard,
@@ -84,10 +93,14 @@ pub fn CapillaryGate.new(
     move net_scope: heme.capabilities.NetScope,
     move endpoints: heme.chemokine.EndpointRegistry,
     move limiter: heme.t_reg.AimdLimiter,
-    move breaker: heme.platelets.CircuitBreaker,
+    breaker_cfg: heme.platelets.BreakerConfig,
     move cascade: heme.coagulation.CascadeCoordinator,
 ) -> CapillaryGate fails { CapillaryError } {
     cfg.validate()?
+    let breakers = match move (try heme.platelets.BreakerRegistry.new(cfg.sip_key, breaker_cfg, endpoints.max_endpoints())) {
+        .Ok(reg) => reg
+        .Err(_) => fail CapillaryError.InvalidConfig { detail: "invalid breaker_cfg" }
+    }
     CapillaryGate {
         cfg: CapillaryConfig {
             sip_key: cfg.sip_key,
@@ -102,8 +115,9 @@ pub fn CapillaryGate.new(
         net_scope: move net_scope,
         endpoints: move endpoints,
         limiter: move limiter,
-        breaker: move breaker,
         cascade: move cascade,
+        breakers: move breakers,
+        breaker_generations: Vec.new(),
         p2c_seed: 1u64,
         accepted_dispatches: 0u64,
     }
@@ -111,16 +125,24 @@ pub fn CapillaryGate.new(
 
 /// Runs the three frontline ingress checks in strict fail-closed order:
 /// 1. RFC 9110 + bidi header validation & `heme.plasma.RequestContext` extraction.
-/// 2. HashDoS-safe per-client `BoundaryRateGuard` enforcement (`429 + Retry-After`).
+/// 2. HashDoS-safe per-client `BoundaryRateGuard` enforcement (`429 + Retry-After`), keyed on `peer`
+///    unless a trusted proxy names the client, then refusal of requests whose `X-Timeout-Ms` has
+///    already run out (`504`).
 /// 3. Zero-allocation streaming JSON-bomb & payload-size pre-screen (`413` / `400`) BEFORE JSON decode.
+///
+/// `peer` is who opened the connection, usually the IP address, and must not be empty: without it
+/// all clients would share one rate limit. Blood's `http.Request` does not carry it, so the server
+/// loop has to pass it in; `serve_connection` makes that possible.
 pub fn CapillaryGate.preflight_http(
     mut gate: CapillaryGate,
     req: http.Request,
+    peer: str,
     now_ns: u64,
     validate_json: bool,
 ) -> ExtractedContext fails { CapillaryError } {
     let extracted = extract_request_context_with_policy(
         req,
+        peer,
         gate.cfg.sip_key,
         now_ns,
         gate.cfg.default_timeout_ns,
@@ -157,8 +179,15 @@ pub fn CapillaryGate.preflight_http(
         | heme.neutrophil.NeutrophilError.JsonMalformed { .. } => {
             fail CapillaryError.HeaderRejected {
                 code: "NEU_INVALID_CLIENT",
-                detail: "invalid X-Client-Key header",
+                detail: "invalid client key",
             }
+        }
+    }
+
+    if extracted.ctx.is_expired(now_ns) {
+        fail CapillaryError.DeadlineExceeded {
+            code: "CAPILLARY_DEADLINE_EXCEEDED",
+            detail: "caller deadline already passed",
         }
     }
 
@@ -253,29 +282,186 @@ priv fn mix_seed_u64(x: u64) -> u64 {
     z3 ^ (z3 >> 31u64)
 }
 
-/// Linear two-phase upstream dispatch guard holding live `AimdLimiter` `ConcurrencyLease`,
-/// `CircuitBreaker` `BreakerTicket`, and `EndpointRegistry` active-request reservation across
-/// actual upstream I/O. Must be consumed via `CapillaryGate.finish_dispatch` or `cancel_dispatch`.
+/// Linear two-phase upstream dispatch guard holding live `AimdLimiter` `ConcurrencyLease`, the
+/// endpoint's own `BreakerTicket`, and its `EndpointLease` (one active request) across actual
+/// upstream I/O. Must be consumed via `CapillaryGate.finish_dispatch` or `cancel_dispatch`.
 pub linear struct DispatchGuard {
-    priv endpoint_id: heme.core.ComponentId
+    priv endpoint: heme.chemokine.EndpointLease
+    priv address: str
     priv lease: heme.t_reg.ConcurrencyLease
     priv ticket: heme.platelets.BreakerTicket
 }
 
 /// Borrows the selected upstream `ComponentId` from `guard` without consuming it.
 pub fn DispatchGuard.endpoint_id(guard: DispatchGuard) -> view heme.core.ComponentId from { guard } {
-    guard.endpoint_id
+    guard.endpoint.id()
 }
 
 /// Borrows the selected upstream endpoint name from `guard` without consuming it.
 pub fn DispatchGuard.upstream_str(guard: DispatchGuard) -> view str from { guard } {
-    guard.endpoint_id.as_str()
+    guard.endpoint.id().as_str()
+}
+
+/// Borrows the registered address of the selected endpoint: where to send the request.
+pub fn DispatchGuard.address(guard: DispatchGuard) -> view str from { guard } {
+    guard.address
+}
+
+/// Returns the circuit breaker state of endpoint `id`, or `.None` if it is not registered.
+pub fn CapillaryGate.breaker_state(
+    gate: CapillaryGate,
+    id: heme.core.ComponentId,
+    now_ns: u64,
+) -> Option<heme.platelets.BreakerState> {
+    match gate.endpoints.get_view(id) {
+        .Some(ep) => .Some(generation_state(gate, ep.generation, now_ns))
+        .None => .None
+    }
+}
+
+/// Returns the breaker counters of endpoint `id`, for example to derive a
+/// `heme.coagulation.CascadeSignal` from failure rates, or `.None` if it is not registered or has
+/// not been called yet.
+pub fn CapillaryGate.breaker_stats(
+    gate: CapillaryGate,
+    id: heme.core.ComponentId,
+) -> Option<heme.platelets.BreakerStats> {
+    match gate.endpoints.get_view(id) {
+        .Some(ep) => {
+            let generation = ep.generation
+            gate.breakers.stats("$generation")
+        }
+        .None => .None
+    }
+}
+
+priv fn generation_state(gate: CapillaryGate, generation: u64, now_ns: u64) -> heme.platelets.BreakerState {
+    gate.breakers.state("$generation", now_ns) ?? .Closed
+}
+
+/// Asks the breaker of registration `generation` to admit a call, creating the breaker if needed.
+priv fn breaker_ticket(
+    mut gate: CapillaryGate,
+    generation: u64,
+    now_ns: u64,
+) -> Option<heme.platelets.BreakerTicket> {
+    let name = "$generation"
+    if !gate.breakers.contains(name) {
+        // This registration has no breaker yet. If there are as many breakers as endpoints, at least
+        // one belongs to a registration that is gone; dropping those keeps the registry bounded.
+        if gate.breaker_generations.len() >= gate.endpoints.len() {
+            let live: Vec<u64> = Vec.new()
+            for i in 0u64..gate.breaker_generations.len() {
+                let old = gate.breaker_generations[i]
+                if has_generation(gate.endpoints, old) {
+                    live.push(old)
+                } else {
+                    let _ = gate.breakers.remove("$old")
+                }
+            }
+            gate.breaker_generations = move live
+        }
+        gate.breaker_generations.push(generation)
+    }
+    match move (try gate.breakers.allow(name, now_ns)) {
+        .Ok((ticket, _)) => .Some(move ticket)
+        .Err(_) => .None
+    }
+}
+
+priv fn has_generation(endpoints: heme.chemokine.EndpointRegistry, generation: u64) -> bool {
+    let all = endpoints.endpoints_view()
+    for i in 0u64..all.len() {
+        if all[i].generation == generation {
+            return true
+        }
+    }
+    false
+}
+
+/// The endpoint is always found: the caller has just read it from `endpoints`.
+priv fn set_in_rotation(mut endpoints: heme.chemokine.EndpointRegistry, id: heme.core.ComponentId, wanted: bool) {
+    match if wanted { try endpoints.restore(id) } else { try endpoints.eject(id) } {
+        .Ok(_) | .Err(_) => ()
+    }
+}
+
+priv linear struct Chosen {
+    id: heme.core.ComponentId
+    address: str
+    ticket: heme.platelets.BreakerTicket
+}
+
+/// Picks an endpoint whose own breaker admits the call.
+///
+/// A recovering endpoint (breaker half-open) is tried first. Least-loaded selection alone might
+/// never pick a slow one, and it would then stay out for good. The breaker bounds how many requests
+/// do this. Otherwise P2C+EWMA chooses among the endpoints whose breaker is closed.
+priv fn choose_endpoint(
+    mut gate: CapillaryGate,
+    seed: u64,
+    now_ns: u64,
+) -> Chosen fails { CapillaryError } {
+    let routable = 0u64
+    let refused: Vec<heme.core.ComponentId> = Vec.new()
+    for i in 0u64..gate.endpoints.len() {
+        let ep = gate.endpoints.endpoints_view()[i]
+        if !ep.is_routable() {
+            continue
+        }
+        routable = routable + 1u64
+        let generation = ep.generation
+        match generation_state(gate, generation, now_ns) {
+            .Closed => ()
+            .Open => refused.push(ep.id.clone())
+            .HalfOpen => {
+                let id = ep.id.clone()
+                let address = ep.address.clone()
+                match move breaker_ticket(mut gate, generation, now_ns) {
+                    .Some(ticket) => return Chosen { id, address, ticket: move ticket }
+                    .None => refused.push(move id)
+                }
+            }
+        }
+    }
+    if routable == 0u64 {
+        fail CapillaryError.ServiceUnavailable {
+            code: "CHEMO_NO_HEALTHY_ENDPOINTS",
+            detail: "no healthy backend endpoints",
+        }
+    }
+
+    // `refused` holds only endpoints that were routable, so restoring them leaves alone any the
+    // operator ejected.
+    for i in 0u64..refused.len() {
+        set_in_rotation(mut gate.endpoints, refused[i], false)
+    }
+    let picked: Option<(heme.core.ComponentId, str, u64)> =
+        match try heme.chemokine.select_p2c_ewma(gate.endpoints, gate.cfg.preferred_zone, seed) {
+            .Ok(ep) => .Some((ep.id.clone(), ep.address.clone(), ep.generation))
+            .Err(_) => .None
+        }
+    for i in 0u64..refused.len() {
+        set_in_rotation(mut gate.endpoints, refused[i], true)
+    }
+    if picked is .Some((id, address, generation)) {
+        if breaker_ticket(mut gate, generation, now_ns) is .Some(ticket) {
+            return Chosen { id, address, ticket: move ticket }
+        }
+    }
+    fail CapillaryError.ServiceUnavailable {
+        code: "PLT_CIRCUIT_OPEN",
+        detail: "circuit breaker open on every healthy endpoint",
+    }
 }
 
 /// Phase 1 of protected upstream dispatch: unconditionally advances & mixes the sampling seed
 /// BEFORE `CascadeCoordinator.admit` (preventing canary starvation in `Recovering`), acquires a
-/// live `AimdLimiter` `ConcurrencyLease`, opens a `CircuitBreaker` `BreakerTicket`, selects a
-/// healthy backend via P2C+EWMA, and increments `endpoints.active_requests`.
+/// live `AimdLimiter` `ConcurrencyLease`, selects an endpoint whose breaker admits the call, and
+/// counts the request as active on it.
+///
+/// Fails `CHEMO_NO_HEALTHY_ENDPOINTS` if no endpoint is registered and healthy, which no breaker
+/// counts as a failure, and `PLT_CIRCUIT_OPEN` only if every healthy endpoint's breaker refuses.
 pub fn CapillaryGate.begin_dispatch(
     mut gate: CapillaryGate,
     priority: heme.coagulation.PriorityTier,
@@ -313,76 +499,32 @@ pub fn CapillaryGate.begin_dispatch(
         }
     }
 
-    let ticket_opt: Option<heme.platelets.BreakerTicket> = try {
-        let (tk, _) = gate.breaker.allow(now_ns)?
-        .Some(move tk)
-    } catch {
-        heme.platelets.PlateletError.CircuitOpen { .. }
-        | heme.platelets.PlateletError.HalfOpenSaturated
-        | heme.platelets.PlateletError.InvalidConfig
-        | heme.platelets.PlateletError.BulkheadFull { .. }
-        | heme.platelets.PlateletError.BulkheadClosed
-        | heme.platelets.PlateletError.RateLimited { .. }
-        | heme.platelets.PlateletError.Timeout { .. }
-        | heme.platelets.PlateletError.Cancelled
-        | heme.platelets.PlateletError.HedgeBudgetExhausted
-        | heme.platelets.PlateletError.RegistryFull { .. } => .None
-    }
-    let ticket = match ticket_opt {
-        .Some(tk) => tk
-        .None => {
+    let chosen = match move (try choose_endpoint(mut gate, mixed, now_ns)) {
+        .Ok(c) => c
+        .Err(err) => {
             gate.limiter.cancel(move lease)
-            fail CapillaryError.ServiceUnavailable {
-                code: "PLT_CIRCUIT_OPEN",
-                detail: "downstream circuit breaker open",
-            }
+            fail err
         }
     }
-
-    let chosen_opt: Option<heme.core.ComponentId> = try {
-        let ep = heme.chemokine.select_p2c_ewma(gate.endpoints, gate.cfg.preferred_zone, mixed)?
-        .Some(ep.id.clone())
-    } catch {
-        heme.chemokine.ChemokineError.NoHealthyEndpoints
-        | heme.chemokine.ChemokineError.InvalidConfig
-        | heme.chemokine.ChemokineError.InvalidEndpoint
-        | heme.chemokine.ChemokineError.RegistryFull { .. }
-        | heme.chemokine.ChemokineError.EndpointNotFound
-        | heme.chemokine.ChemokineError.DuplicateEndpoint => .None
-    }
-
-    match chosen_opt {
-        .None => {
-            let _ = gate.breaker.record_failure(move ticket, now_ns)
+    let Chosen { id, address, ticket } = move chosen
+    match move (try gate.endpoints.acquire_lease(id)) {
+        .Ok(endpoint) => DispatchGuard { endpoint: move endpoint, address, lease: move lease, ticket: move ticket }
+        .Err(_) => {
+            // Unreachable: the endpoint was selected from the same registry a few lines up.
+            gate.breakers.record_ignored("", move ticket)
             gate.limiter.cancel(move lease)
             fail CapillaryError.ServiceUnavailable {
                 code: "CHEMO_NO_HEALTHY_ENDPOINTS",
                 detail: "no healthy backend endpoints",
             }
         }
-        .Some(ep_id) => {
-            let _ = try {
-                gate.endpoints.acquire_request(ep_id)?
-                true
-            } catch {
-                heme.chemokine.ChemokineError.EndpointNotFound
-                | heme.chemokine.ChemokineError.InvalidConfig
-                | heme.chemokine.ChemokineError.InvalidEndpoint
-                | heme.chemokine.ChemokineError.NoHealthyEndpoints
-                | heme.chemokine.ChemokineError.RegistryFull { .. }
-                | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-            }
-            DispatchGuard {
-                endpoint_id: ep_id,
-                lease: move lease,
-                ticket: move ticket,
-            }
-        }
     }
 }
 
 /// Phase 2 of protected upstream dispatch: releases the endpoint's active-request count, records
-/// real upstream success or failure into `CircuitBreaker` and `AimdLimiter`, and updates EWMA RTT.
+/// real upstream success or failure into that endpoint's breaker and the `AimdLimiter`, and updates
+/// its EWMA RTT. A failed half-open probe tells nothing about this gate's own concurrency, so it
+/// does not shrink the limit that the healthy endpoints share.
 pub fn CapillaryGate.finish_dispatch(
     mut gate: CapillaryGate,
     move guard: DispatchGuard,
@@ -390,77 +532,89 @@ pub fn CapillaryGate.finish_dispatch(
     observed_rtt_ns: u64,
     now_ns: u64,
 ) -> str {
-    let DispatchGuard { endpoint_id, lease, ticket } = move guard
-    let ep_name = endpoint_id.as_str().to_owned()
+    let DispatchGuard { endpoint, address: _, lease, ticket } = move guard
+    let ep_name = endpoint.id().as_str().to_owned()
+    let generation = endpoint.generation()
     let rtt = if observed_rtt_ns == 0u64 { 1u64 } else { observed_rtt_ns }
 
-    let _ = try {
-        gate.endpoints.release_request(endpoint_id)?
-        true
-    } catch {
-        heme.chemokine.ChemokineError.EndpointNotFound
-        | heme.chemokine.ChemokineError.InvalidConfig
-        | heme.chemokine.ChemokineError.InvalidEndpoint
-        | heme.chemokine.ChemokineError.NoHealthyEndpoints
-        | heme.chemokine.ChemokineError.RegistryFull { .. }
-        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-    }
-
     if succeeded {
-        let _ = try {
-            gate.endpoints.record_rtt(endpoint_id, rtt)?
-            true
-        } catch {
-            heme.chemokine.ChemokineError.EndpointNotFound
-            | heme.chemokine.ChemokineError.InvalidConfig
-            | heme.chemokine.ChemokineError.InvalidEndpoint
-            | heme.chemokine.ChemokineError.NoHealthyEndpoints
-            | heme.chemokine.ChemokineError.RegistryFull { .. }
-            | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-        }
-        let _ = gate.breaker.record_success(move ticket, now_ns)
-        let _ = try {
-            gate.limiter.complete_ok(move lease, rtt)?
-            true
-        } catch {
-            heme.t_reg.TregError.InvalidConfig
-            | heme.t_reg.TregError.InvalidTenantId
-            | heme.t_reg.TregError.LimitReached { .. }
-            | heme.t_reg.TregError.QuotaExceeded { .. }
-            | heme.t_reg.TregError.TenantRegistryFull { .. }
-            | heme.t_reg.TregError.UnknownTenant
-            | heme.t_reg.TregError.DuplicateTenant
-            | heme.t_reg.TregError.InvalidSample
-            | heme.t_reg.TregError.AttenuationWidening => false
+        let _ = gate.endpoints.complete_lease(move endpoint, rtt)
+        let _ = gate.breakers.record_success("$generation", move ticket, now_ns)
+        match try gate.limiter.complete_ok(move lease, rtt) {
+            .Ok(_) => ()
+            // `rtt` is never 0 and the lease is this limiter's own, so there is nothing to refuse.
+            .Err(_) => ()
         }
         gate.accepted_dispatches = heme.core.saturating_add_u64(gate.accepted_dispatches, 1u64)
     } else {
-        let _ = gate.breaker.record_failure(move ticket, now_ns)
-        gate.limiter.complete_dropped(move lease)
+        let probe = ticket.was_half_open()
+        let _ = gate.endpoints.release_lease(move endpoint)
+        let _ = gate.breakers.record_failure("$generation", move ticket, now_ns)
+        if probe {
+            gate.limiter.cancel(move lease)
+        } else {
+            gate.limiter.complete_dropped(move lease)
+        }
     }
     ep_name
 }
 
-/// Cancels an in-flight `DispatchGuard` without penalizing `CircuitBreaker` or `AimdLimiter`
-/// (e.g., on caller cancellation before upstream I/O completes).
+/// Cancels an in-flight `DispatchGuard` without penalizing the endpoint's breaker or `AimdLimiter`:
+/// for a call that was never made, or that ended for a reason of the caller's, such as its own short
+/// deadline (`ExtractedContext.deadline_from_caller`). A retryable error of `FaultOrigin.Local`, as
+/// `heme.vascular` returns when one of its own limits refuses a request, is a call never made.
 pub fn CapillaryGate.cancel_dispatch(
     mut gate: CapillaryGate,
     move guard: DispatchGuard,
 ) {
-    let DispatchGuard { endpoint_id, lease, ticket } = move guard
-    let _ = try {
-        gate.endpoints.release_request(endpoint_id)?
-        true
-    } catch {
-        heme.chemokine.ChemokineError.EndpointNotFound
-        | heme.chemokine.ChemokineError.InvalidConfig
-        | heme.chemokine.ChemokineError.InvalidEndpoint
-        | heme.chemokine.ChemokineError.NoHealthyEndpoints
-        | heme.chemokine.ChemokineError.RegistryFull { .. }
-        | heme.chemokine.ChemokineError.DuplicateEndpoint => false
-    }
-    gate.breaker.record_ignored(move ticket)
+    let DispatchGuard { endpoint, address: _, lease, ticket } = move guard
+    let generation = endpoint.generation()
+    let _ = gate.endpoints.release_lease(move endpoint)
+    gate.breakers.record_ignored("$generation", move ticket)
     gate.limiter.cancel(move lease)
+}
+
+/// `finish_dispatch` on a gate shared between tasks. `begin_dispatch` and this each lock `gate`
+/// briefly, so the upstream call between them holds no lock.
+///
+/// It exists because a closure passed to `Shared.with_mutex` cannot consume the linear `guard`
+/// it captures.
+pub fn finish_shared_dispatch(
+    gate: std.sync.Shared<std.sync.Mutex<CapillaryGate>>,
+    move guard: DispatchGuard,
+    succeeded: bool,
+    observed_rtt_ns: u64,
+    now_ns: u64,
+) {
+    let held: Option<DispatchGuard> = .Some(move guard)
+    std.sync.Shared.with_mutex<CapillaryGate, ()>(gate, |mut g: CapillaryGate| {
+        if move std.mem.replace<Option<DispatchGuard>>(mut held, .None) is .Some(d) {
+            let _ = g.finish_dispatch(move d, succeeded, observed_rtt_ns, now_ns)
+        }
+    })
+    // Always empty here: `with_mutex` runs its closure exactly once.
+    match move held {
+        .None => ()
+        .Some(d) => finish_shared_dispatch(gate, move d, succeeded, observed_rtt_ns, now_ns)
+    }
+}
+
+/// `cancel_dispatch` on a gate shared between tasks; see `finish_shared_dispatch`.
+pub fn cancel_shared_dispatch(
+    gate: std.sync.Shared<std.sync.Mutex<CapillaryGate>>,
+    move guard: DispatchGuard,
+) {
+    let held: Option<DispatchGuard> = .Some(move guard)
+    std.sync.Shared.with_mutex<CapillaryGate, ()>(gate, |mut g: CapillaryGate| {
+        if move std.mem.replace<Option<DispatchGuard>>(mut held, .None) is .Some(d) {
+            g.cancel_dispatch(move d)
+        }
+    })
+    // Always empty here: `with_mutex` runs its closure exactly once.
+    match move held {
+        .None => ()
+        .Some(d) => cancel_shared_dispatch(gate, move d)
+    }
 }
 
 /// Convenience single-step protected dispatch calling `begin_dispatch` followed by

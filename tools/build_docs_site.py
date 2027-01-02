@@ -41,6 +41,7 @@ DOMAIN_META: dict[str, tuple[str, str]] = {
 PACKAGE_DOMAIN: dict[str, str] = {
     "core": "A",
     "capabilities": "A",
+    "capabilities_fs": "A",
     "lifecycle": "A",
     "config": "A",
     "observability": "A",
@@ -58,6 +59,7 @@ PACKAGE_DOMAIN: dict[str, str] = {
     "antibody": "C",
     "t_reg": "D",
     "workflow": "D",
+    "workflow_fs": "D",
     "platelets": "E",
     "coagulation": "E",
     "memory": "F",
@@ -68,6 +70,7 @@ PACKAGE_DOMAIN: dict[str, str] = {
 
 THREAT_MODEL_LINK: dict[str, str] = {
     "capabilities": "THREAT_MODEL_CAPABILITIES.md",
+    "capabilities_fs": "THREAT_MODEL_CAPABILITIES.md",
     "platelets": "THREAT_MODEL_PLATELETS.md",
     "immune": "THREAT_MODEL_IMMUNE.md",
     "neutrophil": "THREAT_MODEL_IMMUNE.md",
@@ -75,6 +78,10 @@ THREAT_MODEL_LINK: dict[str, str] = {
     "complement": "THREAT_MODEL_AGENT.md",
     "memory": "THREAT_MODEL_AGENT.md",
     "agent": "THREAT_MODEL_AGENT.md",
+    "workflow": "THREAT_MODEL_AGENT.md",
+    "workflow_fs": "THREAT_MODEL_AGENT.md",
+    "vascular": "THREAT_MODEL_HTTP.md",
+    "capillary": "THREAT_MODEL_HTTP_SERVER.md",
     "antibody": "THREAT_MODEL_AUTH_MCP.md",
     "mcp": "THREAT_MODEL_AUTH_MCP.md",
 }
@@ -100,12 +107,10 @@ class BenchRow:
     suite: str
     package: str
     name: str
-    iters: str
     median_ns: str
     p95_ns: str
     allocs: str
     heap_b: str
-    rss_b: str
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,6 @@ class BinarySizeRow:
     profile: str
     exact_bytes: int
     human: str
-    scope: str
 
 
 @dataclass(frozen=True)
@@ -180,14 +184,14 @@ def parse_workspace(root: pathlib.Path) -> tuple[str, list[PackageInfo], dict[st
         txt = manifest.read_text(encoding="utf-8")
         name_m = re.search(r'name:\s*"([^"]+)"', txt)
         ver_m = re.search(r'version:\s*"([^"]+)"', txt)
-        caps_m = re.search(r"caps:\s*\[([^\]]*)\]", txt)
+        caps_m = re.search(r"^\s*caps:\s*\[([^\]]*)\]", txt, re.M)
         caps = tuple(
             c.strip() for c in (caps_m.group(1).split(",") if caps_m and caps_m.group(1).strip() else []) if c.strip()
         )
         # Only parse runtime `deps: [...]`, excluding `test_deps: [...]`.
         deps_m = re.search(r"(?<!test_)deps:\s*\[(.*?)\]", txt, re.S)
         deps_blk = deps_m.group(1) if deps_m else ""
-        local_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"(heme\.[^"]+)"[^}]*\.Path', deps_blk))
+        local_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"(heme\.[^"]+)"', deps_blk))
         blood_deps = tuple(re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"[^}]*\.Blood', deps_blk))
         leaf = d.name
         raw_libs.append(
@@ -267,82 +271,34 @@ def parse_workspace(root: pathlib.Path) -> tuple[str, list[PackageInfo], dict[st
     return toolchain, libs, counts
 
 
-def parse_benchmarks(root: pathlib.Path) -> tuple[str, str, list[BenchRow], list[tuple[str, str, str, str, str]], list[BinarySizeRow]]:
+def parse_benchmarks(root: pathlib.Path) -> tuple[str, str, list[BenchRow], list[BinarySizeRow]]:
+    """Read the tables that tools/format_benchmarks.py printed into RESULTS.md."""
     txt = (root / "docs/performance/RESULTS.md").read_text(encoding="utf-8")
-    run_m = re.search(r"Run `(\d+)`", txt)
-    run_id = run_m.group(1) if run_m else "52994651378"
-    cpu_m = re.search(r"\*\*CPU:\*\*\s*`([^`]+)`", txt)
-    cpu = cpu_m.group(1) if cpu_m else "AMD EPYC 9V74 80-Core Processor"
-
-    benches: list[BenchRow] = []
-    suite_map = [
-        ("phase6_bench", "## 2. Phase 6 & Wave 5"),
-        ("phase4_bench", "## 3. Phase 4 Complete"),
-        ("phase3_bench", "## 4. Phase 3 Complete"),
+    run_id = re.search(r"actions/runs/(\d+)", txt).group(1)
+    cpu = re.search(r"^\| CPU \| (.+?) \|$", txt, re.M).group(1)
+    benches = [
+        BenchRow(
+            suite=m.group(2),
+            package=m.group(1).strip("`*"),
+            name=m.group(3),
+            median_ns=m.group(4),
+            p95_ns=m.group(5),
+            allocs=m.group(6),
+            heap_b=m.group(7),
+        )
+        for m in re.finditer(
+            r"^\| (\S+) \| `(\w+)\.(bench_\w+)` \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \| ([\d.e+]+) \|$", txt, re.M
+        )
     ]
-    row_re = re.compile(
-        r"^\|\s*([^|]+?)\s*\|\s*`(bench_[a-z0-9_]+)`[^|]*\|\s*([0-9,]+)\s*\|\s*[0-9.]+\s*\|\s*\*\*([0-9.]+)\*\*\s*\|\s*[0-9.]+\s*\|\s*\*\*([0-9.]+)\*\*\s*\|\s*[0-9.]+\s*\|\s*`([0-9.]+)`\s*\|\s*`([0-9,.]+)`\s*\|\s*`[0-9.]+`\s*\|\s*([0-9,]+)\s*\|$",
-        re.M,
-    )
-    sections = txt.split("\n## ")
-    for suite_key, heading_prefix in suite_map:
-        match_sec = next((s for s in sections if ("## " + s).startswith(heading_prefix)), "")
-        for m in row_re.finditer(match_sec):
-            pkg_clean = m.group(1).replace("**", "").replace("`", "").replace("*", "").strip()
-            benches.append(
-                BenchRow(
-                    suite=suite_key,
-                    package=pkg_clean,
-                    name=m.group(2),
-                    iters=m.group(3),
-                    median_ns=m.group(4),
-                    p95_ns=m.group(5),
-                    allocs=m.group(6),
-                    heap_b=m.group(7),
-                    rss_b=m.group(8),
-                )
-            )
-
-    # Parse §5.1 CRC-32 LUT speedup rows
-    lut_rows: list[tuple[str, str, str, str, str]] = []
-    s51 = txt.split("### 5.1")[1].split("### 5.2")[0] if "### 5.1" in txt and "### 5.2" in txt else ""
-    for m in re.finditer(
-        r"^\|\s*`(bench_rbc_[^`]+)`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*\*\*([^*]+)\*\*\s*\|\s*[^|]+\|\s*([^|]+?)\s*\|$",
-        s51,
-        re.M,
-    ):
-        lut_rows.append(
-            (
-                m.group(1),
-                m.group(2).replace("`", "").strip(),
-                m.group(3).replace("**", "").replace("`", "").strip(),
-                m.group(4).strip(),
-                m.group(5).replace("**", "").replace("`", "").strip(),
-            )
-        )
-
-    # Parse §5.2 Binary Sizes
-    bin_rows: list[BinarySizeRow] = []
-    s52 = txt.split("### 5.2")[1].split("## 6.")[0] if "### 5.2" in txt and "## 6." in txt else ""
-    for m in re.finditer(
-        r"^\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*\*\*([0-9,]+)\*\*\s*\|\s*\*\*([^*]+)\*\*\s*\|\s*([^|]+?)\s*\|$",
-        s52,
-        re.M,
-    ):
-        bin_rows.append(
-            BinarySizeRow(
-                target=m.group(1),
-                profile=m.group(2),
-                exact_bytes=int(m.group(3).replace(",", "")),
-                human=m.group(4).strip(),
-                scope=m.group(5).replace("`", "").strip(),
-            )
-        )
-
-    return run_id, cpu, benches, lut_rows, bin_rows
+    bin_rows = []
+    for m in re.finditer(r"^\| `(\w+)` \| `([\w-]+)` \| ([\d,]+) \|$", txt, re.M):
+        size = int(m.group(3).replace(",", ""))
+        human = f"{size / 1048576:.2f} MiB" if size >= 1048576 else f"{size / 1024:.1f} KiB"
+        bin_rows.append(BinarySizeRow(target=m.group(1), profile=m.group(2), exact_bytes=size, human=human))
+    return run_id, cpu, benches, bin_rows
 
 
-def parse_security(root: pathlib.Path) -> tuple[list[ThreatModelInfo], int]:
+def parse_security(root: pathlib.Path) -> tuple[list[ThreatModelInfo], int, int]:
     tms: list[ThreatModelInfo] = []
     for p in sorted((root / "docs/security").glob("THREAT_MODEL_*.md")):
         txt = p.read_text(encoding="utf-8")
@@ -353,7 +309,8 @@ def parse_security(root: pathlib.Path) -> tuple[list[ThreatModelInfo], int]:
 
     br = (root / "docs/quality/BUG_REGISTER.md").read_text(encoding="utf-8")
     resolved_bugs = len(re.findall(r"^\|\s*`BUG-\d{4}`\s*\|.+\*\*Resolved\*\*\s*\|$", br, re.M))
-    return tms, resolved_bugs
+    open_bugs = len(re.findall(r"^\|\s*`BUG-\d{4}`\s*\|.+\|\s*Open\s*\|$", br, re.M))
+    return tms, resolved_bugs, open_bugs
 
 
 def parse_adrs(root: pathlib.Path) -> list[AdrInfo]:
@@ -723,22 +680,10 @@ def build_benchmarks_page(
     run_id: str,
     cpu: str,
     benches: list[BenchRow],
-    lut_rows: list[tuple[str, str, str, str, str]],
     bin_rows: list[BinarySizeRow],
 ) -> str:
-    zero_alloc = sum(1 for b in benches if b.allocs == "0.0")
+    zero_alloc = sum(1 for b in benches if b.allocs == "0")
     max_bytes = max((b.exact_bytes for b in bin_rows), default=1)
-
-    lut_html = "\n".join(
-        f"""          <tr>
-            <td><code>{e(name)}</code></td>
-            <td class="num">{e(before)}</td>
-            <td class="num"><strong>{e(after)}</strong></td>
-            <td class="num"><span class="badge badge-eff">{e(speedup)}</span></td>
-            <td>{e(note)}</td>
-          </tr>"""
-        for name, before, after, speedup, note in lut_rows
-    )
 
     bin_html = "\n".join(
         f"""          <tr>
@@ -749,7 +694,6 @@ def build_benchmarks_page(
             <td class="bar-cell">
               <div class="bar-track"><div class="bar-fill" style="width:{max(2, round(100 * b.exact_bytes / max_bytes))}%"></div></div>
             </td>
-            <td>{e(b.scope)}</td>
           </tr>"""
         for b in bin_rows
     )
@@ -763,7 +707,6 @@ def build_benchmarks_page(
             <td class="num">{e(b.p95_ns)} ns</td>
             <td class="num">{e(b.allocs)}</td>
             <td class="num">{e(b.heap_b)} B</td>
-            <td class="num">{e(b.iters)}</td>
           </tr>"""
         for b in benches
     )
@@ -775,34 +718,11 @@ def build_benchmarks_page(
       <div class="kicker">CLEAN-CLANG LINUX -O3 · RUN {e(run_id)} · {e(cpu)}</div>
       <h1>Benchmarks &amp; Binary Sizes</h1>
       <p class="lead">
-        All {len(benches)} microbenchmarks ({zero_alloc} of {len(benches)} at strictly <code>0.0</code> heap allocations/iter)
+        All {len(benches)} microbenchmarks ({zero_alloc} of {len(benches)} without a heap allocation)
         and all {len(bin_rows)} release ELF / <code>wasm32-wasip1</code> binary sizes are transcribed verbatim from
         GitHub Actions Run <a href="{REPO_URL}/actions/runs/{e(run_id)}" target="_blank" rel="noopener noreferrer"><code>{e(run_id)}</code></a>
         (<code>Ubuntu clang 22.1.2</code>, <code>blood v{e(toolchain)}</code>, <code>samples = 20</code>, <code>-O3</code>).
       </p>
-    </section>
-
-    <section class="section">
-      <div class="section-head">
-        <h2>CRC-32 256-Entry Pure-Blood LUT Speedup</h2>
-        <a href="{BLOB_MAIN}/docs/performance/RESULTS.md" class="section-link" target="_blank" rel="noopener noreferrer">Full RESULTS.md &rarr;</a>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Benchmark</th>
-              <th class="num">Pre-LUT (EPYC 9V45)</th>
-              <th class="num">Post-LUT (EPYC 9V74)</th>
-              <th class="num">Speedup</th>
-              <th>Throughput / Scope</th>
-            </tr>
-          </thead>
-          <tbody>
-{lut_html}
-          </tbody>
-        </table>
-      </div>
     </section>
 
     <section class="section">
@@ -819,7 +739,6 @@ def build_benchmarks_page(
               <th class="num">Bytes</th>
               <th class="num">Size</th>
               <th>Relative Footprint</th>
-              <th>Scope</th>
             </tr>
           </thead>
           <tbody>
@@ -854,10 +773,9 @@ def build_benchmarks_page(
               <th>Package</th>
               <th>Benchmark</th>
               <th class="num">Median</th>
-              <th class="num">p95</th>
+              <th class="num">p95 of batch means</th>
               <th class="num">Allocs</th>
               <th class="num">Heap B</th>
-              <th class="num">Total Iters</th>
             </tr>
           </thead>
           <tbody>
@@ -874,6 +792,7 @@ def build_security_page(
     counts: dict[str, int],
     tms: list[ThreatModelInfo],
     resolved_bugs: int,
+    open_bugs: int,
 ) -> str:
     inv_total = sum(t.inv_count for t in tms)
     adv_total = sum(t.adv_count for t in tms)
@@ -912,7 +831,7 @@ def build_security_page(
       </div>
       <div class="stat-box">
         <div class="stat-num">{resolved_bugs}</div>
-        <div class="stat-label">Resolved Bugs (0 Open)</div>
+        <div class="stat-label">Resolved Bugs ({open_bugs} Open)</div>
       </div>
     </section>
 
@@ -1489,8 +1408,8 @@ APP_JS = """/* Project HEME static site client-side filtering (vanilla JS, zero 
 
 def render_all(root: pathlib.Path) -> tuple[dict[str, bytes], dict[str, int]]:
     toolchain, libs, counts = parse_workspace(root)
-    run_id, cpu, benches, lut_rows, bin_rows = parse_benchmarks(root)
-    tms, resolved_bugs = parse_security(root)
+    run_id, cpu, benches, bin_rows = parse_benchmarks(root)
+    tms, resolved_bugs, open_bugs = parse_security(root)
     adrs = parse_adrs(root)
 
     banner_bytes = (root / "docs/assets/heme-banner.svg").read_bytes()
@@ -1501,8 +1420,8 @@ def render_all(root: pathlib.Path) -> tuple[dict[str, bytes], dict[str, int]]:
         "index.html": build_index_page(toolchain, libs, counts, benches, bin_rows, tms, resolved_bugs).encode("utf-8"),
         "packages.html": build_packages_page(toolchain, libs, counts).encode("utf-8"),
         "architecture.html": build_architecture_page(toolchain, libs, counts, adrs).encode("utf-8"),
-        "benchmarks.html": build_benchmarks_page(toolchain, counts, run_id, cpu, benches, lut_rows, bin_rows).encode("utf-8"),
-        "security.html": build_security_page(toolchain, counts, tms, resolved_bugs).encode("utf-8"),
+        "benchmarks.html": build_benchmarks_page(toolchain, counts, run_id, cpu, benches, bin_rows).encode("utf-8"),
+        "security.html": build_security_page(toolchain, counts, tms, resolved_bugs, open_bugs).encode("utf-8"),
         "styles.css": STYLES_CSS.encode("utf-8"),
         "app.js": APP_JS.encode("utf-8"),
         "assets/heme-banner.svg": banner_bytes,

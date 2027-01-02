@@ -36,7 +36,8 @@ pub enum CytokineError {
     BusClosed
     /// Active subscriber count reached the configured `max_subscribers` storm cap.
     MaxSubscribersReached { max: u64 }
-    /// Cancellable timed delivery (`publish_timeout`) expired while a subscriber queue remained full.
+    /// `publish_timeout` could not deliver to (at least) this subscriber: its queue stayed full, or on
+    /// a `DropOldest` topic a newer event overtook the waiting one. All others have the event.
     SendTimedOut { subscriber_id: u64, timeout_ns: u64 }
     /// The enclosing `std.tasks` scope `CancelToken` was cancelled while waiting.
     Cancelled
@@ -75,6 +76,10 @@ pub fn CytokineError.to_heme_error(e: CytokineError, move detail: str) -> heme.c
 }
 
 /// Overflow behavior enforced by `TopicBus.publish` when a subscriber's bounded queue is full.
+///
+/// None of the three ever waits for a subscriber. If a `publish_timeout` of an older event is waiting
+/// for room in a queue, that room is taken: `FailFast` and `DropNewest` treat the queue as full, and
+/// `DropOldest` gives the waiting event up in favour of the new one.
 ///
 /// Exact semantics:
 /// - `FailFast`: pre-checks all live subscribers under the bus lock before delivery; if any
@@ -125,6 +130,17 @@ pub struct PublishReport {
     pub dropped: u64
     pub evicted: u64
     pub closed_removed: u64
+}
+
+/// Outcome of `publish_timeout_report`: who received the event, and who did not.
+@derive(Eq, Show)
+pub struct TimedPublishReport {
+    /// Accounting as for any publish; `dropped == undelivered.len()`.
+    pub report: PublishReport
+    /// IDs (`Subscription.id`) of the live subscribers that did not receive the event.
+    pub undelivered: Vec<u64>
+    /// Why delivery stopped (`SendTimedOut`, `Cancelled` or `BusClosed`) iff `undelivered` is not empty.
+    pub cause: Option<CytokineError>
 }
 
 /// Point-in-time operational snapshot of a `TopicBus`.

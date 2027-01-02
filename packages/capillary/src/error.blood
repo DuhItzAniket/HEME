@@ -24,8 +24,8 @@ pub const MAX_HEADER_VALUE_BYTES: u64 = 65_536u64
 /// Default per-request monotonic deadline budget (`2 s` in nanoseconds).
 pub const DEFAULT_REQUEST_TIMEOUT_NS: u64 = 2_000_000_000u64
 
-/// Fallback `CorrelationId` used when an inbound HTTP request omits `X-Correlation-Id`.
-pub const DEFAULT_CORRELATION_ID: str = "req-default-0001"
+/// Prefix of the unique `CorrelationId` generated when a request carries no `X-Correlation-Id`.
+pub const GENERATED_CORRELATION_PREFIX: str = "req-"
 
 /// Typed HTTP middleware error taxonomy surfaced by `heme.capillary` and mapped onto canonical
 /// JSON error responses by `error_to_http_response`.
@@ -41,6 +41,8 @@ pub enum CapillaryError {
     AuthzDenied { code: str, detail: str }
     EgressDenied { code: str, detail: str }
     ServiceUnavailable { code: str, detail: str }
+    /// The caller's deadline had already passed when the request arrived.
+    DeadlineExceeded { code: str, detail: str }
 }
 
 impl heme.core.ClassifyError for CapillaryError {
@@ -54,6 +56,7 @@ impl heme.core.ClassifyError for CapillaryError {
             .Unauthorized { .. } => .Unauthorized
             .RateLimited { .. } | .ServiceUnavailable { .. } => .Overloaded
             .AuthzDenied { .. } | .EgressDenied { .. } => .Forbidden
+            .DeadlineExceeded { .. } => .Timeout
         }
     }
 }
@@ -71,10 +74,11 @@ pub fn CapillaryError.code(e: CapillaryError) -> str {
         .AuthzDenied { code, .. } => code.clone()
         .EgressDenied { code, .. } => code.clone()
         .ServiceUnavailable { code, .. } => code.clone()
+        .DeadlineExceeded { code, .. } => code.clone()
     }
 }
 
-/// Returns the canonical HTTP status code for `e` (`400`, `401`, `403`, `413`, `429`, `500`, or `503`).
+/// Returns the canonical HTTP status code for `e` (`400`, `401`, `403`, `413`, `429`, `500`, `503`, or `504`).
 pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
     match e {
         .InvalidConfig { .. } => 500u16
@@ -86,6 +90,7 @@ pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
         .RateLimited { .. } => 429u16
         .AuthzDenied { .. } | .EgressDenied { .. } => 403u16
         .ServiceUnavailable { .. } => 503u16
+        .DeadlineExceeded { .. } => 504u16
     }
 }
 
@@ -94,9 +99,7 @@ pub fn CapillaryError.http_status(e: CapillaryError) -> u16 {
 pub fn CapillaryError.to_heme_error(e: CapillaryError, move detail: str) -> heme.core.HemeError {
     match e {
         .RateLimited { code, retry_after_ns, .. } => {
-            let ms = heme.core.saturating_add_u64(retry_after_ns, 999_999u64) / 1_000_000u64
-            let clamped_ms = if ms == 0u64 && retry_after_ns > 0u64 { 1u64 } else { ms }
-            heme.core.HemeError.overloaded(code.clone(), move detail, .Some(clamped_ms))
+            heme.core.HemeError.overloaded(code.clone(), move detail, .None).with_retry_after_ns(retry_after_ns)
         }
         _ => {
             let cls = heme.core.ClassifyError.error_class(e)
@@ -136,6 +139,7 @@ pub fn error_to_http_response(err: CapillaryError) -> http.Response {
         .AuthzDenied { code, detail } => http.Response.error_json(403u16, code, detail)
         .EgressDenied { code, detail } => http.Response.error_json(403u16, code, detail)
         .ServiceUnavailable { code, detail } => http.Response.error_json(503u16, code, detail)
+        .DeadlineExceeded { code, detail } => http.Response.error_json(504u16, code, detail)
     }
 }
 

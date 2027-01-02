@@ -105,8 +105,11 @@ test "ADV-CAP-08: ToolBudget handles expiry, u64::MAX rollback, linear commit/re
     }
     assert widen_deadline
 
-    let child = b.narrow(2u64, 400u64, .None)?
+    // A valid `narrow` takes the child's quota out of its parent
+    let narrow_parent = ToolBudget.new(3u64, 680u64, .Some(10_000i64))
+    let child = narrow_parent.narrow(2u64, 400u64, .None)?
     assert child.max_calls() == 2u64 && child.max_bytes() == 400u64 && child.deadline_ns() == .Some(10_000i64)
+    assert narrow_parent.remaining_calls() == 1u64 && narrow_parent.remaining_bytes() == 280u64
 
     // Conserved `carve` atomically debits parent and rolls back on bytes exhaustion
     let carve_over = try {
@@ -332,9 +335,10 @@ test "ADV-CAP-08 property: ToolBudget and linear CapabilityLease conserve calls 
             let child_calls = tape.pick(max_calls + 4u64)
             let child_bytes = tape.pick(max_bytes + 200u64)
             let _ = try {
-                let child = b.narrow(child_calls, child_bytes, .Some(deadline))?
-                assert child.max_calls() <= b.remaining_calls()
-                assert child.max_bytes() <= b.remaining_bytes()
+                let _ = b.narrow(child_calls, child_bytes, .Some(deadline))?
+                // The child owns this quota now, so it counts as spent by the parent.
+                spent_calls = spent_calls + child_calls
+                spent_bytes = spent_bytes + child_bytes
                 true
             } catch {
                 CapError.AttenuationWidening | CapError.LeaseExpired => false
@@ -402,4 +406,37 @@ test "SEC-15: CapabilityLease rejects cross-budget refund inflation and parent.r
         }
         .Err(e) => e == .LeaseExpired
     }
+}
+
+test "AI-07: charge_overrun debits past the reservation, stops at zero and reaches the parent" {
+    let b = ToolBudget.new(4u64, 100u64, .None)
+    let lease = b.acquire_lease(1u64, 10u64, 0i64)?
+    assert lease.commit_and_refund(b, 30u64) + b.charge_overrun(20u64) == 30u64
+    assert b.remaining_bytes() == 70u64 && b.remaining_calls() == 3u64
+    assert b.charge_overrun(1_000u64) == 70u64
+    assert b.remaining_bytes() == 0u64
+    assert b.charge_overrun(1u64) == 0u64
+    let refused = match try b.acquire_lease(1u64, 1u64, 0i64) {
+        .Ok(l) => { l.release(b); false }
+        .Err(e) => e is .BudgetExhausted { .. }
+    }
+    assert refused
+
+    // A shared-quota child charges both levels, but never takes more from its parent than its limit.
+    let parent = ToolBudget.new(4u64, 100u64, .None)
+    let child = parent.narrow_scoped(4u64, 40u64, .None)?
+    assert child.charge_overrun(30u64) == 30u64
+    assert child.remaining_bytes() == 10u64 && parent.remaining_bytes() == 70u64
+    assert child.charge_overrun(50u64) == 10u64
+    assert child.remaining_bytes() == 0u64 && parent.remaining_bytes() == 60u64
+    let sibling = parent.narrow_scoped(1u64, 60u64, .None)?
+    assert parent.charge_overrun(40u64) == 40u64
+    assert sibling.charge_overrun(50u64) == 20u64
+    assert parent.remaining_bytes() == 0u64
+
+    // A carved child paid its parent up front.
+    let other = ToolBudget.new(4u64, 20u64, .None)
+    let carved = other.carve_scoped(1u64, 15u64, .None)?
+    assert carved.charge_overrun(50u64) == 15u64
+    assert other.remaining_bytes() == 5u64
 }

@@ -199,12 +199,14 @@ pub fn RequestContext.is_cancel_detached(ctx: RequestContext) -> bool {
     ctx.cancel_detached
 }
 
-/// Returns `true` iff `ctx` is NOT detached and `token` has been cancelled.
+/// Returns `true` iff `ctx` is NOT detached and the caller observed cancellation.
+/// Pass `token.is_cancelled()`: reading the token needs `std.tasks.Tasks`, which stays with the
+/// caller so that `heme.plasma` really is usable with `caps: []` from another project.
 pub fn RequestContext.is_cancelled_with(
     ctx: RequestContext,
-    token: std.tasks.CancelToken,
-) -> bool needs { std.tasks.Tasks } {
-    if ctx.cancel_detached { false } else { token.is_cancelled() }
+    scope_cancelled: bool,
+) -> bool {
+    !ctx.cancel_detached && scope_cancelled
 }
 
 /// Monotonic clamping deadline derivation: sets `deadline_ns` to `min(current, candidate_ns)`.

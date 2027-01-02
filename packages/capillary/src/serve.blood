@@ -1,0 +1,250 @@
+/// Serves an `http.App` one connection at a time on the calling task (`namespace heme.capillary`).
+///
+/// Blood's `http.serve*` loops answer every connection on one thread and do not tell the app who
+/// connected. That leaves `CapillaryGate.preflight_http` without a `peer`, and one handler waiting
+/// for an upstream stalls all clients. With these two functions the caller runs the accept loop on
+/// as many tasks as it likes and learns the peer before it serves the connection:
+///
+/// ```blood
+/// let router = http.compile_app()?
+/// while heme.capillary.accept_next(listener, stopping)? is .Some(fd) {
+///     let peer = peer_of(fd)
+///     provide { MyApp(state, peer) } {
+///         heme.capillary.serve_connection(move fd, router, heme.capillary.ServeLimits {}, stopping)
+///     }
+/// }
+/// ```
+///
+/// HTTP/1.1 parsing, limits, timeouts and pipelining stay in Blood's `http.Conn`.
+namespace heme.capillary
+
+/// How often a wait looks whether the server is stopping.
+priv const STOP_CHECK_NS: u64 = 50_000_000u64
+/// Failed accepts in a row before pausing for `STOP_CHECK_NS`.
+priv const ACCEPT_FAILURES_BEFORE_PAUSE: u64 = 16u64
+priv const READ_CHUNK_BYTES: u64 = 16_384u64
+priv const SOCKET_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+
+/// Limits for `serve_connection`.
+pub struct ServeLimits {
+    /// Size and time limits of one connection. An idle connection keeps its task for `idle_ms`.
+    pub http: http.Config = http.Config { idle_ms: 5_000u64, read_progress_ms: 2_000u64, write_ms: 10_000u64 }
+    /// How long a connection may go on once the server is stopping.
+    pub drain_ms: u64 = 5_000u64
+    /// How old a connection may get. After that it closes as soon as it is idle, and a request under
+    /// way is answered with `Connection: close`, within the usual limits of `http`. Without this a
+    /// client that sends one request before every `idle_ms` keeps its task for good, and as many such
+    /// clients as there are tasks take the service from everybody else.
+    pub max_conn_ms: u64 = 60_000u64
+}
+
+/// Waits for the next connection on the non-blocking `listener`. Returns `.None` once `stopping()`
+/// or the task scope is cancelled. Several tasks may wait on one listener.
+///
+/// A connection that is lost before it was taken, or a shortage of descriptors, is waited out for as
+/// long as it lasts: clients can cause both, so neither may end the service. It fails only if
+/// `listener` itself is unusable or cannot be polled.
+pub fn accept_next(
+    listener: std.os.Fd,
+    stopping: || -> bool,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let failures = 0u64
+    loop {
+        if stopping() {
+            return .None
+        }
+        let slice_end = heme.core.deadline_at(std.sys.Clock.now(), STOP_CHECK_NS)
+        match http.poll.wait_until(mut poller, mut events, .Some(slice_end))? {
+            .Cancelled => return .None
+            .TimedOut => continue
+            .Ready => ()
+        }
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => return .Some(move fd)
+            .Err(err) => {
+                // Another task took it.
+                if err.kind is .WouldBlock {
+                    continue
+                }
+                if is_dead_listener(err) {
+                    fail err
+                }
+                failures = failures + 1u64
+                if failures % ACCEPT_FAILURES_BEFORE_PAUSE == 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(STOP_CHECK_NS))
+                }
+            }
+        }
+    }
+}
+
+priv fn is_dead_listener(err: std.sys.IoError) -> bool {
+    for code in [std.os.EBADF, std.os.ENOTSOCK, std.os.ENOSYS] {
+        if err.kind == std.sys.io_of(code, "").kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Serves `fd` until the peer leaves, a limit in `limits` ends it, or the server stops, and closes
+/// it. Requests go through `router` (from `http.compile_app`) to the provided `http.App`.
+///
+/// Once `stopping()` is true or the connection is `limits.max_conn_ms` old, an idle connection
+/// closes, and a request already under way is answered with `Connection: close`. When the server
+/// stops, nothing is read or written later than `limits.drain_ms` after that; only a handler that is
+/// still running can take longer. Socket errors end the connection quietly.
+pub fn serve_connection(
+    move fd: std.os.Fd,
+    router: http.Router,
+    limits: ServeLimits,
+    stopping: || -> bool,
+) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock = move fd
+    defer std.sys.Net.close_quiet(move sock)
+    match try drive_connection(sock, router, limits, stopping) {
+        .Ok(_) => ()
+        // The peer is gone or the task was cancelled: nobody is left to tell.
+        .Err(_) => ()
+    }
+}
+
+priv fn drive_connection(
+    fd: std.os.Fd,
+    router: http.Router,
+    limits: ServeLimits,
+    stopping: || -> bool,
+) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let dates = http.DateCache.new()
+    let opened_ms = dates.now().ms
+    let c = http.Conn.open(limits.http, opened_ms)
+    let too_old_ms = heme.core.saturating_add_u64(opened_ms, limits.max_conn_ms)
+    let drain_until: Option<u64> = .None
+    let half_closed = false
+    loop {
+        let now = dates.now()
+        let stopped = stopping()
+        // Age sets no `drain_until`: that would cut off a slow client in the middle of an answer.
+        let last = stopped || now.ms >= too_old_ms
+        if stopped && drain_until is .None {
+            drain_until = .Some(heme.core.saturating_add_u64(now.ms, limits.drain_ms))
+        }
+        if drain_until is .Some(until) && now.ms >= until {
+            return
+        }
+
+        // Answers first, including an interim `100 Continue` sent while still reading.
+        if c.tx.len() > c.sent {
+            match try std.sys.Net.send_from(fd, c.tx, c.sent) {
+                .Ok(n) => {
+                    http.wrote(mut c, n, limits.http, now.ms)
+                    // A long pipeline is answered in parts. No further read announces the rest, so
+                    // look once more after each batch of answers is out.
+                    if c.tx.len() == 0u64 && c.owed() && c.phase() is .Reading { .. } {
+                        answer(mut c, router, limits.http, now, last)
+                    }
+                }
+                .Err(err) => {
+                    if !(err.kind is .WouldBlock) {
+                        fail err
+                    }
+                    std.sys.Poll.modify_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Writable))?
+                    let _ = wait_slice(mut poller, mut events, c.phase().deadline(), now.ms)?
+                    std.sys.Poll.modify_fd(mut poller, fd.borrow(), SOCKET_TOKEN, std.sys.Interest.of(.Readable))?
+                    http.tick(mut c, limits.http, dates.now())
+                }
+            }
+            continue
+        }
+
+        match c.phase() {
+            .Reading { .. } => {
+                if last && c.rx.len() == c.at {
+                    return
+                }
+                if wait_slice(mut poller, mut events, c.phase().deadline(), now.ms)? {
+                    match read_some(fd, mut c.rx)? {
+                        .Some(0u64) => return
+                        .Some(_) => {
+                            let read_at = dates.now()
+                            answer(mut c, router, limits.http, read_at, stopping() || read_at.ms >= too_old_ms)
+                        }
+                        .None => ()
+                    }
+                } else {
+                    http.tick(mut c, limits.http, dates.now())
+                }
+            }
+            .Closing { .. } => {
+                // Say we are done, then let the peer finish, so that it reads the whole answer
+                // instead of a reset.
+                if !half_closed {
+                    half_closed = true
+                    std.sys.Net.shutdown_write(fd)?
+                }
+                if wait_slice(mut poller, mut events, c.phase().deadline(), now.ms)? {
+                    let ignored = std.bytes.Bytes.new()
+                    if read_some(fd, mut ignored)? == .Some(0u64) {
+                        return
+                    }
+                }
+                http.tick(mut c, limits.http, dates.now())
+            }
+            .Writing { .. } | .Body { .. } | .Upgraded | .Closed => return
+        }
+    }
+}
+
+priv fn answer(
+    mut c: http.Conn,
+    router: http.Router,
+    config: http.Config,
+    now: http.Now,
+    closing: bool,
+) needs { http.App } {
+    if closing {
+        http.received_service_closing(mut c, router, config, now)
+    } else {
+        http.received_service(mut c, router, config, now)
+    }
+}
+
+/// One read: `.Some(0)` at the peer's end, `.None` if nothing was there after all.
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    match try std.sys.Net.recv_upto(fd, mut into, READ_CHUNK_BYTES) {
+        .Ok(n) => .Some(n)
+        .Err(err) => if err.kind is .WouldBlock { .None } else { fail err }
+    }
+}
+
+/// Waits until the socket is ready, `deadline_ms` passes, or `STOP_CHECK_NS` is over. Fails if the
+/// task scope is cancelled.
+priv fn wait_slice(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let slice_end = heme.core.deadline_at(std.sys.Clock.now(), STOP_CHECK_NS)
+    let until = match deadline_ms {
+        .Some(ms) => {
+            let left_ns = heme.core.saturating_mul_u64(heme.core.saturating_sub_u64(ms, now_ms), 1_000_000u64)
+            std.num.min(slice_end, heme.core.deadline_at(std.sys.Clock.now(), left_ns))
+        }
+        .None => slice_end
+    }
+    match http.poll.wait_until(mut poller, mut events, .Some(until))? {
+        .Ready => true
+        .TimedOut => false
+        .Cancelled => fail std.sys.io_of(std.os.ECANCELED, "")
+    }
+}

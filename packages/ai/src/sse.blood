@@ -1,0 +1,114 @@
+/// Incremental, bounded decoder for server-sent events (`text/event-stream`), the framing both
+/// supported provider APIs stream their answers in (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: feed it bytes as they arrive, split anywhere, and get back the
+/// events completed so far. Follows the WHATWG HTML rules for line ends, comments, a leading byte
+/// order mark and repeated `data` lines. `id` and `retry` are ignored: an LLM answer cannot be
+/// resumed by reconnecting.
+namespace heme.ai
+
+/// One dispatched event. `event` is empty if the server did not name it.
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+}
+
+/// Holds at most one unfinished event, of up to `max_event_bytes`.
+pub struct SseDecoder {
+    priv line: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    priv event: str
+    priv has_data: bool
+    priv after_cr: bool
+    priv first_line: bool
+    priv max_event_bytes: u64
+}
+
+/// Constructs a decoder with `1 <= max_event_bytes <= MAX_WIRE_RESPONSE_BYTES`.
+pub fn SseDecoder.new(max_event_bytes: u64) -> SseDecoder fails { AiError } {
+    if max_event_bytes == 0u64 || max_event_bytes > MAX_WIRE_RESPONSE_BYTES {
+        fail AiError.InvalidConfig
+    }
+    let d = SseDecoder.with_defaults()
+    d.max_event_bytes = max_event_bytes
+    d
+}
+
+/// Constructs a decoder that takes events of up to `MAX_WIRE_RESPONSE_BYTES`.
+pub fn SseDecoder.with_defaults() -> SseDecoder {
+    SseDecoder {
+        line: std.bytes.Bytes.new(),
+        data: std.bytes.Bytes.new(),
+        event: "",
+        has_data: false,
+        after_cr: false,
+        first_line: true,
+        max_event_bytes: MAX_WIRE_RESPONSE_BYTES,
+    }
+}
+
+/// Takes the next `bytes` of the stream and returns the events they complete. An event still
+/// unfinished when the stream ends is never returned, as the standard requires.
+///
+/// Fails `PromptTooLarge` if an event exceeds `max_event_bytes`; the stream is then lost.
+pub fn SseDecoder.push(mut d: SseDecoder, bytes: [u8]) -> Vec<SseEvent> fails { AiError } {
+    let out: Vec<SseEvent> = Vec.new()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let second_half_of_crlf = b == 0x0Au8 && d.after_cr
+        d.after_cr = b == 0x0Du8
+        if second_half_of_crlf {
+            continue
+        }
+        if b == 0x0Au8 || b == 0x0Du8 {
+            if d.end_line() is .Some(ev) {
+                out.push(ev)
+            }
+        } else {
+            d.line.push_byte(b)
+            let held = d.line.len() + d.data.len()
+            if held > d.max_event_bytes {
+                fail AiError.PromptTooLarge { max_bytes: d.max_event_bytes, actual_bytes: held }
+            }
+        }
+    }
+    out
+}
+
+/// Handles the finished line in `d.line`. An empty line ends the event.
+priv fn SseDecoder.end_line(mut d: SseDecoder) -> Option<SseEvent> {
+    let line = std.mem.take(mut d.line).into_str_lossy()
+    if d.first_line {
+        d.first_line = false
+        if line.starts_with("\u{FEFF}") {
+            line = line[3u64..line.len()].clone()
+        }
+    }
+    if line.len() == 0u64 {
+        let event = std.mem.take(mut d.event)
+        if !d.has_data {
+            return .None
+        }
+        d.has_data = false
+        return .Some(SseEvent { event, data: std.mem.take(mut d.data).into_str_lossy() })
+    }
+    let colon = match try line.find(":") {
+        .Ok(at) => at
+        .Err(_) => line.len()
+    }
+    // A line that starts with a colon is a comment; it has an empty field name.
+    let value_at = if colon + 1u64 < line.len() && line.byte(colon + 1u64) == ' ' { colon + 2u64 } else { colon + 1u64 }
+    let value = if value_at < line.len() { line[value_at..line.len()].clone() } else { "" }
+    let field = line[0u64..colon]
+    if field == "data" {
+        if d.has_data {
+            d.data.push_byte('\n')
+        }
+        d.data.push_str(value)
+        d.has_data = true
+    } else if field == "event" {
+        d.event = value
+    }
+    .None
+}

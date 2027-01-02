@@ -1,7 +1,7 @@
 # `heme.lifecycle` — Application Lifecycle, Graceful Drain & Bounded Supervision
 
 > **Package Path:** [`packages/lifecycle`](../../packages/lifecycle/package.blood) | **Namespace:** `heme.lifecycle` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: [.Clock, .Process, .Scheduler]`, `test_caps: [.Clock, .Process, .Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: [.Clock, .Process, .Scheduler]`, `test_caps: [.Clock, .Process, .Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
@@ -12,8 +12,8 @@
 
 1. **Acyclic Startup & LIFO Shutdown Planning (`dag.blood`):** `ComponentSpec` and `LifecycleGraph` running deterministic Kahn topological sort—rejecting cycles, self-loops, unknown dependencies, duplicate names, and invalid configs before any component initializes, and yielding exact reverse (LIFO) shutdown plans.
 2. **Monotonic Lifecycle Phase Machine (`dag.blood`, `drain.blood`):** `LifecyclePhase` (`Created -> Starting -> Ready -> Draining -> Stopped | Failed`) mapped directly onto `heme.core.HealthStatus` and `heme.core.ReadinessState` for Kubernetes/load-balancer liveness and readiness probes.
-3. **Lock-Free Graceful Drain & Linear In-Flight Guards (`drain.blood`):** `DrainCoordinator` + `pub linear struct DrainGuard` (compile-time non-leakable in-flight work handle) backed by race-free double-checked atomics and a zero-FD `std.sync.WaitFlag` for instant zero-spin wakeup when in-flight count hits `0`, plus deterministic `std.sys.Signals` bridging (`open_shutdown_watcher`, `watch_shutdown_watcher`, `watch_shutdown_signals`).
-4. **Bounded OTP-Style Supervision (`supervisor.blood`):** `RestartPolicy` (`Permanent`, `Transient`, `Temporary`), `RestartStrategy` (`OneForOne`, `OneForAll`), `SupervisorConfig`, overflow-safe `capped_backoff_ns`, pure sliding-window `RestartBudget`, `group_restart_targets`, and `@inline` worker runners (`supervise_worker`, `supervise_in_context`) integrating `std.tasks`, `std.sys.Clock`, and `heme.plasma.Ctx` with zero stored capturing closures.
+3. **Lock-Free Graceful Drain & Linear In-Flight Guards (`drain.blood`):** `DrainCoordinator` + `pub linear struct DrainGuard` (compile-time non-leakable in-flight work handle) backed by race-free double-checked atomics and a zero-FD `std.sync.WaitFlag` for instant zero-spin wakeup when in-flight count hits `0`, plus deterministic `std.sys.Signals` bridging (`open_shutdown_watcher`, `watch_shutdown_watcher`, `watch_shutdown_watcher_within`, `watch_shutdown_signals`).
+4. **Bounded OTP-Style Supervision (`supervisor.blood`):** `RestartPolicy` (`Permanent`, `Transient`, `Temporary`), `RestartStrategy` (`OneForOne`, `OneForAll`), `SupervisorConfig`, overflow-safe `capped_backoff_ns`, pure sliding-window `RestartBudget`, the planning helper `group_restart_targets`, and `@inline` runners for a single worker (`supervise_worker`, `supervise_in_context`) integrating `std.tasks`, `std.sys.Clock`, and `heme.plasma.Ctx` with zero stored capturing closures.
 
 ---
 
@@ -30,9 +30,26 @@ Production services routinely suffer four avoidable lifecycle failure modes:
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Process, .Scheduler]
+    deps: [
+        Dep { name: "heme.lifecycle", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
-Declare `.Path` dependencies in your member's `package.blood` with explicit capability propagation (`caps` MUST be a superset of `[.Clock, .Process, .Scheduler]`):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -42,9 +59,9 @@ Package {
     caps: [.Clock, .Process, .Scheduler]
     test_caps: [.Clock, .Process, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.lifecycle", source: .Path { path: "../lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.lifecycle", caps: [.Clock, .Process, .Scheduler] }
     ]
     test_deps: []
 }
@@ -101,14 +118,15 @@ All public symbols below match live `blood map --docs packages/lifecycle` output
 
 ### 5.3 Graceful Drain Coordinator & Signal Bridge (`packages/lifecycle/src/drain.blood`)
 
-- **`pub linear struct DrainGuard`**: Non-leakable in-flight work handle; MUST be consumed by `DrainCoordinator.finish_work`.
+- **`pub linear struct DrainGuard`**: Non-leakable in-flight work handle; MUST be consumed by `finish_work` or `try_finish_work` of the coordinator that issued it. The compiler checks that it is consumed, not where.
 - **`pub struct DrainCoordinator`** (`Portable + Shareable`, lock-free):
   - `DrainCoordinator.new() -> DrainCoordinator`
   - Queries: `phase`, `health`, `readiness`, `is_live`, `is_ready`, `is_draining`, `is_stopped`, `in_flight`, `is_drained`
-  - Transitions: `mark_starting`, `mark_ready`, `begin_drain`, `request_drain(c) -> bool` (idempotent), `mark_stopped`, `mark_failed`
+  - Transitions: `mark_starting`, `mark_ready`, `begin_drain`, `request_drain(c) -> bool` (idempotent and sticky), `is_drain_requested(c) -> bool`, `mark_stopped`, `mark_failed`
   - Work tracking:
     - `DrainCoordinator.enter_work(c) -> Option<DrainGuard>`
-    - `DrainCoordinator.finish_work(c, move guard: DrainGuard)`
+    - `DrainCoordinator.finish_work(c, move guard: DrainGuard)` (a guard from another coordinator is spent and counted in `misrouted_guards(c) -> u64`)
+    - `DrainCoordinator.try_finish_work(c, move guard: DrainGuard) -> Result<(), DrainGuard>` (hands a guard from another coordinator back)
     - `@inline DrainCoordinator.with_work<T: ?Discard>(c: view DrainCoordinator, body: () -> T from { body } fails E) -> Option<T> fails E`
   - Drain waiters:
     - `DrainCoordinator.wait_drained(c, timeout_ns: u64) -> bool needs { std.sys.Clock }` (`WaitFlag.wait_cancel` zero-FD wakeup)
@@ -116,12 +134,13 @@ All public symbols below match live `blood map --docs packages/lifecycle` output
 - **OS Signal Bridge:**
   - `open_shutdown_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError }`
   - `watch_shutdown_watcher(move watcher: std.sys.SignalWatcher, coord: std.sync.Shared<DrainCoordinator>, cancel_src: std.tasks.CancelSource, timeout_ns: Option<u64>) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { std.sys.IoError }`
+  - `watch_shutdown_watcher_within(move watcher: std.sys.SignalWatcher, coord: std.sync.Shared<DrainCoordinator>, cancel_src: std.tasks.CancelSource, timeout_ns: u64) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }` (waits the full time even if the OS wakes it early)
   - `watch_shutdown_signals(coord: std.sync.Shared<DrainCoordinator>, cancel_src: std.tasks.CancelSource, timeout_ns: Option<u64>) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { std.sys.IoError }`
 
 ### 5.4 Bounded OTP-Style Supervision (`packages/lifecycle/src/supervisor.blood`)
 
 - **`pub enum RestartPolicy`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `Permanent`, `Transient`, `Temporary`.
-- **`pub enum RestartStrategy`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `OneForOne`, `OneForAll`.
+- **`pub enum RestartStrategy`** (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`): `OneForOne`, `OneForAll`. Only `group_restart_targets` acts on `OneForAll`; the runners refuse it.
 - **`pub struct SupervisorConfig`** (`@derive(Copy, Eq, Show)`):
   - Fields: `policy = .Transient`, `strategy = .OneForOne`, `max_restarts = 5`, `window_ns = 60_000_000_000`, `base_backoff_ns = 100_000_000`, `max_backoff_ns = 5_000_000_000`.
   - Method: `SupervisorConfig.validate(cfg) fails { LifecycleError }`.
@@ -149,7 +168,7 @@ stateDiagram-v2
     Starting --> Failed: mark_failed()
     Ready --> Draining: begin_drain() / SIGTERM
     Ready --> Failed: mark_failed()
-    Draining --> Stopped: in_flight == 0 -> mark_stopped()
+    Draining --> Stopped: mark_stopped() (caller checks is_drained)
     Draining --> Failed: drain error / mark_failed()
     Stopped --> [*]
     Failed --> [*]
@@ -157,10 +176,11 @@ stateDiagram-v2
 
 ### Key Architectural Invariants
 
-1. **Race-Free Enter/Drain Synchronization:** `enter_work` loads `phase`, increments `in_flight` with `SeqCst`, and re-checks `phase` with `SeqCst`. If `begin_drain` transitioned `phase` concurrently, `enter_work` rolls back `in_flight` and notifies `drained_flag` if it dropped `1 -> 0`—eliminating any lost-wakeup window without a mutex.
+1. **Race-Free Enter/Drain Synchronization:** `enter_work` loads `phase`, increments `in_flight` with `SeqCst`, and re-checks `phase` with `SeqCst`. If `begin_drain` transitioned `phase` concurrently, `enter_work` rolls back `in_flight` and notifies `drained_flag` if it dropped `1 -> 0`—eliminating any lost-wakeup window without a mutex. The code is written as single atomic steps, and a model runs them in every interleaving (see section 11).
 2. **Compile-Time Guard Conservation:** `DrainGuard` is a `linear struct`; any code path that acquires a guard MUST consume it via `finish_work(move guard)` (or `with_work`), statically preventing leaked in-flight counts on `?` exits.
-3. **Deterministic Topological Planning:** `LifecycleGraph.build` selects the lowest-index zero-in-degree component at each Kahn step so startup and shutdown orders are 100% deterministic across runs and hash seeds.
-4. **Zero Stored Closures:** `supervise_worker` and `supervise_in_context` are `@inline` runners accepting `u64 -> Result<(), E>` inline callbacks (fully compatible with Blood's Ownership Rule 15).
+3. **Early Shutdown Requests Stick:** `request_drain` while still `Created` (a SIGTERM during early startup) returns `false` but is remembered: `mark_starting` then continues straight to `Draining`, `mark_ready` fails `InvalidTransition`, and the service never reports `Ready`. Long startup work can poll `is_drain_requested()`.
+4. **Deterministic Topological Planning:** `LifecycleGraph.build` selects the lowest-index zero-in-degree component at each Kahn step so startup and shutdown orders are 100% deterministic across runs and hash seeds.
+5. **Zero Stored Closures:** `supervise_worker` and `supervise_in_context` are `@inline` runners accepting `u64 -> Result<(), E>` inline callbacks (fully compatible with Blood's Ownership Rule 15).
 
 ---
 
@@ -240,7 +260,6 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/lifecycle/src/lifecycle_tests.blood` verifies 0 heap allocations on `DrainCoordinator.enter_work`, `finish_work`, `phase`, `health`, `readiness`, `in_flight`, `is_drained`, `LifecyclePhase.can_transition`, and `capped_backoff_ns`.
 - **Zero-FD Drain Signaling:** `DrainCoordinator` embeds `std.sync.WaitFlag` (inline atomics using futex/`WaitOnAddress`), allocating zero heap bytes and zero OS file descriptors.
-- **Benchmarks Status:** Authoritative `blood bench` latency/throughput measurements (`bench_coordinator_enter_leave`) are **pending Phase 3 Wave 3D** on a verified clean-Clang runner (`<=22.x` or `>=23.1.8`, per [BENCHMARK_METHODOLOGY.md](../performance/BENCHMARK_METHODOLOGY.md) and [RESULTS.md](../performance/RESULTS.md)). No benchmark numbers are fabricated here.
 
 ---
 
@@ -248,6 +267,12 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 
 - **POSIX Signal Masking Ordering:** On Linux (`signalfd`), call `open_shutdown_watcher()` on the main thread *before* spawning `PoolTasks` worker threads so worker threads inherit the blocked signal mask cleanly (matching `std/sys/signals.blood`).
 - **Component Cap (`MAX_COMPONENTS = 256`):** `LifecycleGraph.build` uses an `O(V^2 + E)` deterministic Kahn selection pass bounded at 256 components and 64 direct dependencies per component to guarantee bounded startup cost and zero hash-order nondeterminism.
+- **`mark_stopped` does not check in-flight work:** A process must be able to stop after its drain timed out, so `mark_stopped()` succeeds with live guards, and `is_drained()` then stays `false`. Check the result of `wait_drained` before tearing down dependencies that requests still use.
+- **A refused request can show for a moment:** a request that arrives just as the drain begins takes a slot, sees the drain and gives the slot back. It is never admitted, but `in_flight()` may read `1` and `is_drained()` may turn `false` again in between. `wait_drained` waits that out. If another thread calls `mark_stopped()` in that moment, a second waiter can get `false` although all work was done.
+- **Misrouted guards strand their owner:** Passing a guard to the wrong coordinator's `finish_work` spends it, so the issuing coordinator never drains and runs into its timeout. This is a caller bug the type system cannot catch; `misrouted_guards()` exposes it and `try_finish_work` avoids it.
+- **Early wakeups:** With `timeout_ns: .None`, the signal bridge waits again when the OS wakes it without a signal (`EINTR`). With `.Some(t)` it may return before `t`; use `watch_shutdown_watcher_within` when the full time matters. Over `std.sys.Signals.Test`, whose `wait` never blocks, inject a signal first or pass a timeout: a wait without either loops forever. Over `Signals.Test` with `Clock.Test`, `watch_shutdown_watcher_within` sleeps in virtual steps of up to 10 ms until its time is up; over a hand-written clock whose `sleep` does not advance `now`, it never returns.
+- **No group supervisor:** `supervise_worker` and `supervise_in_context` run one worker and fail `InvalidConfig` for `strategy: .OneForAll`. `group_restart_targets` only computes which children to restart; restarting them is up to you.
+- **Cancellation and completed work:** A worker that returns `.Ok(())` while the token is cancelled counts as completed under `Transient` and `Temporary`. `Permanent`, which would restart it, reports `Cancelled`.
 - **Wasm32:** Because `heme.lifecycle` depends on OS clocks, signals, and multi-threaded `std.sync.WaitFlag`/`std.tasks`, it targets native hosts (Linux, macOS, Windows); pure `caps: []` packages remain Wasm32-compatible.
 
 ---
@@ -257,9 +282,10 @@ When invoking `DrainCoordinator.with_work` with a failing inline closure, failur
 - **Blood Compiler:** Verified live against `blood 0.0.28 (#905363dd)`:
   - `blood check packages/lifecycle`: `ok: check`
   - `blood lint packages/lifecycle`: `ok: 0 lint findings`
-  - `blood test packages/lifecycle`: `16/16 passed` (`0 failed, 0 skipped, 0 refused`; includes 3 VM `std.Tape` property tests)
-  - `blood test --engine native packages/lifecycle`: `16/16 passed`
-  - `blood test --guard packages/lifecycle`: `16/16 passed` (`guard=on`)
+  - `blood test packages/lifecycle`: all pass, including 3 VM `std.Tape` property tests
+  - `blood test --engine native packages/lifecycle`: all pass
+  - `blood test --guard packages/lifecycle`: all pass
+- **Model-checked with `pkg/verify`:** [`drain_model_tests.blood`](../../packages/lifecycle/src/drain_model_tests.blood) runs the atomic steps of an owner, a signal handler, three requests, a waiter and a failure in every possible order. It proves that no work runs after a drain has ended, that a waiter is told `false` only after a failure or with a slot still taken, that no wakeup is lost and that no drain request is forgotten. [`supervisor_model_tests.blood`](../../packages/lifecycle/src/supervisor_model_tests.blood) does the same for every history of worker exits, and plays 7,776 scripted runs on the two runners. Limits: the drain model assumes sequentially consistent memory and leaves out timeouts. The supervisor model has one worker, small numbers and a clock that only moves forward.
 - **Zero Wall-Clock Sleeps in Tests:** All timeout, backoff, and signal tests use virtual `std.sys.Clock.Test`, `std.sys.Signals.Test`, and `std.sync.WaitFlag`.
 
 ---

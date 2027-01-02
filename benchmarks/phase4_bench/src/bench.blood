@@ -263,7 +263,7 @@ priv fn build_bench_workflow_journal() -> Option<heme.workflow.WorkflowJournal> 
         j.append(.StepCompleted { seq: 4u64, step_name: "step_4", output: "out-4" })?
         .Some(j)
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => .None
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => .None
     }
 }
 
@@ -276,7 +276,7 @@ priv fn step_workflow_replay_4(
     let run = try {
         heme.workflow.WorkflowRun.resume(journal.clone(), cfg, key)?
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => return 0u64
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => return 0u64
     }
     let names: [str; 4] = ["step_1", "step_2", "step_3", "step_4"]
     let total_len: u64 = 0u64
@@ -608,12 +608,15 @@ pub fn bench_rbc_encode_decode_frame(mut b: std.perf.Bencher) -> u64 {
 
 priv fn build_bench_coagulation_recovering() -> heme.coagulation.CascadeCoordinator {
     let coord = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
-    let _ = coord.force_isolate(1_000u64, .None)
-    let sig_ok = try {
-        heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?
+    let (sig_fault, sig_ok) = try {
+        (
+            heme.coagulation.CascadeSignal.from_metrics(10_000u64, 0u64, 0u64, 0u64)?,
+            heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 3u64)?,
+        )
     } catch {
         heme.coagulation.CoagulationError.InvalidConfig | heme.coagulation.CoagulationError.ShedByPriority { .. } | heme.coagulation.CoagulationError.Isolated | heme.coagulation.CoagulationError.FallbackFailed | heme.coagulation.CoagulationError.PrimaryRejected { .. } | heme.coagulation.CoagulationError.StageTransitionBlocked | heme.coagulation.CoagulationError.InvalidSignal => return coord
     }
+    let _ = coord.evaluate(sig_fault, 1_000u64)
     // Advance past DEFAULT_MIN_DWELL_NS (5s) into Recovering (2_500 bps canary)
     let _ = coord.evaluate(sig_ok, 10_000_000_000u64)
     coord

@@ -1,0 +1,192 @@
+/// The machine, the rows, and their two forms: a readable table and the Markdown for RESULTS.md.
+namespace heme.load_bench
+
+/// One line of a table.
+pub struct Row {
+    pub label: str
+    pub heme: bool
+    pub run: Checked
+    /// CPU time of the whole process per operation, `.None` where it cannot be read.
+    pub cpu_ns_per_op: Option<f64>
+}
+
+/// Times in the HTTP table are microseconds, all others nanoseconds.
+@derive(Copy, Eq, Show)
+pub enum Unit { Nanos, Micros }
+
+priv fn Unit.ns(u: Unit) -> f64 {
+    match u {
+        .Nanos => 1.0
+        .Micros => 1_000.0
+    }
+}
+
+pub fn Unit.name(u: Unit) -> str {
+    match u {
+        .Nanos => "ns"
+        .Micros => "us"
+    }
+}
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: u64) -> str {
+    if n < 1_000u64 {
+        return "$n"
+    }
+    let head = grouped(n / 1_000u64)
+    let tail = n % 1_000u64
+    let zeros = if tail < 10u64 { "00" } else if tail < 100u64 { "0" } else { "" }
+    "$head,$zeros$tail"
+}
+
+/// `x` with one decimal place below 100 and none above: a histogram knows no more digits.
+pub fn short_number(x: f64) -> str {
+    if x >= 99.95 {
+        return grouped((x + 0.5).to_u64())
+    }
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let rest = tenths % 10u64
+    "$whole.$rest"
+}
+
+/// A percentile per operation, or `-` if fewer than `need` samples stand behind it.
+priv fn percentile_text(m: Measured, permille: u64, need: u64, unit: Unit) -> str {
+    if m.samples.count() < need {
+        return "-"
+    }
+    short_number(m.samples.percentile(permille).to_f64() / m.batch.to_f64() / unit.ns())
+}
+
+/// The cells of `row` in the order of `header`.
+pub fn cells(row: Row, unit: Unit) -> Vec<str> {
+    let m = row.run.measured
+    let threads = m.threads
+    let batch = m.batch
+    [
+        row.label.clone(),
+        "$threads",
+        grouped(m.ops_per_second()),
+        percentile_text(m, 500u64, 1u64, unit),
+        percentile_text(m, 900u64, 10u64, unit),
+        percentile_text(m, 990u64, 100u64, unit),
+        percentile_text(m, 999u64, 1_000u64, unit),
+        "$batch",
+        short_number(m.samples.max().to_f64() / unit.ns()),
+        match row.cpu_ns_per_op {
+            .Some(ns) => short_number(ns / unit.ns())
+            .None => "n/a"
+        },
+    ]
+}
+
+pub fn header(first: str, second: str, unit: Unit) -> Vec<str> {
+    let u = unit.name()
+    [first.clone(), second.clone(), "per second", "p50 $u", "p90 $u", "p99 $u", "p99.9 $u", "batch", "longest batch $u", "CPU $u"]
+}
+
+/// Columns of text, the first aligned left and the others right.
+pub fn text_line(columns: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..columns.len() {
+        let width = if i == 0u64 { 38u64 } else if i == 1u64 || i == 7u64 { 8u64 } else if i == 2u64 || i == 8u64 { 17u64 } else { 11u64 }
+        let fill = ""
+        for _k in columns[i].len()..std.num.max(width, columns[i].len()) { fill.push(" ") }
+        let cell = columns[i]
+        out = if i == 0u64 { "$cell$fill" } else { "$out$fill$cell" }
+    }
+    out
+}
+
+pub fn markdown_line(columns: Vec<str>) -> str {
+    let joined = std.text.join(columns, " | ")
+    "| $joined |\n"
+}
+
+pub fn markdown_table(head: Vec<str>, rows: Vec<Row>, unit: Unit) -> str {
+    let out = markdown_line(head)
+    out.push("|---|")
+    for _i in 1u64..head.len() { out.push("---:|") }
+    out.push("\n")
+    for i in 0u64..rows.len() {
+        let line = cells(rows[i], unit)
+        if rows[i].heme {
+            let name = line[0u64].clone()
+            line[0u64] = "**$name**"
+        }
+        out.push(markdown_line(line))
+    }
+    out
+}
+
+/// What the figures were measured on.
+@derive(Eq, Show)
+pub struct Machine {
+    pub cpu: str
+    /// As text, because it may be unknown.
+    pub logical_cpus: str
+}
+
+/// Asks `/proc/cpuinfo`, or the environment variables that Windows sets.
+pub fn Machine.read() -> Machine needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        let info: Option<str> = try std.sys.Fs.read_text("/proc/cpuinfo")
+        if info is .Some(text) {
+            return Machine.from_cpuinfo(text)
+        }
+    }
+    Machine {
+        cpu: std.sys.Env.var("PROCESSOR_IDENTIFIER") ?? "unknown",
+        logical_cpus: std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "unknown",
+    }
+}
+
+pub fn Machine.from_cpuinfo(text: str) -> Machine {
+    let cpu = "unknown"
+    let count = 0u64
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        if lines[i].starts_with("processor") {
+            count = count + 1u64
+        } else if lines[i].starts_with("model name") {
+            let parts = lines[i].split(": ")
+            if parts.len() == 2u64 {
+                cpu = parts[1u64].clone()
+            }
+        }
+    }
+    Machine { cpu, logical_cpus: "$count" }
+}
+
+/// User and system time of this process so far. Blood 0.0.28 offers programs no call for it, so this
+/// reads `/proc/self/stat`, which counts in steps of 10 ms. `.None` on other systems.
+pub fn process_cpu_ns() -> Option<u64> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+    match text {
+        .Some(stat) => parse_stat_cpu_ns(stat)
+        .None => .None
+    }
+}
+
+/// `utime + stime` from a `/proc/<pid>/stat` line. They are fields 14 and 15; field 2 is the program
+/// name in parentheses and may contain spaces. Linux reports them in hundredths of a second.
+pub fn parse_stat_cpu_ns(stat: str) -> Option<u64> {
+    let parts = stat.split(") ")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let fields = parts[parts.len() - 1u64].split(" ")
+    if fields.len() < 13u64 {
+        return .None
+    }
+    let ticks: Option<u64> = try {
+        std.num.parse_u64(fields[11u64])? + std.num.parse_u64(fields[12u64])?
+    }
+    match ticks {
+        .Some(t) => .Some(t * 10_000_000u64)
+        .None => .None
+    }
+}

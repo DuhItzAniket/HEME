@@ -75,6 +75,15 @@ priv fn build_standard_policy(key: std.crypto.SipKey) -> heme.immune.PolicyEngin
     eng.add_rule(move r1)?
     eng.add_rule(move r2)?
     eng.add_rule(move r3)?
+    // Reading a document takes a permission on the file as well as on the tool.
+    for file in ["guide.md", "ok.md", "report.txt"] {
+        eng.add_rule(heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
+            rule_id: std.text.concat("allow-file-", file),
+            role: "agent-worker",
+            action: "docs:read",
+            resource: file.clone(),
+        })?)?
+    }
     eng
 }
 
@@ -126,8 +135,8 @@ test "AgentError classification, ToolRegistry bounds, and AgentSandbox.from_requ
     assert heme.core.ClassifyError.error_class(AgentError.ToolNotRegistered) == .NotFound
     assert heme.core.ClassifyError.error_class(AgentError.ToolAuthDenied) == .Forbidden
     assert heme.core.ClassifyError.error_class(AgentError.ToolCapabilityDenied) == .Forbidden
-    assert heme.core.ClassifyError.error_class(AgentError.ToolExecutionFailed) == .Transient
-    assert heme.core.ClassifyError.error_class(AgentError.ModelFailed) == .Transient
+    assert heme.core.ClassifyError.error_class(AgentError.ToolExecutionFailed { class: .Forbidden }) == .Forbidden
+    assert heme.core.ClassifyError.error_class(AgentError.ModelFailed { class: .Unauthorized }) == .Unauthorized
     assert heme.core.ClassifyError.error_class(AgentError.CompensatedAfterFailure { compensated_steps: 2u64, cause_class: .Transient }) == .Transient
     assert heme.core.ClassifyError.error_class(AgentError.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Forbidden }) == .Forbidden
     assert !heme.core.ClassifyError.is_retryable(AgentError.CompensatedAfterFailure { compensated_steps: 1u64, cause_class: .Forbidden })
@@ -601,7 +610,7 @@ test "ADV-AGT-05: crash-resume replay executes 0 duplicate tools, fatal error ro
     )
     limiter.complete_ok(move lease, 2_000_000u64)?
     assert limiter.in_flight() == 0u64
-    assert crashed == .Err(.ModelFailed)
+    assert crashed == .Err(.ModelFailed { class: .Transient })
     assert inv_execs == 1u64
     let persisted_journal = wf_initial.clone_journal()
 
@@ -662,12 +671,13 @@ test "ADV-AGT-05: crash-resume replay executes 0 duplicate tools, fatal error ro
     assert sb2.tool_budget.remaining_calls() == 3u64
 
     // 2. Fatal failure on turn 2 (`charge_payment` fails) triggers STRICT LIFO compensation:
-    //    `reserve_shipping:s2` THEN `reserve_inventory:s1` (and refunds failed payment lease cleanly!)
+    //    `reserve_shipping:t1` THEN `reserve_inventory:t0` (and refunds failed payment lease cleanly!)
+    let cfg_strict = AgentConfig { max_turns: 6u64, max_identical_calls: 2u64, token_budget_capacity: 4_096u64, compensate_on_fatal: true, max_tool_errors: 0u64 }
     let sb3 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 1_024u64)?
     let wf_saga = start_wf(key, "wf-agent-saga", .None)?
     let comp_order: Vec<str> = Vec.new()
     let saga_res = run_agent_loop(
-        cfg,
+        cfg_strict,
         tools,
         policy,
         sb3,
@@ -718,10 +728,10 @@ test "ADV-AGT-05: crash-resume replay executes 0 duplicate tools, fatal error ro
     assert saga_res == .Err(.CompensatedAfterFailure { compensated_steps: 2u64, cause_class: .Transient })
     assert wf_saga.status() == .Compensated
     assert comp_order.len() == 2u64
-    assert comp_order[0u64] == "reserve_shipping:s2"
-    assert comp_order[1u64] == "reserve_inventory:s1"
-    // 2 succeeded calls debited; 3rd failed call refunded its lease -> remaining_calls == 2!
-    assert sb3.tool_budget.remaining_calls() == 2u64
+    assert comp_order[0u64] == "reserve_shipping:t1"
+    assert comp_order[1u64] == "reserve_inventory:t0"
+    // All 3 calls reached their handler, so all 3 are spent, the failed one too.
+    assert sb3.tool_budget.remaining_calls() == 1u64
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +761,7 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
     let wf = start_wf(key, "wf-prop-agent", .None)?
 
     let executed = 0u64
+    let started = 0u64
     let compensated = 0u64
 
     let out = run_agent_loop(
@@ -779,6 +790,7 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
             }
         },
         |_tool, _args| {
+            started = started + 1u64
             if executed == fail_turn {
                 Result<str, StubToolErr>.Err(.DownstreamFail)
             } else {
@@ -796,8 +808,8 @@ test "ADV-AGT-06 property (std.Tape): run_agent_loop never violates turn, token,
     // 1. Executed tools never exceed max_calls or max_turns
     assert executed <= max_calls
     assert executed <= max_turns
-    // 2. ToolBudget remaining_calls conservation: exactly `max_calls - executed` (failed leases refunded!)
-    assert sb.tool_budget.remaining_calls() == max_calls - executed
+    // 2. ToolBudget conservation: one call for every handler that started, whether or not it failed
+    assert sb.tool_budget.remaining_calls() == max_calls - started
     // 3. On Ok: tokens spent <= tok_cap, turns <= max_turns, compensated == 0
     match out {
         .Ok(r) => {
@@ -987,8 +999,9 @@ test "SEC-09, SEC-10, SEC-13, SEC-18, SEC-24 / BB-11 / BB-15: live clock, witnes
     // (f) BB-15: Failing compensate_tool surfaces CompensationFailed explicitly!
     let sb_bb15 = build_standard_sandbox(key, "acme", "acme", .None, 4u64, 2_048u64)?
     let wf_bb15 = start_wf(key, "wf-bb15-compfail", .None)?
+    let cfg_bb15 = AgentConfig { max_turns: 6u64, token_budget_capacity: 4_096u64, max_tool_errors: 0u64 }
     let r_bb15 = run_agent_loop(
-        cfg, tools, policy, sb_bb15, mut wf_bb15, 2_000u64,
+        cfg_bb15, tools, policy, sb_bb15, mut wf_bb15, 2_000u64,
         |turn, _tr| {
             if turn == 0u64 {
                 Result<ModelDirective, StubModelErr>.Ok(.InvokeTool {
@@ -1015,7 +1028,7 @@ test "SEC-09, SEC-10, SEC-13, SEC-18, SEC-24 / BB-11 / BB-15: live clock, witnes
         },
         |_s, _o| Result<(), StubToolErr>.Err(.DownstreamFail),
     )
-    assert r_bb15 == .Err(.CompensationFailed { compensated_steps: 1u64, cause_class: .Transient })
+    assert r_bb15 == .Err(.CompensationFailed { compensated_steps: 0u64, cause_class: .Transient })
 
     // (g) SEC-18: Canonical JSON catches whitespace / key-order / escape jitter AND max_calls_per_tool catches nonce jitter!
     let sb_j1 = build_standard_sandbox(key, "acme", "acme", .None, 10u64, 4_096u64)?

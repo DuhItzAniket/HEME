@@ -41,97 +41,47 @@ $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("heme-check-" + [System.
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
-    Write-Host "==> [1/12] Workspace & Security Verification (verify_workspace.py --strict-security)"
+    Write-Host "==> [1/9] Workspace & Security Verification (verify_workspace.py --strict-security)"
     & $Python (Join-Path $RepoRoot 'tools\verify_workspace.py') --strict-security
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [2/12] Blood Version"
+    Write-Host "==> [2/9] Blood Version"
     & $Blood --version
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [3/12] Blood Check (workspace)"
+    Write-Host "==> [3/9] Blood Check (workspace)"
     & $Blood check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [4/12] Blood Lint (workspace)"
+    Write-Host "==> [4/9] Blood Lint (workspace)"
     & $Blood lint
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [5/12] Blood Test (auto-routed workspace)"
+    Write-Host "==> [5/9] Blood Test (auto-routed workspace)"
     & $Blood test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [6/12] Blood Test (--engine native)"
+    Write-Host "==> [6/9] Blood Test (--engine native)"
     & $Blood test --engine native
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [7/12] Blood Test (--guard)"
+    Write-Host "==> [7/9] Blood Test (--guard)"
     & $Blood test --guard
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $OutBin = Join-Path $TempDir 'hello_heme.exe'
-    $WorkerBin = Join-Path $TempDir 'resilient_worker.exe'
-    $PipelineBin = Join-Path $TempDir 'event_pipeline.exe'
-    $HttpBin = Join-Path $TempDir 'http_service.exe'
-    $AgentBin = Join-Path $TempDir 'sandboxed_agent.exe'
-    if ($Release) {
-        Write-Host "==> [8/12] Blood Build (--release) & Smoke Run (heme.hello_heme.main)"
-        & $Blood build --release heme.hello_heme.main -o $OutBin
-    } else {
-        Write-Host "==> [8/12] Blood Build (--dev) & Smoke Run (heme.hello_heme.main)"
-        & $Blood build --dev heme.hello_heme.main -o $OutBin
+    Write-Host "==> [8/9] Build and run every example, and the crash-recovery program"
+    $BuildMode = if ($Release) { '--release' } else { '--dev' }
+    foreach ($App in 'hello_heme', 'resilient_worker', 'event_pipeline', 'http_service', 'ai_chat', 'sandboxed_agent', 'workflow_crash') {
+        Write-Host "--> heme.$App.main ($BuildMode)"
+        $Bin = Join-Path $TempDir "$App.exe"
+        & $Blood build $BuildMode "heme.$App.main" -o $Bin
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $Bin
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    & $OutBin
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    if ($Release) {
-        Write-Host "==> [9/12] Blood Build (--release) & Smoke Run (heme.resilient_worker.main)"
-        & $Blood build --release heme.resilient_worker.main -o $WorkerBin
-    } else {
-        Write-Host "==> [9/12] Blood Build (--dev) & Smoke Run (heme.resilient_worker.main)"
-        & $Blood build --dev heme.resilient_worker.main -o $WorkerBin
-    }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    & $WorkerBin
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    if ($Release) {
-        Write-Host "==> [10/12] Blood Build (--release) & Smoke Run (heme.event_pipeline.main)"
-        & $Blood build --release heme.event_pipeline.main -o $PipelineBin
-    } else {
-        Write-Host "==> [10/12] Blood Build (--dev) & Smoke Run (heme.event_pipeline.main)"
-        & $Blood build --dev heme.event_pipeline.main -o $PipelineBin
-    }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    & $PipelineBin
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    if ($Release) {
-        Write-Host "==> [11/12] Blood Build (--release) & Smoke Run (heme.http_service.main)"
-        & $Blood build --release heme.http_service.main -o $HttpBin
-    } else {
-        Write-Host "==> [11/12] Blood Build (--dev) & Smoke Run (heme.http_service.main)"
-        & $Blood build --dev heme.http_service.main -o $HttpBin
-    }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    & $HttpBin
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    if ($Release) {
-        Write-Host "==> [12/12] Blood Build (--release) & Smoke Run (heme.sandboxed_agent.main)"
-        & $Blood build --release heme.sandboxed_agent.main -o $AgentBin
-    } else {
-        Write-Host "==> [12/12] Blood Build (--dev) & Smoke Run (heme.sandboxed_agent.main)"
-        & $Blood build --dev heme.sandboxed_agent.main -o $AgentBin
-    }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    & $AgentBin
+    Write-Host "==> [9/9] Documentation site matches its sources"
+    & $Python tools/build_docs_site.py --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "ALL CHECKS PASSED."

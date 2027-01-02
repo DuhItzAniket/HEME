@@ -1,0 +1,170 @@
+/// The measuring loop: several threads repeat one operation for a fixed time and time it.
+///
+/// It is a closed loop. A thread starts its next operation only when the last one is done, so a
+/// stall delays later operations instead of adding waiting time to them. The percentiles say how
+/// long an operation took, not how long a request would have queued at a given arrival rate.
+namespace heme.load_bench
+
+/// How often a batch must outlast the timer, so that the timer adds at most a tenth.
+priv const TIMER_SHARE: u64 = 10u64
+pub const MAX_BATCH: u64 = 256u64
+
+/// What one run measured.
+pub struct Measured {
+    pub threads: u64
+    /// Operations timed together. A sample is the time of one batch.
+    pub batch: u64
+    pub samples: Histogram
+    /// Operations inside the timed window.
+    pub timed_ops: u64
+    /// All operations, including warm-up.
+    pub all_ops: u64
+    /// Operations that did not do what they should.
+    pub failures: u64
+    /// From the first thread's start to the last thread's end.
+    pub wall_ns: u64
+    /// Whether all threads were measuring at the same moment at least once.
+    pub overlapped: bool
+}
+
+pub fn Measured.ops_per_second(m: Measured) -> u64 {
+    if m.wall_ns == 0u64 { 0u64 } else { (m.timed_ops.to_f64() * 1e9 / m.wall_ns.to_f64()).to_u64() }
+}
+
+/// Where the threads of one run meet, before and after they begin to measure.
+pub struct StartLine {
+    priv threads: u64
+    priv gate: std.sync.Barrier
+    priv measuring: std.sync.Atomic<u64>
+}
+
+pub fn StartLine.new(threads: u64) -> StartLine requires threads > 0u64 {
+    StartLine { threads, gate: std.sync.Barrier.new(threads), measuring: std.sync.Atomic.new<u64>(0u64) }
+}
+
+/// What one thread measured.
+pub struct ThreadSamples {
+    samples: Histogram
+    timed_ops: u64
+    all_ops: u64
+    failures: u64
+    started_ns: u64
+    ended_ns: u64
+}
+
+/// Runs `op` for a tenth of `window_ns` unmeasured, waits for the other threads, and then times it
+/// in batches of `batch` for `window_ns`. `op` returns whether it succeeded.
+///
+/// With fewer CPUs than threads a thread may get a CPU only after the others' windows are over. So
+/// nobody stops before everybody has begun, or that thread would be measured without competition.
+/// All threads must therefore be able to run at once: `Tasks.width()` may not be below their number.
+@inline
+pub fn sample_loop(start: StartLine, batch: u64, window_ns: u64, op: () -> bool) -> ThreadSamples {
+    let out = ThreadSamples {
+        samples: Histogram.new(),
+        timed_ops: 0u64,
+        all_ops: 0u64,
+        failures: 0u64,
+        started_ns: 0u64,
+        ended_ns: 0u64,
+    }
+    let warming = true
+    let t0 = std.perf.now_ns()
+    let until = t0 + window_ns / 10u64
+    let all_began = false
+    while t0 < until || !(warming || all_began) {
+        let failed = 0u64
+        for _i in 0u64..batch {
+            if !op() { failed = failed + 1u64 }
+        }
+        let t1 = std.perf.now_ns()
+        out.failures = out.failures + failed
+        out.all_ops = out.all_ops + batch
+        if !warming {
+            out.samples.record(t1 - t0)
+            out.timed_ops = out.timed_ops + batch
+        }
+        // Before the clock, so that no thread ends before the last one's start.
+        all_began = start.measuring.load(.Acquire) == start.threads
+        // Read again: the bookkeeping is not part of the next sample.
+        t0 = std.perf.now_ns()
+        if warming && t0 >= until {
+            let _ = start.gate.wait()
+            warming = false
+            t0 = std.perf.now_ns()
+            out.started_ns = t0
+            until = t0 + window_ns
+            let _ = start.measuring.fetch_add(1u64, .AcqRel)
+        }
+    }
+    out.ended_ns = t0
+    out
+}
+
+/// Puts the threads of one run together.
+pub fn collect(batch: u64, parts: Vec<ThreadSamples>) -> Measured {
+    let out = Measured {
+        threads: parts.len(),
+        batch,
+        samples: Histogram.new(),
+        timed_ops: 0u64,
+        all_ops: 0u64,
+        failures: 0u64,
+        wall_ns: 0u64,
+        overlapped: false,
+    }
+    let first_start = std.u64.MAX
+    let last_start = 0u64
+    let first_end = std.u64.MAX
+    let last_end = 0u64
+    for i in 0u64..parts.len() {
+        out.samples.merge(parts[i].samples)
+        out.timed_ops = out.timed_ops + parts[i].timed_ops
+        out.all_ops = out.all_ops + parts[i].all_ops
+        out.failures = out.failures + parts[i].failures
+        first_start = std.num.min(first_start, parts[i].started_ns)
+        last_start = std.num.max(last_start, parts[i].started_ns)
+        first_end = std.num.min(first_end, parts[i].ended_ns)
+        last_end = std.num.max(last_end, parts[i].ended_ns)
+    }
+    if parts.len() > 0u64 {
+        out.wall_ns = last_end - first_start
+        out.overlapped = last_start <= first_end
+    }
+    out
+}
+
+/// The cost of reading the clock.
+@derive(Copy, Eq, Show)
+pub struct Timer {
+    /// Mean time of one `std.perf.now_ns()`, in hundredths of a nanosecond.
+    pub cost_hundredths: u64
+    /// Smallest step seen between two different readings.
+    pub step_ns: u64
+}
+
+pub fn Timer.measure() -> Timer {
+    let reads = 200_000u64
+    let step = std.u64.MAX
+    let start = std.perf.now_ns()
+    let last = start
+    for _i in 0u64..reads {
+        let t = std.perf.now_ns()
+        if t > last {
+            step = std.num.min(step, t - last)
+        }
+        last = t
+    }
+    Timer { cost_hundredths: (last - start) * 100u64 / reads, step_ns: step }
+}
+
+/// How many operations of `op_ns` nanoseconds to time together: a power of two, `1` when the
+/// operation alone is long enough for the timer.
+pub fn batch_for(timer: Timer, op_ns: f64) -> u64 {
+    let unit = std.num.max(timer.cost_hundredths / 100u64, timer.step_ns).to_f64()
+    let batch = 1u64
+    while batch < MAX_BATCH && batch.to_f64() * op_ns < unit * TIMER_SHARE.to_f64() {
+        batch = batch * 2u64
+    }
+    batch
+}

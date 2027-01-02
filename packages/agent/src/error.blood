@@ -30,6 +30,13 @@ pub const MAX_IDENTICAL_CALLS_CEILING: u64 = 16u64
 /// (defeats nonce-jitter loop evasion per `SEC-18`).
 pub const DEFAULT_MAX_CALLS_PER_TOOL: u64 = 16u64
 
+/// Default number of failed tool calls reported back to the model per run before the next one
+/// ends the run.
+pub const DEFAULT_MAX_TOOL_ERRORS: u64 = 3u64
+
+/// Hard ceiling on `AgentConfig.max_model_retries`.
+pub const MAX_MODEL_RETRIES_CEILING: u64 = 8u64
+
 /// Maximum allowed byte length for a registered tool name (`[a-z][a-z0-9._-]*`).
 pub const MAX_TOOL_NAME_BYTES: u64 = 64u64
 
@@ -40,6 +47,8 @@ pub const MAX_TOOL_ARG_BYTES: u64 = 65_536u64
 @derive(Copy, Eq, Show)
 pub enum AgentError {
     InvalidConfig
+    /// The concurrency limiter or tenant quota refused to start the run, with its own class.
+    AdmissionRejected { class: heme.core.ErrorClass }
     MaxTurnsExceeded { max_turns: u64 }
     TokenBudgetExceeded { requested: u64, remaining: u64 }
     DeadlineExceeded
@@ -47,8 +56,21 @@ pub enum AgentError {
     ToolAuthDenied
     ToolInputUnsafe
     ToolCapabilityDenied
-    ToolExecutionFailed
-    ModelFailed
+    /// A tool handler failed (or its output was over the size limit), with the handler's class.
+    ToolExecutionFailed { class: heme.core.ErrorClass }
+    /// The model callback failed, with the callback's own class.
+    ModelFailed { class: heme.core.ErrorClass }
+    /// The model's directive is too large to journal, so acting on it could not be replayed.
+    DirectiveTooLarge { bytes: u64, max_bytes: u64 }
+    /// The run no longer matches its journal. Nothing was executed or rolled back.
+    ReplayDiverged { seq: u64 }
+    /// The journal is corrupt, full, unavailable, or owned by another writer. Nothing was rolled
+    /// back; open the workflow again to continue.
+    JournalFailed { class: heme.core.ErrorClass }
+    /// The workflow has used every step its `WorkflowConfig.max_steps` allows.
+    WorkflowStepLimit { max_steps: u64 }
+    /// The workflow had already ended, and not by completing.
+    WorkflowNotRunnable { status: heme.workflow.WorkflowStatus }
     CompensatedAfterFailure { compensated_steps: u64, cause_class: heme.core.ErrorClass }
     CompensationFailed { compensated_steps: u64, cause_class: heme.core.ErrorClass }
     LoopDetected { repeated_count: u64 }
@@ -58,13 +80,25 @@ impl heme.core.ClassifyError for AgentError {
     fn error_class(e: AgentError) -> heme.core.ErrorClass {
         match e {
             .InvalidConfig | .ToolInputUnsafe => .InvalidInput
-            .MaxTurnsExceeded { .. } | .TokenBudgetExceeded { .. } | .LoopDetected { .. } => .BudgetExceeded
+            .MaxTurnsExceeded { .. } | .TokenBudgetExceeded { .. } | .LoopDetected { .. }
+            | .DirectiveTooLarge { .. } | .WorkflowStepLimit { .. } => .BudgetExceeded
             .DeadlineExceeded => .Timeout
             .ToolNotRegistered => .NotFound
             .ToolAuthDenied | .ToolCapabilityDenied => .Forbidden
-            .ToolExecutionFailed | .ModelFailed => .Transient
+            .ToolExecutionFailed { class } | .ModelFailed { class } | .JournalFailed { class }
+            | .AdmissionRejected { class } => class
+            .WorkflowNotRunnable { .. } => .Conflict
             .CompensatedAfterFailure { cause_class, .. } => cause_class
-            .CompensationFailed { .. } => .Internal
+            .CompensationFailed { .. } | .ReplayDiverged { .. } => .Internal
+        }
+    }
+
+    /// A limiter or quota of this process that refused the run is `.Local`.
+    fn fault_origin(e: AgentError) -> heme.core.FaultOrigin {
+        if e is .AdmissionRejected { .. } {
+            .Local
+        } else {
+            heme.core.ClassifyError.error_class(e).default_origin()
         }
     }
 }
@@ -73,6 +107,7 @@ impl heme.core.ClassifyError for AgentError {
 pub fn AgentError.code(e: AgentError) -> str {
     match e {
         .InvalidConfig => "AGENT_INVALID_CONFIG"
+        .AdmissionRejected { .. } => "AGENT_ADMISSION_REJECTED"
         .MaxTurnsExceeded { .. } => "AGENT_MAX_TURNS_EXCEEDED"
         .TokenBudgetExceeded { .. } => "AGENT_TOKEN_BUDGET_EXCEEDED"
         .DeadlineExceeded => "AGENT_DEADLINE_EXCEEDED"
@@ -80,8 +115,13 @@ pub fn AgentError.code(e: AgentError) -> str {
         .ToolAuthDenied => "AGENT_TOOL_AUTH_DENIED"
         .ToolInputUnsafe => "AGENT_TOOL_INPUT_UNSAFE"
         .ToolCapabilityDenied => "AGENT_TOOL_CAPABILITY_DENIED"
-        .ToolExecutionFailed => "AGENT_TOOL_EXECUTION_FAILED"
-        .ModelFailed => "AGENT_MODEL_FAILED"
+        .ToolExecutionFailed { .. } => "AGENT_TOOL_EXECUTION_FAILED"
+        .ModelFailed { .. } => "AGENT_MODEL_FAILED"
+        .DirectiveTooLarge { .. } => "AGENT_DIRECTIVE_TOO_LARGE"
+        .ReplayDiverged { .. } => "AGENT_REPLAY_DIVERGED"
+        .JournalFailed { .. } => "AGENT_JOURNAL_FAILED"
+        .WorkflowStepLimit { .. } => "AGENT_WORKFLOW_STEP_LIMIT"
+        .WorkflowNotRunnable { .. } => "AGENT_WORKFLOW_NOT_RUNNABLE"
         .CompensatedAfterFailure { .. } => "AGENT_COMPENSATED_AFTER_FAILURE"
         .CompensationFailed { .. } => "AGENT_COMPENSATION_FAILED"
         .LoopDetected { .. } => "AGENT_LOOP_DETECTED"

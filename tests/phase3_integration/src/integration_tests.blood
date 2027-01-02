@@ -712,7 +712,7 @@ test "integration: SIGTERM signal bridges to DrainCoordinator + CancelSource and
 
         let detached_expired = provide { heme.plasma.Ctx.Scoped(move detached_ctx) } {
             provide { heme.plasma.Ctx.Detached } {
-                assert !heme.plasma.current_is_cancelled_with(cancel_tok)
+                assert !heme.plasma.current_is_cancelled_with(cancel_tok.is_cancelled())
                 try {
                     let _ = heme.lifecycle.supervise_in_context("cleanup-worker", sup_cfg, cancel_tok) { _ =>
                         let _ = cleanup_runs.fetch_add(1u64, .AcqRel)

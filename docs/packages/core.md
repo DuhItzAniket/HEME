@@ -31,9 +31,26 @@ Blood `v0.0.28` enforces two language properties that shape production library d
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/core" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
-Add a `.Path` dependency in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -43,7 +60,7 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: []
 }
@@ -51,7 +68,7 @@ Package {
 
 ### From an External Blood Workspace
 
-In Blood `v0.0.28`, `.Path` dependencies must resolve inside a shared ancestor `Workspace`; pointing `.Path` across unrelated workspace roots is rejected by the compiler. External projects should either place their package inside a shared workspace or reference HEME via a pinned `.Git` dependency (`Dep { name: "heme.core", source: .Git { url: "https://github.com/DuhItzAniket/HEME", rev: "<commit-sha>" } }`), keeping `caps: []` and `allow_ffi: false` (default). Then reference symbols anywhere in your `.blood` source files via dot-qualified paths such as `heme.core.HemeError`, `heme.core.CorrelationId`, or `heme.core.BasisPoints`.
+
 
 ---
 
@@ -116,6 +133,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
     - `HemeError.budget_exceeded(move code: str, move detail: str) -> HemeError`
     - `HemeError.internal(move code: str, move detail: str) -> HemeError`
     - `HemeError.from_classified<E: ClassifyError>(err: E, move code: str, move detail: str) -> HemeError`
+    - `HemeError.with_retry_after_ns(move e: HemeError, wait_ns: u64) -> HemeError` (rounded up to milliseconds; `u64.MAX` sets no hint)
     - `HemeError.is_retryable(e: HemeError) -> bool`
     - `HemeError.http_status(e: HemeError) -> u16`
 - **Free helper:** `pub fn is_error_retryable<E: ClassifyError>(err: E) -> bool`.
@@ -178,7 +196,7 @@ All public symbols below match live `blood map --docs packages/core` output on `
   - `TokenBudget.try_spend(mut b: TokenBudget, cost: u64) -> bool`
   - `TokenBudget.spend(mut b: TokenBudget, cost: u64) fails { CoreError }`
   - `TokenBudget.refund(mut b: TokenBudget, amount: u64)`
-  - `TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError }`
+  - `TokenBudget.narrow(b: TokenBudget, child_max: u64) -> TokenBudget fails { CoreError }` (the child starts full with `min(child_max, b.remaining())` tokens; that is also its capacity, `0` when `b` is exhausted)
 - **`pub struct BoundedCounter`** (`@derive(Copy, Eq, Show)`):
   - `BoundedCounter.new(min_val: u64, max_val: u64, initial: u64) -> BoundedCounter fails { CoreError }`
   - `BoundedCounter.value(c: BoundedCounter) -> u64`, `min_value`, `max_value`, `is_at_min`, `is_at_max`
@@ -194,6 +212,25 @@ All public symbols below match live `blood map --docs packages/core` output on `
 - **Free helpers:**
   - `ratio_bps_floor(numerator: u64, denominator: u64) -> u64 fails { CoreError }`
   - `secure_map_with_key<K: std.Eq + std.SipHash, V>(key: std.crypto.SipKey) -> std.SecureMap<K, V>`
+
+### 5.5 Secret Classification (`packages/core/src/secrets.blood`)
+
+- `is_sensitive_key(key: str) -> bool`: is this setting, field, or header *named* like a credential?
+- `value_has_credentials(value: str) -> bool`: does this value *contain* a credential, whatever its name is?
+
+This is the only secret list in HEME. `heme.config`, `heme.plasma`, `heme.observability`, and `heme.memory` call it, so a name added here is protected in all four. Both functions are allocation-free and ASCII case-insensitive.
+
+| Rule | Secret | Not secret |
+|---|---|---|
+| Long names match anywhere, with or without separators | `password`, `client_secret`, `X-Api-Key`, `accessKey`, `passphrase`, `jwt`, `hmac`, `connection_string` | |
+| Short names match whole words, split on separators and camelCase | `DB_PWD`, `DB_PW`, `smtp.pass`, `dsn`, `psk`, `pgp_key`, `tls.key` | `bypass`, `pass_through`, `routing_key`, `tls.key_path` |
+| `auth`, `pin`, `otp`, and `private` match as the last word | `redis.auth`, `redis.auth.0`, `user.pin` | `auth.enabled`, `require_auth`, `pin_version`, `private_network` |
+| `token` and `session` match unless a counting word is next to the plural | `auth.token`, `sessionId`, `auth.tokens`, `max_api_tokens` | `max_tokens`, `max_new_tokens`, `tokens_used`, `active_sessions`, `tokenizer` |
+| A final quantity word makes the key public | | `session_ttl`, `token_budget`, `password_length` |
+
+`value_has_credentials` recognises URLs with userinfo (`redis://:pw@cache`), `name=value` pairs with a secret name (`host=db password=pw`, `?api_key=...`, `user[password]=...`), the `sig` parameter of pre-signed URLs, and PEM or PGP private key blocks. It does not parse JSON (`{"password": "x"}`) or header text (`Authorization: Bearer x`).
+
+Both are heuristics that reduce accidents. They cannot recognise a bare secret under an innocent name, and they keep ambiguous names such as `token_url` and `jwt_issuer` secret. Wrap real secrets in `std.Redacted<str>`.
 
 ---
 
@@ -218,7 +255,7 @@ flowchart LR
 ### Key Invariants
 
 - **Conservation (`TokenBudget`):** `b.spent() + b.remaining() == b.capacity()` and `b.remaining() <= b.capacity()` hold after every operation, including failed `spend()`/`try_spend()` calls (which leave `b` untouched) and `narrow()`.
-- **Monotonic Narrowing (`ByteLimit`, `TimeoutPolicy`, `TokenBudget`):** Child limits can only tighten or maintain ceilings; they can never widen a parent bound.
+- **Monotonic Narrowing (`ByteLimit`, `TimeoutPolicy`, `TokenBudget`):** Child limits can only tighten or maintain ceilings; they can never widen a parent bound. A `TokenBudget` child can never be refunded above what its parent had left when it was narrowed, but it is a copy: what the child spends is not debited from the parent.
 - **Health Homomorphism (`HealthStatus.combine`):** `combine` is commutative, associative, and idempotent with identity `.Healthy` and absorbing element `.Unhealthy`, satisfying `is_live(combine(a, b)) == (is_live(a) && is_live(b))` and `is_ready(combine(a, b)) == (is_ready(a) && is_ready(b))`.
 - **Overflow-Free Basis-Point Math:** `BasisPoints` enforces `denominator <= MAX_SAFE_RATE_DENOM` (`10^12`) and `numerator <= denominator`, keeping `numerator * 10_000` and `denominator * threshold` strictly `<= 10^16 << std.u64.MAX` with zero floating-point non-determinism.
 
@@ -326,16 +363,14 @@ try {
 - **Verified Zero-Allocation Hot Paths (`@budget(max_heap_allocs: 0)`):** `packages/core/src/core_tests.blood` enforces Blood's `@budget(max_heap_allocs: 0)` gate on `ErrorClass` checks, `HealthStatus` inspection/combination, saturating/deadline math, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, `BasisPoints`, and **all** `CorrelationId`/`RequestId`/`ComponentId` rejection paths (including strings exceeding Blood's 23-byte SSO threshold, proving no heap clone occurs before validation succeeds).
 - **Zero-Copy Views:** `CorrelationId.as_str`, `RequestId.as_str`, and `ComponentId.as_str` return `view str from { id }` without copying.
 - **Value Semantics:** `ErrorClass`, `ErrorSeverity`, `FaultOrigin`, `CoreError`, `HealthStatus`, `ReadinessState`, `ByteLimit`, `TimeoutPolicy`, `TokenBudget`, `BoundedCounter`, and `BasisPoints` are `@derive(Copy)` stack values with zero heap indirection.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [Run `52939462044`](https://github.com/DuhItzAniket/HEME/actions/runs/52939462044), `main` @ `774413e`, `Ubuntu clang 22.1.2`, `AMD EPYC 9V74`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_core_basis_points_ratio`: **0.57 ns** median / **0.58 ns** p95 (`0.0` allocs, `0.0` heap B) vs. plain `u64` division baseline `bench_baseline_u64_div` (**1.02 ns** median / **1.03 ns** p95, `0.0` allocs) — ~1.77x faster by avoiding hardware division.
-  - `bench_core_id_parse`: **14.52 ns** median / **14.85 ns** p95 (`0.0` allocs, `0.0` heap B) vs. raw ASCII scan baseline `bench_baseline_str_scan` (**14.35 ns** median / **14.64 ns** p95, `0.0` allocs) — `+0.17 ns` (+1.2%) overhead for full header-safe validation.
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
 ## 10. Limitations
 
 - **Single-Threaded Value Types:** `TokenBudget` and `BoundedCounter` are pure `@derive(Copy)` value types (`mut` borrow semantics) with no internal locks or atomics. Cross-thread shared quotas belong in `heme.capabilities.ToolBudget` (atomic CAS + linear leases) or caller-owned `std.sync.Mutex<T>`.
-- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.version` and `ServiceMeta.environment` are `pub str` fields for ergonomics. While `ServiceMeta.new` validates both fields and `ServiceMeta.name` (`ComponentId`) validates automatically during `std.json.decode<ServiceMeta>`, callers decoding untrusted `ServiceMeta` JSON MUST call `meta.validate()?` before forwarding `version`/`environment` into headers or logs.
+- **`ServiceMeta` Structural Public Fields:** `ServiceMeta.new` and `std.json.decode<ServiceMeta>` validate `version` and `environment`, but both are `pub str` fields, so a struct literal is not checked. Call `meta.validate()?` on one before forwarding it into headers or logs.
 - **Basis-Point Denominator Ceiling:** `BasisPoints.ratio_meets_or_exceeds` and `ratio_bps_floor` intentionally cap `denominator <= 10^12` (`MAX_SAFE_RATE_DENOM`) so exact `u64` cross-multiplication never overflows. Ratios with denominators exceeding `10^12` fail closed with `CoreError.InvalidRatio`.
 - **No Wall-Clock or Random ID Generation:** Because `heme.core` is strictly `caps: []`, it validates and stores IDs rather than generating random UUIDs or reading system clocks (`std.sys.Clock` / `std.sys.Random` belong in higher layers).
 

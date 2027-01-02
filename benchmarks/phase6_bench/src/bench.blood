@@ -290,6 +290,9 @@ priv fn build_bench_memory_store() -> Option<heme.memory.MemoryStore> {
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }
@@ -308,6 +311,9 @@ priv fn step_memory_get_view(store: heme.memory.MemoryStore, now_ns: u64) -> u64
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }
@@ -326,6 +332,9 @@ priv fn step_memory_assemble_window(store: heme.memory.MemoryStore, max_tokens: 
         heme.memory.MemoryError.InvalidConfig
         | heme.memory.MemoryError.InvalidTenant
         | heme.memory.MemoryError.InvalidKey
+        | heme.memory.MemoryError.SensitiveKey
+        | heme.memory.MemoryError.TokenEstimateTooLow { .. }
+        | heme.memory.MemoryError.InsufficientImportance { .. }
         | heme.memory.MemoryError.EntryTooLarge { .. }
         | heme.memory.MemoryError.TokenBudgetExceeded { .. }
         | heme.memory.MemoryError.TenantLimitExceeded { .. }
@@ -389,6 +398,12 @@ priv fn build_bench_agent_env() -> Option<AgentBenchEnv> {
         | heme.agent.AgentError.ToolCapabilityDenied
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.DirectiveTooLarge { .. }
+        | heme.agent.AgentError.ReplayDiverged { .. }
+        | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.AdmissionRejected { .. }
+        | heme.agent.AgentError.WorkflowStepLimit { .. }
+        | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
         | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => .None
@@ -498,6 +513,12 @@ priv fn step_agent_preconditions(env: AgentBenchEnv, url: str) -> u64 {
         | heme.agent.AgentError.ToolInputUnsafe
         | heme.agent.AgentError.ToolExecutionFailed
         | heme.agent.AgentError.ModelFailed
+        | heme.agent.AgentError.DirectiveTooLarge { .. }
+        | heme.agent.AgentError.ReplayDiverged { .. }
+        | heme.agent.AgentError.JournalFailed { .. }
+        | heme.agent.AgentError.AdmissionRejected { .. }
+        | heme.agent.AgentError.WorkflowStepLimit { .. }
+        | heme.agent.AgentError.WorkflowNotRunnable { .. }
         | heme.agent.AgentError.CompensatedAfterFailure { .. }
         | heme.agent.AgentError.CompensationFailed { .. }
         | heme.agent.AgentError.LoopDetected { .. } => 0u64
@@ -610,6 +631,7 @@ priv fn build_bench_mcp_env() -> Option<McpBenchEnv> {
         | heme.mcp.McpError.ProtocolError
         | heme.mcp.McpError.ToolNotRegistered
         | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.ArgumentsInvalid { .. }
         | heme.mcp.McpError.RateLimited { .. }
         | heme.mcp.McpError.ClientRegistryFull { .. }
         | heme.mcp.McpError.DeadlineExceeded
@@ -675,6 +697,7 @@ priv fn build_bench_mcp_env() -> Option<McpBenchEnv> {
         | heme.mcp.McpError.ProtocolError
         | heme.mcp.McpError.ToolNotRegistered
         | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.ArgumentsInvalid { .. }
         | heme.mcp.McpError.RateLimited { .. }
         | heme.mcp.McpError.ClientRegistryFull { .. }
         | heme.mcp.McpError.DeadlineExceeded
@@ -776,6 +799,7 @@ priv fn step_mcp_guard_allow(mut env: McpBenchEnv, now_ns: u64) -> u64 {
         | heme.mcp.McpError.ProtocolError
         | heme.mcp.McpError.ToolNotRegistered
         | heme.mcp.McpError.InputUnsafe
+        | heme.mcp.McpError.ArgumentsInvalid { .. }
         | heme.mcp.McpError.RateLimited { .. }
         | heme.mcp.McpError.ClientRegistryFull { .. }
         | heme.mcp.McpError.DeadlineExceeded
@@ -825,6 +849,7 @@ priv fn build_bench_replay_cache() -> Option<heme.antibody.ReplayCache> {
         | heme.antibody.AntibodyError.TokenNotYetValid
         | heme.antibody.AntibodyError.InvalidClaims
         | heme.antibody.AntibodyError.TokenReplayed
+        | heme.antibody.AntibodyError.TokenRevoked
         | heme.antibody.AntibodyError.ReplayCacheFull { .. }
         | heme.antibody.AntibodyError.UnauditedCryptoRejected
         | heme.antibody.AntibodyError.CryptoBackendFailed => .None

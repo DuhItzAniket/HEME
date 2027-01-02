@@ -5,10 +5,11 @@
 /// DOS reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`), NUL/control bytes,
 /// trailing space/dot segments, prefix-boundary confusion (`/app` vs `/app2`), and privilege widening.
 ///
-/// Security boundary: because `heme.capabilities` is strictly `caps: []` (zero OS syscalls),
-/// `FsScope` validates lexical paths only and does not eliminate OS-level TOCTOU symlink races.
-/// Downstream `.Fs` adapters MUST verify resolved physical paths (`FsScope.verify_canonical`)
-/// and/or use `O_NOFOLLOW` / `DirFd` traversal when `allow_symlinks == false`.
+/// Security boundary: `FsScope` and `SafePath` are lexical. They do not touch the disk, so they do
+/// not know whether a component of the path is a symlink or junction. Code that opens a `SafePath`
+/// MUST check the resolved path first: `heme.capabilities_fs.read_text_verified` and `verify_on_disk`
+/// (`fs_adapter.blood`) do this over a caller-provided `std.sys.Fs`. A check followed by an open is
+/// still a race (TOCTOU) if an attacker can rename entries inside the jail at the same time.
 namespace heme.capabilities
 
 /// Maximum permitted byte length for a root, relative, or resolved path (`INV-CAP-06`).
@@ -22,7 +23,9 @@ pub const MAX_PATH_SEGMENTS: u64 = 64u64
 @derive(Eq, Show)
 pub struct SafePath {
     priv root: str
+    priv policy_root: str
     priv relative: str
+    priv policy_relative: str
     priv full: str
     priv mode: AccessMode
     priv max_file_bytes: u64
@@ -38,9 +41,24 @@ pub fn SafePath.root(p: SafePath) -> view str from { p } {
     p.root
 }
 
-/// Returns the canonical normalized relative path beneath `root`.
+/// Returns the canonical normalized relative path beneath `root`, the root of the `FsScope` that
+/// minted this witness. After `attenuate`/`subscope` this is relative to the narrower root; use
+/// `policy_relative` for authorization.
 pub fn SafePath.relative(p: SafePath) -> view str from { p } {
     p.relative
+}
+
+/// Returns the path relative to the policy root: the root given to the `FsScope` constructor,
+/// which `attenuate` and `subscope` never change. Policy resources must use this form, so that
+/// narrowing a scope into a denied directory cannot drop the `Deny` rule that covers it.
+pub fn SafePath.policy_relative(p: SafePath) -> view str from { p } {
+    p.policy_relative
+}
+
+/// Returns the policy root: the root given to the `FsScope` constructor. `as_str()` is always
+/// `policy_root()` joined with `policy_relative()`.
+pub fn SafePath.policy_root(p: SafePath) -> view str from { p } {
+    p.policy_root
 }
 
 /// Returns the access mode (`ReadOnly` or `ReadWrite`) authorized by this witness.
@@ -58,9 +76,14 @@ pub fn SafePath.max_file_bytes(p: SafePath) -> u64 {
 pub struct FsScope {
     priv root: str
     priv root_segments: u64
+    /// The constructor's root, which narrowing never changes.
+    priv policy_root: str
+    /// Path from the constructor's root to `root`; `""` until the scope is narrowed.
+    priv policy_prefix: str
+    /// Uppercase Windows drive letter, or `0` for a scope that names no drive.
+    priv drive: u8
     priv mode: AccessMode
     priv max_file_bytes: u64
-    priv allow_symlinks: bool = false
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -316,8 +339,9 @@ priv fn normalize_relative_path(rel_path: str, allow_empty_result: bool) -> (str
 }
 
 /// Joins canonical `root` and non-empty canonical `rel` with exact `/` boundary handling.
+/// The filesystem roots `"/"` and `"C:/"` already end in the separator.
 priv fn join_canonical_root_rel(root: str, rel: str) -> str fails { CapError } {
-    let is_slash_root = root.len() == 1u64 && root.byte(0u64) == '/'
+    let is_slash_root = root.len() > 0u64 && root.byte(root.len() - 1u64) == '/'
     let extra = if is_slash_root { 0u64 } else { 1u64 }
     let total_len = heme.core.saturating_add_u64(heme.core.saturating_add_u64(root.len(), extra), rel.len())
     if total_len > MAX_PATH_BYTES {
@@ -334,24 +358,31 @@ priv fn join_canonical_root_rel(root: str, rel: str) -> str fails { CapError } {
 
 /// Checks exact segment-boundary prefix containment (`INV-CAP-01`):
 /// `"/srv/app"` contains `"/srv/app"` and `"/srv/app/file.txt"`, NEVER `"/srv/app2/file.txt"`.
-priv fn has_exact_root_prefix(root: str, candidate: str) -> bool {
+/// `fold_case` compares ASCII letters without case, for paths known to be on a Windows drive.
+priv fn has_root_prefix(root: str, candidate: str, fold_case: bool) -> bool {
     let rlen = root.len()
     let clen = candidate.len()
     if rlen == 0u64 || clen < rlen {
         return false
     }
-    if rlen == 1u64 && root.byte(0u64) == '/' {
-        return candidate.byte(0u64) == '/' && !(clen >= 2u64 && candidate.byte(1u64) == '/')
-    }
     for i in 0u64..rlen {
-        if candidate.byte(i) != root.byte(i) {
+        let c = candidate.byte(i)
+        let r = root.byte(i)
+        if c != r && !(fold_case && ascii_lower_byte(c) == ascii_lower_byte(r)) {
             return false
         }
+    }
+    if root.byte(rlen - 1u64) == '/' {
+        return !(clen > rlen && candidate.byte(rlen) == '/')
     }
     if clen == rlen {
         return true
     }
     candidate.byte(rlen) == '/'
+}
+
+priv fn has_exact_root_prefix(root: str, candidate: str) -> bool {
+    has_root_prefix(root, candidate, false)
 }
 
 /// Constructs a root-jailed `FsScope` with explicit `mode` and positive `max_file_bytes`.
@@ -361,11 +392,47 @@ pub fn FsScope.new(root: str, mode: AccessMode, max_file_bytes: u64) -> FsScope 
     }
     let (canonical_root, root_segments) = canonicalize_root_path(root)?
     FsScope {
+        policy_root: canonical_root.clone(),
         root: canonical_root,
         root_segments,
+        policy_prefix: "",
+        drive: 0u8,
         mode,
         max_file_bytes,
-        allow_symlinks: false,
+    }
+}
+
+/// Constructs an `FsScope` bound to one Windows drive, e.g. `FsScope.on_drive('C', "/srv/app", ...)`.
+/// Its paths are spelled `C:/srv/app/...`, and `verify_canonical` rejects the same directory on any
+/// other drive and compares ASCII letters without case, as NTFS does by default. A scope built with
+/// `FsScope.new` names no drive, so it cannot make that distinction: prefer this on Windows.
+pub fn FsScope.on_drive(
+    drive_letter: u8,
+    root: str,
+    mode: AccessMode,
+    max_file_bytes: u64,
+) -> FsScope fails { CapError } {
+    if !is_ascii_alpha(drive_letter) {
+        fail CapError.InvalidPath { reason: "drive letter must be A-Z" }
+    }
+    let base = FsScope.new(root, mode, max_file_bytes)?
+    let drive = if drive_letter >= 'a' { drive_letter - 32u8 } else { drive_letter }
+    if base.root.len() > MAX_PATH_BYTES - 2u64 {
+        fail CapError.InvalidPath { reason: "root path exceeds MAX_PATH_BYTES" }
+    }
+    let out = std.bytes.Bytes.with_capacity(base.root.len() + 2u64)
+    out.push_byte(drive)
+    out.push_byte(':')
+    out.push_str(base.root)
+    let drive_root = bytes_to_path_str(move out)?
+    FsScope {
+        policy_root: drive_root.clone(),
+        root: drive_root,
+        root_segments: base.root_segments,
+        policy_prefix: "",
+        drive,
+        mode,
+        max_file_bytes,
     }
 }
 
@@ -396,13 +463,29 @@ pub fn FsScope.max_file_bytes(scope: FsScope) -> u64 {
     scope.max_file_bytes
 }
 
-pub fn FsScope.allow_symlinks(scope: FsScope) -> bool {
-    scope.allow_symlinks
+/// Returns the uppercase drive letter of a scope built with `FsScope.on_drive`, or `.None`.
+pub fn FsScope.drive_letter(scope: FsScope) -> Option<u8> {
+    if scope.drive == 0u8 { .None } else { .Some(scope.drive) }
+}
+
+/// Returns the path from the constructor's root to this scope's root (`""` if never narrowed).
+/// `SafePath.policy_relative` starts with it.
+pub fn FsScope.policy_prefix(scope: FsScope) -> view str from { scope } {
+    scope.policy_prefix
+}
+
+/// Prepends the scope's policy prefix to a canonical relative path.
+priv fn policy_path(scope: FsScope, rel: str) -> str fails { CapError } {
+    if scope.policy_prefix.len() == 0u64 {
+        return rel.clone()
+    }
+    join_canonical_root_rel(scope.policy_prefix, rel)?
 }
 
 /// Monotonically narrows `parent` to an optional subdirectory `sub_dir`, `mode`, and `max_file_bytes`.
 /// Fails `CapError.AttenuationWidening` if attempting to upgrade `ReadOnly -> ReadWrite`, raise
 /// `max_file_bytes`, or escape `parent.root` via traversal or absolute paths (`INV-CAP-04`).
+/// The policy root does not move: see `SafePath.policy_relative`.
 pub fn FsScope.attenuate(
     parent: FsScope,
     sub_dir: str,
@@ -430,9 +513,11 @@ pub fn FsScope.attenuate(
         return FsScope {
             root: parent.root.clone(),
             root_segments: parent.root_segments,
+            policy_root: parent.policy_root.clone(),
+            policy_prefix: parent.policy_prefix.clone(),
+            drive: parent.drive,
             mode,
             max_file_bytes,
-            allow_symlinks: parent.allow_symlinks,
         }
     }
 
@@ -447,9 +532,11 @@ pub fn FsScope.attenuate(
     FsScope {
         root: next_root,
         root_segments: total_segments,
+        policy_root: parent.policy_root.clone(),
+        policy_prefix: policy_path(parent, norm_sub)?,
+        drive: parent.drive,
         mode,
         max_file_bytes,
-        allow_symlinks: parent.allow_symlinks,
     }
 }
 
@@ -468,9 +555,12 @@ priv fn resolve_with_mode(scope: FsScope, rel_path: str, mode: AccessMode) -> Sa
     if !has_exact_root_prefix(scope.root, full) {
         fail CapError.PathTraversal { attempted: rel_path.clone() }
     }
+    let policy_relative = policy_path(scope, norm_rel)?
     SafePath {
         root: scope.root.clone(),
+        policy_root: scope.policy_root.clone(),
         relative: norm_rel,
+        policy_relative,
         full,
         mode,
         max_file_bytes: scope.max_file_bytes,
@@ -497,16 +587,17 @@ priv fn is_ascii_alpha(b: u8) -> bool {
 
 /// Normalizes an OS-resolved canonical path (POSIX `"/srv/app/f"` OR Windows canonical
 /// `"C:\\srv\\app\\f"`, `"C:/srv/app/f"`, or `"\\\\?\\C:\\srv\\app\\f"`) into a canonical POSIX
-/// path for `contains_canonical` / `verify_canonical` (`SEC-20`). Still rejects UNC paths
-/// (`\\server\share`, `\\?\UNC\...`), ADS (`:`), `..`, reserved device names, and control bytes.
-priv fn normalize_canonical_os_path(canonical_path: str) -> str fails { CapError } {
+/// path for `contains_canonical` / `verify_canonical` (`SEC-20`), together with its uppercase drive
+/// letter (`0` for a POSIX path). Still rejects UNC paths (`\\server\share`, `\\?\UNC\...`),
+/// ADS (`:`), `..`, reserved device names, and control bytes.
+priv fn normalize_canonical_os_path(canonical_path: str) -> (u8, str) fails { CapError } {
     let n = canonical_path.len()
     if n == 0u64 || n > MAX_PATH_BYTES {
         fail CapError.InvalidPath { reason: "canonical path empty or exceeds MAX_PATH_BYTES" }
     }
     if canonical_path.byte(0u64) == '/' {
         let (clean, _) = canonicalize_root_path(canonical_path)?
-        return clean
+        return (0u8, clean)
     }
     let start = 0u64
     if n >= 4u64
@@ -539,16 +630,61 @@ priv fn normalize_canonical_os_path(canonical_path: str) -> str fails { CapError
     }
     let posix_candidate = bytes_to_path_str(move out)?
     let (clean, _) = canonicalize_root_path(posix_candidate)?
-    clean
+    let letter = canonical_path.byte(start)
+    let drive = if letter >= 'a' { letter - 32u8 } else { letter }
+    (drive, clean)
+}
+
+/// Containment of a normalized OS path in `scope`. A drive-bound scope requires its own drive.
+priv fn scope_contains(scope: FsScope, drive: u8, clean: str) -> bool {
+    if scope.drive == 0u8 {
+        return has_exact_root_prefix(scope.root, clean)
+    }
+    if drive != scope.drive {
+        return false
+    }
+    // Skip the `C:` that `scope.root` starts with.
+    has_root_prefix(scope.root[2u64..scope.root.len()], clean, true)
+}
+
+/// Checks that the operating system resolved this path to exactly
+/// `resolved_policy_root/policy_relative`, with no symlink or junction anywhere below the policy
+/// root. `resolved_policy_root` and `resolved_target` are the results of resolving
+/// `p.policy_root()` and `p.as_str()`, for example with `std.sys.Fs.resolve`. Do not pass the
+/// resolved `p.root()`: after `subscope("link")` that is where the link points, and the link
+/// would go unnoticed.
+///
+/// A link that stays inside the jail is rejected as well: `public/link -> ../secrets/key` would
+/// otherwise read a file that was authorized under a different policy resource. The policy root may
+/// be reached through a link (such as `/tmp` on macOS), because both sides are resolved.
+/// Paths on a Windows drive are compared without ASCII case. Fails `CapError.PathTraversal`.
+pub fn SafePath.verify_resolved(
+    p: SafePath,
+    resolved_policy_root: str,
+    resolved_target: str,
+) fails { CapError } {
+    let (root_drive, root) = normalize_canonical_os_path(resolved_policy_root)?
+    let (target_drive, target) = normalize_canonical_os_path(resolved_target)?
+    let expected = join_canonical_root_rel(root, p.policy_relative)?
+    let drive_ok = root_drive == target_drive
+        && (p.root.byte(0u64) == '/' || p.root.byte(0u64) == root_drive)
+    if !drive_ok
+        || target.len() != expected.len()
+        || !has_root_prefix(expected, target, root_drive != 0u8)
+    {
+        fail CapError.PathTraversal { attempted: resolved_target.clone() }
+    }
 }
 
 /// Returns `true` iff `canonical_path` is a valid canonical absolute path strictly contained
 /// inside `scope.root` on an exact segment boundary (defeating `/srv/app` vs `/srv/app2` confusion).
 /// Supports both POSIX canonical paths and normalized Windows drive paths (`C:\...`, `\\?\C:\...`).
+/// Only a scope from `FsScope.on_drive` can tell drives apart: for any other scope the drive letter
+/// is ignored, so `D:\srv\app\f` counts as inside `/srv/app`.
 pub fn FsScope.contains_canonical(scope: FsScope, canonical_path: str) -> bool {
     let parsed_ok = try {
-        let clean = normalize_canonical_os_path(canonical_path)?
-        has_exact_root_prefix(scope.root, clean)
+        let (drive, clean) = normalize_canonical_os_path(canonical_path)?
+        scope_contains(scope, drive, clean)
     } catch {
         CapError.PathTraversal { .. } | CapError.InvalidPath { .. } | CapError.ReadOnlyViolation | CapError.HostDenied { .. } | CapError.PrivateIpBlocked { .. } | CapError.SchemeDenied { .. } | CapError.PortDenied { .. } | CapError.InvalidUrl { .. } | CapError.BudgetExhausted { .. } | CapError.LeaseExpired | CapError.AttenuationWidening | CapError.InvalidConfig { .. } => false
     }
@@ -556,11 +692,12 @@ pub fn FsScope.contains_canonical(scope: FsScope, canonical_path: str) -> bool {
 }
 
 /// Fails `CapError.PathTraversal` if an OS-resolved `canonical_path` escapes `scope.root`.
-/// Supports both POSIX canonical paths and normalized Windows drive paths (`C:\...`, `\\?\C:\...`).
-/// Downstream `.Fs` adapters MUST invoke this on `std.sys.Fs.physical_path` when `allow_symlinks == false`.
+/// Supports both POSIX canonical paths and normalized Windows drive paths (`C:\...`, `\\?\C:\...`),
+/// with the drive-letter limit described on `contains_canonical`. This only proves containment;
+/// before opening a file use `SafePath.verify_resolved`, which also rejects links inside the jail.
 pub fn FsScope.verify_canonical(scope: FsScope, canonical_path: str) fails { CapError } {
-    let clean = normalize_canonical_os_path(canonical_path)?
-    if !has_exact_root_prefix(scope.root, clean) {
+    let (drive, clean) = normalize_canonical_os_path(canonical_path)?
+    if !scope_contains(scope, drive, clean) {
         fail CapError.PathTraversal { attempted: canonical_path.clone() }
     }
 }

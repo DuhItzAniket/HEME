@@ -32,8 +32,8 @@ Before any biological term is adopted as a HEME module identifier (`heme.<name>`
 ### When Plain Technical Names Win Automatically
 
 Project HEME **mandates plain technical names** (never forced biological terms) for:
-1. **Core foundation & runtime plumbing:** `heme.core`, `heme.lifecycle`, `heme.config`, `heme.capabilities`, `heme.test`, `heme.observability`.
-2. **General-purpose application workflows & domain logic:** `heme.workflow`.
+1. **Core foundation & runtime plumbing:** `heme.core`, `heme.lifecycle`, `heme.config`, `heme.capabilities`, `heme.capabilities_fs`, `heme.test`, `heme.observability`.
+2. **General-purpose application workflows & domain logic:** `heme.workflow`, `heme.workflow_fs`.
 3. **Top-level security facade:** `heme.immune` (universally clear umbrella instead of redundant `heme.wbc`).
 4. **Standard wire protocols & storage integrations:** HTTP, JSON-RPC, WebSocket, SQL/PostgreSQL/SQLite, Redis, OpenTelemetry—named transparently by protocol/standard inside or atop transport adapters (`heme.capillary` / protocol packages).
 5. **Intelligence, agentic, and external AI integrations:** `heme.ai`, `heme.memory`, `heme.agent`, `heme.rag`, `heme.mcp`. Hematology and immunology contain no honest equivalent for transformer inference, vector retrieval, or JSON-RPC tool protocols.

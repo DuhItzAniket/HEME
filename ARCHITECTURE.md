@@ -90,7 +90,7 @@ Workspace {
 ```
 
 - **1:1 Dotted Package-to-Namespace Convention:** Every member under `packages/<leaf>/` declares `name: "heme.<leaf>"` in `package.blood` and `namespace heme.<leaf>` in its `.blood` sources. Per `locked_cache.blood:446-472`, dot-separated lowercase `[a-z][a-z0-9_]*` package names sharing one Git repository URL are 100% legal both inside the workspace and when fetched externally (`blood pkg add github:DuhItzAniket/HEME@v0.1.0 --path packages/platelets`).
-- **Explicit Path Edges:** Intra-workspace dependencies declare `Dep { name: "heme.core", source: .Path { path: "../core" } }` (plus explicit `caps: [...]` whenever the target has non-empty `caps`).
+- **Name-Only Sibling Edges:** Libraries name each other without a source, `Dep { name: "heme.core" }` (plus explicit `caps: [...]` whenever the target has non-empty `caps`). Blood resolves the name inside the workspace, and inside the same Git tree when the library is fetched. `.Path` sources are refused in fetched packages, so libraries must not use them (`ADR-0001`, amended 2027-01-02).
 - **Root-Only `grants`:** Transitive capability grants for official `.Blood` packages (such as `schedule`, `ratelimit`, `http`, `mcp`, `otel`, `tls`) live exclusively in root `workspace.blood` (Blood ignores `grants` in fetched packages and rejects `grants` on direct deps).
 
 ---
@@ -136,7 +136,7 @@ flowchart TB
     end
 
     subgraph L3["Layer 3 — Intelligence & Hardened Agent Integrations (Phase 4)"]
-        ai["heme.ai\nUnified LLM SDK & JsonSchema"]
+        ai["heme.ai\nLLM routing & wire formats"]
         mcp["heme.mcp\nHardened Security Wrapper over pkg/mcp*"]
         agent["heme.agent\nSandboxed Agent Step Runtime"]
     end
@@ -152,10 +152,10 @@ flowchart TB
 | Domain | Phase 3 Core & Flagship | Phase 4 Build (New) | Phase 4 Integrate / Extend Blood `pkg/*` | Phase 6+ Deferred | Explicitly Excluded |
 |---|---|---|---|---|---|
 | **A. Core Foundation** | `heme.core`, `heme.capabilities`, `heme.lifecycle` | — | `heme.config` (`pkg/config`), `heme.observability` (`std.Log`/`pkg/log`/`metrics`/`otel*`), `heme.test` (`std.test`/`sim`/`verify`) | — | Upstream `blood fmt`/`doc`/`lsp` |
-| **B. Transport & Communication** | `heme.plasma` | `heme.rbc`, `heme.cytokine`, `heme.chemokine` | `heme.vascular` (`pkg/pool`/`http`/`grpc`/`redis`/`tls.awslc`), `heme.capillary` (`pkg/http`/`jsonrpc`/`grpc`) | `heme.endothelium`, `heme.lymph` | Compression (`std.compress`/`pkg/*`), raw JSON/serialization (`std.json`/`pkg/*`), `arteries`/`veins` |
+| **B. Transport & Communication** | `heme.plasma` | `heme.rbc`, `heme.chemokine` | `heme.vascular` (`pkg/http`), `heme.capillary` (`pkg/http`/`jsonrpc`/`grpc`) | `heme.endothelium`, `heme.lymph` | Compression (`std.compress`/`pkg/*`), raw JSON/serialization (`std.json`/`pkg/*`), `arteries`/`veins` |
 | **C. Immunity & Security** | — | `heme.immune`, `heme.neutrophil`, `heme.macrophage`, `heme.antibody`, `heme.complement` | — *(integrates `pkg/ratelimit`, `pkg/jwt`, `crypto.awslc`)* | `heme.dendritic`, `heme.nk` *(gated on mTLS)*, `heme.thymus` | `heme.wbc` (duplicate of `heme.immune`), bespoke crypto/TLS |
 | **D. Coordination & Governance** | — | `heme.t_reg`, `heme.workflow` | — *(persists via `pkg/kv`/`pkg/sql`)* | `heme.t_helper`, `heme.t_cytotoxic`, `heme.t_memory` | — |
-| **E. Resilience** | `heme.platelets` | `heme.coagulation` | — *(composes `pkg/schedule`, `pkg/ratelimit`, `pkg/pool`)* | `heme.homeostasis`, `heme.spleen` | `heme.hemostasis` (collision with `homeostasis`) |
+| **E. Resilience** | `heme.platelets` | `heme.coagulation` | — *(composes `pkg/schedule`, `pkg/ratelimit`)* | `heme.homeostasis`, `heme.spleen` | `heme.hemostasis` (collision with `homeostasis`) |
 | **F. Intelligence & Integrations** | — | `heme.ai`, `heme.agent` | `heme.mcp` *(security/budget wrapper over Blood's 10 `pkg/mcp*`)* | `heme.memory`, `heme.rag` | CLI/TUI/GUI (`std.cli`/`pkg/tui`/`pkg/ui`) |
 
 ---
@@ -179,8 +179,8 @@ HEME adopts a uniform three-tier service composition idiom across every package 
 ### 5.3 Capability Ceilings & Security Trust Boundaries
 
 - **Strict Monotonicity:** Blood's manifest gate (`compiler/drive_core/workspace/authority.blood:98`) enforces that a package's `caps` must cover every capability declared by its dependencies. HEME therefore enforces a **hard firewall** between Layer 0/1 pure packages (`caps: []`) and effectful adapters:
-  - Pure core & policy packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.cytokine`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`) MUST remain strictly `caps: []` and FFI-free.
-  - Concurrency/clock packages (`heme.platelets`, `heme.lifecycle`) carry only minimal non-I/O runtime capabilities (`.Clock`, `.Scheduler`, and `.Process` for signal watching in `lifecycle`)—never `.Fs`, `.Net`, or `.Env`.
+  - Pure core & policy packages (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`) MUST remain strictly `caps: []` and FFI-free.
+  - Concurrency/clock packages (`heme.platelets`, `heme.lifecycle`, and `heme.cytokine`, which needs only `.Scheduler`) carry only minimal non-I/O runtime capabilities (`.Clock`, `.Scheduler`, and `.Process` for signal watching in `lifecycle`)—never `.Fs`, `.Net`, or `.Env`.
   - Network/storage/crypto packages (`heme.vascular`, `heme.capillary`, `heme.antibody`, `heme.coagulation`, `heme.workflow`, `heme.ai`, `heme.mcp`, `heme.agent`) declare the exact minimal capability subset required by their integrated Blood `pkg/*` dependencies and stay FFI-free (`allow_ffi: false`), deferring native crypto/TLS wiring (`crypto.awslc` + `tls.awslc`) exclusively to application roots (`ADR-0006`).
 - **Two-Layer Defense-in-Depth:** Blood's `package.blood` `caps` restricts *which packages* can touch OS domains (`.Fs`, `.Net`); `heme.capabilities` attenuates *what paths, hosts, IP ranges, and budgets* an individual tenant, workflow, or AI agent tool may touch at runtime (`ADR-0003`).
 

@@ -154,6 +154,13 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev
           ./target/ci/sandboxed_agent-dev
 
+          blood build --dev heme.ai_chat.main -o target/ci/ai_chat-dev
+          ./target/ci/ai_chat-dev
+
+          # Kills real processes at every step boundary and checks that each resume is correct.
+          blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev
+          ./target/ci/workflow_crash-dev
+
           REL_LOG="${RUNNER_TEMP}/release-build.log"
           blood build --release heme.hello_heme.main -o target/ci/hello_heme-rel 2>&1 | tee "$REL_LOG"
           blood build --release heme.resilient_worker.main -o target/ci/resilient_worker-rel 2>&1 | tee -a "$REL_LOG"
@@ -182,6 +189,76 @@ jobs:
             git status --short
             exit 1
           fi
+
+  consumers:
+    name: Install every library from another project
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Install and type-check each library outside this repository
+        run: python3 tools/check_consumers.py --check-docs
+
+      - name: Type-check every complete code sample in the documentation
+        run: python3 tools/check_doc_snippets.py
+
+      - name: Generated documentation site is up to date
+        run: python3 tools/build_docs_site.py --check
+
+  fuzz:
+    name: Fuzz the property tests (300 cases each)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      # The fuzzer runs on the VM, which refuses tests that need the real scheduler or clock.
+      - name: Fuzz on the VM
+        run: blood test -k prop --fuzz 300 $(ls -d packages/*/ | grep -vE '/(cytokine|observability|vascular|capillary|workflow_fs|test)/')
+
+      - name: Run the native property tests with 100 seeds
+        run: blood test -k prop --seeds 100 --engine native packages/cytokine packages/observability packages/vascular
+
+  sanitizers:
+    name: Tests under ${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Run the workspace tests under ${{ matrix.sanitizer }}
+        run: blood test --${{ matrix.sanitizer }}
 
   windows:
     name: Windows x86_64 (Blood v0.0.28)
@@ -318,6 +395,16 @@ jobs:
           blood build --dev heme.sandboxed_agent.main -o target/ci/sandboxed_agent-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\target\ci\sandboxed_agent-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          blood build --dev heme.ai_chat.main -o target/ci/ai_chat-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\ai_chat-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          blood build --dev heme.workflow_crash.main -o target/ci/workflow_crash-dev.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\target\ci\workflow_crash-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if ($env:CLEAN_CLANG -eq "true") {

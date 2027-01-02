@@ -1,0 +1,65 @@
+name: Set up Blood
+description: Select a clean Clang (BLK-001), then download, SHA-256 verify and install a Blood release on Linux x86_64.
+inputs:
+  version:
+    description: "Blood version without the leading v, or 'latest'"
+    required: true
+outputs:
+  version:
+    description: "Installed version"
+    value: ${{ steps.install.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Select a clean Clang driver
+      shell: bash
+      run: |
+        set -euo pipefail
+        pick() {
+          local bin ver major minor patch
+          for bin in clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 clang; do
+            command -v "$bin" >/dev/null 2>&1 || continue
+            ver="$("$bin" --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+            [ -n "$ver" ] || continue
+            IFS='.' read -r major minor patch <<< "$ver"
+            [ "$major" -ge 16 ] || continue
+            if [ "$major" -eq 23 ] && [ "$minor" -eq 1 ] && [ "$patch" -le 6 ]; then continue; fi
+            command -v "$bin"
+            return 0
+          done
+          return 1
+        }
+        if ! CHOSEN="$(pick)"; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          CHOSEN="$(pick)" || { echo "::error::No clean Clang 16+ driver (BLK-001)"; exit 1; }
+        fi
+        echo "BLOOD_CC=$CHOSEN" >> "$GITHUB_ENV"
+    - name: Download, verify and install Blood
+      id: install
+      shell: bash
+      env:
+        REQUESTED: ${{ inputs.version }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        VER="$REQUESTED"
+        if [ "$VER" = "latest" ]; then
+          VER="$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)"
+        fi
+        VER="${VER#v}"
+        [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected Blood version: $VER"; exit 1; }
+        ARCHIVE="blood-${VER}-linux-x86_64.tar.gz"
+        BASE="https://github.com/anomalyco/blood/releases/download/v${VER}"
+        STAGE="${RUNNER_TEMP}/blood-stage"; DEST="${RUNNER_TEMP}/blood-${VER}"
+        mkdir -p "$STAGE" "$DEST"
+        curl -fsSL -o "$STAGE/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
+        curl -fsSL -o "$STAGE/$ARCHIVE" "$BASE/$ARCHIVE"
+        EXPECTED="$(grep -E "  (\./)?${ARCHIVE}$" "$STAGE/SHA256SUMS.txt" | awk '{print $1}')"
+        [ -n "$EXPECTED" ] || { echo "::error::No checksum published for $ARCHIVE"; exit 1; }
+        echo "$EXPECTED  $STAGE/$ARCHIVE" | sha256sum -c -
+        tar -xzf "$STAGE/$ARCHIVE" -C "$DEST"
+        BIN="$DEST"; [ -x "$BIN/blood" ] || BIN="$DEST/bin"
+        "$BIN/blood" --version
+        echo "$BIN" >> "$GITHUB_PATH"
+        echo "version=$VER" >> "$GITHUB_OUTPUT"

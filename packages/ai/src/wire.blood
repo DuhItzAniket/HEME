@@ -1,0 +1,780 @@
+/// Request, response and error encoding for the Anthropic Messages API and the OpenAI-compatible
+/// Chat Completions API (`namespace heme.ai`).
+///
+/// Plain-English engineering summary: pure functions between `ChatRequest` / `ChatResponse` and the
+/// JSON those APIs use. They do no I/O. Your `invoke` callback picks a `WireFormat` for the chosen
+/// `ProviderEndpoint`, sends `encode_request` with `auth_headers`, and hands the body back to
+/// `decode_response`, or the status and body of a refusal to `classify_error`. Written from the
+/// providers' public API references; `docs/packages/ai.md` lists what is covered.
+namespace heme.ai
+
+/// The `anthropic-version` this codec is written for.
+pub const ANTHROPIC_VERSION: str = "2026-10-21"
+
+priv const WIRE_JSON_DEPTH: u64 = 64u64
+priv const WIRE_JSON_TOKENS: u64 = 131_072u64
+
+/// A provider API this package can speak.
+@derive(Copy, Eq, Show)
+pub enum WireFormat {
+    /// `POST /v1/messages`.
+    AnthropicMessages
+    /// `POST /v1/chat/completions`, as served by OpenAI and by compatible servers.
+    OpenAiChat
+}
+
+/// The format for `ProviderEndpoint.provider_kind`: `"anthropic"` or `"openai"`. Any other kind
+/// fails `InvalidConfig`. For a compatible server, register the kind as `"openai"`.
+pub fn WireFormat.from_provider_kind(kind: str) -> WireFormat fails { AiError } {
+    if kind == "anthropic" {
+        .AnthropicMessages
+    } else if kind == "openai" {
+        .OpenAiChat
+    } else {
+        fail AiError.InvalidConfig
+    }
+}
+
+/// Choices about a request that `ChatRequest` does not hold.
+@derive(Copy, Eq, Show)
+pub struct WireOptions {
+    /// Ask for server-sent events; read them with `WireStream`.
+    pub stream: bool = false
+    /// Ask for at most one tool call per answer, as `heme.agent` runs one call per turn.
+    pub single_tool_call: bool = false
+    /// Chat Completions only: send `temperature`. Some models refuse any but their default; turn it
+    /// off for those. The Messages API never gets one, because `ANTHROPIC_VERSION` refuses it.
+    pub send_temperature: bool = true
+    /// Chat Completions only: send the limit as the older `max_tokens`, which OpenAI has deprecated
+    /// but some compatible servers still need, instead of `max_completion_tokens`.
+    pub legacy_max_tokens: bool = false
+}
+
+/// An HTTP header. Its value may be a credential, so it only shows as `<REDACTED>`.
+pub struct WireHeader {
+    pub name: str
+    pub value: std.Redacted<str>
+}
+
+/// The headers of a request: content type, credential and API version. Fails `UnsafeInput` if `key`
+/// could not stand in a header. The error never contains the key.
+pub fn WireFormat.auth_headers(
+    f: WireFormat,
+    key: std.Redacted<str>,
+) -> Vec<WireHeader> fails { AiError } {
+    let ok = try {
+        heme.neutrophil.validate_header_value(key.expose(), 4_096u64)?
+        key.expose().len() > 0u64
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !ok {
+        fail AiError.UnsafeInput
+    }
+    let out: Vec<WireHeader> = Vec.new()
+    out.push(WireHeader { name: "content-type", value: std.Redacted.new("application/json") })
+    match f {
+        .AnthropicMessages => {
+            out.push(WireHeader { name: "x-api-key", value: std.Redacted.new(key.expose().to_owned()) })
+            out.push(WireHeader { name: "anthropic-version", value: std.Redacted.new(ANTHROPIC_VERSION.clone()) })
+        }
+        .OpenAiChat => {
+            let bearer = std.text.concat("Bearer ", key.expose())
+            out.push(WireHeader { name: "authorization", value: std.Redacted.new(bearer) })
+        }
+    }
+    out
+}
+
+/// Encodes `req` as the JSON body for `f`, asking for `model` (normally `ProviderEndpoint.model`).
+///
+/// Fails `InvalidRequest` for a request the API cannot express: a tool name with characters other
+/// than letters, digits, `_` and `-`, or for the Messages API a call id with such characters, an
+/// empty message, or no message but system ones. Fails like `ChatRequest.validate`, and
+/// `PromptTooLarge` over `MAX_WIRE_REQUEST_BYTES`.
+pub fn WireFormat.encode_request(
+    f: WireFormat,
+    req: ChatRequest,
+    model: str,
+    opts: WireOptions,
+) -> str fails { AiError } {
+    let _ = ChatRequest.validate(req)?
+    validate_model_name(model)?
+    for i in 0u64..req.tools.len() {
+        check_wire_id(req.tools[i].name)?
+    }
+    let out = std.bytes.Bytes.new()
+    match f {
+        .AnthropicMessages => encode_anthropic(mut out, req, model, opts)?
+        .OpenAiChat => encode_openai(mut out, req, model, opts)?
+    }
+    if out.len() > MAX_WIRE_REQUEST_BYTES {
+        fail AiError.PromptTooLarge { max_bytes: MAX_WIRE_REQUEST_BYTES, actual_bytes: out.len() }
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes the body of a successful, non-streamed answer. `latency_ns` is copied into the response.
+///
+/// The model's tool calls are not checked here, so that a bad one is still billed:
+/// `AttemptOutcome.completed`, `to_message` and `to_agent_directive` validate the response.
+///
+/// Fails `MalformedResponse` if the body is not an answer of this API, `ProviderFailed` if it is an
+/// error, and `PromptTooLarge` if the answer exceeds `MAX_RESPONSE_BYTES`.
+pub fn WireFormat.decode_response(
+    f: WireFormat,
+    body: [u8],
+    latency_ns: u64,
+) -> ChatResponse fails { AiError } {
+    check_wire_json(body)?
+    let doc = parse_wire_json(body)?
+    let root = doc.root()
+    if error_class_of(f, root) is .Some(class) {
+        fail AiError.ProviderFailed { class }
+    }
+    let resp = match f {
+        .AnthropicMessages => decode_anthropic(root)?
+        .OpenAiChat => decode_openai(root)?
+    }
+    let model = node_str(root, "model")
+    resp.model = if (try validate_model_name(model)) is .Ok(_) { model } else { "unknown" }
+    resp.latency_ns = latency_ns
+    resp
+}
+
+/// Classifies an answer with an HTTP status other than 2xx. Uses the error type or code in the body
+/// where the API documents one, and the status otherwise. Messages are never read or returned: they
+/// are for people, can change, and may repeat parts of the prompt.
+///
+/// For `RateLimited` handling beyond this class, read the `retry-after` header yourself.
+pub fn WireFormat.classify_error(f: WireFormat, status: u16, body: [u8]) -> heme.core.ErrorClass {
+    let from_body: Option<heme.core.ErrorClass> = try {
+        check_wire_json(body)?
+        let doc = parse_wire_json(body)?
+        known_error_class(f, doc.root())
+    } catch {
+        AiError.MalformedResponse | AiError.PromptTooLarge { .. } => .None
+        AiError.InvalidConfig
+        | AiError.InvalidRequest
+        | AiError.UnsafeInput
+        | AiError.ProviderUnavailable
+        | AiError.RateLimited { .. }
+        | AiError.Overloaded
+        | AiError.TokenBudgetExceeded { .. }
+        | AiError.DeadlineExceeded
+        | AiError.StructuredOutputInvalid
+        | AiError.ProviderFailed { .. }
+        | AiError.AllProvidersExhausted { .. } => .None
+    }
+    from_body ?? status_class(status)
+}
+
+priv fn status_class(status: u16) -> heme.core.ErrorClass {
+    if status == 401u16 {
+        .Unauthorized
+    } else if status == 402u16 {
+        .BudgetExceeded
+    } else if status == 403u16 {
+        .Forbidden
+    } else if status == 404u16 {
+        .NotFound
+    } else if status == 408u16 || status == 504u16 {
+        .Timeout
+    } else if status == 409u16 {
+        .Conflict
+    } else if status == 429u16 || status == 503u16 || status == 529u16 {
+        .Overloaded
+    } else if status >= 400u16 && status < 500u16 {
+        .InvalidInput
+    } else {
+        .Transient
+    }
+}
+
+/// The class of the error object in `root`, `.None` if there is none. An error that says nothing
+/// known is `.Transient`.
+priv fn error_class_of(f: WireFormat, root: std.json.DocNode) -> Option<heme.core.ErrorClass> {
+    match root.get("error") {
+        .Some(e) if !e.is_null() => .Some(known_error_class(f, root) ?? .Transient)
+        _ => .None
+    }
+}
+
+/// The class of a documented error type or code.
+priv fn known_error_class(f: WireFormat, root: std.json.DocNode) -> Option<heme.core.ErrorClass> {
+    let err = match root.get("error") {
+        .Some(e) => e
+        .None => return .None
+    }
+    let kind = node_str(err, "type")
+    match f {
+        .AnthropicMessages => {
+            let details = match err.get("details") {
+                .Some(d) => node_str(d, "error_code")
+                .None => ""
+            }
+            if details == "enforced_spend_limit_reached" || kind == "billing_error" {
+                .Some(.BudgetExceeded)
+            } else if kind == "invalid_request_error" || kind == "request_too_large" {
+                .Some(.InvalidInput)
+            } else if kind == "authentication_error" {
+                .Some(.Unauthorized)
+            } else if kind == "permission_error" {
+                .Some(.Forbidden)
+            } else if kind == "not_found_error" {
+                .Some(.NotFound)
+            } else if kind == "conflict_error" {
+                .Some(.Conflict)
+            } else if kind == "rate_limit_error" || kind == "overloaded_error" {
+                .Some(.Overloaded)
+            } else if kind == "timeout_error" {
+                .Some(.Timeout)
+            } else if kind == "api_error" {
+                .Some(.Transient)
+            } else {
+                .None
+            }
+        }
+        .OpenAiChat => {
+            // `invalid_request_error` also names a bad key or model, so that type decides nothing.
+            let code = node_str(err, "code")
+            if kind == "insufficient_quota"
+                || code == "insufficient_quota"
+                || code == "credit_balance_exhausted"
+                || code == "organization_spend_limit_exceeded"
+                || code == "project_spend_limit_exceeded"
+                || code == "api_key_spend_limit_exceeded"
+                || code == "organization_usage_limit_exceeded"
+            {
+                .Some(.BudgetExceeded)
+            } else if code == "model_not_found" {
+                .Some(.NotFound)
+            } else if code == "context_length_exceeded"
+                || code == "invalid_prompt"
+                || code == "misalignment_policy_violation"
+            {
+                // The last one is a 403 that asks the caller to stop: no other provider may be tried.
+                .Some(.InvalidInput)
+            } else if kind == "rate_limit_error"
+                || kind == "service_unavailable_error"
+                || code == "rate_limit_exceeded"
+                || code == "server_is_overloaded"
+            {
+                .Some(.Overloaded)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+/// Bounds the size and structure of a body before a tree is built from it.
+priv fn check_wire_json(body: [u8]) fails { AiError } {
+    if body.len() > MAX_WIRE_RESPONSE_BYTES {
+        fail AiError.PromptTooLarge { max_bytes: MAX_WIRE_RESPONSE_BYTES, actual_bytes: body.len() }
+    }
+    let cfg = heme.neutrophil.JsonGuardConfig {
+        max_bytes: MAX_WIRE_RESPONSE_BYTES,
+        max_depth: WIRE_JSON_DEPTH,
+        max_tokens: WIRE_JSON_TOKENS,
+        max_string_bytes: MAX_WIRE_RESPONSE_BYTES,
+        max_object_keys: 1_024u64,
+    }
+    let ok = try {
+        let _ = heme.neutrophil.validate_json_bytes(body, cfg)?
+        true
+    } catch {
+        heme.neutrophil.NeutrophilError.InvalidConfig
+        | heme.neutrophil.NeutrophilError.PayloadTooLarge { .. }
+        | heme.neutrophil.NeutrophilError.HeaderInjection { .. }
+        | heme.neutrophil.NeutrophilError.ControlCharForbidden { .. }
+        | heme.neutrophil.NeutrophilError.InvalidIdentifier { .. }
+        | heme.neutrophil.NeutrophilError.JsonDepthExceeded { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyTokens { .. }
+        | heme.neutrophil.NeutrophilError.JsonStringTooLong { .. }
+        | heme.neutrophil.NeutrophilError.JsonTooManyObjectKeys { .. }
+        | heme.neutrophil.NeutrophilError.JsonMalformed { .. }
+        | heme.neutrophil.NeutrophilError.RateLimited { .. }
+        | heme.neutrophil.NeutrophilError.ClientRegistryFull { .. } => false
+    }
+    if !ok {
+        fail AiError.MalformedResponse
+    }
+}
+
+priv fn parse_wire_json(body: [u8]) -> std.json.Doc fails { AiError } {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { max_depth: WIRE_JSON_DEPTH })?
+    } catch {
+        std.json.Bad { .. } => fail AiError.MalformedResponse
+    }
+    if !doc.root().is_object() {
+        fail AiError.MalformedResponse
+    }
+    doc
+}
+
+/// The string at `key`, or `""` if it is missing or not a string.
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// The count at `key`, or `0` if it is missing or not a count.
+priv fn node_u64(n: std.json.DocNode, key: str) -> u64 {
+    match n.get(key) {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+}
+
+/// Checks a tool name or call id against the characters both APIs accept.
+priv fn check_wire_id(id: str) fails { AiError } {
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail AiError.InvalidRequest
+        }
+    }
+}
+
+/// `push_chunk` for what a provider sent: parts that do not fit together are its mistake, not the
+/// caller's.
+priv fn push_wire_chunk(mut acc: StreamAccumulator, chunk: StreamChunk) -> str fails { AiError } {
+    let kept = try push_chunk(mut acc, chunk)
+    match move kept {
+        .Ok(text) => text
+        .Err(err) => fail if err == .InvalidRequest { AiError.MalformedResponse } else { err }
+    }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, before: str, value: str) {
+    out.push_str(before)
+    std.json.push_str(mut out, value)
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API
+// ---------------------------------------------------------------------------
+
+priv fn encode_anthropic(
+    mut out: std.bytes.Bytes,
+    req: ChatRequest,
+    model: str,
+    opts: WireOptions,
+) fails { AiError } {
+    push_field(mut out, "{\"model\":", model)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(req.max_output_tokens)
+    if opts.stream {
+        out.push_str(",\"stream\":true")
+    }
+    let systems = 0u64
+    for i in 0u64..req.messages.len() {
+        if req.messages[i].role == .System {
+            out.push_str(if systems == 0u64 { ",\"system\":[" } else { "," })
+            push_text_block(mut out, req.messages[i].content)
+            systems = systems + 1u64
+        }
+    }
+    if systems > 0u64 {
+        out.push_str("]")
+    }
+
+    out.push_str(",\"messages\":[")
+    // Tool results and user text that follow each other are one user message: the API wants all
+    // results of a turn together, results first.
+    let in_user = false
+    let first = true
+    for i in 0u64..req.messages.len() {
+        let msg = req.messages[i]
+        match msg.role {
+            .System => ()
+            .User | .Tool => {
+                if in_user {
+                    out.push_str(",")
+                } else {
+                    out.push_str(if first { "{\"role\":\"user\",\"content\":[" } else { ",{\"role\":\"user\",\"content\":[" })
+                    in_user = true
+                    first = false
+                }
+                if msg.role == .User {
+                    push_text_block(mut out, msg.content)
+                } else {
+                    let id = msg.tool_call_id ?? ""
+                    check_wire_id(id)?
+                    push_field(mut out, "{\"type\":\"tool_result\",\"tool_use_id\":", id)
+                    if msg.content.len() > 0u64 {
+                        push_field(mut out, ",\"content\":", msg.content)
+                    }
+                    out.push_str(if msg.is_error { ",\"is_error\":true}" } else { "}" })
+                }
+            }
+            .Assistant => {
+                if in_user {
+                    out.push_str("]}")
+                    in_user = false
+                }
+                out.push_str(if first { "{\"role\":\"assistant\",\"content\":" } else { ",{\"role\":\"assistant\",\"content\":" })
+                first = false
+                push_anthropic_answer(mut out, msg)?
+                out.push_str("}")
+            }
+        }
+    }
+    if first {
+        fail AiError.InvalidRequest
+    }
+    out.push_str(if in_user { "]}]" } else { "]" })
+
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..req.tools.len() {
+            push_field(mut out, if i == 0u64 { "{\"name\":" } else { ",{\"name\":" }, req.tools[i].name)
+            push_field(mut out, ",\"description\":", req.tools[i].description)
+            out.push_str(",\"input_schema\":")
+            out.push_str(req.tools[i].parameters_json)
+            out.push_str("}")
+        }
+        out.push_str("]")
+        if opts.single_tool_call {
+            out.push_str(",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}")
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn push_text_block(mut out: std.bytes.Bytes, text: str) {
+    push_field(mut out, "{\"type\":\"text\",\"text\":", text)
+    out.push_str("}")
+}
+
+/// The `content` array of an assistant message: the provider's own, if the message has it.
+priv fn push_anthropic_answer(mut out: std.bytes.Bytes, msg: ChatMessage) fails { AiError } {
+    if msg.provider_echo is .Some(echo) {
+        check_echo_matches(echo, msg.tool_calls)?
+        out.push_str(echo)
+        return
+    }
+    if msg.content.len() == 0u64 && msg.tool_calls.len() == 0u64 {
+        fail AiError.InvalidRequest
+    }
+    out.push_str("[")
+    if msg.content.len() > 0u64 {
+        push_text_block(mut out, msg.content)
+    }
+    for i in 0u64..msg.tool_calls.len() {
+        check_wire_id(msg.tool_calls[i].call_id)?
+        check_wire_id(msg.tool_calls[i].tool_name)?
+        if i > 0u64 || msg.content.len() > 0u64 {
+            out.push_str(",")
+        }
+        push_tool_use_block(mut out, msg.tool_calls[i].call_id, msg.tool_calls[i].tool_name, msg.tool_calls[i].arguments_json)
+    }
+    out.push_str("]")
+}
+
+priv fn push_tool_use_block(mut out: std.bytes.Bytes, id: str, name: str, arguments_json: str) {
+    push_field(mut out, "{\"type\":\"tool_use\",\"id\":", id)
+    push_field(mut out, ",\"name\":", name)
+    out.push_str(",\"input\":")
+    out.push_str(arguments_json)
+    out.push_str("}")
+}
+
+/// Checks that `echo` is a JSON array whose `tool_use` blocks are exactly `calls`, arguments included,
+/// so that what the provider is shown is what the rest of the request was validated against.
+priv fn check_echo_matches(echo: str, calls: Vec<ToolCallRequest>) fails { AiError } {
+    let wrapped = std.bytes.Bytes.with_capacity(echo.len() + 16u64)
+    wrapped.push_str("{\"content\":")
+    wrapped.push_str(echo)
+    wrapped.push_str("}")
+    let doc = match try parse_wire_json(wrapped.view_of()) {
+        .Ok(d) => d
+        .Err(_) => fail AiError.InvalidRequest
+    }
+    let root = doc.root()
+    let blocks = match root.get("content") {
+        .Some(c) if c.is_array() && root.len() == 1u64 => c
+        _ => fail AiError.InvalidRequest
+    }
+    let seen = 0u64
+    let it = blocks.elems()
+    while it.next(blocks) is .Some(block) {
+        if node_str(block, "type") == "tool_use" {
+            let input = match block.get("input") {
+                .Some(i) => bytes_to_str(i.raw_bytes())
+                .None => ""
+            }
+            if seen >= calls.len()
+                || node_str(block, "id") != calls[seen].call_id
+                || node_str(block, "name") != calls[seen].tool_name
+                || arguments_or_empty(input).trim() != calls[seen].arguments_json.trim()
+            {
+                fail AiError.InvalidRequest
+            }
+            seen = seen + 1u64
+        }
+    }
+    if seen != calls.len() {
+        fail AiError.InvalidRequest
+    }
+}
+
+priv fn anthropic_finish_reason(stop_reason: str) -> FinishReason {
+    if stop_reason == "end_turn" || stop_reason == "stop_sequence" {
+        .Stop
+    } else if stop_reason == "tool_use" {
+        .ToolCalls
+    } else if stop_reason == "max_tokens" || stop_reason == "model_context_window_exceeded" {
+        .Length
+    } else if stop_reason == "refusal" {
+        .ContentFilter
+    } else {
+        // `pause_turn`, `schema_enforcement_failed` and values added later.
+        .Other
+    }
+}
+
+/// Input tokens of a Messages `usage` object. Cached ones are reported apart from `input_tokens`.
+priv fn anthropic_input_tokens(usage: std.json.DocNode) -> u64 {
+    heme.core.saturating_add_u64(
+        node_u64(usage, "input_tokens"),
+        heme.core.saturating_add_u64(
+            node_u64(usage, "cache_creation_input_tokens"),
+            node_u64(usage, "cache_read_input_tokens"),
+        ),
+    )
+}
+
+priv fn decode_anthropic(root: std.json.DocNode) -> ChatResponse fails { AiError } {
+    let content = match root.get("content") {
+        .Some(c) if c.is_array() => c
+        _ => fail AiError.MalformedResponse
+    }
+    let acc = StreamAccumulator.with_defaults()
+    let has_other_blocks = false
+    let index = 0u64
+    let it = content.elems()
+    while it.next(content) is .Some(block) {
+        let kind = node_str(block, "type")
+        if kind == "text" {
+            let _ = push_wire_chunk(mut acc, StreamChunk { delta_text: node_str(block, "text") })?
+        } else if kind == "tool_use" {
+            let _ = push_wire_chunk(mut acc, StreamChunk { tool_deltas: [ToolCallDelta {
+                index,
+                call_id: .Some(node_str(block, "id")),
+                tool_name: .Some(node_str(block, "name")),
+                arguments_fragment: match block.get("input") {
+                    .Some(input) => bytes_to_str(input.raw_bytes())
+                    .None => ""
+                },
+            }] })?
+        } else {
+            has_other_blocks = true
+        }
+        index = index + 1u64
+    }
+    let usage: Option<TokenUsage> = match root.get("usage") {
+        .Some(u) => .Some(TokenUsage.new(anthropic_input_tokens(u), node_u64(u, "output_tokens")))
+        .None => .None
+    }
+    let stop_reason = node_str(root, "stop_reason")
+    if stop_reason.len() == 0u64 {
+        fail AiError.MalformedResponse
+    }
+    let _ = push_wire_chunk(mut acc, StreamChunk { finish_reason: .Some(anthropic_finish_reason(stop_reason)), usage })?
+    let resp = assemble_response(acc)?
+    let raw = content.raw_bytes()
+    if has_other_blocks && resp.finish_reason.allows_tool_calls() && raw.len() <= MAX_PROVIDER_ECHO_BYTES {
+        resp.provider_echo = .Some(bytes_to_str(raw))
+    }
+    resp
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible Chat Completions API
+// ---------------------------------------------------------------------------
+
+priv fn encode_openai(
+    mut out: std.bytes.Bytes,
+    req: ChatRequest,
+    model: str,
+    opts: WireOptions,
+) fails { AiError } {
+    push_field(mut out, "{\"model\":", model)
+    out.push_str(if opts.legacy_max_tokens { ",\"max_tokens\":" } else { ",\"max_completion_tokens\":" })
+    out.push_u64(req.max_output_tokens)
+    if opts.send_temperature {
+        out.push_str(",\"temperature\":")
+        push_bps_decimal(mut out, req.temperature_bps.raw())
+    }
+    if opts.stream {
+        out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    }
+    out.push_str(",\"messages\":[")
+    for i in 0u64..req.messages.len() {
+        let msg = req.messages[i]
+        push_field(mut out, if i == 0u64 { "{\"role\":" } else { ",{\"role\":" }, ChatRole.as_str(msg.role))
+        if msg.tool_calls.len() > 0u64 && msg.content.len() == 0u64 {
+            out.push_str(",\"content\":null")
+        } else {
+            push_field(mut out, ",\"content\":", msg.content)
+        }
+        if msg.role == .Tool {
+            push_field(mut out, ",\"tool_call_id\":", msg.tool_call_id ?? "")
+        } else if msg.name is .Some(name) {
+            push_field(mut out, ",\"name\":", name)
+        }
+        for c in 0u64..msg.tool_calls.len() {
+            check_wire_id(msg.tool_calls[c].tool_name)?
+            push_field(mut out, if c == 0u64 { ",\"tool_calls\":[{\"id\":" } else { ",{\"id\":" }, msg.tool_calls[c].call_id)
+            push_field(mut out, ",\"type\":\"function\",\"function\":{\"name\":", msg.tool_calls[c].tool_name)
+            push_field(mut out, ",\"arguments\":", msg.tool_calls[c].arguments_json)
+            out.push_str("}}")
+        }
+        out.push_str(if msg.tool_calls.len() > 0u64 { "]}" } else { "}" })
+    }
+    out.push_str("]")
+    if req.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..req.tools.len() {
+            out.push_str(if i == 0u64 { "{\"type\":\"function\",\"function\":" } else { ",{\"type\":\"function\",\"function\":" })
+            push_field(mut out, "{\"name\":", req.tools[i].name)
+            push_field(mut out, ",\"description\":", req.tools[i].description)
+            out.push_str(",\"parameters\":")
+            out.push_str(req.tools[i].parameters_json)
+            out.push_str("}}")
+        }
+        out.push_str("]")
+        if opts.single_tool_call {
+            out.push_str(",\"parallel_tool_calls\":false")
+        }
+    }
+    out.push_str("}")
+}
+
+/// Writes basis points (`<= 10_000`) as a decimal fraction with four places: `2_500` is `0.2500`.
+priv fn push_bps_decimal(mut out: std.bytes.Bytes, bps: u64) {
+    out.push_u64(bps / 10_000u64)
+    out.push_str(".")
+    let rest = bps % 10_000u64
+    let place = 1_000u64
+    while place > 0u64 {
+        out.push_u64(rest / place % 10u64)
+        place = place / 10u64
+    }
+}
+
+priv fn openai_finish_reason(reason: str) -> FinishReason {
+    if reason == "stop" {
+        .Stop
+    } else if reason == "tool_calls" {
+        .ToolCalls
+    } else if reason == "length" {
+        .Length
+    } else if reason == "content_filter" {
+        .ContentFilter
+    } else {
+        .Other
+    }
+}
+
+/// The `usage` object of a completion or chunk, `.None` if it is missing or null.
+priv fn openai_usage(root: std.json.DocNode) -> Option<TokenUsage> {
+    match root.get("usage") {
+        .Some(u) if u.is_object() => .Some(TokenUsage {
+            prompt_tokens: node_u64(u, "prompt_tokens"),
+            completion_tokens: node_u64(u, "completion_tokens"),
+            total_tokens: node_u64(u, "total_tokens"),
+        })
+        _ => .None
+    }
+}
+
+/// The text, refusal and tool calls of a `message` or `delta` object. Both have the same fields,
+/// except that only a delta numbers its tool calls.
+priv fn openai_chunk(msg: std.json.DocNode) -> (StreamChunk, bool) {
+    let refusal = node_str(msg, "refusal")
+    let chunk = StreamChunk { delta_text: std.text.concat(node_str(msg, "content"), refusal) }
+    match msg.get("tool_calls") {
+        .Some(calls) => {
+            let position = 0u64
+            let it = calls.elems()
+            while it.next(calls) is .Some(call) {
+                let index = match call.get("index") {
+                    .Some(n) => n.as_u64() ?? position
+                    .None => position
+                }
+                let d = ToolCallDelta { index, call_id: .Some(node_str(call, "id")) }
+                if call.get("function") is .Some(function) {
+                    d.tool_name = .Some(node_str(function, "name"))
+                    d.arguments_fragment = node_str(function, "arguments")
+                }
+                chunk.tool_deltas.push(d)
+                position = position + 1u64
+            }
+        }
+        .None => ()
+    }
+    (chunk, refusal.len() > 0u64)
+}
+
+/// Where in `choices` the choice with index `0` is. Requests never ask for more than one.
+priv fn first_choice_at(choices: std.json.DocNode) -> Option<u64> {
+    for i in 0u64..choices.len() {
+        if choices.at(i) is .Some(choice) && choice.is_object() && node_u64(choice, "index") == 0u64 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_openai(root: std.json.DocNode) -> ChatResponse fails { AiError } {
+    let choices = match root.get("choices") {
+        .Some(c) => c
+        .None => fail AiError.MalformedResponse
+    }
+    let choice = match choices.at(first_choice_at(choices) ?? 0u64) {
+        .Some(c) => c
+        .None => fail AiError.MalformedResponse
+    }
+    let message = match choice.get("message") {
+        .Some(m) if m.is_object() => m
+        _ => fail AiError.MalformedResponse
+    }
+    let reason = node_str(choice, "finish_reason")
+    if reason.len() == 0u64 {
+        fail AiError.MalformedResponse
+    }
+    let (chunk, refused) = openai_chunk(message)
+    chunk.finish_reason = .Some(if refused { .ContentFilter } else { openai_finish_reason(reason) })
+    chunk.usage = openai_usage(root)
+    let acc = StreamAccumulator.with_defaults()
+    let _ = push_wire_chunk(mut acc, chunk)?
+    assemble_response(acc)?
+}

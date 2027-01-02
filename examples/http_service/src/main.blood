@@ -1,627 +1,152 @@
-/// Real HTTP API showcase powered by `heme.capillary` and Blood's official `pkg/http`
-/// (`http.App`, `http.RouterBuilder`, `http.Request`, `http.Response`, zero-socket `http.call_req`
-/// / `http.call_raw`) (`namespace heme.http_service`).
+/// An HTTP API on a real socket, in front of an inventory service on another one.
 ///
-/// Delegates all reusable HTTP perimeter defense, W3C request-context extraction, default-deny
-/// tenant AuthZ, SSRF egress validation, coagulation priority shedding, AIMD concurrency, P2C
-/// routing, circuit-breaker/bulkhead gating, error-to-HTTP mapping, and `/healthz` + `/readyz`
-/// probes directly to `heme.capillary.CapillaryGate`.
+/// ```text
+/// http_service                                      check itself over loopback connections, exit
+/// http_service --serve [PORT] [--trust-proxy-headers]   serve until Ctrl+C or SIGTERM
+/// ```
+///
+/// Read `service.blood` for the request handling, `server.blood` for accepting and draining,
+/// `inventory.blood` for the upstream and the call to it, and `self_check.blood` for what the
+/// default mode proves.
 namespace heme.http_service
 
-priv const ROUTE_HEALTHZ: u32 = 0u32
-priv const ROUTE_READYZ: u32 = 1u32
-priv const ROUTE_ORDERS: u32 = 2u32
-priv const ROUTE_WEBHOOKS: u32 = 3u32
+priv const USAGE: str = "usage: http_service [--serve [PORT] [--trust-proxy-headers]]"
 
-/// Request payload accepted by `POST /api/v1/orders`.
-@derive(Eq, Show, std.Json)
-pub struct OrderRequest {
-    pub tenant: str
-    pub item: str
-    pub quantity: u64
+/// What the command line asks for.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    SelfCheck
+    Serve { port: u16, trust: bool }
 }
 
-/// Response payload returned by `POST /api/v1/orders`.
-@derive(Eq, Show, std.Json)
-pub struct OrderResponse {
-    pub status: str
-    pub tenant: str
-    pub item: str
-    pub quantity: u64
-    pub upstream: str
-    pub correlation_id: str
-    pub audit_rule: str
+/// Reads `text` as a decimal number with nothing around it.
+priv fn parse_decimal(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let at = 0u64
+    let n: Option<u64> = try std.bytes.parse_u64(bytes, 10u8, mut at)
+    if at == bytes.len() { n } else { .None }
 }
 
-/// Request payload accepted by `POST /api/v1/webhooks`.
-@derive(Eq, Show, std.Json)
-pub struct WebhookRequest {
-    pub tenant: str
-    pub target_url: str
-}
-
-/// Response payload returned by `POST /api/v1/webhooks`.
-@derive(Eq, Show, std.Json)
-pub struct WebhookResponse {
-    pub status: str
-    pub target_host: str
-    pub target_port: u16
-    pub correlation_id: str
-}
-
-/// Setup error surfaced when building `heme.capillary.CapillaryGate`.
-@derive(Eq, Show)
-pub struct ServiceSetupError {
-    pub stage: str
-    pub detail: str
-}
-
-/// Deterministic summary emitted by `run_http_service_demo` and formatted by `main`.
-@derive(Eq, Show)
-pub struct HttpDemoReport {
-    pub healthz_status: u16
-    pub readyz_status: u16
-    pub order_ok_status: u16
-    pub order_upstream: str
-    pub order_correlation_echo: str
-    pub order_traceparent_echo: str
-    pub raw_crlf_status: u16
-    pub bidi_header_status: u16
-    pub json_bomb_status: u16
-    pub rate_limit_status: u16
-    pub rate_limit_retry_after: str
-    pub cross_tenant_status: u16
-    pub ssrf_blocked_status: u16
-    pub webhook_ok_status: u16
-    pub post_drain_readyz_status: u16
-    pub post_drain_healthz_status: u16
-}
-
-priv fn service_sip_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([
-        0x31u8, 0x42u8, 0x53u8, 0x64u8, 0x75u8, 0x86u8, 0x97u8, 0xA8u8,
-        0xB9u8, 0xCAu8, 0xDBu8, 0xECu8, 0xFDu8, 0x0Eu8, 0x1Fu8, 0x20u8,
-    ])
-}
-
-/// Builds a pre-configured `heme.capillary.CapillaryGate` wiring all HEME security, routing,
-/// load-control, and resilience components with explicit least-privilege bounds.
-pub fn build_core_state(
-    burst: u64,
-    now_ns: u64,
-) -> heme.capillary.CapillaryGate fails { ServiceSetupError } {
-    let key = service_sip_key()
-
-    let rate_guard = try {
-        heme.neutrophil.BoundaryRateGuard.per_second(key, 2u64, burst, 1_024u64)?
-    } catch {
-        e => fail ServiceSetupError { stage: "neutrophil", detail: "$e" }
+/// Parses the arguments after the program name; `.None` if they make no sense.
+pub fn parse_mode(args: Vec<str>) -> Option<Mode> {
+    if args.len() == 0u64 {
+        return .Some(.SelfCheck)
     }
-
-    let policy = heme.immune.PolicyEngine.with_defaults(key)
-    try {
-        let r_orders = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
-            rule_id: "allow-orders-writer",
-            role: "order-writer",
-            action: "orders:write",
-            resource: "orders/*",
-        })?
-        let r_hooks = heme.immune.PolicyRule.allow_role(heme.immune.RoleRuleSpec {
-            rule_id: "allow-webhooks-writer",
-            role: "order-writer",
-            action: "webhooks:dispatch",
-            resource: "webhooks/*",
-        })?
-        let r_deny_suspended = heme.immune.PolicyRule.deny_role(heme.immune.RoleRuleSpec {
-            rule_id: "deny-suspended-role",
-            role: "suspended",
-            action: "*",
-            resource: "*",
-        })?
-        policy.add_rule(move r_orders)?
-        policy.add_rule(move r_hooks)?
-        policy.add_rule(move r_deny_suspended)?
-    } catch {
-        e => fail ServiceSetupError { stage: "immune", detail: "$e" }
+    if args[0u64] != "--serve" {
+        return .None
     }
-
-    let net_scope = try {
-        let hosts: Vec<str> = Vec.new()
-        hosts.push("hooks.example.com")
-        heme.capabilities.NetScope.https_only(move hosts)?
-    } catch {
-        e => fail ServiceSetupError { stage: "capabilities", detail: "$e" }
-    }
-
-    let endpoints = heme.chemokine.EndpointRegistry.with_defaults(key)
-    try {
-        let ep_a = heme.chemokine.EndpointConfig.new("orders-east-1", "10.20.0.1:8443", "us-east-1a", 100u64)?
-            .with_initial_rtt(1_500_000u64)
-        let ep_b = heme.chemokine.EndpointConfig.new("orders-east-2", "10.20.0.2:8443", "us-east-1a", 100u64)?
-            .with_initial_rtt(12_000_000u64)
-        endpoints.register(move ep_a)?
-        endpoints.register(move ep_b)?
-    } catch {
-        e => fail ServiceSetupError { stage: "chemokine", detail: "$e" }
-    }
-
-    let backoff = try {
-        heme.core.BasisPoints.new(5_000u64)?
-    } catch {
-        e => fail ServiceSetupError { stage: "core", detail: "$e" }
-    }
-    let limiter = try {
-        let lcfg = heme.t_reg.AimdConfig.new(2u64, 16u64, 64u64, backoff, 50_000_000u64)?
-        heme.t_reg.AimdLimiter.new(lcfg)?
-    } catch {
-        e => fail ServiceSetupError { stage: "t_reg", detail: "$e" }
-    }
-
-    let breaker = try {
-        heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
-            window_size: 16u64,
-            min_calls: 4u64,
-            failure_rate_bps: 5_000u64,
-            open_duration_ns: 10_000_000_000u64,
-            half_open_max_probes: 2u64,
-            half_open_successes_to_close: 2u64,
-        })?
-    } catch {
-        e => fail ServiceSetupError { stage: "platelets", detail: "$e" }
-    }
-
-    let cap_cfg = heme.capillary.CapillaryConfig {
-        sip_key: key,
-        max_header_value_bytes: 1_024u64,
-        default_timeout_ns: 2_000_000_000u64,
-        preferred_zone: "us-east-1a",
-        // Demo simulates requests arriving behind a trusted mTLS/gateway proxy; production
-        // internet-facing edges should keep `trust_proxy_headers: false` and use `heme.antibody`.
-        trust_proxy_headers: true,
-        json_cfg: heme.neutrophil.JsonGuardConfig {
-            max_bytes: 8_192u64,
-            max_depth: 32u64,
-            max_tokens: 1_024u64,
-            max_string_bytes: 1_024u64,
-            max_object_keys: 64u64,
-        },
-    }
-    try {
-        heme.capillary.CapillaryGate.new(
-            cap_cfg,
-            move rate_guard,
-            move policy,
-            move net_scope,
-            move endpoints,
-            move limiter,
-            move breaker,
-            heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
-        )?
-    } catch {
-        e => fail ServiceSetupError { stage: "capillary", detail: "$e" }
-    }
-}
-
-priv fn handle_admitted_request(
-    store: std.sync.Shared<std.sync.Mutex<heme.capillary.CapillaryGate>>,
-    bh: heme.platelets.BulkheadHandle,
-    mut req: http.Request,
-    rid: u32,
-) -> http.Response needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-
-    // 1. Frontline headers, rate-limit, zero-alloc JSON-bomb guard & plasma context (`heme.capillary`)
-    let pre_res: Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError>>(
-        store,
-        |mut g: heme.capillary.CapillaryGate| -> Result<heme.capillary.ExtractedContext, heme.capillary.CapillaryError> {
-            try {
-                .Ok(g.preflight_http(req, now_ns, true)?)
-            } catch {
-                e => .Err(e)
-            }
-        },
-    )
-    let ext = match pre_res {
-        .Ok(v) => v
-        .Err(err) => return heme.capillary.error_to_http_response(err)
-    }
-
-    let tp_out = ext.traceparent_echo
-    let roles = ext.roles
-    let priority = ext.priority
-    let req_ctx = ext.ctx
-
-    if rid == ROUTE_ORDERS {
-        let payload_res: Result<OrderRequest, http.Response> = try {
-            .Ok(req.json<OrderRequest>()?)
-        } catch {
-            http.Answered { answer } => .Err(answer)
-        }
-        let payload = match payload_res {
-            .Ok(p) => p
-            .Err(resp) => return resp
-        }
-
-        provide { heme.plasma.Ctx.Scoped(move req_ctx) } {
-            let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
-
-            let auth_res: Result<str, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<str, heme.capillary.CapillaryError>>(
-                store,
-                |mut g: heme.capillary.CapillaryGate| -> Result<str, heme.capillary.CapillaryError> {
-                    try {
-                        .Ok(g.authorize_in_ctx(move roles, heme.capillary.RoutePolicyTarget {
-                            action: "orders:write",
-                            resource: "orders/create",
-                            target_tenant: .Some(payload.tenant.clone()),
-                        })?)
-                    } catch {
-                        e => .Err(e)
+    let port = 0u16
+    let trust = false
+    for i in 1u64..args.len() {
+        if args[i] == "--trust-proxy-headers" {
+            trust = true
+        } else if i == 1u64 {
+            match parse_decimal(args[i]) {
+                .Some(n) => {
+                    if n > std.u16.MAX.to_u64() {
+                        return .None
                     }
-                },
-            )
-            let matched_rule = match auth_res {
-                .Ok(rule) => rule
-                .Err(err) => return heme.capillary.attach_trace_headers(
-                    heme.capillary.error_to_http_response(err),
-                    cid_str,
-                    tp_out,
-                )
-            }
-
-            let bh_res: Result<heme.platelets.BulkheadPermit, heme.capillary.CapillaryError> = try {
-                .Ok(heme.capillary.try_acquire_bulkhead(bh)?)
-            } catch {
-                e => .Err(e)
-            }
-            let permit = match bh_res {
-                .Ok(p) => p
-                .Err(err) => return heme.capillary.attach_trace_headers(
-                    heme.capillary.error_to_http_response(err),
-                    cid_str,
-                    tp_out,
-                )
-            }
-            defer heme.platelets.BulkheadHandle.release(bh, move permit)
-
-            let disp_res: Result<str, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<str, heme.capillary.CapillaryError>>(
-                store,
-                |mut g: heme.capillary.CapillaryGate| -> Result<str, heme.capillary.CapillaryError> {
-                    try {
-                        .Ok(g.dispatch_protected(priority, 1_400_000u64, now_ns)?)
-                    } catch {
-                        e => .Err(e)
-                    }
-                },
-            )
-            match disp_res {
-                .Err(err) => heme.capillary.attach_trace_headers(
-                    heme.capillary.error_to_http_response(err),
-                    cid_str,
-                    tp_out,
-                )
-                .Ok(upstream) => {
-                    let body = OrderResponse {
-                        status: "accepted",
-                        tenant: payload.tenant.clone(),
-                        item: payload.item.clone(),
-                        quantity: payload.quantity,
-                        upstream,
-                        correlation_id: cid_str.clone(),
-                        audit_rule: matched_rule,
-                    }
-                    heme.capillary.attach_trace_headers(http.Response.json(200u16, body), cid_str, tp_out)
+                    port = n.to_u16()
                 }
+                .None => return .None
             }
-        }
-    } else {
-        let payload_res: Result<WebhookRequest, http.Response> = try {
-            .Ok(req.json<WebhookRequest>()?)
-        } catch {
-            http.Answered { answer } => .Err(answer)
-        }
-        let payload = match payload_res {
-            .Ok(p) => p
-            .Err(resp) => return resp
-        }
-
-        provide { heme.plasma.Ctx.Scoped(move req_ctx) } {
-            let cid_str = heme.plasma.Ctx.correlation_id().as_str().to_owned()
-            let eg_res: Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError> = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError>>(
-                store,
-                |mut g: heme.capillary.CapillaryGate| -> Result<heme.capillary.EgressOutcome, heme.capillary.CapillaryError> {
-                    try {
-                        .Ok(g.authorize_egress_in_ctx(
-                            move roles,
-                            heme.capillary.RoutePolicyTarget {
-                                action: "webhooks:dispatch",
-                                resource: "webhooks/egress",
-                                target_tenant: .Some(payload.tenant.clone()),
-                            },
-                            payload.target_url,
-                        )?)
-                    } catch {
-                        e => .Err(e)
-                    }
-                },
-            )
-            match eg_res {
-                .Err(err) => heme.capillary.attach_trace_headers(
-                    heme.capillary.error_to_http_response(err),
-                    cid_str,
-                    tp_out,
-                )
-                .Ok(out) => {
-                    let body = WebhookResponse {
-                        status: "dispatched",
-                        target_host: out.host,
-                        target_port: out.port,
-                        correlation_id: cid_str.clone(),
-                    }
-                    heme.capillary.attach_trace_headers(http.Response.json(200u16, body), cid_str, tp_out)
-                }
-            }
+        } else {
+            return .None
         }
     }
+    .Some(.Serve { port, trust })
 }
 
-/// Official Blood `http.App` layer backed by `heme.capillary.CapillaryGate` and `DrainCoordinator`.
-pub layer HemeHttpApp(
-    store: std.sync.Shared<std.sync.Mutex<heme.capillary.CapillaryGate>>,
-    drain: std.sync.Shared<heme.lifecycle.DrainCoordinator>,
-    bh: heme.platelets.BulkheadHandle,
-): http.App needs { std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/healthz", ROUTE_HEALTHZ)?
-        b.add(http.Method.Get, "/readyz", ROUTE_READYZ)?
-        b.add(http.Method.Post, "/api/v1/orders", ROUTE_ORDERS)?
-        b.add(http.Method.Post, "/api/v1/webhooks", ROUTE_WEBHOOKS)?
+priv fn serve(port: u16, trust: bool) -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { ServiceError } {
+    // Before any other thread exists, so that the signals reach the watcher.
+    let watcher = match move (try heme.lifecycle.open_shutdown_watcher()) {
+        .Ok(w) => w
+        .Err(err) => fail io_failure("watch for signals", err)
     }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    let (inv_listener, inventory_port) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move inv_listener)
+    let (listener, api_port) = listen_loopback(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let state = ServiceState.open(ServiceConfig { inventory_port, trust_proxy_headers: trust }, std.sys.Clock.now())?
+    defer ServiceState.release(move state)
+    let inventory = inventory_client(inventory_port, std.sys.Clock.now())?
+    defer { let _ = heme.vascular.VascularClient.close(move inventory) }
+    let bulkhead = heme.platelets.Bulkhead.new(8u64) ?? fail ServiceError { stage: "platelets", detail: "bulkhead" }
+    defer heme.platelets.Bulkhead.close(move bulkhead)
+    let stock = std.sync.Mutex.new<u64>(1_000u64)
+    defer { let _ = std.sync.Mutex.into_inner(move stock) }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(res) {
-            return res
-        }
-
-        let rid = req.route_id()
-        if rid == ROUTE_HEALTHZ {
-            let stage = std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, heme.coagulation.ContainmentStage>(
-                store,
-                |mut g: heme.capillary.CapillaryGate| -> heme.coagulation.ContainmentStage { g.cascade.stage() },
-            )
-            return drain.with { d => heme.capillary.healthz_response(d, stage) }
-        }
-
-        if rid == ROUTE_READYZ {
-            return drain.with { d =>
-                std.sync.Shared.with_mutex<heme.capillary.CapillaryGate, http.Response>(
-                    store,
-                    |mut g: heme.capillary.CapillaryGate| -> http.Response {
-                        heme.capillary.readyz_response(d, g.cascade)
-                    },
-                )
-            }
-        }
-
-        drain.with { d =>
-            match d.enter_work() {
-                .None => http.Response.error_json(503u16, "SVC_DRAINING", "service is draining")
-                .Some(guard) => {
-                    defer d.finish_work(move guard)
-                    handle_admitted_request(store, bh, mut req, rid)
-                }
-            }
-        }
-    }
-}
-
-/// Runs the complete deterministic, zero-socket HTTP/1.1 self-verification dispatch across
-/// `heme.capillary` and returns an `HttpDemoReport`.
-pub fn run_http_service_demo() -> HttpDemoReport needs { std.sys.Clock, std.sys.Clock.TestControl } fails { ServiceSetupError } {
-    std.sys.Clock.Test.reset()
-    std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000i64 })
-    let start_ns = std.sys.Clock.now()
-
-    let core_state = build_core_state(2u64, start_ns)?
-    let store = std.sync.Shared.new_mutex<heme.capillary.CapillaryGate>(move core_state)
-    defer std.sync.Shared.release_mutex(move store)
-
-    let drain_raw = heme.lifecycle.DrainCoordinator.new()
-    try {
-        drain_raw.mark_starting()?
-        drain_raw.mark_ready()?
-    } catch {
-        e => fail ServiceSetupError { stage: "lifecycle", detail: "$e" }
-    }
-    let drain = std.sync.Shared.new<heme.lifecycle.DrainCoordinator>(move drain_raw)
-    defer std.sync.Shared.release(move drain)
-
-    let bh = try {
-        heme.platelets.Bulkhead.new(8u64)?
-    } catch {
-        e => fail ServiceSetupError { stage: "platelets", detail: "$e" }
-    }
-    defer heme.platelets.Bulkhead.close(move bh)
-    let bh_handle = bh.handle()
-
-    let cfg = http.Config {}
-    let tp_in = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-
-    provide { HemeHttpApp(store, drain, bh_handle) } {
-        // 1. Liveness & readiness probes
-        let res_healthz = http.call_req(http.TestReq.get("/healthz"), cfg)
-        let res_readyz = http.call_req(http.TestReq.get("/readyz"), cfg)
-
-        // 2. Happy-path authorized POST /api/v1/orders with correlation + W3C traceparent
-        let res_ok = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", "client-alpha")
-                .header("X-Correlation-Id", "corr-http-demo-01")
-                .header("traceparent", tp_in)
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-a\",\"item\":\"reagent-kit\",\"quantity\":4}"),
-            cfg,
-        )
-        let order_corr_echo = match res_ok.header("X-Correlation-Id") { .Some(v) => v.to_owned(), .None => "" }
-        let order_tp_echo = match res_ok.header("traceparent") { .Some(v) => v.to_owned(), .None => "" }
-        let order_upstream = try {
-            let parsed = res_ok.json<OrderResponse>()?
-            parsed.upstream
-        } catch {
-            std.Malformed { .. } | std.json.Bad { .. } => {
-                fail ServiceSetupError { stage: "order_response", detail: "failed to decode OrderResponse JSON" }
-            }
-        }
-
-        // 3. Raw wire CRLF header-splitting attempt via `http.call_raw` -> 400
-        let crlf_wire = std.bytes.of_str("POST /api/v1/orders HTTP/1.1\r\nHost: localhost\r\nX-Bad: 1\rX-Split: 2\r\nContent-Length: 2\r\n\r\n{}")
-        let res_crlf = http.call_raw(crlf_wire.view_of(), cfg)
-
-        // 4. UTF-8 bidi-override header injection (`U+202E` RLO) caught by `heme.capillary` -> 400
-        let bidi_buf = std.bytes.Bytes.new()
-        bidi_buf.push_str("client-")
-        bidi_buf.push_bytes([0xE2u8, 0x80u8, 0xAEu8])
-        bidi_buf.push_str("spoof")
-        let bidi_val = bidi_buf.into_str_lossy()
-        let res_bidi = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", bidi_val)
-                .body_json("{\"tenant\":\"tenant-a\",\"item\":\"x\",\"quantity\":1}"),
-            cfg,
-        )
-
-        // 5. 2,048-deep JSON nesting bomb caught in O(n) / 0 allocs -> 400
-        let deep_bomb = std.text.concat(std.text.repeat("[", 2_048u64), std.text.repeat("]", 2_048u64))
-        let res_bomb = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", "client-bomb")
-                .body_json(deep_bomb),
-            cfg,
-        )
-
-        // 6. Rate-limit burst exhaustion (`burst = 2`: call 2 succeeds, call 3 -> 429 + Retry-After)
-        let _ = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", "client-alpha")
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-a\",\"item\":\"vial\",\"quantity\":1}"),
-            cfg,
-        )
-        let res_429 = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", "client-alpha")
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-a\",\"item\":\"vial\",\"quantity\":1}"),
-            cfg,
-        )
-        let retry_after = match res_429.header("Retry-After") { .Some(v) => v.to_owned(), .None => "" }
-
-        // 7. Cross-tenant escalation (`tenant-a` principal targeting `tenant-b`) -> 403
-        let res_cross = http.call_req(
-            http.TestReq.post("/api/v1/orders")
-                .header("X-Client-Key", "client-beta")
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-b\",\"item\":\"secret\",\"quantity\":1}"),
-            cfg,
-        )
-
-        // 8. SSRF webhook blocked (`169.254.169.254` IMDS) -> 403; allowlisted HTTPS webhook -> 200
-        let res_ssrf = http.call_req(
-            http.TestReq.post("/api/v1/webhooks")
-                .header("X-Client-Key", "client-gamma")
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-a\",\"target_url\":\"http://169.254.169.254/latest/meta-data/\"}"),
-            cfg,
-        )
-        let res_hook_ok = http.call_req(
-            http.TestReq.post("/api/v1/webhooks")
-                .header("X-Client-Key", "client-gamma")
-                .header("X-Subject", "alice")
-                .header("X-Tenant", "tenant-a")
-                .header("X-Role", "order-writer")
-                .body_json("{\"tenant\":\"tenant-a\",\"target_url\":\"https://hooks.example.com/v1/events\"}"),
-            cfg,
-        )
-
-        // 9. Graceful drain flips /readyz -> 503 while /healthz stays 200
-        let _ = drain.with { d => d.request_drain() }
-        let res_readyz_after = http.call_req(http.TestReq.get("/readyz"), cfg)
-        let res_healthz_after = http.call_req(http.TestReq.get("/healthz"), cfg)
-
-        HttpDemoReport {
-            healthz_status: res_healthz.status,
-            readyz_status: res_readyz.status,
-            order_ok_status: res_ok.status,
-            order_upstream,
-            order_correlation_echo: order_corr_echo,
-            order_traceparent_echo: order_tp_echo,
-            raw_crlf_status: res_crlf.status,
-            bidi_header_status: res_bidi.status,
-            json_bomb_status: res_bomb.status,
-            rate_limit_status: res_429.status,
-            rate_limit_retry_after: retry_after,
-            cross_tenant_status: res_cross.status,
-            ssrf_blocked_status: res_ssrf.status,
-            webhook_ok_status: res_hook_ok.status,
-            post_drain_readyz_status: res_readyz_after.status,
-            post_drain_healthz_status: res_healthz_after.status,
-        }
-    }
-}
-
-/// Renders a concise, deterministic status summary suitable for stdout and CI smoke verification.
-pub fn format_demo_report(r: HttpDemoReport) -> str {
-    let hz = r.healthz_status
-    let rz = r.readyz_status
-    let ok = r.order_ok_status
-    let up = r.order_upstream
-    let cid = r.order_correlation_echo
-    let crlf = r.raw_crlf_status
-    let bidi = r.bidi_header_status
-    let bomb = r.json_bomb_status
-    let rl = r.rate_limit_status
-    let ra = r.rate_limit_retry_after
-    let ct = r.cross_tenant_status
-    let ssrf = r.ssrf_blocked_status
-    let wh = r.webhook_ok_status
-    let drz = r.post_drain_readyz_status
-    let dhz = r.post_drain_healthz_status
-
-    let out = std.bytes.Bytes.new()
-    out.push_str("[heme.http_service] probes healthz=$hz readyz=$rz\n")
-    out.push_str("[heme.http_service] order.ok status=$ok upstream=$up correlation=$cid\n")
-    out.push_str("[heme.http_service] ingress.shield crlf=$crlf bidi=$bidi json_bomb=$bomb rate_limit=$rl retry_after=$ra\n")
-    out.push_str("[heme.http_service] security.authz cross_tenant=$ct ssrf_imds=$ssrf webhook_ok=$wh\n")
-    out.push_str("[heme.http_service] lifecycle.drain readyz=$drz healthz=$dhz\n")
-    out.into_str_lossy()
-}
-
-/// Entry point executing the deterministic zero-socket HTTP service self-verification and exiting `0`.
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
-        try {
-            let report = run_http_service_demo()?
-            let rendered = format_demo_report(report)
-            std.sys.Stdio.write_out(rendered)?
+    std.sys.Stdio.write_out("listening on http://127.0.0.1:$api_port (inventory on $inventory_port), Ctrl+C to stop\n") ?? ()
+    let ended = run_both(inv_listener, listener, watcher, state, bulkhead.handle(), inventory.handle(), stock)?
+    match ended {
+        .Some(sig) => {
+            std.sys.Stdio.write_out("$sig: drained\n") ?? ()
             0u8
-        } catch {
-            ServiceSetupError { stage, detail } => {
-                std.sys.Stdio.eprintln("http_service: setup failed at $stage: $detail")
-                1u8
+        }
+        .None => {
+            std.sys.Stdio.eprintln("http_service: could not accept connections any more")
+            1u8
+        }
+    }
+}
+
+priv fn run_both(
+    inv_listener: std.os.Fd,
+    listener: std.os.Fd,
+    watcher: std.sys.SignalWatcher,
+    state: ServiceState,
+    bh: heme.platelets.BulkheadHandle,
+    inv: heme.vascular.VascularHandle,
+    stock: std.sync.Mutex<u64>,
+) -> Option<std.sys.Signal>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { ServiceError } {
+    let inventory_stop = std.sync.Atomic.new<bool>(false)
+    provide { Dial.Plain } {
+        let ended = scope {
+            let inventory = fork {
+                provide { InventoryApp(stock) } { try run_inventory(inv_listener, inventory_stop) }
             }
-            std.sys.IoError { kind, .. } => {
-                let msg = std.sys.IoKind.message(kind)
-                std.sys.Stdio.eprintln("http_service: stdio error: $msg")
-                2u8
+            let ended = try run_api(listener, watcher, state, bh, inv)
+            inventory_stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move inventory)
+            ended
+        }
+        ended?
+    }
+}
+
+priv fn self_check() -> u8
+    needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { ServiceError } {
+    let report = provide { std.sys.Signals.Test } { run_self_check()? }
+    std.sys.Stdio.write_out(format_demo_report(report)) ?? ()
+    let problems = report.problems()
+    for i in 0u64..problems.len() {
+        let p = problems[i]
+        std.sys.Stdio.eprintln("http_service: $p")
+    }
+    if problems.is_empty() { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        try {
+            match parse_mode(std.os.args()) {
+                .Some(.SelfCheck) => self_check()?
+                .Some(.Serve { port, trust }) => serve(port, trust)?
+                .None => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    2u8
+                }
+            }
+        } catch {
+            ServiceError { stage, detail } => {
+                std.sys.Stdio.eprintln("http_service: $stage failed: $detail")
+                1u8
             }
         }
     }

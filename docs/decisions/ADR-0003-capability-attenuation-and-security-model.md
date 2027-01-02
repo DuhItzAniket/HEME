@@ -26,7 +26,7 @@ Project HEME enforces a **Defense-in-Depth Object-Capability (`ocap`) Security A
 
 1. **Zero-Default Capability Ceilings (`caps: []` Pure Core — Explicitly Declared):**
    - **Critical local-workspace caveat (verified live on `blood 0.0.28`):** While downloaded external packages default to `caps: []`, **omitting `caps` on a local workspace member grants ALL host capabilities locally**. Therefore, every HEME `package.blood` MUST declare `caps: [...]` explicitly.
-   - Every pure HEME library package (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.cytokine`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`) MUST explicitly declare `caps: []` and `allow_ffi: false` in `package.blood`.
+   - Every pure HEME library package (`heme.core`, `heme.plasma`, `heme.capabilities`, `heme.rbc`, `heme.chemokine`, `heme.neutrophil`, `heme.macrophage`, `heme.immune`, `heme.complement`, `heme.t_reg`) MUST explicitly declare `caps: []` and `allow_ffi: false` in `package.blood`.
    - `heme.capabilities` stays strictly `caps: []` by validating/canonicalizing inputs into opaque capability-checked tokens (`SafePath`, `SafeTarget`, `ToolBudget`, `linear CapabilityLease`), ensuring downstream security packages (`heme.neutrophil`, `heme.immune`, `heme.complement`) inherit zero ambient host capabilities!
    - Host I/O bindings (`.Fs`, `.Net`, `.Clock`, `.Random`, `.Process`, `.Stdio`, `.Scheduler`) live strictly in minimal, clearly documented effectful packages tabulated in [DEPENDENCY_GRAPH.md](../architecture/DEPENDENCY_GRAPH.md).
 2. **Runtime Capability Attenuation (`heme.capabilities`, OCaml Eio-Inspired):**

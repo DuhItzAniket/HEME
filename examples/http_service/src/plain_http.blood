@@ -1,0 +1,116 @@
+/// One HTTP/1.1 exchange over plain TCP, used for the upstream call and by the self-check.
+///
+/// Requests are written and replies parsed by Blood's `http` package. Its ready-made clients
+/// (`http.Client.Reactor`, `http.ClientFetch`) require a `tls.Tls` layer even for `http://` URLs,
+/// and with this workspace's grants an application cannot name one. Everything here stays on
+/// loopback, where plain TCP is enough; do not use this across a network.
+namespace heme.http_service
+
+/// Why an exchange failed.
+@derive(Eq, Show)
+pub enum DialError {
+    TimedOut
+    Unreachable { detail: str }
+    BadReply
+}
+
+/// Seam for outbound HTTP, so that tests can answer without a socket.
+pub shareable service Dial {
+    /// Sends one request to `url` and returns the whole reply within `timeout_ns`. `headers` are
+    /// complete lines, each ending in CRLF.
+    fn send(method: http.Method, url: str, headers: str, body: str, timeout_ns: u64) -> http.Reply fails { DialError }
+}
+
+pub layer Dial.Plain: Dial needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn send(method: http.Method, url: str, headers: str, body: str, timeout_ns: u64) -> http.Reply fails { DialError } {
+        let target = match try http.parse_url(url) {
+            .Ok(u) => u
+            .Err(_) => fail DialError.Unreachable { detail: "invalid URL" }
+        }
+        let text = try {
+            http.request_text(method, target, headers, body)?
+        } catch {
+            _ => fail DialError.Unreachable { detail: "request cannot be written as plain HTTP" }
+        }
+        let port = target.port
+        send_bytes(port, text, heme.core.deadline_at(std.sys.Clock.now(), timeout_ns))?
+    }
+}
+
+/// Sends `text` to `127.0.0.1:port` and reads one reply before `deadline_ns`.
+pub fn send_bytes(
+    port: u16,
+    text: str,
+    deadline_ns: u64,
+) -> http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+    let left = heme.core.remaining_ns(std.sys.Clock.now(), deadline_ns)
+    if left == 0u64 {
+        fail DialError.TimedOut
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let limit = std.os.Timespec { sec: (left / 1_000_000_000u64).to_i64(), nsec: (left % 1_000_000_000u64).to_i64() }
+    let sock = match move (try std.sys.Net.connect(addr, .Some(limit))) {
+        .Ok(fd) => fd
+        .Err(err) => fail dial_error(err)
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    match try exchange_on(sock, text, deadline_ns) {
+        .Ok(.Some(rx)) => try {
+            http.parse_reply_bounded(rx.view_of(), false, 1_048_576u64)?
+        } catch {
+            _ => fail DialError.BadReply
+        }
+        .Ok(.None) => fail DialError.TimedOut
+        .Err(err) => fail dial_error(err)
+    }
+}
+
+priv fn dial_error(err: std.sys.IoError) -> DialError {
+    if err.kind is .TimedOut { .TimedOut } else { .Unreachable { detail: std.sys.IoKind.message(err.kind) } }
+}
+
+/// Writes `text` and reads until the server closes; `.None` once `deadline_ns` has passed.
+/// `http.request_text` asks for `Connection: close`, so the end of the stream ends the reply.
+priv fn exchange_on(
+    fd: std.os.Fd,
+    text: str,
+    deadline_ns: u64,
+) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let token = std.sys.Token { raw: 1u64 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let tx = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let sent = 0u64
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if !(http.poll.wait_until(mut poller, mut events, .Some(deadline_ns))? is .Ready) {
+            return .None
+        }
+        if sent < tx.len() {
+            match move (try std.sys.Net.send_from(fd, tx, sent)) {
+                .Ok(n) => {
+                    sent = sent + n
+                    if sent == tx.len() {
+                        std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+                    }
+                }
+                .Err(err) => match err.kind {
+                    .WouldBlock => ()
+                    _ => fail err.clone()
+                }
+            }
+        } else {
+            match move (try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)) {
+                .Ok(0u64) => return .Some(rx)
+                .Ok(_) => ()
+                .Err(err) => match err.kind {
+                    .WouldBlock => ()
+                    _ => fail err.clone()
+                }
+            }
+        }
+    }
+}

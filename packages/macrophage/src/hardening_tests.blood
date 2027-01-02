@@ -1,0 +1,154 @@
+/// Regression tests for the independent audit: sweep coverage under churn, the status returned
+/// for a subject that is already banned, and sibling tables.
+namespace heme.macrophage
+
+priv fn expired_left(pool: ReclamationPool, n: u64) -> u64 {
+    let left = 0u64
+    for i in 0u64..n {
+        if pool.contains("old-$i") {
+            left = left + 1u64
+        }
+    }
+    left
+}
+
+/// `n` live and `n` expired handles, interleaved.
+priv fn interleaved_pool(n: u64, cap: u64) -> ReclamationPool fails { MacrophageError } {
+    let pool = ReclamationPool.new(test_sip_key(), cap)?
+    for i in 0u64..n {
+        pool.register("live-$i", std.u64.MAX, 0u64)?
+        pool.register("old-$i", 10u64, 0u64)?
+    }
+    pool
+}
+
+test "sweep_expired drains an expired pool in ceil(len / max_batch) sweeps" {
+    for batch in [1u64, 7u64, 10u64, 16u64, 199u64] {
+        let pool = interleaved_pool(100u64, 200u64)?
+        let bound = (200u64 + batch - 1u64) / batch
+        let reclaimed = 0u64
+        for _ in 0u64..bound {
+            let rep = pool.sweep_expired(1_000u64, batch)
+            assert rep.scanned <= batch
+            reclaimed = reclaimed + rep.reclaimed
+        }
+        assert reclaimed == 100u64 && expired_left(pool, 100u64) == 0u64 && pool.len() == 100u64
+    }
+}
+
+test "sweep_expired cannot be starved by short-lived arrivals, even faster than the batch" {
+    for arrivals in [1u64, 3u64, 20u64] {
+        let cap = 300u64
+        let batch = 16u64
+        let pool = interleaved_pool(100u64, cap)?
+        let now = 1_000u64
+        let serial = 0u64
+        let bound = 2u64 * ((cap + batch - 1u64) / batch)
+        for _ in 0u64..bound {
+            for _ in 0u64..arrivals {
+                // A full pool refuses the arrival; the sweeps must still make progress.
+                let _ = try {
+                    pool.register("churn-$serial", 5u64, now)?
+                    true
+                } catch {
+                    MacrophageError.PoolFull { .. } => false
+                    _ => ?
+                }
+                serial = serial + 1u64
+            }
+            now = now + 10u64
+            let _ = pool.sweep_expired(now, batch)
+        }
+        assert expired_left(pool, 100u64) == 0u64
+        let st = pool.stats()
+        assert st.total_registered == st.active + st.quarantined + st.total_reclaimed
+    }
+}
+
+test "a batch of at least len examines every handle, also in the middle of a pass" {
+    let pool = interleaved_pool(10u64, 64u64)?
+    // Stop in the middle of a pass, then let live handles that it already examined expire.
+    let _ = pool.sweep_expired(5u64, 7u64)
+    let rep = pool.sweep_expired(std.u64.MAX, 64u64)
+    assert rep.scanned == 20u64 && rep.reclaimed == 20u64 && pool.is_empty()
+
+    // Expired handles at both ends: continuing from the middle would move the two at the top into
+    // holes it has already passed.
+    let mixed = ReclamationPool.new(test_sip_key(), 10u64)?
+    for i in 0u64..10u64 {
+        mixed.register("r-$i", if i < 2u64 || i >= 8u64 { 10u64 } else { 1_000u64 }, 0u64)?
+    }
+    let _ = mixed.sweep_expired(5u64, 4u64)
+    assert mixed.sweep_expired(20u64, 10u64).reclaimed == 4u64
+}
+
+test "prop: an expired handle is reclaimed within two passes under random churn" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cap = 4u64 + t.pick(28u64)
+    let batch = 1u64 + t.pick(6u64)
+    let pool = ReclamationPool.new(test_sip_key(), cap)?
+    let now = 100u64
+    let names: u64 = cap + 4u64
+    // For every name: how many sweeps it has survived while expired.
+    let waited: Vec<u64> = Vec.new()
+    for _ in 0u64..names { waited.push(0u64) }
+    let bound = 2u64 * ((cap + batch - 1u64) / batch)
+
+    for _ in 0u64..60u64 {
+        for _ in 0u64..t.pick(5u64) {
+            let who = t.pick(names)
+            if t.pick(4u64) == 0u64 {
+                let _ = pool.release("n-$who")
+                waited[who] = 0u64
+            } else {
+                let _ = try {
+                    pool.register("n-$who", 1u64 + t.pick(60u64), now)?
+                    true
+                } catch {
+                    MacrophageError.PoolFull { .. } | MacrophageError.DuplicateResource => false
+                    _ => ?
+                }
+            }
+        }
+        now = now + t.pick(20u64)
+        let _ = pool.sweep_expired(now, batch)
+        for who in 0u64..names {
+            let expired = match pool.get_view("n-$who") {
+                .Some(rec) => now >= rec.expires_at_ns
+                .None => false
+            }
+            waited[who] = if expired { waited[who] + 1u64 } else { 0u64 }
+            assert waited[who] <= bound
+        }
+    }
+}
+
+test "record_violation reports an active ban instead of Clear" {
+    let qt = QuarantineTable.with_defaults(test_sip_key())
+    let ban = qt.quarantine_immediately("mallory", "SEV1", 3_600_000_000_000u64, 1_000u64)?
+    assert ban.is_quarantined()
+    let next = qt.record_violation("mallory", "JSON_BOMB", 2_000u64)?
+    assert next == .Quarantined { strikes: 2u64, quarantine_count: 1u64, expires_at_ns: 3_600_000_001_000u64 }
+    assert next == qt.status_of("mallory", 2_000u64)
+    // No new ban was started, and after the ban ends the third strike does start one.
+    assert qt.total_quarantines() == 1u64
+    let third = qt.record_violation("mallory", "JSON_BOMB", 3_600_000_001_000u64)?
+    assert third.is_quarantined() && qt.total_quarantines() == 2u64
+}
+
+test "sibling tables copy records under a prefix and then stay separate" {
+    let qt = QuarantineTable.new(test_sip_key(), QuarantineConfig { max_subjects: 2u64, strike_threshold: 1u64 })?
+    let _ = qt.record_violation("bot", "PROBE", 10u64)?
+    let s = qt.sibling("any:", 300u64)?
+    assert s.config() == qt.config() && s.len() == 1u64
+    assert s.is_quarantined("any:bot", 20u64) && !s.is_quarantined("bot", 20u64)
+
+    let long = std.text.repeat("x", 300u64)
+    let _ = s.record_violation(long, "PROBE", 20u64)?
+    assert s.len() == 2u64 && qt.len() == 1u64
+    assert (try qt.record_violation(long, "PROBE", 20u64)).is_err()
+    assert (try qt.record_violation(std.text.repeat("x", 129u64), "PROBE", 20u64)).is_err()
+    assert (try qt.sibling("bad prefix ", 300u64)).is_err()
+    assert (try qt.sibling("", MAX_COMPOSITE_KEY_BYTES + 1u64)).is_err()
+    assert (try qt.sibling("any:", 4u64)).is_err()
+}

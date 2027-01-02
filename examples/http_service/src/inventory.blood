@@ -1,0 +1,121 @@
+/// The upstream: a second HTTP server with its own port, and the call to it through `heme.vascular`.
+namespace heme.http_service
+
+/// Body of `POST /reserve`.
+@derive(Eq, Show, std.Json)
+pub struct ReserveRequest {
+    pub item: str
+    pub quantity: u64
+}
+
+/// What the inventory answers. Besides the stock it reports the context that reached it, so a caller
+/// can see correlation, deadline and baggage cross the second hop.
+@derive(Eq, Show, std.Json)
+pub struct Reservation {
+    pub remaining: u64
+    pub correlation_id: str
+    pub budget_ms: str
+    pub baggage: str
+}
+
+/// Inventory service keeping one stock counter for everything it sells.
+pub layer InventoryApp(stock: std.sync.Mutex<u64>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/reserve", 0u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let want = match try req.json<ReserveRequest>() {
+            .Ok(w) => w
+            .Err(http.Answered { answer }) => return answer
+        }
+        let left: Option<u64> = std.sync.Mutex.with<u64, Option<u64>>(stock) { mut n =>
+            if want.quantity > n {
+                .None
+            } else {
+                n = n - want.quantity
+                .Some(n)
+            }
+        }
+        match left {
+            .Some(remaining) => http.Response.json(200u16, Reservation {
+                remaining,
+                correlation_id: req.header("X-Correlation-Id") ?? "",
+                budget_ms: req.header("X-Timeout-Ms") ?? "",
+                baggage: req.header("baggage") ?? "",
+            })
+            .None => http.Response.error_json(409u16, "INV_OUT_OF_STOCK", "not enough stock")
+        }
+    }
+}
+
+// The next two functions are all this example knows about `heme.vascular`.
+
+/// Builds the outbound client for the one inventory endpoint at `127.0.0.1:port`.
+///
+/// Plain HTTP to a loopback address is normally refused; the scope allows it for exactly this host
+/// and port because both servers of the example run in one process.
+pub fn inventory_client(port: u16, now_ns: u64) -> heme.vascular.VascularClient fails { ServiceError } {
+    let key = service_sip_key()
+    try {
+        let endpoints = heme.chemokine.EndpointRegistry.with_defaults(key)
+        endpoints.register(heme.chemokine.EndpointConfig.new("inventory-1", "http://127.0.0.1:$port", "local", 100u64)?)?
+        heme.vascular.VascularClient.new(
+            heme.vascular.VascularConfig {
+                max_attempts: 1u64,
+                default_timeout_ns: REQUEST_TIMEOUT_NS,
+                attempt_timeout_ns: REQUEST_TIMEOUT_NS,
+                max_response_bytes: 65_536u64,
+            },
+            heme.capabilities.NetScope.new_allow_private(["127.0.0.1"], [port], true)?,
+            move endpoints,
+            heme.platelets.BreakerRegistry.new(key, upstream_breaker(), 16u64)?,
+            heme.t_reg.AimdLimiter.new(heme.t_reg.AimdConfig.new(2u64, 16u64, 64u64, heme.core.BasisPoints.new(5_000u64)?, 250_000_000u64)?)?,
+            heme.coagulation.CascadeCoordinator.with_defaults(now_ns),
+        )?
+    } catch {
+        heme.vascular.VascularError.InvalidConfig { reason } => fail ServiceError { stage: "vascular", detail: reason }
+        _ => fail ServiceError { stage: "vascular", detail: "invalid inventory client configuration" }
+    }
+}
+
+/// Reserves stock for `order`, carrying the deadline, correlation ID and baggage of `ctx`.
+/// Returns the upstream status and body, or the failure in HEME's common error type.
+///
+/// `impatient` says that the deadline of `ctx` is the caller's own and shorter than the service
+/// would give. Running out of it is reported as `.Cancelled`, which no breaker counts.
+///
+/// Orders in progress at the same time call the inventory at the same time: the client holds its
+/// lock only to pick an endpoint and to record the result.
+pub fn reserve(
+    client: heme.vascular.VascularHandle,
+    ctx: heme.plasma.RequestContext,
+    order: ReserveRequest,
+    impatient: bool,
+) -> Result<(u16, Vec<u8>), heme.core.HemeError> needs { Dial, std.sys.Clock } {
+    let call = heme.vascular.OutboundRequest.post("/reserve", std.bytes.of_str(std.json.encode(order)))
+        .with_header("Content-Type", "application/json")
+    let sent = try client.execute_with_transport(call, .Some(ctx.clone()), .None, .None, |_ep, url, headers, body, timeout_ns| {
+        let lines = ""
+        for i in 0u64..headers.len() {
+            let (name, value) = headers[i]
+            lines = std.text.concat(lines, "$name: $value\r\n")
+        }
+        match try Dial.send(http.Method.Post, url, lines, body.clone().into_str_lossy(), timeout_ns) {
+            .Ok(r) => .Ok(heme.vascular.TransportOutput { status: r.status, body: r.body.clone() })
+            .Err(.TimedOut) => .Err(if impatient {
+                heme.vascular.TransportError { class: .Cancelled, message: "caller's deadline passed" }
+            } else {
+                heme.vascular.TransportError.timeout("inventory timed out")
+            })
+            .Err(e) => .Err(heme.vascular.TransportError.unavailable("$e"))
+        }
+    })
+    match sent {
+        .Ok(res) => .Ok((res.status, res.body))
+        .Err(err) => .Err(err.to_heme_error())
+    }
+}

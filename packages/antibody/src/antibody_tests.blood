@@ -510,12 +510,17 @@ priv layer FailClosedCrypto: crypto.Crypto {
 }
 
 test "ADV-AB-05 rejects UnauditedTestOnly in production mode and fails closed on disabled crypto backend" {
-    let prod_policy = TokenPolicy.new(
+    let unstated = TokenPolicy.new(
         jwt.AlgorithmSet.only(.EdDSA),
         "https://auth.heme.local",
         "heme-api",
     )?
-    // Default production policy passes validation with AuditedProduction provenance
+    // A policy whose provenance nobody stated is refused; stating AuditedProduction is accepted
+    assert match try unstated.validate() {
+        .Ok(_) => false
+        .Err(e) => e == .UnauditedCryptoRejected
+    }
+    let prod_policy = unstated.with_provenance(.AuditedProduction)
     prod_policy.validate()?
 
     // Switching provenance to UnauditedTestOnly while enforce_audited_crypto remains true MUST fail

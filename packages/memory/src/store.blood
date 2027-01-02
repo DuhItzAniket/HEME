@@ -17,7 +17,14 @@ priv struct TenantPartition {
     pub total_evictions: u64 = 0
     pub total_expirations: u64 = 0
     pub next_seq: u64 = 1
+    /// Live entries without an expiry, and the latest expiry ever stored. Together they tell in
+    /// O(1) whether everything here has expired.
+    pub permanent_count: u64 = 0
+    pub latest_expiry_ns: u64 = 0
 }
+
+/// Tenant partitions examined, per refused new tenant, for one whose entries have all expired.
+priv const EXPIRED_TENANT_SCAN: u64 = 256u64
 
 /// Bounded, multi-tenant working and episodic memory store with strict tenant partitioning.
 ///
@@ -34,6 +41,8 @@ pub struct MemoryStore {
     priv tenants: std.SecureMap<str, TenantPartition>
     priv total_evictions: u64 = 0
     priv total_expirations: u64 = 0
+    /// Where the next scan for an expired tenant resumes.
+    priv scan_from: u64 = 0
 }
 
 /// Constructs a validated `MemoryStore` keyed with caller-supplied `sip_key`.
@@ -133,6 +142,9 @@ priv fn partition_subtract_entry(mut part: TenantPartition, removed: StoredEntry
     if removed.entry.is_redacted() {
         part.redacted_count = heme.core.saturating_sub_u64(part.redacted_count, 1u64)
     }
+    if removed.entry.expires_at_ns is .None {
+        part.permanent_count = heme.core.saturating_sub_u64(part.permanent_count, 1u64)
+    }
 }
 
 priv fn partition_sweep_expired(mut part: TenantPartition, now_ns: u64) -> u64 {
@@ -196,20 +208,73 @@ priv fn is_better_victim(policy: EvictionPolicy, cand: StoredEntry, best: Stored
     }
 }
 
-priv fn select_victim_key(part: TenantPartition, policy: EvictionPolicy) -> Option<str> {
+/// Chooses which entries to evict so that `entry_bytes` / `tokens` fit, without changing anything.
+/// The entry already stored under `key`, if any, will be replaced and so counts as free space.
+priv fn plan_evictions(
+    part: TenantPartition,
+    cfg: MemoryConfig,
+    key: str,
+    entry_bytes: u64,
+    tokens: u64,
+) -> Vec<str> {
     let keys = part.entries.keys_view()
     let vals = part.entries.values_view()
     let n = keys.len()
-    if n == 0u64 {
-        return .None
-    }
-    let best_idx = 0u64
-    for i in 1u64..n {
-        if is_better_victim(policy, vals[i], vals[best_idx]) {
-            best_idx = i
+    let leaving: Vec<bool> = Vec.with_capacity(n)
+    let entries = n
+    let bytes = part.total_bytes
+    let held_tokens = part.total_tokens
+    for i in 0u64..n {
+        let replaced = keys[i] == key
+        leaving.push(replaced)
+        if replaced {
+            entries = entries - 1u64
+            bytes = heme.core.saturating_sub_u64(bytes, vals[i].entry.byte_footprint())
+            held_tokens = heme.core.saturating_sub_u64(held_tokens, vals[i].entry.token_estimate)
         }
     }
-    .Some(keys[best_idx].clone())
+
+    let victims: Vec<str> = Vec.new()
+    while entries >= cfg.max_entries_per_tenant
+        || heme.core.saturating_add_u64(bytes, entry_bytes) > cfg.max_bytes_per_tenant
+        || heme.core.saturating_add_u64(held_tokens, tokens) > cfg.max_tokens_per_tenant
+    {
+        let best: Option<u64> = .None
+        for i in 0u64..n {
+            if !leaving[i] {
+                best = match best {
+                    .Some(b) if !is_better_victim(cfg.eviction_policy, vals[i], vals[b]) => .Some(b)
+                    _ => .Some(i)
+                }
+            }
+        }
+        match best {
+            .Some(b) => {
+                leaving[b] = true
+                entries = entries - 1u64
+                bytes = heme.core.saturating_sub_u64(bytes, vals[b].entry.byte_footprint())
+                held_tokens = heme.core.saturating_sub_u64(held_tokens, vals[b].entry.token_estimate)
+                victims.push(keys[b].clone())
+            }
+            .None => break
+        }
+    }
+    victims
+}
+
+/// Importance of the most important entry in `victims`.
+priv fn highest_importance(part: TenantPartition, victims: Vec<str>) -> u64 {
+    let highest = 0u64
+    for key in victims {
+        match part.entries.get_view_str(key) {
+            .Some(se) => {
+                let bps = se.entry.importance_bps.raw()
+                if bps > highest { highest = bps }
+            }
+            .None => ()
+        }
+    }
+    highest
 }
 
 @derive(Copy)
@@ -260,30 +325,33 @@ priv fn partition_insert_entry(
         }
     }
 
-    // 3. Remove previous version of the same key (if overwriting) to free its exact budget
+    // 3. Choose the entries to evict, and refuse before changing anything if the policy protects one
+    let victims = plan_evictions(part, cfg, key, entry_bytes, tokens)
+    if cfg.eviction_policy == .LowestImportance && !victims.is_empty() {
+        let incoming = opts.importance_bps.raw()
+        let needed = highest_importance(part, victims)
+        if incoming < needed {
+            return .Err(MemoryError.InsufficientImportance {
+                incoming_bps: incoming,
+                needed_bps: needed,
+            })
+        }
+    }
+
+    // 4. Remove the previous version of the same key, then the victims
     match part.entries.remove(key) {
         .Some(old) => partition_subtract_entry(mut part, old)
         .None => ()
     }
-
-    // 4. Deterministic eviction loop until entry, byte, and token budgets all fit cleanly
     let evicted_now = 0u64
-    while part.entries.len() >= cfg.max_entries_per_tenant
-        || heme.core.saturating_add_u64(part.total_bytes, entry_bytes) > cfg.max_bytes_per_tenant
-        || heme.core.saturating_add_u64(part.total_tokens, tokens) > cfg.max_tokens_per_tenant
-    {
-        match select_victim_key(part, cfg.eviction_policy) {
-            .Some(victim_key) => {
-                match part.entries.remove(victim_key) {
-                    .Some(victim) => {
-                        partition_subtract_entry(mut part, victim)
-                        part.total_evictions = heme.core.saturating_add_u64(part.total_evictions, 1u64)
-                        evicted_now = heme.core.saturating_add_u64(evicted_now, 1u64)
-                    }
-                    .None => break
-                }
+    for victim_key in victims {
+        match part.entries.remove(victim_key) {
+            .Some(victim) => {
+                partition_subtract_entry(mut part, victim)
+                part.total_evictions = heme.core.saturating_add_u64(part.total_evictions, 1u64)
+                evicted_now = heme.core.saturating_add_u64(evicted_now, 1u64)
             }
-            .None => break
+            .None => ()
         }
     }
 
@@ -291,6 +359,12 @@ priv fn partition_insert_entry(
     let seq = part.next_seq
     part.next_seq = heme.core.saturating_add_u64(seq, 1u64)
     let is_red = value.is_redacted()
+    match opts.expires_at_ns {
+        .Some(exp) => {
+            if exp > part.latest_expiry_ns { part.latest_expiry_ns = exp }
+        }
+        .None => { part.permanent_count = part.permanent_count + 1u64 }
+    }
     let entry = MemoryEntry {
         key: key.clone(),
         tenant_id: tenant_id.clone(),
@@ -316,32 +390,38 @@ priv fn partition_insert_entry(
     .Ok(InsertOutcome { evicted: evicted_now, expired: expired_now })
 }
 
-priv fn ascii_lower_mem(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+/// Returns `true` iff `key` names a credential, so a plaintext `put` refuses it with
+/// `MemoryError.SensitiveKey` unless `PutOptions.allow_sensitive_key` is set.
+///
+/// This is `heme.core.is_sensitive_key`, the classifier `heme.config`, `heme.plasma` and
+/// `heme.observability` also use, so one key is a secret in every package or in none. It reads
+/// names, not values: it guards against mistakes and cannot tell that a value stored under an
+/// innocent key is a secret.
+pub fn is_sensitive_memory_key(key: str) -> bool {
+    heme.core.is_sensitive_key(key)
 }
 
-priv fn mem_contains_ci(haystack: str, needle: str) -> bool {
-    let hn = haystack.len()
-    let nn = needle.len()
-    if nn == 0u64 || nn > hn { return false }
-    let limit = hn - nn + 1u64
-    for start in 0u64..limit {
-        let matched = for j in 0u64..nn {
-            if ascii_lower_mem(haystack.byte(start + j)) != needle.byte(j) {
-                break false
-            }
-        } else { true }
-        if matched { return true }
+/// Makes room for a new tenant by dropping one whose entries have all expired, if one turns up
+/// within `EXPIRED_TENANT_SCAN` partitions of where the last scan stopped.
+///
+/// Each partition costs O(1) to check, and the limit keeps a caller who floods a full store with
+/// new tenant ids from buying a scan of every tenant with each request.
+priv fn drop_expired_tenant(mut store: MemoryStore, now_ns: u64) -> bool {
+    let n = store.tenants.len()
+    let checks = if n < EXPIRED_TENANT_SCAN { n } else { EXPIRED_TENANT_SCAN }
+    for _ in 0u64..checks {
+        let at = store.scan_from % n
+        store.scan_from = at + 1u64
+        let part = store.tenants.values_view()[at]
+        if part.permanent_count == 0u64 && heme.core.is_expired(now_ns, part.latest_expiry_ns) {
+            let dropped = part.entries.len()
+            let tenant_id = store.tenants.keys_view()[at].clone()
+            let _ = store.tenants.remove(tenant_id)
+            store.total_expirations = heme.core.saturating_add_u64(store.total_expirations, dropped)
+            return true
+        }
     }
     false
-}
-
-/// Returns `true` iff `key` matches a credential/secret identifier (rejected on plaintext `put`;
-/// must be stored via `put_redacted` / `put_redacted_from_ctx`).
-pub fn is_sensitive_memory_key(key: str) -> bool {
-    heme.plasma.is_sensitive_baggage_key(key)
-        || mem_contains_ci(key, "bearer")
-        || mem_contains_ci(key, "jwt")
 }
 
 priv fn store_insert_internal(
@@ -355,8 +435,8 @@ priv fn store_insert_internal(
 ) fails { MemoryError } {
     validate_tenant_id(tenant_id)?
     validate_memory_key(key)?
-    if !value.is_redacted() && is_sensitive_memory_key(key) {
-        fail MemoryError.InvalidKey
+    if !value.is_redacted() && !opts.allow_sensitive_key && is_sensitive_memory_key(key) {
+        fail MemoryError.SensitiveKey
     }
 
     let val_len = value.byte_len()
@@ -364,15 +444,16 @@ priv fn store_insert_internal(
     if entry_bytes > store.cfg.max_entry_bytes {
         fail MemoryError.EntryTooLarge { max: store.cfg.max_entry_bytes, actual: entry_bytes }
     }
-    let min_tokens = estimate_tokens_bytes(entry_bytes)
     let tokens = match opts.token_estimate {
-        .Some(t) => {
-            if t < min_tokens {
-                fail MemoryError.InvalidConfig
+        .Some(given) => {
+            let floor = heme.core.saturating_add_u64(val_len, MAX_BYTES_PER_TOKEN - 1u64) / MAX_BYTES_PER_TOKEN
+            let min = if floor == 0u64 { 1u64 } else { floor }
+            if given < min {
+                fail MemoryError.TokenEstimateTooLow { min, given }
             }
-            t
+            given
         }
-        .None => min_tokens
+        .None => estimate_tokens_bytes(entry_bytes)
     }
     if tokens > store.cfg.max_tokens_per_tenant {
         fail MemoryError.TokenBudgetExceeded { max: store.cfg.max_tokens_per_tenant, actual: tokens }
@@ -390,7 +471,7 @@ priv fn store_insert_internal(
     let part = match store.tenants.remove(tenant_id) {
         .Some(p) => p
         .None => {
-            if store.tenants.len() >= store.cfg.max_tenants {
+            if store.tenants.len() >= store.cfg.max_tenants && !drop_expired_tenant(mut store, now_ns) {
                 fail MemoryError.TenantLimitExceeded { max_tenants: store.cfg.max_tenants }
             }
             TenantPartition {
@@ -439,6 +520,9 @@ priv fn store_insert_internal(
 
 /// Inserts or overwrites a plaintext memory entry for `tenant_id`, deterministically evicting
 /// lower-priority / older entries within `tenant_id` according to `EvictionPolicy` if needed.
+///
+/// Under `LowestImportance`, fails `MemoryError.InsufficientImportance` rather than evict an
+/// entry more important than this one. A failed `put` evicts nothing that has not expired.
 pub fn MemoryStore.put(
     mut store: MemoryStore,
     tenant_id: str,

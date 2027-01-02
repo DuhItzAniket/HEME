@@ -1,18 +1,25 @@
-/// Pure, zero-capability, sans-I/O AI Agent Execution Loop (`run_agent_loop`) and closed-ADT
-/// model directives (`ModelDirective`, `TranscriptEntry`, `AgentStepResult`) for `heme.agent`.
+/// Pure, zero-capability, sans-I/O AI Agent Execution Loop (`run_agent_loop_durable` and its
+/// in-memory variants) and closed-ADT model directives (`ModelDirective`, `TranscriptEntry`,
+/// `AgentStepResult`) for `heme.agent`.
 ///
 /// Enforces on every turn without stored closures or `dyn Trait`:
 /// 1. Turn ceiling (`max_turns`) & repeated-call loop detector (`LoopDetected`).
-/// 2. Monotonic deadline (`heme.plasma` -> `DeadlineExceeded`).
+/// 2. Deadline before each model call, after it, and before each tool (`DeadlineExceeded`), as
+///    often as the supplied clock moves.
 /// 3. Token consumption (`heme.core.TokenBudget` -> `TokenBudgetExceeded`).
 /// 4. Tool input safety (`heme.neutrophil.validate_json_complexity` + `max_arg_bytes` -> `ToolInputUnsafe`).
 /// 5. Default-deny tenant-isolated authorization (`heme.immune.PolicyEngine` -> `ToolAuthDenied`).
 /// 6. Capability attenuation (`FsScope`, `NetScope` SSRF guard, `ToolBudget` `linear CapabilityLease` -> `ToolCapabilityDenied`).
-/// 7. Event-sourced replay & LIFO rollback (`heme.workflow.WorkflowRun` + `compensate_lifo`).
+/// 7. Event-sourced replay & LIFO rollback (`heme.workflow.WorkflowRun` + `compensate_durable`).
+///
+/// Every model directive is journaled before it is acted on and replayed from the journal on
+/// resume, so a resumed run never asks the model again about a decision it already made.
 namespace heme.agent
 
 /// Closed ADT emitted by the model callback (`next_directive`) on each turn.
-@derive(Eq, Show)
+///
+/// Its JSON form is part of the journal: changing a field breaks the resume of stored runs.
+@derive(Eq, Show, std.Json)
 pub enum ModelDirective {
     FinalAnswer {
         text: str
@@ -28,6 +35,19 @@ pub enum ModelDirective {
     }
 }
 
+/// Why a tool call the model asked for did not produce an output.
+@derive(Copy, Eq, Show)
+pub enum ToolFailureReason {
+    /// No tool of that name is registered.
+    UnknownTool
+    /// Missing call id, oversized arguments, or arguments that are not a safe JSON object.
+    InvalidArguments
+    /// Policy or scope refused the call (only with `AgentConfig.feed_back_denials`).
+    Denied
+    /// The handler ran and returned an error.
+    ExecutionFailed
+}
+
 /// Append-only structured transcript entry passed into subsequent model turns.
 @derive(Eq, Show)
 pub enum TranscriptEntry {
@@ -35,7 +55,20 @@ pub enum TranscriptEntry {
         turn: u64
         call_id: str
         tool_name: str
+        /// The arguments the model gave, needed to show it its own call again.
+        args_json: str
         output: str
+        replayed: bool
+    }
+    /// The call failed and the model may correct itself. Show `reason` and `class` to the model.
+    ToolFailed {
+        turn: u64
+        call_id: str
+        tool_name: str
+        /// The arguments as the model gave them: not necessarily JSON, or a safe size.
+        args_json: str
+        reason: ToolFailureReason
+        class: heme.core.ErrorClass
         replayed: bool
     }
     FinalResponse {
@@ -53,6 +86,15 @@ pub struct AgentConfig {
     pub token_budget_capacity: u64 = 16_384u64
     pub json_guard: heme.neutrophil.JsonGuardConfig = heme.neutrophil.JsonGuardConfig {}
     pub compensate_on_fatal: bool = true
+    /// Failed tool calls (unknown tool, bad arguments, handler errors) reported back to the model
+    /// over the whole run. The next one after that ends the run. `0` ends it on the first.
+    pub max_tool_errors: u64 = DEFAULT_MAX_TOOL_ERRORS
+    /// Also report authorization and scope denials back to the model, within `max_tool_errors`,
+    /// instead of ending the run. An exhausted `ToolBudget` always ends it.
+    pub feed_back_denials: bool = false
+    /// Immediate extra model calls in one turn when the model callback fails with a retryable
+    /// class. Backoff, if wanted, belongs in the callback.
+    pub max_model_retries: u64 = 0u64
 }
 
 /// Validates `cfg`, rejecting zero/oversized turn/loop/token limits or invalid `json_guard`.
@@ -64,6 +106,8 @@ pub fn AgentConfig.validate(cfg: AgentConfig) fails { AgentError } {
         || cfg.max_calls_per_tool == 0u64
         || cfg.max_calls_per_tool > MAX_TURNS_CEILING
         || cfg.token_budget_capacity == 0u64
+        || cfg.max_tool_errors > MAX_TURNS_CEILING
+        || cfg.max_model_retries > MAX_MODEL_RETRIES_CEILING
     {
         fail AgentError.InvalidConfig
     }
@@ -136,6 +180,8 @@ pub struct AgentStepResult {
     pub turns_executed: u64
     pub tool_calls_executed: u64
     pub tool_calls_replayed: u64
+    /// Failed tool calls that were reported back to the model.
+    pub tool_errors: u64
     pub tokens_spent: u64
     pub tokens_remaining: u64
     pub transcript: Vec<TranscriptEntry>
@@ -153,7 +199,9 @@ pub fn start_agent_workflow_aimd(
     try {
         runner.start_with_aimd(mut limiter, workflow_id, started_at_ns)?
     } catch {
-        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.AdmissionRejected { cause } => {
+            fail AgentError.AdmissionRejected { class: heme.core.ClassifyError.error_class(cause) }
+        }
         heme.workflow.WorkflowError.InvalidConfig
         | heme.workflow.WorkflowError.InvalidWorkflowId
         | heme.workflow.WorkflowError.InvalidStepName
@@ -164,6 +212,9 @@ pub fn start_agent_workflow_aimd(
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
     }
 }
@@ -181,7 +232,9 @@ pub fn start_agent_workflow_quota(
     try {
         runner.start_with_quota(mut governor, tenant_id, cost, workflow_id, started_at_ns)?
     } catch {
-        heme.workflow.WorkflowError.AdmissionRejected => fail AgentError.ToolCapabilityDenied
+        heme.workflow.WorkflowError.AdmissionRejected { cause } => {
+            fail AgentError.AdmissionRejected { class: heme.core.ClassifyError.error_class(cause) }
+        }
         heme.workflow.WorkflowError.InvalidConfig
         | heme.workflow.WorkflowError.InvalidWorkflowId
         | heme.workflow.WorkflowError.InvalidStepName
@@ -192,6 +245,9 @@ pub fn start_agent_workflow_quota(
         | heme.workflow.WorkflowError.StepFailed
         | heme.workflow.WorkflowError.CompensationFailed
         | heme.workflow.WorkflowError.JournalCorrupt
+        | heme.workflow.WorkflowError.JournalConflict { .. }
+        | heme.workflow.WorkflowError.JournalUnavailable { .. }
+        | heme.workflow.WorkflowError.JournalFull { .. }
         | heme.workflow.WorkflowError.WorkflowAlreadyTerminal => fail AgentError.InvalidConfig
     }
 }
@@ -209,32 +265,130 @@ priv fn is_step_compensatable(tools: ToolRegistry, step_name: str) -> bool {
     }
 }
 
-priv fn make_step_name(call_id: str, tool_name: str) -> str fails { AgentError } {
-    if call_id.len() == 0u64 {
-        fail AgentError.ToolInputUnsafe
+/// Journal name of the directive the model gave on `turn`.
+priv fn directive_name(turn: u64) -> str {
+    "model:t$turn"
+}
+
+/// Journal name of the tool call made on `turn`. Depends only on the turn and the tool, never on
+/// the provider's `call_id`, which differs every time a model is asked.
+priv fn tool_step_name(tool_name: str, turn: u64) -> str {
+    "$tool_name:t$turn"
+}
+
+/// Journal name for a call on `turn` that was refused before any handler ran. Tool names start
+/// with a letter, so no tool's step can have this name.
+priv fn rejected_step_name(turn: u64) -> str {
+    "_rejected:t$turn"
+}
+
+priv fn map_workflow_error(err: heme.workflow.WorkflowError) -> AgentError {
+    match err {
+        .DeadlineExceeded { .. } => .DeadlineExceeded
+        .NonDeterminismDetected { seq } => .ReplayDiverged { seq }
+        .StepFailed { class, .. } => .ToolExecutionFailed { class }
+        .StepLimitExceeded { max_steps } => .WorkflowStepLimit { max_steps }
+        .WorkflowAlreadyTerminal { status } => .WorkflowNotRunnable { status }
+        .JournalCorrupt { .. } | .JournalConflict { .. } | .JournalUnavailable { .. } | .JournalFull { .. } => {
+            .JournalFailed { class: heme.core.ClassifyError.error_class(err) }
+        }
+        .CompensationFailed { .. } => .JournalFailed { class: heme.core.ClassifyError.error_class(err) }
+        .AdmissionRejected { .. } => .AdmissionRejected { class: heme.core.ClassifyError.error_class(err) }
+        .InvalidConfig | .InvalidWorkflowId | .InvalidStepName | .DuplicateStepName => .InvalidConfig
     }
-    let raw = std.text.concat(tool_name, std.text.concat(":", call_id))
-    let valid = try {
-        heme.workflow.validate_step_name(raw)?
-        true
+}
+
+/// `true` iff `err` says the run and its journal disagree, or the journal cannot be written.
+/// Rolling back on such an error could undo work that is still valid, or undo it unrecorded.
+priv fn forbids_compensation(err: AgentError) -> bool {
+    match err {
+        .ReplayDiverged { .. } | .JournalFailed { .. } | .WorkflowNotRunnable { .. } => true
+        .InvalidConfig | .AdmissionRejected { .. } | .MaxTurnsExceeded { .. } | .TokenBudgetExceeded { .. } | .DeadlineExceeded
+        | .ToolNotRegistered | .ToolAuthDenied | .ToolInputUnsafe | .ToolCapabilityDenied
+        | .ToolExecutionFailed { .. } | .ModelFailed { .. } | .DirectiveTooLarge { .. }
+        | .WorkflowStepLimit { .. } | .CompensatedAfterFailure { .. } | .CompensationFailed { .. }
+        | .LoopDetected { .. } => false
+    }
+}
+
+/// How to tell the model about a call refused with `err`, or `.None` if the run must end.
+priv fn rejection_reason(err: AgentError, feed_back_denials: bool) -> Option<ToolFailureReason> {
+    match err {
+        .ToolNotRegistered => .Some(.UnknownTool)
+        .ToolInputUnsafe => .Some(.InvalidArguments)
+        .ToolAuthDenied | .ToolCapabilityDenied => if feed_back_denials { .Some(.Denied) } else { .None }
+        _ => .None
+    }
+}
+
+/// Inverse of `rejection_reason` for a refusal read back from the journal by its class.
+priv fn rejection_reason_of_class(class: heme.core.ErrorClass) -> ToolFailureReason {
+    match class {
+        .NotFound => .UnknownTool
+        .Forbidden => .Denied
+        _ => .InvalidArguments
+    }
+}
+
+/// The directive recorded for `turn`, or `.None` if this turn has not happened yet.
+priv fn replay_directive(
+    mut run: heme.workflow.WorkflowRun,
+    turn: u64,
+) -> Option<ModelDirective> fails { AgentError } {
+    let recorded = match try run.replay_value(directive_name(turn)) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => return .None
+        .Err(err) => fail map_workflow_error(err)
+    }
+    try {
+        .Some(std.json.decode<ModelDirective>(recorded)?)
     } catch {
-        heme.workflow.WorkflowError.InvalidStepName
-        | heme.workflow.WorkflowError.InvalidConfig
-        | heme.workflow.WorkflowError.InvalidWorkflowId
-        | heme.workflow.WorkflowError.DuplicateStepName
-        | heme.workflow.WorkflowError.StepLimitExceeded { .. }
-        | heme.workflow.WorkflowError.DeadlineExceeded
-        | heme.workflow.WorkflowError.NonDeterminismDetected
-        | heme.workflow.WorkflowError.StepFailed
-        | heme.workflow.WorkflowError.CompensationFailed
-        | heme.workflow.WorkflowError.JournalCorrupt
-        | heme.workflow.WorkflowError.WorkflowAlreadyTerminal
-        | heme.workflow.WorkflowError.AdmissionRejected => false
+        std.json.Bad { .. } => fail AgentError.JournalFailed { class: .Internal }
     }
-    if !valid {
-        fail AgentError.ToolInputUnsafe
+}
+
+/// Journals and commits the directive given on `turn`. Must succeed before it is acted on.
+priv fn record_directive(
+    mut run: heme.workflow.WorkflowRun,
+    turn: u64,
+    directive: ModelDirective,
+) needs { heme.workflow.JournalWriter } fails { AgentError } {
+    let encoded = std.json.encode<ModelDirective>(directive)
+    if encoded.len() > heme.workflow.MAX_RECORDED_VALUE_BYTES {
+        fail AgentError.DirectiveTooLarge {
+            bytes: encoded.len(),
+            max_bytes: heme.workflow.MAX_RECORDED_VALUE_BYTES,
+        }
     }
-    raw
+    match try run.append_value(directive_name(turn), encoded) {
+        .Ok(_) => ()
+        .Err(err) => fail map_workflow_error(err)
+    }
+    match try run.commit() {
+        .Ok(_) => ()
+        .Err(err) => fail map_workflow_error(err)
+    }
+}
+
+/// Journals that the call on `turn` was refused with `err` and reported back to the model.
+priv fn record_rejection(
+    mut run: heme.workflow.WorkflowRun,
+    turn: u64,
+    now_ns: u64,
+    err: AgentError,
+) needs { heme.workflow.JournalWriter } fails { AgentError } {
+    let opts = heme.workflow.StepOptions { recoverable: true }
+    let res = heme.workflow.execute_step_durable(
+        mut run,
+        rejected_step_name(turn),
+        now_ns,
+        opts,
+        |_at| Result<str, AgentError>.Err(err),
+    )
+    match res {
+        .Ok(_) | .Err(.StepFailed { .. }) => ()
+        .Err(wf_err) => fail map_workflow_error(wf_err)
+    }
 }
 
 priv const MAX_I64_TIMESTAMP: u64 = 9_223_372_036_854_775_807u64
@@ -310,27 +464,16 @@ priv fn canonicalize_json_for_sig(args_json: str) -> str {
     }
 }
 
-priv fn make_call_signature(tool_name: str, args_json: str) -> str {
-    let canon = canonicalize_json_for_sig(args_json)
-    std.text.concat(tool_name, std.text.concat("\x1F", canon))
-}
-
 /// Verified, attenuated filesystem and network capability witnesses minted by
 /// `check_tool_preconditions_witnessed` and passed directly to witnessed handlers (`SEC-10`).
+///
+/// The loop checks only the text of a path, because a library with `caps: []` has no disk. A handler
+/// opens `safe_path` with `heme.capabilities_fs.read_text_verified`, or calls
+/// `heme.capabilities_fs.verify_on_disk` right before it opens the file itself, so that a symlink
+/// cannot redirect it.
 pub struct ToolExecutionWitness {
     pub safe_path: Option<heme.capabilities.SafePath>
     pub safe_target: Option<heme.capabilities.SafeTarget>
-}
-
-priv fn check_deadline(deadline_ns: Option<u64>, now_ns: u64) fails { AgentError } {
-    match deadline_ns {
-        .Some(dl) => {
-            if heme.core.is_expired(now_ns, dl) {
-                fail AgentError.DeadlineExceeded
-            }
-        }
-        .None => ()
-    }
 }
 
 priv fn spend_tokens(mut budget: heme.core.TokenBudget, tokens_used: u64) fails { AgentError } {
@@ -340,9 +483,116 @@ priv fn spend_tokens(mut budget: heme.core.TokenBudget, tokens_used: u64) fails 
     }
 }
 
+/// Validates the call the model asked for: a call id, a registered tool, and everything
+/// `check_tool_preconditions_witnessed` checks.
+priv fn admit_tool_call(
+    cfg: AgentConfig,
+    tools: ToolRegistry,
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    call_id: str,
+    tool_name: str,
+    args_json: str,
+    target_path: Option<str>,
+    target_url: Option<str>,
+) -> ToolExecutionWitness fails { AgentError } {
+    let spec = match tools.get_view(tool_name) {
+        .Some(v) => v
+        .None => fail AgentError.ToolNotRegistered
+    }
+    if call_id.len() == 0u64 {
+        fail AgentError.ToolInputUnsafe
+    }
+    check_tool_preconditions_witnessed(
+        spec,
+        args_json,
+        target_path,
+        target_url,
+        cfg.json_guard,
+        policy,
+        sandbox,
+    )?
+}
+
+/// Reserves budget for one live tool call (`SEC-09`: `now_ns` is clamped to `i64`; `SEC-13`: at
+/// least the tool's declared cost is reserved, however short the arguments are).
+priv fn acquire_tool_lease(
+    tools: ToolRegistry,
+    sandbox: AgentSandbox,
+    turn: u64,
+    tool_name: str,
+    args_json: str,
+    now_ns: u64,
+) -> heme.capabilities.CapabilityLease fails { AgentError } {
+    let declared = match tools.get_view(tool_name) {
+        .Some(spec) => spec.estimated_cost_units
+        .None => fail AgentError.ToolNotRegistered
+    }
+    let reserve = if args_json.len() >= declared { args_json.len() } else { declared }
+    match try sandbox.tool_budget.acquire_lease(turn, reserve, clamp_u64_to_i64(now_ns)) {
+        .Ok(lease) => lease
+        .Err(_) => fail AgentError.ToolCapabilityDenied
+    }
+}
+
+/// Everything a tool handler receives from `run_agent_loop_durable`.
+pub struct ToolInvocation {
+    pub turn: u64
+    pub call_id: str
+    pub tool_name: str
+    pub args_json: str
+    /// Checked `SafePath` / `SafeTarget`. Use these, not paths or URLs found in `args_json`.
+    pub witness: ToolExecutionWitness
+    /// Same value every time this call is attempted, in any process. Send it to the dependency
+    /// so that a repeat after a crash has no second effect.
+    pub idempotency_key: str
+    /// Above `1`, an earlier attempt may already have had its effect.
+    pub attempt: u64
+}
+
+/// Authorizes `spec.action` on the file `rel_path`, whose policy resource is `resource`.
+priv fn authorize_file(
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    spec: ToolSpec,
+    fs: heme.capabilities.FsScope,
+    rel_path: str,
+    resource: str,
+) -> heme.capabilities.SafePath fails { AgentError } {
+    try {
+        let req = heme.immune.AuthzRequest.new(
+            sandbox.principal.clone(),
+            sandbox.roles.clone(),
+            spec.action,
+            resource,
+            sandbox.target_tenant.clone(),
+        )?
+        let (_, safe_path) = if spec.fs_write {
+            heme.immune.authorize_fs_write(policy, req, fs, rel_path)?
+        } else {
+            heme.immune.authorize_fs_read(policy, req, fs, rel_path)?
+        }
+        safe_path
+    } catch {
+        heme.immune.ImmuneError.InvalidConfig { .. }
+        | heme.immune.ImmuneError.InvalidPolicy { .. }
+        | heme.immune.ImmuneError.RuleLimitExceeded { .. }
+        | heme.immune.ImmuneError.RoleLimitExceeded { .. }
+        | heme.immune.ImmuneError.AccessDenied { .. }
+        | heme.immune.ImmuneError.TenantMismatch { .. }
+        | heme.immune.ImmuneError.PrincipalMissing
+        | heme.immune.ImmuneError.ResourceInvalid { .. } => fail AgentError.ToolAuthDenied
+        _ => fail AgentError.ToolCapabilityDenied
+    }
+}
+
 /// Validates a tool invocation's arguments (strict JSON object with zero duplicate keys, valid
 /// UTF-8, valid UTF-16 surrogates, and bounded complexity), authorization policy, and attenuated
 /// filesystem/network scopes fail-closed, returning the minted `ToolExecutionWitness` (`SEC-10`).
+///
+/// A call that names a file needs two permissions for `spec.action`: on `spec.resource`, and on the
+/// file itself. The resource of the file is its path below the root the `FsScope` was constructed
+/// with (`SafePath.policy_relative`).
 pub fn check_tool_preconditions_witnessed(
     spec: ToolSpec,
     args_json: str,
@@ -446,7 +696,7 @@ pub fn check_tool_preconditions_witnessed(
             | heme.capabilities.CapError.InvalidConfig { .. } => .None
         }
         match resolved {
-            .Some(sp) => .Some(sp)
+            .Some(sp) => .Some(authorize_file(policy, sandbox, spec, fs, rel_path, sp.policy_relative())?)
             .None => fail AgentError.ToolCapabilityDenied
         }
     } else {
@@ -493,7 +743,10 @@ pub fn check_tool_preconditions_witnessed(
             | heme.capabilities.CapError.InvalidConfig { .. } => .None
         }
         match resolved {
-            .Some(st) => .Some(st)
+            .Some(st) => {
+                authorize_host(policy, sandbox, spec, net, raw_url)?
+                .Some(st)
+            }
             .None => fail AgentError.ToolCapabilityDenied
         }
     } else {
@@ -501,6 +754,29 @@ pub fn check_tool_preconditions_witnessed(
     }
 
     ToolExecutionWitness { safe_path, safe_target }
+}
+
+/// Applies `Deny` rules for the host of `raw_url` to the tool's own action. The `NetScope` is the
+/// allowlist, so no `Allow` for the host is needed.
+priv fn authorize_host(
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    spec: ToolSpec,
+    net: heme.capabilities.NetScope,
+    raw_url: str,
+) fails { AgentError } {
+    try {
+        let req = heme.immune.AuthzRequest.new(
+            sandbox.principal.clone(),
+            sandbox.roles.clone(),
+            spec.action,
+            spec.resource,
+            sandbox.target_tenant.clone(),
+        )?
+        let _ = heme.immune.authorize_net_url(policy, req, net, raw_url)?
+    } catch {
+        _ => fail AgentError.ToolAuthDenied
+    }
 }
 
 /// Validates a tool invocation's arguments, authorization policy, and attenuated filesystem/network
@@ -525,16 +801,130 @@ pub fn check_tool_preconditions(
     )?
 }
 
-/// Witnessed, per-turn-clocked capability-sandboxed AI agent execution loop (`SEC-09`, `SEC-10`,
-/// `SEC-13`, `SEC-18`, `BB-15`).
+/// Asks the model for the directive of a turn that has not happened yet, and journals it.
 ///
-/// Samples `clock_now_ns()` on EVERY turn for live deadline and `ToolBudget` enforcement, passes
-/// the verified `ToolExecutionWitness` (`SafePath` / `SafeTarget`) directly into `exec_tool`,
-/// canonicalizes JSON arguments for loop detection + enforces `max_calls_per_tool`, enforces
-/// byte-derived minimum token floors, preserves non-retryable `ErrorClass` across compensation,
-/// and surfaces rollback failures explicitly as `AgentError.CompensationFailed`.
-@inline
-pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
+/// The clock is read into `now_ns` before every call and again after the answer, because the model may take
+/// minutes and nothing it asked for may start late. A directive that arrives past the deadline is
+/// not recorded.
+priv fn ask_model<ME: heme.core.ClassifyError>(
+    cfg: AgentConfig,
+    deadline_ns: Option<u64>,
+    mut run: heme.workflow.WorkflowRun,
+    turn: u64,
+    transcript: [TranscriptEntry],
+    mut now_ns: u64,
+    clock_now_ns: () -> u64,
+    next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>,
+) -> Result<ModelDirective, AgentError> needs { heme.workflow.JournalWriter } {
+    let calls = 0u64
+    while true {
+        now_ns = clock_now_ns()
+        if is_past(deadline_ns, now_ns) {
+            return .Err(.DeadlineExceeded)
+        }
+        calls = calls + 1u64
+        match next_directive(turn, transcript) {
+            .Ok(directive) => {
+                now_ns = clock_now_ns()
+                if is_past(deadline_ns, now_ns) {
+                    return .Err(.DeadlineExceeded)
+                }
+                return match try record_directive(mut run, turn, directive) {
+                    .Ok(_) => .Ok(directive)
+                    .Err(err) => .Err(err)
+                }
+            }
+            .Err(model_err) => {
+                let class = heme.core.ClassifyError.error_class(model_err)
+                if !class.is_retryable() || calls > cfg.max_model_retries {
+                    return .Err(.ModelFailed { class })
+                }
+            }
+        }
+    }
+    .Err(.ModelFailed { class: .Internal })
+}
+
+/// Ends a tool output that was cut because the `ToolBudget` ran out. The rest of the output is gone,
+/// but the call took effect.
+pub const TRUNCATED_OUTPUT_MARKER: str = "[truncated: tool byte budget used up]"
+
+/// The first `granted` bytes of `out`, or fewer to end on a character, and the marker. The result
+/// stays within `max_output_bytes`, which the workflow would otherwise fail the step for.
+priv fn truncate_output(out: str, granted: u64, max_output_bytes: u64) -> str {
+    let room = heme.core.saturating_sub_u64(max_output_bytes, TRUNCATED_OUTPUT_MARKER.len())
+    let kept = out[0u64..out.floor_char_boundary(if granted < room { granted } else { room })]
+    std.text.concat(kept, TRUNCATED_OUTPUT_MARKER)
+}
+
+/// Runs or replays one tool call as a durable workflow step. If the handler ran, `used` is left with
+/// the bytes of its arguments and real output.
+///
+/// The output is charged and, if the budget cannot cover it, cut before it is journaled. What the
+/// model sees, what a resume replays and what a compensator gets are therefore the same text.
+priv fn run_tool_step<TE: heme.core.ClassifyError>(
+    mut run: heme.workflow.WorkflowRun,
+    step_name: str,
+    now_ns: u64,
+    opts: heme.workflow.StepOptions,
+    mut invocation: ToolInvocation,
+    budget: heme.capabilities.ToolBudget,
+    reserved_bytes: u64,
+    mut used: Option<u64>,
+    exec_tool: (ToolInvocation) -> Result<str, TE>,
+) -> Result<str, heme.workflow.WorkflowError> needs { heme.workflow.JournalWriter } {
+    let max_output_bytes = run.config().max_output_bytes
+    heme.workflow.execute_step_durable(mut run, step_name, now_ns, opts, |at| {
+        invocation.idempotency_key = at.idempotency_key.clone()
+        invocation.attempt = at.attempt
+        let arg_bytes = invocation.args_json.len()
+        match exec_tool(invocation) {
+            .Ok(out) => {
+                let total = heme.core.saturating_add_u64(arg_bytes, out.len())
+                used = .Some(total)
+                let overrun = heme.core.saturating_sub_u64(total, reserved_bytes)
+                let uncovered = overrun - budget.charge_overrun(overrun)
+                if uncovered > 0u64 {
+                    Result<str, TE>.Ok(truncate_output(out, out.len() - uncovered, max_output_bytes))
+                } else {
+                    Result<str, TE>.Ok(out)
+                }
+            }
+            .Err(err) => {
+                used = .Some(arg_bytes)
+                Result<str, TE>.Err(err)
+            }
+        }
+    })
+}
+
+/// Crash-safe, capability-sandboxed AI agent execution loop.
+///
+/// Each turn commits, in this order, before anything depends on it: the model's directive, the
+/// start of the tool call, and the tool's outcome. A run resumed from its journal replays those
+/// instead of calling the model or the tools again, whatever `call_id`s the provider would use.
+///
+/// Tools run at least once. If the process dies after a tool's effect but before its outcome is
+/// committed, the handler is called again with the same `idempotency_key` and a higher `attempt`.
+///
+/// `clock_now_ns` is read before and after every live model call, so a tool never starts on a
+/// clock reading from before the model answered. Replayed turns are not subject to the deadline.
+///
+/// Every live call that reaches its handler spends one call and its real argument and output bytes
+/// of `sandbox.tool_budget`. Output the budget cannot cover is cut, ends with
+/// `TRUNCATED_OUTPUT_MARKER`, and is journaled that way; the next tool call then ends the run.
+///
+/// A fatal error rolls back committed `compensatable` tools (`compensate_on_fatal`), except when
+/// the run and its journal disagree (`ReplayDiverged`) or the journal cannot be written
+/// (`JournalFailed`): those are returned as they are, with nothing undone. Nor does a model callback
+/// that fails with class `.Cancelled` roll back a run with a durable journal: open it again to
+/// continue, or undo it with `heme.workflow.compensate_durable`. A run resumed in the
+/// middle of a rollback continues the rollback. A tool still in doubt when the run is given up is
+/// not undone, and the workflow ends `PartiallyCompensated`.
+///
+/// Called again on the same `workflow_run`, the loop first replays what that run has recorded, as
+/// it would after a resume. One workflow therefore holds one agent loop.
+pub fn run_agent_loop_durable<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
     cfg: AgentConfig,
     tools: ToolRegistry,
     policy: heme.immune.PolicyEngine,
@@ -542,43 +932,16 @@ pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.Class
     mut workflow_run: heme.workflow.WorkflowRun,
     clock_now_ns: () -> u64,
     next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>,
-    exec_tool: (str, str, ToolExecutionWitness) -> Result<str, TE>,
-    compensate_tool: (str, str) -> Result<(), TE>,
-) -> Result<AgentStepResult, AgentError> {
-    let cfg_ok = try {
-        cfg.validate()?
-        true
-    } catch {
-        AgentError.InvalidConfig
-        | AgentError.MaxTurnsExceeded { .. }
-        | AgentError.TokenBudgetExceeded { .. }
-        | AgentError.DeadlineExceeded
-        | AgentError.ToolNotRegistered
-        | AgentError.ToolAuthDenied
-        | AgentError.ToolInputUnsafe
-        | AgentError.ToolCapabilityDenied
-        | AgentError.ToolExecutionFailed
-        | AgentError.ModelFailed
-        | AgentError.CompensatedAfterFailure { .. }
-        | AgentError.CompensationFailed { .. }
-        | AgentError.LoopDetected { .. } => false
+    exec_tool: (ToolInvocation) -> Result<str, TE>,
+    compensate_tool: (heme.workflow.CompensationStep) -> Result<(), TE>,
+) -> Result<AgentStepResult, AgentError> needs { heme.workflow.JournalWriter } {
+    match try cfg.validate() {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.InvalidConfig)
     }
-    if !cfg_ok {
-        return .Err(.InvalidConfig)
-    }
-
-    let token_budget = try {
-        heme.core.TokenBudget.new(cfg.token_budget_capacity)?
-    } catch {
-        heme.core.CoreError.Empty
-        | heme.core.CoreError.TooLong { .. }
-        | heme.core.CoreError.InvalidChar { .. }
-        | heme.core.CoreError.ZeroLimit
-        | heme.core.CoreError.InvalidBounds
-        | heme.core.CoreError.Overflow
-        | heme.core.CoreError.LimitExceeded { .. }
-        | heme.core.CoreError.BudgetExhausted { .. }
-        | heme.core.CoreError.InvalidRatio { .. } => return .Err(.InvalidConfig)
+    let token_budget = match try heme.core.TokenBudget.new(cfg.token_budget_capacity) {
+        .Ok(b) => b
+        .Err(_) => return .Err(.InvalidConfig)
     }
 
     let call_counts: std.SecureMap<str, u64> = heme.core.secure_map_with_key<str, u64>(sandbox.sip_key)
@@ -586,201 +949,159 @@ pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.Class
     let transcript: Vec<TranscriptEntry> = Vec.new()
     let tool_calls_executed = 0u64
     let tool_calls_replayed = 0u64
+    let tool_errors = 0u64
     let turns_executed = 0u64
-    let last_now_ns = 0u64
-    let fatal_err: Option<AgentError> = .None
-    let final_answer_opt: Option<str> = .None
+    let now_ns = 0u64
+    let final_answer: Option<str> = .None
+    // A run resumed part-way through a rollback has no turns left, only steps to undo.
+    let fatal_err: Option<AgentError> = if workflow_run.needs_compensation() {
+        .Some(.ToolExecutionFailed { class: workflow_run.compensation_cause() ?? .Internal })
+    } else {
+        .None
+    }
+    let turn_limit = if fatal_err is .Some(_) { 0u64 } else { cfg.max_turns }
+    let _ = workflow_run.rewind_to_value(directive_name(0u64))
 
-    for turn in 0u64..cfg.max_turns {
-        // Single call site for `@inline` closure `clock_now_ns` (sampled fresh on EVERY turn, SEC-09).
-        let turn_now_ns = clock_now_ns()
-        last_now_ns = turn_now_ns
-        let dl_ok = try {
-            check_deadline(sandbox.deadline_ns, turn_now_ns)?
-            true
-        } catch {
-            AgentError.DeadlineExceeded => false
-            AgentError.InvalidConfig
-            | AgentError.MaxTurnsExceeded { .. }
-            | AgentError.TokenBudgetExceeded { .. }
-            | AgentError.ToolNotRegistered
-            | AgentError.ToolAuthDenied
-            | AgentError.ToolInputUnsafe
-            | AgentError.ToolCapabilityDenied
-            | AgentError.ToolExecutionFailed
-            | AgentError.ModelFailed
-            | AgentError.CompensatedAfterFailure { .. }
-            | AgentError.CompensationFailed { .. }
-            | AgentError.LoopDetected { .. } => false
-        }
-        if !dl_ok {
-            fatal_err = .Some(.DeadlineExceeded)
-            break
-        }
-
-        turns_executed = turn + 1u64
-        let directive = match next_directive(turn, transcript.view_of()) {
-            .Ok(d) => d
-            .Err(_) => {
-                fatal_err = .Some(.ModelFailed)
+    for turn in 0u64..turn_limit {
+        let recorded = match try replay_directive(mut workflow_run, turn) {
+            .Ok(r) => r
+            .Err(err) => {
+                fatal_err = .Some(err)
                 break
             }
         }
+        let directive_replayed = recorded is .Some(_)
+        let obtained: Result<ModelDirective, AgentError> = match move recorded {
+            .Some(d) => .Ok(d)
+            .None => ask_model(
+                cfg,
+                sandbox.deadline_ns,
+                mut workflow_run,
+                turn,
+                transcript.view_of(),
+                mut now_ns,
+                || clock_now_ns(),
+                |t, tr| next_directive(t, tr),
+            )
+        }
+        let directive = match move obtained {
+            .Ok(d) => d
+            .Err(err) => {
+                fatal_err = .Some(err)
+                break
+            }
+        }
+        turns_executed = turn + 1u64
 
         match directive {
             .FinalAnswer { text, tokens_used } => {
-                let billed_tokens = effective_tokens(tokens_used, text.len())
-                let tok_res: Result<(), AgentError> = try {
-                    spend_tokens(mut token_budget, billed_tokens)?
-                    .Ok(())
-                } catch {
-                    AgentError.TokenBudgetExceeded { requested, remaining } => {
-                        .Err(.TokenBudgetExceeded { requested, remaining })
-                    }
-                    AgentError.InvalidConfig
-                    | AgentError.MaxTurnsExceeded { .. }
-                    | AgentError.DeadlineExceeded
-                    | AgentError.ToolNotRegistered
-                    | AgentError.ToolAuthDenied
-                    | AgentError.ToolInputUnsafe
-                    | AgentError.ToolCapabilityDenied
-                    | AgentError.ToolExecutionFailed
-                    | AgentError.ModelFailed
-                    | AgentError.CompensatedAfterFailure { .. }
-                    | AgentError.CompensationFailed { .. }
-                    | AgentError.LoopDetected { .. } => .Err(.InvalidConfig)
-                }
-                match tok_res {
-                    .Err(e) => {
-                        fatal_err = .Some(e)
+                match try spend_tokens(mut token_budget, effective_tokens(tokens_used, text.len())) {
+                    .Ok(_) => ()
+                    .Err(err) => {
+                        fatal_err = .Some(err)
                         break
                     }
+                }
+                if directive_replayed && !workflow_run.status().is_terminal() {
+                    now_ns = clock_now_ns()
+                }
+                // The answer only counts once the workflow has accepted it as its end.
+                match try workflow_run.complete_durable(now_ns) {
                     .Ok(_) => ()
+                    .Err(err) => {
+                        fatal_err = .Some(map_workflow_error(err))
+                        break
+                    }
                 }
                 transcript.push(.FinalResponse { turn, text: text.clone() })
-                let _ = try {
-                    workflow_run.complete(turn_now_ns)?
-                    true
-                } catch {
-                    heme.workflow.WorkflowError.WorkflowAlreadyTerminal
-                    | heme.workflow.WorkflowError.InvalidConfig
-                    | heme.workflow.WorkflowError.InvalidWorkflowId
-                    | heme.workflow.WorkflowError.InvalidStepName
-                    | heme.workflow.WorkflowError.DuplicateStepName
-                    | heme.workflow.WorkflowError.StepLimitExceeded { .. }
-                    | heme.workflow.WorkflowError.DeadlineExceeded
-                    | heme.workflow.WorkflowError.NonDeterminismDetected
-                    | heme.workflow.WorkflowError.StepFailed
-                    | heme.workflow.WorkflowError.CompensationFailed
-                    | heme.workflow.WorkflowError.JournalCorrupt
-                    | heme.workflow.WorkflowError.AdmissionRejected => false
-                }
-                final_answer_opt = .Some(text)
+                final_answer = .Some(text)
                 break
             }
 
             .InvokeTool { call_id, tool_name, args_json, target_path, target_url, tokens_used } => {
-                let billed_tokens = effective_tokens(tokens_used, args_json.len())
-                let tok_res: Result<(), AgentError> = try {
-                    spend_tokens(mut token_budget, billed_tokens)?
-                    .Ok(())
-                } catch {
-                    AgentError.TokenBudgetExceeded { requested, remaining } => {
-                        .Err(.TokenBudgetExceeded { requested, remaining })
-                    }
-                    AgentError.InvalidConfig
-                    | AgentError.MaxTurnsExceeded { .. }
-                    | AgentError.DeadlineExceeded
-                    | AgentError.ToolNotRegistered
-                    | AgentError.ToolAuthDenied
-                    | AgentError.ToolInputUnsafe
-                    | AgentError.ToolCapabilityDenied
-                    | AgentError.ToolExecutionFailed
-                    | AgentError.ModelFailed
-                    | AgentError.CompensatedAfterFailure { .. }
-                    | AgentError.CompensationFailed { .. }
-                    | AgentError.LoopDetected { .. } => .Err(.InvalidConfig)
-                }
-                match tok_res {
-                    .Err(e) => {
-                        fatal_err = .Some(e)
-                        break
-                    }
+                match try spend_tokens(mut token_budget, effective_tokens(tokens_used, args_json.len())) {
                     .Ok(_) => ()
-                }
-
-                // Tool registry lookup (O(1) fail closed on unregistered tool)
-                let spec = match tools.get_view(tool_name) {
-                    .Some(v) => v.clone()
-                    .None => {
-                        fatal_err = .Some(.ToolNotRegistered)
+                    .Err(err) => {
+                        fatal_err = .Some(err)
                         break
                     }
                 }
 
-                let step_name_res: Result<str, AgentError> = try {
-                    .Ok(make_step_name(call_id, tool_name)?)
-                } catch {
-                    AgentError.ToolInputUnsafe => .Err(.ToolInputUnsafe)
-                    AgentError.InvalidConfig
-                    | AgentError.MaxTurnsExceeded { .. }
-                    | AgentError.TokenBudgetExceeded { .. }
-                    | AgentError.DeadlineExceeded
-                    | AgentError.ToolNotRegistered
-                    | AgentError.ToolAuthDenied
-                    | AgentError.ToolCapabilityDenied
-                    | AgentError.ToolExecutionFailed
-                    | AgentError.ModelFailed
-                    | AgentError.CompensatedAfterFailure { .. }
-                    | AgentError.CompensationFailed { .. }
-                    | AgentError.LoopDetected { .. } => .Err(.ToolInputUnsafe)
-                }
-                let step_name = match step_name_res {
-                    .Ok(s) => s
-                    .Err(e) => {
-                        fatal_err = .Some(e)
-                        break
-                    }
-                }
+                let step_name = tool_step_name(tool_name, turn)
+                let outcome_replayed = workflow_run.has_recorded_outcome(step_name)
 
-                // Validate JSON object / no-dup-keys, policy AuthZ, FsScope, and NetScope BEFORE
-                // canonicalization, leasing, or execution, capturing minted `ToolExecutionWitness` (`SEC-10`).
-                let pre_res: Result<ToolExecutionWitness, AgentError> = try {
-                    .Ok(check_tool_preconditions_witnessed(
-                        spec.clone(),
+                if workflow_run.has_recorded_outcome(rejected_step_name(turn)) {
+                    let class = match try replay_rejection(mut workflow_run, turn) {
+                        .Ok(c) => c
+                        .Err(err) => {
+                            fatal_err = .Some(err)
+                            break
+                        }
+                    }
+                    tool_errors = tool_errors + 1u64
+                    transcript.push(.ToolFailed {
+                        turn,
+                        call_id,
+                        tool_name,
                         args_json,
-                        target_path,
-                        target_url,
-                        cfg.json_guard,
-                        policy,
-                        sandbox,
-                    )?)
-                } catch {
-                    AgentError.ToolInputUnsafe => .Err(.ToolInputUnsafe)
-                    AgentError.ToolAuthDenied => .Err(.ToolAuthDenied)
-                    AgentError.ToolCapabilityDenied => .Err(.ToolCapabilityDenied)
-                    AgentError.InvalidConfig
-                    | AgentError.MaxTurnsExceeded { .. }
-                    | AgentError.TokenBudgetExceeded { .. }
-                    | AgentError.DeadlineExceeded
-                    | AgentError.ToolNotRegistered
-                    | AgentError.ToolExecutionFailed
-                    | AgentError.ModelFailed
-                    | AgentError.CompensatedAfterFailure { .. }
-                    | AgentError.CompensationFailed { .. }
-                    | AgentError.LoopDetected { .. } => .Err(.ToolCapabilityDenied)
+                        reason: rejection_reason_of_class(class),
+                        class,
+                        replayed: true,
+                    })
+                    continue
                 }
-                let witness = match pre_res {
-                    .Ok(w) => w
-                    .Err(e) => {
-                        fatal_err = .Some(e)
+
+                // A crash fell between the directive and the tool: this part of the turn is live.
+                if directive_replayed && !outcome_replayed {
+                    now_ns = clock_now_ns()
+                    if is_past(sandbox.deadline_ns, now_ns) {
+                        fatal_err = .Some(.DeadlineExceeded)
                         break
+                    }
+                }
+
+                // Checks run before canonicalization, leasing and execution. A replayed outcome
+                // has passed them already and executes nothing.
+                let witness = ToolExecutionWitness { safe_path: .None, safe_target: .None }
+                if !outcome_replayed {
+                    match try admit_tool_call(
+                        cfg, tools, policy, sandbox, call_id, tool_name, args_json, target_path, target_url,
+                    ) {
+                        .Ok(w) => { witness = w }
+                        .Err(err) => {
+                            let reason = match rejection_reason(err, cfg.feed_back_denials) {
+                                .Some(rs) if tool_errors < cfg.max_tool_errors => rs
+                                _ => {
+                                    fatal_err = .Some(err)
+                                    break
+                                }
+                            }
+                            match try record_rejection(mut workflow_run, turn, now_ns, err) {
+                                .Ok(_) => ()
+                                .Err(journal_err) => {
+                                    fatal_err = .Some(journal_err)
+                                    break
+                                }
+                            }
+                            tool_errors = tool_errors + 1u64
+                            transcript.push(.ToolFailed {
+                                turn,
+                                call_id,
+                                tool_name,
+                                args_json,
+                                reason,
+                                class: heme.core.ClassifyError.error_class(err),
+                                replayed: false,
+                            })
+                            continue
+                        }
                     }
                 }
 
                 // SEC-18: Canonical JSON loop detection (defeats whitespace/key-order/escape jitter)
                 // AND per-tool call ceiling (`max_calls_per_tool`, defeats nonce-jitter evasion).
-                let sig = make_call_signature(tool_name, args_json)
+                let canonical_args = canonicalize_json_for_sig(args_json)
+                let sig = std.text.concat(tool_name, std.text.concat("\x1F", canonical_args))
                 let seen_before = match call_counts.get_view_str(sig) {
                     .Some(c) => c
                     .None => 0u64
@@ -801,66 +1122,71 @@ pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.Class
                 }
                 per_tool_counts.insert(tool_name.clone(), seen_tool + 1u64)
 
-                // Check whether this step is already committed in the workflow journal (crash-resume replay)
-                let was_replayed = workflow_run.output_of(step_name) is .Some(_)
-
-                // Acquire `linear CapabilityLease` ONLY on fresh execution (zero duplicate debits on replay!)
-                // SEC-09: clamp `turn_now_ns` to i64.MAX; SEC-13: reserve max(args_json.len(), estimated_cost_units).
-                let lease_opt: Option<heme.capabilities.CapabilityLease> = if was_replayed {
+                // Budget is debited for live calls only, so replay never pays twice.
+                let reserved_bytes = 0u64
+                let lease_opt: Option<heme.capabilities.CapabilityLease> = if outcome_replayed {
                     .None
                 } else {
-                    let reserve_bytes = if args_json.len() >= spec.estimated_cost_units {
-                        args_json.len()
-                    } else {
-                        spec.estimated_cost_units
-                    }
-                    let acq: Result<heme.capabilities.CapabilityLease, AgentError> = try {
-                        .Ok(sandbox.tool_budget.acquire_lease(turn, reserve_bytes, clamp_u64_to_i64(turn_now_ns))?)
-                    } catch {
-                        heme.capabilities.CapError.BudgetExhausted { .. }
-                        | heme.capabilities.CapError.LeaseExpired
-                        | heme.capabilities.CapError.PathTraversal { .. }
-                        | heme.capabilities.CapError.InvalidPath { .. }
-                        | heme.capabilities.CapError.ReadOnlyViolation
-                        | heme.capabilities.CapError.HostDenied { .. }
-                        | heme.capabilities.CapError.PrivateIpBlocked { .. }
-                        | heme.capabilities.CapError.SchemeDenied { .. }
-                        | heme.capabilities.CapError.PortDenied { .. }
-                        | heme.capabilities.CapError.InvalidUrl { .. }
-                        | heme.capabilities.CapError.AttenuationWidening
-                        | heme.capabilities.CapError.InvalidConfig { .. } => .Err(.ToolCapabilityDenied)
-                    }
-                    match acq {
-                        .Ok(l) => .Some(move l)
-                        .Err(e) => {
-                            fatal_err = .Some(e)
+                    match try acquire_tool_lease(tools, sandbox, turn, tool_name, args_json, now_ns) {
+                        .Ok(l) => {
+                            reserved_bytes = l.reserved_bytes()
+                            .Some(move l)
+                        }
+                        .Err(err) => {
+                            fatal_err = .Some(err)
                             break
                         }
                     }
                 }
 
-                // Single call site for `exec_tool` inside `heme.workflow.execute_step`
-                let step_out = heme.workflow.execute_step(
+                let invocation = ToolInvocation {
+                    turn,
+                    call_id: call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args_json: args_json.clone(),
+                    witness,
+                    idempotency_key: "",
+                    attempt: 0u64,
+                }
+                let opts = heme.workflow.StepOptions {
+                    input_digest: .Some(heme.workflow.step_input_digest(canonical_args)),
+                    recoverable: true,
+                    deadline_ns: sandbox.deadline_ns,
+                }
+                // Set once the handler has run, whatever happened to its outcome afterwards.
+                let used: Option<u64> = .None
+                let step_out = run_tool_step(
                     mut workflow_run,
                     step_name,
-                    turn_now_ns,
-                    || exec_tool(tool_name, args_json, witness),
+                    now_ns,
+                    opts,
+                    mut invocation,
+                    sandbox.tool_budget,
+                    reserved_bytes,
+                    mut used,
+                    |call| exec_tool(call),
                 )
+
+                // A handler that ran has used its call, even if it failed or its output could not be
+                // journaled: it may have had its effect. Only one that never ran gets the lease back.
+                // Output beyond the reservation has been charged already.
+                match lease_opt {
+                    .Some(lease) => match used {
+                        .Some(bytes) => {
+                            let _ = heme.capabilities.CapabilityLease.commit_and_refund(
+                                move lease,
+                                sandbox.tool_budget,
+                                bytes,
+                            )
+                        }
+                        .None => heme.capabilities.CapabilityLease.release(move lease, sandbox.tool_budget)
+                    }
+                    .None => ()
+                }
 
                 match step_out {
                     .Ok(output) => {
-                        match lease_opt {
-                            .Some(lease) => {
-                                let actual_bytes = heme.core.saturating_add_u64(args_json.len(), output.len())
-                                let _ = heme.capabilities.CapabilityLease.commit_and_refund(
-                                    move lease,
-                                    sandbox.tool_budget,
-                                    actual_bytes,
-                                )
-                            }
-                            .None => ()
-                        }
-                        if was_replayed {
+                        if outcome_replayed {
                             tool_calls_replayed = tool_calls_replayed + 1u64
                         } else {
                             tool_calls_executed = tool_calls_executed + 1u64
@@ -869,84 +1195,154 @@ pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.Class
                             turn,
                             call_id,
                             tool_name,
+                            args_json,
                             output,
-                            replayed: was_replayed,
+                            replayed: outcome_replayed,
                         })
                     }
                     .Err(wf_err) => {
-                        // Refund unused lease atomically on every tool failure (zero leaked leases!)
-                        match lease_opt {
-                            .Some(lease) => heme.capabilities.CapabilityLease.release(move lease, sandbox.tool_budget)
-                            .None => ()
+                        // Still `Running` means the handler reported an error and it is journaled.
+                        let class = match wf_err {
+                            .StepFailed { class: c, .. }
+                                if workflow_run.status() == .Running && tool_errors < cfg.max_tool_errors => c
+                            _ => {
+                                fatal_err = .Some(map_workflow_error(wf_err))
+                                break
+                            }
                         }
-                        fatal_err = match wf_err {
-                            .DeadlineExceeded => .Some(.DeadlineExceeded)
-                            _ => .Some(.ToolExecutionFailed)
-                        }
-                        break
+                        tool_errors = tool_errors + 1u64
+                        transcript.push(.ToolFailed {
+                            turn,
+                            call_id,
+                            tool_name,
+                            args_json,
+                            reason: .ExecutionFailed,
+                            class,
+                            replayed: outcome_replayed,
+                        })
                     }
                 }
             }
         }
     }
 
-    match final_answer_opt {
-        .Some(ans) => .Ok(AgentStepResult {
+    match final_answer {
+        .Some(ans) => return .Ok(AgentStepResult {
             final_answer: ans,
             turns_executed,
             tool_calls_executed,
             tool_calls_replayed,
+            tool_errors,
             tokens_spent: token_budget.spent(),
             tokens_remaining: token_budget.remaining(),
             transcript,
             workflow_status: workflow_run.status(),
         })
-        .None => {
-            let err_to_return: AgentError = match fatal_err {
-                .Some(e) => e
-                .None => AgentError.MaxTurnsExceeded { max_turns: cfg.max_turns }
-            }
-            let cause_class = heme.core.ClassifyError.error_class(err_to_return)
-            // Single call site for `compensate_tool` via strict LIFO `heme.workflow.compensate_lifo`,
-            // invoking rollback strictly for declared `compensatable: true` tools.
-            if cfg.compensate_on_fatal && workflow_run.completed_count() > 0u64 {
-                let comp_invoked = 0u64
-                match heme.workflow.compensate_lifo(
-                    mut workflow_run,
-                    last_now_ns,
-                    |step_name, output| {
-                        if is_step_compensatable(tools, step_name) {
-                            comp_invoked = comp_invoked + 1u64
-                            compensate_tool(step_name, output)
-                        } else {
-                            Result<(), TE>.Ok(())
-                        }
-                    },
-                ) {
-                    .Ok(_) => {
-                        if comp_invoked > 0u64 {
-                            .Err(.CompensatedAfterFailure {
-                                compensated_steps: comp_invoked,
-                                cause_class,
-                            })
-                        } else {
-                            .Err(err_to_return)
-                        }
-                    }
-                    .Err(_) => .Err(.CompensationFailed {
-                        compensated_steps: comp_invoked,
-                        cause_class,
-                    })
-                }
+        .None => ()
+    }
+
+    let err_to_return: AgentError = match fatal_err {
+        .Some(e) => e
+        .None => AgentError.MaxTurnsExceeded { max_turns: cfg.max_turns }
+    }
+    // Cancelled while waiting for the model, usually because the process is shutting down. No decision
+    // is open, so a stored run simply continues at this turn when it is opened again.
+    let resumable = err_to_return is .ModelFailed { class: .Cancelled } && heme.workflow.JournalWriter.is_durable()
+    if !cfg.compensate_on_fatal
+        || resumable
+        || forbids_compensation(err_to_return)
+        || (workflow_run.completed_count() == 0u64 && workflow_run.in_doubt_step() is .None)
+    {
+        return .Err(err_to_return)
+    }
+
+    // A rollback reached without sampling the clock (resumed part-way) still needs a timestamp.
+    if now_ns == 0u64 {
+        now_ns = clock_now_ns()
+    }
+    let cause_class = heme.core.ClassifyError.error_class(err_to_return)
+    let rollback = heme.workflow.compensate_durable(
+        mut workflow_run,
+        now_ns,
+        cause_class,
+        |step| {
+            if !is_step_compensatable(tools, step.step_name) {
+                Result<heme.workflow.CompensationOutcome, TE>.Ok(.NotCompensatable)
             } else {
-                .Err(err_to_return)
+                match compensate_tool(step) {
+                    .Ok(_) => Result<heme.workflow.CompensationOutcome, TE>.Ok(.Compensated)
+                    .Err(tool_err) => Result<heme.workflow.CompensationOutcome, TE>.Err(tool_err)
+                }
             }
-        }
+        },
+    )
+    let compensated_steps = match try workflow_run.snapshot() {
+        .Ok(snap) => snap.compensated_steps
+        .Err(_) => 0u64
+    }
+    match rollback {
+        .Ok(_) if compensated_steps > 0u64 => .Err(.CompensatedAfterFailure { compensated_steps, cause_class })
+        .Ok(_) => .Err(err_to_return)
+        .Err(.CompensationFailed { .. }) => .Err(.CompensationFailed { compensated_steps, cause_class })
+        .Err(wf_err) => .Err(map_workflow_error(wf_err))
     }
 }
 
-/// Per-turn-clocked variant of `run_agent_loop` sampling `clock_now_ns()` on every turn (`SEC-09`).
-@inline
+priv fn is_past(deadline_ns: Option<u64>, now_ns: u64) -> bool {
+    match deadline_ns {
+        .Some(dl) => heme.core.is_expired(now_ns, dl)
+        .None => false
+    }
+}
+
+/// Steps the run past the refusal recorded for `turn`, returning its class.
+priv fn replay_rejection(
+    mut run: heme.workflow.WorkflowRun,
+    turn: u64,
+) -> heme.core.ErrorClass fails { AgentError } {
+    let replayed = heme.workflow.execute_step<AgentError>(mut run, rejected_step_name(turn), 0u64) {
+        Result<str, AgentError>.Err(.InvalidConfig)
+    }
+    match replayed {
+        .Err(.StepFailed { class, .. }) => class
+        .Err(err) => fail map_workflow_error(err)
+        .Ok(_) => fail AgentError.JournalFailed { class: .Internal }
+    }
+}
+
+/// `run_agent_loop_durable` without the durability: the journal stays in `workflow_run`, and a
+/// crash loses whatever the caller has not saved.
+///
+/// Passes the verified `ToolExecutionWitness` (`SafePath` / `SafeTarget`) directly into
+/// `exec_tool` and samples `clock_now_ns()` around every model call (`SEC-09`, `SEC-10`).
+pub fn run_agent_loop_witnessed<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
+    cfg: AgentConfig,
+    tools: ToolRegistry,
+    policy: heme.immune.PolicyEngine,
+    sandbox: AgentSandbox,
+    mut workflow_run: heme.workflow.WorkflowRun,
+    clock_now_ns: () -> u64,
+    next_directive: (u64, [TranscriptEntry]) -> Result<ModelDirective, ME>,
+    exec_tool: (str, str, ToolExecutionWitness) -> Result<str, TE>,
+    compensate_tool: (str, str) -> Result<(), TE>,
+) -> Result<AgentStepResult, AgentError> {
+    provide { heme.workflow.JournalWriter.Volatile } {
+        run_agent_loop_durable(
+            cfg,
+            tools,
+            policy,
+            sandbox,
+            mut workflow_run,
+            || clock_now_ns(),
+            |turn, tr| next_directive(turn, tr),
+            |call| exec_tool(call.tool_name, call.args_json, call.witness),
+            |step| compensate_tool(step.step_name, step.output),
+        )
+    }
+}
+
+/// In-memory variant of `run_agent_loop` that samples `clock_now_ns()` around every model call
+/// (`SEC-09`).
 pub fn run_agent_loop_with_clock<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
     cfg: AgentConfig,
     tools: ToolRegistry,
@@ -971,13 +1367,12 @@ pub fn run_agent_loop_with_clock<ME: heme.core.ClassifyError, TE: heme.core.Clas
     )
 }
 
-/// Pure, zero-capability, sans-I/O capability-sandboxed AI agent execution loop.
+/// In-memory agent loop with a single fixed `now_ns`, for deterministic tests and runs short
+/// enough that time need not advance.
 ///
-/// Uses `@inline` callbacks (`next_directive`, `exec_tool`, `compensate_tool` — zero stored
-/// closures, zero `dyn Trait`) so the exact same loop executes deterministically in VM tests
-/// and wraps real LLM/MCP clients at application roots. For multi-turn live deadline checks and
-/// typed `SafePath`/`SafeTarget` witness delivery, prefer `run_agent_loop_witnessed`.
-@inline
+/// The deadline is compared with the same `now_ns` on every turn, so it cannot expire while the
+/// loop is running. Use `run_agent_loop_with_clock`, or `run_agent_loop_durable` when tools have
+/// effects that must survive a crash, for anything that calls a real model.
 pub fn run_agent_loop<ME: heme.core.ClassifyError, TE: heme.core.ClassifyError>(
     cfg: AgentConfig,
     tools: ToolRegistry,

@@ -24,6 +24,9 @@ pub const DEFAULT_HEALTHY_PROBES_TO_RECOVER: u64 = 3u64
 /// Default fibrinolysis canary ramp increment (`2_500` bps = `25.00%` per recovery step).
 pub const DEFAULT_RECOVERY_STEP_BPS: u64 = 2_500u64
 
+/// Default limiter utilization (`90%`) at which `BestEffort` traffic is shed (`Degraded`).
+pub const DEFAULT_SATURATION_BPS: u64 = 9_000u64
+
 /// Progressive failure containment stages from steady-state operation through full isolation
 /// and gradual fibrinolysis recovery.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)

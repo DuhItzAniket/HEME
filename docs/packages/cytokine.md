@@ -1,14 +1,14 @@
 # `heme.cytokine` — Bounded Typed In-Process Pub/Sub Event Bus & Signaling
 
 > **Package Path:** [`packages/cytokine`](../../packages/cytokine/package.blood) | **Namespace:** `heme.cytokine` | **Version:** `0.1.0`  
-> **Capability Ceiling:** `caps: []`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` (`.Path`) | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
+> **Capability Ceiling:** `caps: [.Scheduler]`, `test_caps: [.Scheduler]` | **Dependencies:** `heme.core`, `heme.plasma` | **FFI / Unsafe:** Zero (`allow_ffi: false`, zero `std.Unsafe`)  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`)
 
 ---
 
 ## 1. Overview
 
-**Plain-English Engineering Summary:** `heme.cytokine` provides a thread-safe, capacity-bounded, typed in-process publish/subscribe event bus (`TopicBus<E>`) and compiler-enforced linear channel subscriptions (`Subscription<E>`) for Project HEME. Events travel inside immutable `EventEnvelope<E>` wrappers carrying monotonic sequence numbers (`1, 2, 3, ...`), validated topic identifiers (`heme.core.ComponentId`), timestamps, and optional `heme.core.CorrelationId` propagation from `heme.plasma.Ctx`. Every topic enforces hard subscriber-count (`max_subscribers`) and per-subscriber queue-capacity bounds (`subscriber_capacity`) with explicit backpressure policies (`FailFast`, `DropNewest`, `DropOldest`) plus deadlock-free cancellable timed delivery (`publish_timeout`) and immediate `CancelToken`-aware receives (`recv_timeout`)—using typed `std.sync.Channel` handles with **zero stored capturing closures** ([ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)) and **zero host capabilities** (`caps: []`).
+**Plain-English Engineering Summary:** `heme.cytokine` provides a thread-safe, capacity-bounded, typed in-process publish/subscribe event bus (`TopicBus<E>`) and compiler-enforced linear channel subscriptions (`Subscription<E>`) for Project HEME. Events travel inside immutable `EventEnvelope<E>` wrappers carrying monotonic sequence numbers (`1, 2, 3, ...`), validated topic identifiers (`heme.core.ComponentId`), timestamps, and optional `heme.core.CorrelationId` propagation from `heme.plasma.Ctx`. Every topic enforces hard subscriber-count (`max_subscribers`) and per-subscriber queue-capacity bounds (`subscriber_capacity`) with explicit backpressure policies (`FailFast`, `DropNewest`, `DropOldest`) plus deadlock-free cancellable timed delivery (`publish_timeout`) and immediate `CancelToken`-aware receives (`recv_timeout`)—using typed `std.sync.Channel` handles with **zero stored capturing closures** ([ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)). Its only host capability is `.Scheduler`, for the timed publish and receive functions.
 
 **Biological Rationale & Metaphor Guardrail ([NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md) `#32`):** In physiology, cytokines are typed intercellular signaling molecules coordinating control and alert messages across immune and vascular tissues. `heme.cytokine` maps that role onto strictly typed in-process signaling topics while explicitly rejecting biological "cytokine storm" amplification through compile-time types, hard subscriber caps, and bounded per-subscriber queues.
 
@@ -20,16 +20,33 @@ In-process event buses in backend services frequently fail in four preventable w
 
 - **Unbounded memory growth from slow consumers or leaked listeners:** Registering callbacks or unbounded queues without hard subscriber caps allows a stalled consumer or leaked handler to exhaust process memory. `heme.cytokine` caps both `max_subscribers` (`<= 1_024`) and `subscriber_capacity` (`<= 65_536`), makes `Subscription<E>` a compiler-checked `linear struct`, and automatically prunes closed channels on `publish` and `subscribe`.
 - **Closure-registry incompatibility with Blood `v0.0.28`:** Blood `v0.0.28` does not store capturing closures in long-lived structs (Ownership Rule 15) and forbids `dyn Trait` ([ADR-0002](../decisions/ADR-0002-effect-and-composition-architecture.md)). Delivering events via bounded `std.sync.Channel<EventEnvelope<E>>` handles fits Blood's native ownership model while providing built-in backpressure and structured concurrency cancellation.
-- **Publish/shutdown deadlocks:** Blocking a publisher while holding the topic's subscriber-registry mutex deadlocks concurrent `unsubscribe` and `shutdown` calls. `TopicBus.publish_timeout` snapshots refcounted subscriber channel handles under the mutex and releases the mutex *before* waiting, so `unsubscribe` and `shutdown` never deadlock.
+- **Publish/shutdown deadlocks:** Blocking a publisher while holding the topic's subscriber-registry mutex deadlocks concurrent `unsubscribe` and `shutdown` calls. `TopicBus.publish_timeout` never waits while holding a lock, so other publishes, `unsubscribe` and `shutdown` proceed while it waits.
 - **Lost observability correlation across asynchronous boundaries:** `EventEnvelope.from_ctx` and `TopicBus.publish_from_ctx` automatically attach the ambient `heme.core.CorrelationId` from `heme.plasma.Ctx`, preserving distributed trace/request linkage across decoupled subscribers.
 
 ---
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "heme.cytokine", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/cytokine" }, caps: [.Scheduler] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies to your member's `package.blood` (note `heme.cytokine` requires `caps: []`—zero capability expansion):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -39,9 +56,9 @@ Package {
     caps: [.Scheduler]
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.cytokine", source: .Path { path: "../cytokine" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.cytokine", caps: [.Scheduler] }
     ]
     test_deps: []
 }
@@ -58,7 +75,7 @@ Blood has zero `import`/`use` statements. Reference public items by dot-qualifie
 | Requirement | Value |
 |---|---|
 | **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
-| **Package Capabilities** | `caps: []` (pure library; `test_caps: [.Scheduler]` for `PoolTasks` concurrency tests) |
+| **Package Capabilities** | `caps: [.Scheduler]` (for `publish_timeout` and `recv_timeout`), `test_caps: [.Scheduler]` |
 | **Workspace Dependencies** | `heme.core` (`caps: []`), `heme.plasma` (`caps: []`) + Blood `std` only |
 | **Native FFI / `std.Unsafe`** | Zero (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
 | **Supported Hosts** | Linux x86-64/ARM64 (Tier 1), macOS ARM64 (Tier 1), Windows x86-64 (`--dev` + native/guard) |
@@ -96,6 +113,8 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - Methods: `TopicConfig.validate(cfg: TopicConfig) fails { CytokineError }`.
 - **`pub struct PublishReport`** (`@derive(Copy, Eq, Show)`):
   - Fields: `event_seq: u64`, `delivered: u64`, `dropped: u64`, `evicted: u64`, `closed_removed: u64`.
+- **`pub struct TimedPublishReport`** (`@derive(Eq, Show)`):
+  - Fields: `report: PublishReport`, `undelivered: Vec<u64>` (IDs of live subscribers that did not get the event), `cause: Option<CytokineError>` (`SendTimedOut`, `Cancelled` or `BusClosed`, set iff `undelivered` is not empty).
 - **`pub struct BusStats`** (`@derive(Eq, Show)`):
   - Fields: `active_subscribers: u64`, `total_published: u64`, `total_fanout_attempts: u64`, `total_delivered: u64`, `total_dropped: u64`, `total_evicted: u64`, `total_closed_removed: u64`, `next_seq: u64`, `closed: bool`.
 
@@ -127,6 +146,7 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - `TopicBus.publish_from_ctx<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, published_at_ns: u64) -> PublishReport needs { heme.plasma.Ctx } fails { CytokineError }`
   - `TopicBus.publish_envelope<E: std.Clone + std.Portable>(bus: TopicBus<E>, move env: EventEnvelope<E>) -> PublishReport fails { CytokineError }`
   - `TopicBus.publish_timeout<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, move correlation_id: Option<heme.core.CorrelationId>, published_at_ns: u64, timeout_ns: u64) -> PublishReport needs { std.tasks.Tasks } fails { CytokineError }`
+  - `TopicBus.publish_timeout_report<E: std.Clone + std.Portable>(bus: TopicBus<E>, move payload: E, move correlation_id: Option<heme.core.CorrelationId>, published_at_ns: u64, timeout_ns: u64) -> TimedPublishReport needs { std.tasks.Tasks } fails { CytokineError }` *(fails only if nothing was published)*
   - `TopicBus.shutdown<E: std.Portable>(bus: TopicBus<E>)`
   - `TopicBus.close<E: std.Portable>(move bus: TopicBus<E>)`
   - `TopicBus.release<E: std.Portable>(move bus: TopicBus<E>)`
@@ -142,7 +162,7 @@ All public symbols below match live `blood map heme.cytokine` output on `blood 0
   - `Subscription.drain_buffered<E: std.Portable>(sub: Subscription<E>) -> Vec<EventEnvelope<E>>`
   - `Subscription.close<E: std.Portable>(move sub: Subscription<E>)`
 - **`pub struct TopicBusHandle<E: std.Portable>`** (`@derive(Copy)`, `Shareable` for `scope`/`fork`):
-  - `is_closed`, `stats`, `publish`, `publish_from_ctx`, `publish_timeout`, `shutdown`.
+  - `is_closed`, `stats`, `publish`, `publish_from_ctx`, `publish_timeout`, `publish_timeout_report`, `shutdown`.
 - **`pub struct SubscriptionHandle<E: std.Portable>`** (`@derive(Copy)`, `Shareable` for `scope`/`fork`):
   - `id`, `capacity`, `buffered`, `is_closed`, `try_recv`, `recv_timeout`, `drain_buffered`.
 
@@ -167,11 +187,23 @@ flowchart LR
 | `BackpressurePolicy.FailFast` (`publish*`) | Pre-checks all active subscribers under the bus lock before fan-out. If any subscriber queue is at capacity, fails `CytokineError.TopicFull` with zero partial delivery and no `event_seq` gap. | `delivered == active_subscribers * total_published`, `dropped == 0`, `evicted == 0`. |
 | `BackpressurePolicy.DropNewest` (`publish*`) | Non-blocking; drops the incoming event for full subscribers (`dropped += 1`) while still delivering to healthy subscribers (`delivered += 1`). | `total_fanout_attempts == total_delivered + total_dropped`. |
 | `BackpressurePolicy.DropOldest` (`publish*`) | Non-blocking; evicts one oldest queued item via `Channel.try_recv` (`evicted += 1`) and enqueues the newest event (`delivered += 1`). | `total_fanout_attempts == total_delivered + total_dropped` AND `received + buffered + total_evicted == total_delivered`. |
-| `TopicBus.publish_timeout` | Snapshots `Shared<Channel>` handles under the mutex, **releases the mutex before waiting**, and awaits room per subscriber via `with_timeout` over `Channel.send`. Wakes immediately on `CancelToken` (`Cancelled`) or `TopicBus.shutdown` (`BusClosed`), or fails `SendTimedOut`. | Zero lock-hold during blocking wait (deadlock-free with `unsubscribe` / `shutdown`). |
+| `TopicBus.publish_timeout` / `publish_timeout_report` | Hands the event to every subscriber with room at once, then waits for all full ones together, for at most `timeout_ns` in total. Wakes when a subscriber takes an event or goes away (counted in `closed_removed`, not as undelivered), on `CancelToken` (`Cancelled`) or on `TopicBus.shutdown` (`BusClosed`). | No lock is held while waiting. `total_fanout_attempts == total_delivered + total_dropped`. |
 
 ### Scoped Concurrency Handles (`TopicBusHandle` / `SubscriptionHandle`)
 
 Because `TopicBus<E>` and `Subscription<E>` are `linear` structs (guaranteeing explicit `close`/`release`/`unsubscribe`), Blood forbids sharing a `linear` value directly across `fork` tasks (`worker_violation`). Call `let h_bus = bus.handle()` and `let h_sub = sub.handle()` before `scope { fork { ... } }`: these `@derive(Copy)` borrowed handles are `Shareable` and statically prevent closing `bus` or `sub` until every `fork` task inside the `scope` has joined.
+
+### Ordering While a Timed Publish Waits
+
+Every queue insertion happens under the bus mutex together with the assignment of `event_seq`, so a subscriber always sees increasing sequence numbers. While a `publish_timeout` waits for a full queue, the next room in *that queue* is promised to its older event. Other subscribers are not affected. A non-blocking publish that arrives in the meantime does not wait; for that queue it behaves as follows:
+
+| Policy | Newer non-blocking publish | Waiting timed event |
+|---|---|---|
+| `DropNewest` | dropped for that subscriber | keeps waiting |
+| `FailFast` | fails `TopicFull`, for all subscribers as usual | keeps waiting |
+| `DropOldest` | delivered, evicting the oldest buffered event if needed | given up, reported as undelivered |
+
+`publish_timeout` is not all-or-nothing. When it fails with `SendTimedOut` or `Cancelled`, every subscriber except those left out already has the event, and its sequence number is used. `SendTimedOut` is classified as `.Timeout` and therefore retryable, but repeating the call delivers the event a second time to everybody who got it. Use `publish_timeout_report` to see who is missing, and do not put `publish_timeout` under an automatic retry unless consumers tolerate duplicates.
 
 ---
 
@@ -277,8 +309,7 @@ pub fn wait_one_event(
 
 ## 9. Performance Characteristics
 
-- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [docs/performance/RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_cytokine_publish_try_recv` (`TopicBus<u64>.publish` + `Subscription<u64>.try_recv` round-trip, 1 subscriber): **92.61 ns** median (`93.31 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter, `0.0` buffer copies/iter, peak RSS `2,613,248` B).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 - **Complexity & Allocation Profile:**
   - `publish*` is `O(active_subscribers)` under the bus mutex, cloning the `EventEnvelope<E>` once per live subscriber and using non-blocking `Channel.try_send` (plus at most one `Channel.try_recv` under `DropOldest`).
   - `Subscription.try_recv` and `Subscription.recv_timeout` move received `EventEnvelope<E>` values directly out of the subscriber channel with **zero payload clones**.
@@ -289,8 +320,8 @@ pub fn wait_one_event(
 
 ## 10. Limitations
 
-- **In-Process Only:** `heme.cytokine` coordinates communication inside a single OS process; cross-process or durable distributed messaging belongs to wire/storage layers (`heme.vascular`, `heme.coagulation`).
-- **No Persistent Replay Log:** Events dropped by `DropNewest` or evicted by `DropOldest` are permanently discarded; durable outbox/replay semantics belong in `heme.coagulation` / `heme.workflow`.
+- **In-Process Only:** `heme.cytokine` coordinates communication inside a single OS process; it is not a cross-process or durable message queue.
+- **No Persistent Replay Log:** Events dropped by `DropNewest` or evicted by `DropOldest` are permanently discarded; record steps that must survive a crash with `heme.workflow`.
 - **Single-Topic Bus Instances:** Each `TopicBus<E>` carries one statically typed payload `E` per topic name (enforcing compile-time type safety without `dyn Any` downcasting). Multi-topic routing uses closed `enum` event payloads or one `TopicBus` per domain event family.
 - **No Stored Callback Closures:** Subscribers poll or await `Subscription<E>` / `SubscriptionHandle<E>` channels rather than registering stored closures (`ADR-0002`).
 
@@ -301,7 +332,7 @@ pub fn wait_one_event(
 - **Compiler:** Verified on `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`).
 - **Test Engines:**
   - `blood test packages/cytokine` (auto): pure `TopicConfig`/`EventEnvelope` `std.Tape` property tests route to the Blood **VM**, while `Channel`/`Mutex`/`PoolTasks` tests route to **native**.
-  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all tests execute cleanly with `0` failures and `0` leaks.
+  - `blood test --engine native packages/cytokine` and `blood test --guard packages/cytokine`: all tests pass, including the mixed timed/plain publisher stress test in [`timed_publish_tests.blood`](../../packages/cytokine/src/timed_publish_tests.blood).
 - **Operating Systems:** Pure Blood `std.sync` primitives—portable across Linux x86-64/ARM64, macOS ARM64, and Windows x86-64.
 
 ---
@@ -309,7 +340,7 @@ pub fn wait_one_event(
 ## 12. Security Considerations
 
 - **Storm & Memory Exhaustion Defense:** `TopicConfig.validate` fails closed on `subscriber_capacity == 0`, `subscriber_capacity > 65_536`, `max_subscribers == 0`, and `max_subscribers > 1_024`. Unbounded channels are never allocated.
-- **Zero Ambient Capabilities:** `packages/cytokine/package.blood` declares `caps: []`, zero FFI, and zero `std.Unsafe`, guaranteeing event bus code can never access filesystem, network, environment, or raw memory.
+- **Minimal Capabilities:** `packages/cytokine/package.blood` declares `caps: [.Scheduler]`, zero FFI, and zero `std.Unsafe`, guaranteeing event bus code can never access filesystem, network, environment, or raw memory.
 - **Validated Identifiers & Secret Discipline:** Topic names are validated via `heme.core.ComponentId.parse` (rejecting control bytes, uppercase ambiguity, `..`, and oversized names). `EventEnvelope.from_ctx` propagates only the validated `CorrelationId`—never raw `heme.plasma` `std.Redacted<str>` baggage secrets.
 - **Compile-Time Resource Cleanup:** Both `TopicBus<E>` and `Subscription<E>` are `linear`, preventing forgotten channel/mutex teardown on early `?` error returns.
 
@@ -321,6 +352,6 @@ pub fn wait_one_event(
 |---|---|---|
 | `linear_not_consumed` on `TopicBus` or `Subscription` | Early `?` return skipped `TopicBus.close` / `Subscription.close` / `unsubscribe`. | Immediately attach `defer heme.cytokine.TopicBus.close(move bus)` or `defer heme.cytokine.Subscription.close(move sub)` right after binding. |
 | `worker_violation` capturing `TopicBus` or `Subscription` inside `fork { ... }` | `linear` structs cannot be shared directly across concurrent tasks. | Borrow a `Copy + Shareable` handle before `scope`: `let h_bus = bus.handle()` / `let h_sub = sub.handle()`. |
-| `CytokineError.TopicFull` on `publish` | At least one active subscriber reached `subscriber_capacity` under `BackpressurePolicy.FailFast`. | Drain slow consumers faster, increase `subscriber_capacity`, switch to `DropNewest`/`DropOldest`, or use `publish_timeout`. |
+| `CytokineError.TopicFull` on `publish` | At least one active subscriber reached `subscriber_capacity` under `BackpressurePolicy.FailFast`, or its next room is promised to a waiting `publish_timeout`. | Drain slow consumers faster, increase `subscriber_capacity`, switch to `DropNewest`/`DropOldest`, or use `publish_timeout`. |
 | `CytokineError.MaxSubscribersReached` on `subscribe` | Active subscriber count hit `TopicConfig.max_subscribers`. | Ensure stale subscriptions call `unsubscribe(move sub)` or `Subscription.close(move sub)` so slots are reclaimed. |
 | `CytokineError.BusClosed` on `try_recv` / `recv_timeout` | The producer called `TopicBus.shutdown` or `TopicBus.close` and all previously buffered events have been drained. | Exit the consumer loop cleanly. |

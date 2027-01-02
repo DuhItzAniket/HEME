@@ -7,21 +7,21 @@
 /// bucket rate limiting (`heme.neutrophil`), correlation/deadline validation (`heme.plasma`),
 /// default-deny tenant authorization (`heme.immune`), strict filesystem jail and SSRF network
 /// scope enforcement plus linear `CapabilityLease` accounting (`heme.capabilities`), and
-/// tenant quota governance (`heme.t_reg`). Pure zero-capability library (`caps: []`,
-/// `test_caps: []`), zero FFI, zero `std.Unsafe`.
+/// tenant quota governance (`heme.t_reg`). Pure zero-capability library (`caps: []`; tests use
+/// `.Scheduler` to run two calls at once), zero FFI, zero `std.Unsafe`.
 Package {
     name: "heme.mcp"
     version: "0.1.0"
     src: "src"
     caps: []
-    test_caps: []
+    test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
-        Dep { name: "heme.immune", source: .Path { path: "../immune" } }
-        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.capabilities" }
+        Dep { name: "heme.immune" }
+        Dep { name: "heme.neutrophil" }
+        Dep { name: "heme.t_reg" }
         Dep { name: "mcp", source: .Blood, caps: [] }
         Dep { name: "jsonrpc", source: .Blood, caps: [] }
     ]

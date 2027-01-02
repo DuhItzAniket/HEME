@@ -17,7 +17,7 @@
       </a>
       <nav class="site-nav" aria-label="Primary">
           <a href="index.html" class="nav-link">Overview</a>
-          <a href="packages.html" class="nav-link">Packages (25)</a>
+          <a href="packages.html" class="nav-link">Packages (27)</a>
           <a href="architecture.html" class="nav-link">Architecture</a>
           <a href="benchmarks.html" class="nav-link active">Benchmarks</a>
           <a href="security.html" class="nav-link">Security</a>
@@ -28,50 +28,14 @@
 
   <main class="container page-main">
     <section class="page-head">
-      <div class="kicker">CLEAN-CLANG LINUX -O3 · RUN 52994651378 · AMD EPYC 9V74 80-Core Processor</div>
+      <div class="kicker">CLEAN-CLANG LINUX -O3 · RUN 53272505818 · AMD EPYC 9V45 96-Core Processor, 4 logical CPUs</div>
       <h1>Benchmarks &amp; Binary Sizes</h1>
       <p class="lead">
-        All 43 microbenchmarks (31 of 43 at strictly <code>0.0</code> heap allocations/iter)
-        and all 6 release ELF / <code>wasm32-wasip1</code> binary sizes are transcribed verbatim from
-        GitHub Actions Run <a href="https://github.com/DuhItzAniket/HEME/actions/runs/52994651378" target="_blank" rel="noopener noreferrer"><code>52994651378</code></a>
+        All 43 microbenchmarks (29 of 43 without a heap allocation)
+        and all 7 release ELF / <code>wasm32-wasip1</code> binary sizes are transcribed verbatim from
+        GitHub Actions Run <a href="https://github.com/DuhItzAniket/HEME/actions/runs/53272505818" target="_blank" rel="noopener noreferrer"><code>53272505818</code></a>
         (<code>Ubuntu clang 22.1.2</code>, <code>blood v0.0.28</code>, <code>samples = 20</code>, <code>-O3</code>).
       </p>
-    </section>
-
-    <section class="section">
-      <div class="section-head">
-        <h2>CRC-32 256-Entry Pure-Blood LUT Speedup</h2>
-        <a href="https://github.com/DuhItzAniket/HEME/blob/main/docs/performance/RESULTS.md" class="section-link" target="_blank" rel="noopener noreferrer">Full RESULTS.md &rarr;</a>
-      </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Benchmark</th>
-              <th class="num">Pre-LUT (EPYC 9V45)</th>
-              <th class="num">Post-LUT (EPYC 9V74)</th>
-              <th class="num">Speedup</th>
-              <th>Throughput / Scope</th>
-            </tr>
-          </thead>
-          <tbody>
-          <tr>
-            <td><code>bench_rbc_crc32_ieee_1kb</code></td>
-            <td class="num">5,516.36 ns (5,526.14 p95)</td>
-            <td class="num"><strong>2,204.26 ns (2,207.75 p95)</strong></td>
-            <td class="num"><span class="badge badge-eff">2.50× faster</span></td>
-            <td>~177.0 MiB/s (5.39 ns/B) -&gt; ~443.0 MiB/s (2.15 ns/B)</td>
-          </tr>
-          <tr>
-            <td><code>bench_rbc_encode_decode_frame</code></td>
-            <td class="num">891.53 ns (892.71 p95)</td>
-            <td class="num"><strong>393.40 ns (402.67 p95)</strong></td>
-            <td class="num"><span class="badge badge-eff">2.27× faster</span></td>
-            <td>64-byte frame encode + decode round-trip incl. 2× IEEE CRC-32</td>
-          </tr>
-          </tbody>
-        </table>
-      </div>
     </section>
 
     <section class="section">
@@ -88,69 +52,71 @@
               <th class="num">Bytes</th>
               <th class="num">Size</th>
               <th>Relative Footprint</th>
-              <th>Scope</th>
             </tr>
           </thead>
           <tbody>
-          <tr>
-            <td><code>hello_heme</code></td>
-            <td><code>wasm32-wasip1</code></td>
-            <td class="num">27,041 B</td>
-            <td class="num"><strong>26.4 KiB</strong></td>
-            <td class="bar-cell">
-              <div class="bar-track"><div class="bar-fill" style="width:3%"></div></div>
-            </td>
-            <td>Minimal caps: [.Stdio] WebAssembly binary (service/layer)</td>
-          </tr>
           <tr>
             <td><code>hello_heme</code></td>
             <td><code>linux-x64-release</code></td>
             <td class="num">120,408 B</td>
             <td class="num"><strong>117.6 KiB</strong></td>
             <td class="bar-cell">
-              <div class="bar-track"><div class="bar-fill" style="width:11%"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width:7%"></div></div>
             </td>
-            <td>Native Linux x86_64 release ELF starter</td>
-          </tr>
-          <tr>
-            <td><code>sandboxed_agent</code></td>
-            <td><code>linux-x64-release</code></td>
-            <td class="num">527,504 B</td>
-            <td class="num"><strong>515.1 KiB</strong></td>
-            <td class="bar-cell">
-              <div class="bar-track"><div class="bar-fill" style="width:50%"></div></div>
-            </td>
-            <td>Capability-sandboxed AI agent demo (agent + memory + workflow + immune + capabilities + neutrophil)</td>
           </tr>
           <tr>
             <td><code>resilient_worker</code></td>
             <td><code>linux-x64-release</code></td>
-            <td class="num">805,336 B</td>
-            <td class="num"><strong>786.5 KiB</strong></td>
+            <td class="num">837,856 B</td>
+            <td class="num"><strong>818.2 KiB</strong></td>
             <td class="bar-cell">
-              <div class="bar-track"><div class="bar-fill" style="width:76%"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width:51%"></div></div>
             </td>
-            <td>5-package core resilience worker (core, plasma, capabilities, lifecycle, platelets)</td>
           </tr>
           <tr>
             <td><code>event_pipeline</code></td>
             <td><code>linux-x64-release</code></td>
-            <td class="num">1,020,536 B</td>
-            <td class="num"><strong>996.6 KiB</strong></td>
+            <td class="num">1,098,504 B</td>
+            <td class="num"><strong>1.05 MiB</strong></td>
             <td class="bar-cell">
-              <div class="bar-track"><div class="bar-fill" style="width:97%"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width:66%"></div></div>
             </td>
-            <td>Flagship 13-package order-fulfillment &amp; event pipeline</td>
           </tr>
           <tr>
             <td><code>http_service</code></td>
             <td><code>linux-x64-release</code></td>
-            <td class="num">1,057,336 B</td>
-            <td class="num"><strong>1.01 MiB</strong></td>
+            <td class="num">1,655,632 B</td>
+            <td class="num"><strong>1.58 MiB</strong></td>
             <td class="bar-cell">
               <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
             </td>
-            <td>Official pkg/http service powered by heme.capillary middleware stack</td>
+          </tr>
+          <tr>
+            <td><code>ai_chat</code></td>
+            <td><code>linux-x64-release</code></td>
+            <td class="num">1,414,440 B</td>
+            <td class="num"><strong>1.35 MiB</strong></td>
+            <td class="bar-cell">
+              <div class="bar-track"><div class="bar-fill" style="width:85%"></div></div>
+            </td>
+          </tr>
+          <tr>
+            <td><code>sandboxed_agent</code></td>
+            <td><code>linux-x64-release</code></td>
+            <td class="num">730,896 B</td>
+            <td class="num"><strong>713.8 KiB</strong></td>
+            <td class="bar-cell">
+              <div class="bar-track"><div class="bar-fill" style="width:44%"></div></div>
+            </td>
+          </tr>
+          <tr>
+            <td><code>hello_heme</code></td>
+            <td><code>wasm32-wasip1</code></td>
+            <td class="num">27,041 B</td>
+            <td class="num"><strong>26.4 KiB</strong></td>
+            <td class="bar-cell">
+              <div class="bar-track"><div class="bar-fill" style="width:2%"></div></div>
+            </td>
           </tr>
           </tbody>
         </table>
@@ -159,7 +125,7 @@
 
     <section class="section">
       <div class="section-head">
-        <h2>Complete 43-Benchmark Table (Run 52994651378)</h2>
+        <h2>Complete 43-Benchmark Table (Run 53272505818)</h2>
         <span class="muted">Showing <strong id="bench-visible-count">43</strong> of 43</span>
       </div>
       <div class="controls">
@@ -182,442 +148,398 @@
               <th>Package</th>
               <th>Benchmark</th>
               <th class="num">Median</th>
-              <th class="num">p95</th>
+              <th class="num">p95 of batch means</th>
               <th class="num">Allocs</th>
               <th class="num">Heap B</th>
-              <th class="num">Total Iters</th>
             </tr>
           </thead>
           <tbody>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.observability bench_observability_counter_inc">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.observability</code></td>
-            <td><code>bench_observability_counter_inc</code></td>
-            <td class="num"><strong>3.82 ns</strong></td>
-            <td class="num">3.83 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">41,943,040</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.antibody bench_antibody_replay_check">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.antibody</code></td>
-            <td><code>bench_antibody_replay_check</code></td>
-            <td class="num"><strong>5.65 ns</strong></td>
-            <td class="num">5.85 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">20,971,520</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.macrophage bench_macrophage_quarantine_check">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.macrophage</code></td>
-            <td><code>bench_macrophage_quarantine_check</code></td>
-            <td class="num"><strong>5.72 ns</strong></td>
-            <td class="num">5.87 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">20,971,520</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.complement bench_complement_security_gate_quarantined">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.complement</code></td>
-            <td><code>bench_complement_security_gate_quarantined</code></td>
-            <td class="num"><strong>15.53 ns</strong></td>
-            <td class="num">15.67 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.macrophage bench_macrophage_sweep_batch">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.macrophage</code></td>
-            <td><code>bench_macrophage_sweep_batch</code></td>
-            <td class="num"><strong>16.93 ns</strong></td>
-            <td class="num">17.73 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.memory bench_memory_store_get_view">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.memory</code></td>
-            <td><code>bench_memory_store_get_view</code></td>
-            <td class="num"><strong>20.09 ns</strong></td>
-            <td class="num">20.27 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">5,242,880</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.memory bench_memory_assemble_window">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.memory</code></td>
-            <td><code>bench_memory_assemble_window</code></td>
-            <td class="num"><strong>72.72 ns</strong></td>
-            <td class="num">73.41 ns</td>
-            <td class="num">2.0</td>
-            <td class="num">584.0 B</td>
-            <td class="num">2,621,440</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.complement bench_complement_security_gate_allow">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.complement</code></td>
-            <td><code>bench_complement_security_gate_allow</code></td>
-            <td class="num"><strong>350.09 ns</strong></td>
-            <td class="num">355.78 ns</td>
-            <td class="num">1.0</td>
-            <td class="num">32.0 B</td>
-            <td class="num">327,680</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.agent bench_agent_tool_preconditions_ssrf_block">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.agent</code></td>
-            <td><code>bench_agent_tool_preconditions_ssrf_block</code></td>
-            <td class="num"><strong>619.96 ns</strong></td>
-            <td class="num">708.09 ns</td>
-            <td class="num">5.0</td>
-            <td class="num">192.0 B</td>
-            <td class="num">163,840</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.observability bench_observability_prometheus_render">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.observability</code></td>
-            <td><code>bench_observability_prometheus_render</code></td>
-            <td class="num"><strong>713.43 ns</strong></td>
-            <td class="num">715.98 ns</td>
-            <td class="num">1.0</td>
-            <td class="num">3,080.0 B</td>
-            <td class="num">163,840</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.mcp bench_mcp_guard_allow">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.mcp</code></td>
-            <td><code>bench_mcp_guard_allow</code></td>
-            <td class="num"><strong>724.55 ns</strong></td>
-            <td class="num">733.50 ns</td>
-            <td class="num">6.0</td>
-            <td class="num">224.0 B</td>
-            <td class="num">163,840</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.agent bench_agent_tool_preconditions_allow">
-            <td><code>phase6_bench</code></td>
-            <td><code>heme.agent</code></td>
-            <td><code>bench_agent_tool_preconditions_allow</code></td>
-            <td class="num"><strong>736.93 ns</strong></td>
-            <td class="num">763.39 ns</td>
-            <td class="num">6.0</td>
-            <td class="num">224.0 B</td>
-            <td class="num">163,840</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_aimd_acquire_complete">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.t_reg</code></td>
-            <td><code>bench_treg_aimd_acquire_complete</code></td>
-            <td class="num"><strong>1.64 ns</strong></td>
-            <td class="num">1.65 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">83,886,080</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.coagulation bench_coagulation_admit_hot">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.coagulation</code></td>
-            <td><code>bench_coagulation_admit_hot</code></td>
-            <td class="num"><strong>1.91 ns</strong></td>
-            <td class="num">1.96 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">41,943,040</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_vegas_acquire_complete">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.t_reg</code></td>
-            <td><code>bench_treg_vegas_acquire_complete</code></td>
-            <td class="num"><strong>2.27 ns</strong></td>
-            <td class="num">2.28 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">83,886,080</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench baseline bench_baseline_ratelimit_direct">
-            <td><code>phase4_bench</code></td>
-            <td><code>Baseline</code></td>
-            <td><code>bench_baseline_ratelimit_direct</code></td>
-            <td class="num"><strong>3.27 ns</strong></td>
-            <td class="num">3.30 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">41,943,040</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_peek_header">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.rbc</code></td>
-            <td><code>bench_rbc_peek_header</code></td>
-            <td class="num"><strong>9.00 ns</strong></td>
-            <td class="num">9.28 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">20,971,520</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_wrr_select">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.chemokine</code></td>
-            <td><code>bench_chemokine_wrr_select</code></td>
-            <td class="num"><strong>15.50 ns</strong></td>
-            <td class="num">19.69 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_quota_admit_complete">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.t_reg</code></td>
-            <td><code>bench_treg_quota_admit_complete</code></td>
-            <td class="num"><strong>21.92 ns</strong></td>
-            <td class="num">22.19 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">5,242,880</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_rate_guard_check">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.neutrophil</code></td>
-            <td><code>bench_neutrophil_rate_guard_check</code></td>
-            <td class="num"><strong>28.71 ns</strong></td>
-            <td class="num">28.98 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">5,242,880</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_p2c_ewma_select">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.chemokine</code></td>
-            <td><code>bench_chemokine_p2c_ewma_select</code></td>
-            <td class="num"><strong>33.69 ns</strong></td>
-            <td class="num">33.93 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">5,242,880</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.immune bench_immune_evaluate_verdict_allow">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.immune</code></td>
-            <td><code>bench_immune_evaluate_verdict_allow</code></td>
-            <td class="num"><strong>80.06 ns</strong></td>
-            <td class="num">81.97 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">1,310,720</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.immune bench_immune_evaluate_verdict_deny">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.immune</code></td>
-            <td><code>bench_immune_evaluate_verdict_deny</code></td>
-            <td class="num"><strong>89.17 ns</strong></td>
-            <td class="num">90.43 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">1,310,720</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.cytokine bench_cytokine_publish_try_recv">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.cytokine</code></td>
-            <td><code>bench_cytokine_publish_try_recv</code></td>
-            <td class="num"><strong>99.41 ns</strong></td>
-            <td class="num">99.96 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">1,310,720</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_json_guard_valid">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.neutrophil</code></td>
-            <td><code>bench_neutrophil_json_guard_valid</code></td>
-            <td class="num"><strong>139.97 ns</strong></td>
-            <td class="num">141.04 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">1,310,720</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_json_guard_bomb_reject">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.neutrophil</code></td>
-            <td><code>bench_neutrophil_json_guard_bomb_reject</code></td>
-            <td class="num"><strong>147.09 ns</strong></td>
-            <td class="num">152.75 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">1,310,720</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_rendezvous_hash">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.chemokine</code></td>
-            <td><code>bench_chemokine_rendezvous_hash</code></td>
-            <td class="num"><strong>208.75 ns</strong></td>
-            <td class="num">215.53 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">655,360</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.workflow bench_workflow_replay_cached_step">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.workflow</code></td>
-            <td><code>bench_workflow_replay_cached_step</code></td>
-            <td class="num"><strong>304.59 ns</strong></td>
-            <td class="num">310.59 ns</td>
-            <td class="num">5.0</td>
-            <td class="num">1,064.0 B</td>
-            <td class="num">655,360</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_encode_decode_frame">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.rbc</code></td>
-            <td><code>bench_rbc_encode_decode_frame</code></td>
-            <td class="num"><strong>393.40 ns</strong></td>
-            <td class="num">402.67 ns</td>
-            <td class="num">2.0</td>
-            <td class="num">176.0 B</td>
-            <td class="num">327,680</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_crc32_ieee_1kb">
-            <td><code>phase4_bench</code></td>
-            <td><code>heme.rbc</code></td>
-            <td><code>bench_rbc_crc32_ieee_1kb</code></td>
-            <td class="num"><strong>2204.26 ns</strong></td>
-            <td class="num">2207.75 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">81,920</td>
-          </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.core bench_core_basis_points_ratio">
             <td><code>phase3_bench</code></td>
             <td><code>heme.core</code></td>
             <td><code>bench_core_basis_points_ratio</code></td>
-            <td class="num"><strong>0.55 ns</strong></td>
-            <td class="num">0.77 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">335,544,320</td>
+            <td class="num"><strong>0.92 ns</strong></td>
+            <td class="num">0.95 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench baseline bench_baseline_u64_div">
             <td><code>phase3_bench</code></td>
             <td><code>Baseline</code></td>
             <td><code>bench_baseline_u64_div</code></td>
-            <td class="num"><strong>0.95 ns</strong></td>
-            <td class="num">0.96 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">167,772,160</td>
+            <td class="num"><strong>1.39 ns</strong></td>
+            <td class="num">1.41 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.platelets bench_platelets_breaker_allow_record_closed">
             <td><code>phase3_bench</code></td>
             <td><code>heme.platelets</code></td>
             <td><code>bench_platelets_breaker_allow_record_closed</code></td>
-            <td class="num"><strong>1.36 ns</strong></td>
-            <td class="num">1.38 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">83,886,080</td>
+            <td class="num"><strong>1.46 ns</strong></td>
+            <td class="num">1.70 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.capabilities bench_caps_net_scope_check_ip_hot">
             <td><code>phase3_bench</code></td>
             <td><code>heme.capabilities</code></td>
             <td><code>bench_caps_net_scope_check_ip_hot</code></td>
-            <td class="num"><strong>5.18 ns</strong></td>
-            <td class="num">5.25 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">20,971,520</td>
+            <td class="num"><strong>4.00 ns</strong></td>
+            <td class="num">4.17 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench baseline bench_baseline_baggage_plain_map">
             <td><code>phase3_bench</code></td>
             <td><code>Baseline</code></td>
             <td><code>bench_baseline_baggage_plain_map</code></td>
-            <td class="num"><strong>6.08 ns</strong></td>
-            <td class="num">6.10 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">20,971,520</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.platelets bench_platelets_bulkhead_try_acquire_release">
-            <td><code>phase3_bench</code></td>
-            <td><code>heme.platelets</code></td>
-            <td><code>bench_platelets_bulkhead_try_acquire_release</code></td>
-            <td class="num"><strong>9.66 ns</strong></td>
-            <td class="num">9.73 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
-          </tr>
-          <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.core bench_core_id_parse">
-            <td><code>phase3_bench</code></td>
-            <td><code>heme.core</code></td>
-            <td><code>bench_core_id_parse</code></td>
-            <td class="num"><strong>13.97 ns</strong></td>
-            <td class="num">14.78 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
+            <td class="num"><strong>4.55 ns</strong></td>
+            <td class="num">5.02 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.plasma bench_plasma_baggage_get">
             <td><code>phase3_bench</code></td>
             <td><code>heme.plasma</code></td>
             <td><code>bench_plasma_baggage_get</code></td>
-            <td class="num"><strong>14.51 ns</strong></td>
-            <td class="num">14.62 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
+            <td class="num"><strong>10.02 ns</strong></td>
+            <td class="num">10.15 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench baseline bench_baseline_str_scan">
             <td><code>phase3_bench</code></td>
             <td><code>Baseline</code></td>
             <td><code>bench_baseline_str_scan</code></td>
-            <td class="num"><strong>16.73 ns</strong></td>
-            <td class="num">16.94 ns</td>
-            <td class="num">0.0</td>
-            <td class="num">0.0 B</td>
-            <td class="num">10,485,760</td>
+            <td class="num"><strong>17.47 ns</strong></td>
+            <td class="num">19.45 ns</td>
+            <td class="num">1</td>
+            <td class="num">64 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.core bench_core_id_parse">
+            <td><code>phase3_bench</code></td>
+            <td><code>heme.core</code></td>
+            <td><code>bench_core_id_parse</code></td>
+            <td class="num"><strong>20.36 ns</strong></td>
+            <td class="num">20.86 ns</td>
+            <td class="num">1</td>
+            <td class="num">64 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.platelets bench_platelets_bulkhead_try_acquire_release">
+            <td><code>phase3_bench</code></td>
+            <td><code>heme.platelets</code></td>
+            <td><code>bench_platelets_bulkhead_try_acquire_release</code></td>
+            <td class="num"><strong>31.20 ns</strong></td>
+            <td class="num">31.72 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.capabilities bench_caps_fs_scope_reject_traversal">
             <td><code>phase3_bench</code></td>
             <td><code>heme.capabilities</code></td>
             <td><code>bench_caps_fs_scope_reject_traversal</code></td>
-            <td class="num"><strong>52.77 ns</strong></td>
-            <td class="num">54.34 ns</td>
-            <td class="num">1.0</td>
-            <td class="num">32.0 B</td>
-            <td class="num">2,621,440</td>
+            <td class="num"><strong>38.86 ns</strong></td>
+            <td class="num">41.30 ns</td>
+            <td class="num">1</td>
+            <td class="num">32 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.capabilities bench_caps_net_scope_ssrf_block_metadata">
             <td><code>phase3_bench</code></td>
             <td><code>heme.capabilities</code></td>
             <td><code>bench_caps_net_scope_ssrf_block_metadata</code></td>
-            <td class="num"><strong>141.84 ns</strong></td>
-            <td class="num">143.79 ns</td>
-            <td class="num">2.0</td>
-            <td class="num">96.0 B</td>
-            <td class="num">1,310,720</td>
+            <td class="num"><strong>106.89 ns</strong></td>
+            <td class="num">113.46 ns</td>
+            <td class="num">2</td>
+            <td class="num">96 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.capabilities bench_caps_fs_scope_resolve_safe">
             <td><code>phase3_bench</code></td>
             <td><code>heme.capabilities</code></td>
             <td><code>bench_caps_fs_scope_resolve_safe</code></td>
-            <td class="num"><strong>161.58 ns</strong></td>
-            <td class="num">163.96 ns</td>
-            <td class="num">2.0</td>
-            <td class="num">128.0 B</td>
-            <td class="num">655,360</td>
+            <td class="num"><strong>111.28 ns</strong></td>
+            <td class="num">112.91 ns</td>
+            <td class="num">3</td>
+            <td class="num">192 B</td>
           </tr>
           <tr class="bench-row" data-suite="phase3_bench" data-search="phase3_bench heme.capabilities bench_caps_net_scope_ssrf_allow">
             <td><code>phase3_bench</code></td>
             <td><code>heme.capabilities</code></td>
             <td><code>bench_caps_net_scope_ssrf_allow</code></td>
-            <td class="num"><strong>217.78 ns</strong></td>
-            <td class="num">220.25 ns</td>
-            <td class="num">3.0</td>
-            <td class="num">128.0 B</td>
-            <td class="num">655,360</td>
+            <td class="num"><strong>161.45 ns</strong></td>
+            <td class="num">163.58 ns</td>
+            <td class="num">3</td>
+            <td class="num">128 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_aimd_acquire_complete">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.t_reg</code></td>
+            <td><code>bench_treg_aimd_acquire_complete</code></td>
+            <td class="num"><strong>0.98 ns</strong></td>
+            <td class="num">1.00 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.coagulation bench_coagulation_admit_hot">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.coagulation</code></td>
+            <td><code>bench_coagulation_admit_hot</code></td>
+            <td class="num"><strong>1.36 ns</strong></td>
+            <td class="num">1.51 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench baseline bench_baseline_ratelimit_direct">
+            <td><code>phase4_bench</code></td>
+            <td><code>Baseline</code></td>
+            <td><code>bench_baseline_ratelimit_direct</code></td>
+            <td class="num"><strong>1.95 ns</strong></td>
+            <td class="num">2.05 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_vegas_acquire_complete">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.t_reg</code></td>
+            <td><code>bench_treg_vegas_acquire_complete</code></td>
+            <td class="num"><strong>4.29 ns</strong></td>
+            <td class="num">4.34 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_peek_header">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.rbc</code></td>
+            <td><code>bench_rbc_peek_header</code></td>
+            <td class="num"><strong>5.67 ns</strong></td>
+            <td class="num">6.05 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_rate_guard_check">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.neutrophil</code></td>
+            <td><code>bench_neutrophil_rate_guard_check</code></td>
+            <td class="num"><strong>13.30 ns</strong></td>
+            <td class="num">22.34 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.t_reg bench_treg_quota_admit_complete">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.t_reg</code></td>
+            <td><code>bench_treg_quota_admit_complete</code></td>
+            <td class="num"><strong>18.24 ns</strong></td>
+            <td class="num">18.90 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_wrr_select">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.chemokine</code></td>
+            <td><code>bench_chemokine_wrr_select</code></td>
+            <td class="num"><strong>20.54 ns</strong></td>
+            <td class="num">21.52 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_p2c_ewma_select">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.chemokine</code></td>
+            <td><code>bench_chemokine_p2c_ewma_select</code></td>
+            <td class="num"><strong>29.74 ns</strong></td>
+            <td class="num">30.53 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_crc32_ieee_1kb">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.rbc</code></td>
+            <td><code>bench_rbc_crc32_ieee_1kb</code></td>
+            <td class="num"><strong>59.33 ns</strong></td>
+            <td class="num">60.54 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.immune bench_immune_evaluate_verdict_allow">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.immune</code></td>
+            <td><code>bench_immune_evaluate_verdict_allow</code></td>
+            <td class="num"><strong>62.90 ns</strong></td>
+            <td class="num">65.04 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.immune bench_immune_evaluate_verdict_deny">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.immune</code></td>
+            <td><code>bench_immune_evaluate_verdict_deny</code></td>
+            <td class="num"><strong>65.75 ns</strong></td>
+            <td class="num">69.23 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.rbc bench_rbc_encode_decode_frame">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.rbc</code></td>
+            <td><code>bench_rbc_encode_decode_frame</code></td>
+            <td class="num"><strong>86.55 ns</strong></td>
+            <td class="num">88.65 ns</td>
+            <td class="num">2</td>
+            <td class="num">176 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_json_guard_valid">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.neutrophil</code></td>
+            <td><code>bench_neutrophil_json_guard_valid</code></td>
+            <td class="num"><strong>90.15 ns</strong></td>
+            <td class="num">92.93 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.cytokine bench_cytokine_publish_try_recv">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.cytokine</code></td>
+            <td><code>bench_cytokine_publish_try_recv</code></td>
+            <td class="num"><strong>93.20 ns</strong></td>
+            <td class="num">93.95 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.neutrophil bench_neutrophil_json_guard_bomb_reject">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.neutrophil</code></td>
+            <td><code>bench_neutrophil_json_guard_bomb_reject</code></td>
+            <td class="num"><strong>103.76 ns</strong></td>
+            <td class="num">106.62 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.chemokine bench_chemokine_rendezvous_hash">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.chemokine</code></td>
+            <td><code>bench_chemokine_rendezvous_hash</code></td>
+            <td class="num"><strong>149.75 ns</strong></td>
+            <td class="num">151.47 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase4_bench" data-search="phase4_bench heme.workflow bench_workflow_replay_cached_step">
+            <td><code>phase4_bench</code></td>
+            <td><code>heme.workflow</code></td>
+            <td><code>bench_workflow_replay_cached_step</code></td>
+            <td class="num"><strong>308.84 ns</strong></td>
+            <td class="num">355.25 ns</td>
+            <td class="num">6</td>
+            <td class="num">1456 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.antibody bench_antibody_replay_check">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.antibody</code></td>
+            <td><code>bench_antibody_replay_check</code></td>
+            <td class="num"><strong>4.07 ns</strong></td>
+            <td class="num">4.19 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.macrophage bench_macrophage_quarantine_check">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.macrophage</code></td>
+            <td><code>bench_macrophage_quarantine_check</code></td>
+            <td class="num"><strong>4.26 ns</strong></td>
+            <td class="num">4.58 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.macrophage bench_macrophage_sweep_batch">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.macrophage</code></td>
+            <td><code>bench_macrophage_sweep_batch</code></td>
+            <td class="num"><strong>5.92 ns</strong></td>
+            <td class="num">6.04 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.observability bench_observability_counter_inc">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.observability</code></td>
+            <td><code>bench_observability_counter_inc</code></td>
+            <td class="num"><strong>6.25 ns</strong></td>
+            <td class="num">6.27 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.complement bench_complement_security_gate_quarantined">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.complement</code></td>
+            <td><code>bench_complement_security_gate_quarantined</code></td>
+            <td class="num"><strong>10.92 ns</strong></td>
+            <td class="num">11.41 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.memory bench_memory_store_get_view">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.memory</code></td>
+            <td><code>bench_memory_store_get_view</code></td>
+            <td class="num"><strong>14.77 ns</strong></td>
+            <td class="num">15.01 ns</td>
+            <td class="num">0</td>
+            <td class="num">0 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.memory bench_memory_assemble_window">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.memory</code></td>
+            <td><code>bench_memory_assemble_window</code></td>
+            <td class="num"><strong>80.22 ns</strong></td>
+            <td class="num">84.69 ns</td>
+            <td class="num">3</td>
+            <td class="num">648 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.complement bench_complement_security_gate_allow">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.complement</code></td>
+            <td><code>bench_complement_security_gate_allow</code></td>
+            <td class="num"><strong>411.10 ns</strong></td>
+            <td class="num">420.79 ns</td>
+            <td class="num">2</td>
+            <td class="num">64 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.observability bench_observability_prometheus_render">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.observability</code></td>
+            <td><code>bench_observability_prometheus_render</code></td>
+            <td class="num"><strong>450.85 ns</strong></td>
+            <td class="num">454.14 ns</td>
+            <td class="num">1</td>
+            <td class="num">3080 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.agent bench_agent_tool_preconditions_ssrf_block">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.agent</code></td>
+            <td><code>bench_agent_tool_preconditions_ssrf_block</code></td>
+            <td class="num"><strong>739.43 ns</strong></td>
+            <td class="num">759.74 ns</td>
+            <td class="num">10</td>
+            <td class="num">544 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.mcp bench_mcp_guard_allow">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.mcp</code></td>
+            <td><code>bench_mcp_guard_allow</code></td>
+            <td class="num"><strong>1299.15 ns</strong></td>
+            <td class="num">1335.98 ns</td>
+            <td class="num">13</td>
+            <td class="num">640 B</td>
+          </tr>
+          <tr class="bench-row" data-suite="phase6_bench" data-search="phase6_bench heme.agent bench_agent_tool_preconditions_allow">
+            <td><code>phase6_bench</code></td>
+            <td><code>heme.agent</code></td>
+            <td><code>bench_agent_tool_preconditions_allow</code></td>
+            <td class="num"><strong>1530.24 ns</strong></td>
+            <td class="num">1565.86 ns</td>
+            <td class="num">16</td>
+            <td class="num">768 B</td>
           </tr>
           </tbody>
         </table>

@@ -256,7 +256,10 @@ test "ChatRequest.from_memory_window excludes Redacted secrets and NetScope bloc
         256u64,
         temp,
     )?
-    assert req.messages.len() == 3u64
+    // AI-08: the note arrives with the user's role, in one message with the prompt.
+    assert req.messages.len() == 2u64
+    assert req.messages[0u64].role == .System && req.messages[0u64].content == "System policy"
+    assert req.messages[1u64].role == .User
     for i in 0u64..req.messages.len() {
         assert !std.text.contains(req.messages[i].content, "sk-live-SUPER-SECRET-9999")
         assert !std.text.contains(req.messages[i].content, "openai_api_key")
@@ -410,12 +413,13 @@ test "StreamAccumulator enforces byte/chunk limits and ChatResponse bridges to h
         tokens_used: 42u64,
     }
 
-    // StreamAccumulator byte-overflow DoS, bidi injection, and chunk-overflow rejected fail-closed!
+    // StreamAccumulator byte and chunk overflow rejected fail-closed!
     let tight = StreamAccumulator.new(8u64, 2u64)?
     tight.push(StreamChunk { delta_text: "12345" })?
     assert (try tight.push(StreamChunk { delta_text: "6789" })) is .Err(.PromptTooLarge { max_bytes: 8u64, actual_bytes: 9u64 })
-    assert (try tight.push(StreamChunk { delta_text: "\u{202E}" })) is .Err(.UnsafeInput)
-    tight.push(StreamChunk { delta_text: "6" })?
+    // AI-21: the answer is paid for, so an unsafe character is left out instead of failing it.
+    tight.push(StreamChunk { delta_text: "\u{202E}" })?
+    assert tight.bytes_len() == 5u64
     assert (try tight.push(StreamChunk { delta_text: "7" })) is .Err(.PromptTooLarge { .. })
 }
 
@@ -495,7 +499,7 @@ test "property (std.Tape): ProviderRouter conserves TokenBudget, AIMD in_flight,
     let now_ns = 1_000_000u64
 
     for _ in 0u64..12u64 {
-        let mode = tape.pick(4u64)
+        let mode = tape.pick(5u64)
         now_ns = now_ns + 50_000_000u64
 
         let _ = try complete_resilient(mut router, req, .None, now_ns, |ep, _r| {
@@ -509,6 +513,8 @@ test "property (std.Tape): ProviderRouter conserves TokenBudget, AIMD in_flight,
                 }
             } else if mode == 2u64 {
                 Result<ChatResponse, MockProviderErr>.Err(.UpstreamTimeout)
+            } else if mode == 4u64 {
+                Result<ChatResponse, MockProviderErr>.Err(.InvalidApiKey)
             } else {
                 Result<ChatResponse, MockProviderErr>.Err(.BadPrompt400)
             }
@@ -544,14 +550,16 @@ test "BB-W7-05, BB-W7-06, BB-W7-07: RouterConfig rejects zero rate/failover_cost
     cfg_over_cost.failover_cost = 11u64
     assert (try RouterConfig.validate(cfg_over_cost)) is .Err(.InvalidConfig)
 
-    // (b) BB-W7-06: Bare CR (`\r`, 0x0D) rejected as UnsafeInput in ChatMessage AND StreamAccumulator!
+    // (b) BB-W7-06: Bare CR (`\r`, 0x0D) rejected as UnsafeInput in a prompt. AI-21: the line ends
+    // of Windows text are not bare, and model output is cleaned instead of refused.
     assert (try ChatMessage.user("bad\rcr")) is .Err(.UnsafeInput)
-    assert (try ChatMessage.system("line1\r\nline2")) is .Err(.UnsafeInput)
+    assert ChatMessage.system("line1\r\nline2")?.content == "line1\nline2"
     let acc = StreamAccumulator.new(64u64, 8u64)?
-    assert (try acc.push(StreamChunk { delta_text: "bad\rcr" })) is .Err(.UnsafeInput)
+    acc.push(StreamChunk { delta_text: "bare\rcr " })?
     // Standard `\n` and `\t` continue to pass cleanly
     acc.push(StreamChunk { delta_text: "ok\n\tline2", finish_reason: .Some(.Stop) })?
     assert acc.is_finished()
+    assert acc.finish("p", "m", 1u64, 1u64)?.content == "bare\ncr ok\n\tline2"
 
     // (c) BB-W7-07: Duplicate tool names in ChatRequest.with_tools rejected with InvalidRequest!
     let base_req = make_simple_req("Pick a tool.")?

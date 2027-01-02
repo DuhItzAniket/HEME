@@ -33,9 +33,26 @@ Trusting downstream parsers or unhardened map-based limiters to absorb untrusted
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: []
+    deps: [
+        Dep { name: "heme.neutrophil", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/neutrophil" }, caps: [] }
+    ]
+}
+```
+
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -45,9 +62,9 @@ Package {
     caps: []
     test_caps: []
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.capabilities", source: .Path { path: "../capabilities" } }
-        Dep { name: "heme.neutrophil", source: .Path { path: "../neutrophil" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.capabilities" }
+        Dep { name: "heme.neutrophil" }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
     test_deps: []
@@ -90,6 +107,8 @@ All public symbols below match live `blood map --docs packages/neutrophil` outpu
 | `DEFAULT_JSON_MAX_OBJECT_KEYS` | `u64` | `1_024` | Default maximum JSON object key count. |
 | `MAX_CLIENTS` | `u64` | `65_536` | Hard client-table cardinality ceiling for `BoundaryRateGuard`. |
 | `MAX_CLIENT_KEY_BYTES` | `u64` | `256` | Maximum client key byte length accepted by `BoundaryRateGuard`. |
+| `MAX_COMPOSITE_KEY_BYTES` | `u64` | `384` | Ceiling for the key length of a guard made with `sibling`. |
+| `RECLAIM_SCAN_PER_CALL` | `u64` | `64` | Most entries one unseen key examines when the table is full. |
 
 ### 5.2 Error Taxonomy (`packages/neutrophil/src/error.blood`)
 
@@ -128,7 +147,8 @@ All public symbols below match live `blood map --docs packages/neutrophil` outpu
   - `BoundaryRateGuard.new(sip_key: std.crypto.SipKey, config: ratelimit.Config, max_clients: u64) -> BoundaryRateGuard fails { NeutrophilError }`
   - `BoundaryRateGuard.per_second(sip_key: std.crypto.SipKey, tokens_per_sec: u64, burst: u64, max_clients: u64) -> BoundaryRateGuard fails { NeutrophilError }`
   - Accessors: `len`, `is_empty`, `max_clients`, `config`, `contains_client`, `available_tokens`.
-  - Enforcement & eviction: `check_client`, `check_client_n` (auto-evicts fully-refilled idle buckets before returning `ClientRegistryFull`), `enforce_client`, `evict_idle(mut g, now_ns, idle_ttl_ns) -> u64` (only evicts entries both idle and refilled to full `burst`, never resetting depleted buckets), `remove_client`, `clear`.
+  - `BoundaryRateGuard.sibling(g, max_key_bytes)` and `sibling_per_second(g, tokens_per_sec, burst, max_clients, max_key_bytes)`: an empty guard with the same SipHash key for a second kind of key, such as tenant plus subject, so the two kinds share neither buckets nor slots.
+  - Enforcement & eviction: `check_client`, `check_client_n` (at capacity, looks for fully refilled buckets to reclaim in at most `RECLAIM_SCAN_PER_CALL` entries before returning `ClientRegistryFull`), `enforce_client`, `evict_idle(mut g, now_ns, idle_ttl_ns) -> u64` (only evicts entries both idle and refilled to full `burst`, never resetting depleted buckets), `remove_client`, `clear`.
 
 ---
 
@@ -229,10 +249,7 @@ Every perimeter rejection returns a `Copy`, secret-free `NeutrophilError` mapped
   - `validate_header_name`, `validate_header_value`, `validate_sql_identifier`, `reject_control_chars`, and `contains_bidi_override`.
   - Repeat `BoundaryRateGuard.check_client` updates on existing clients (`std.SecureMap.index_of_str_opt` + in-place `values_view_mut()`).
 - **Single-Pass `O(n)` Stack Machine:** `validate_json_complexity` and `validate_json_bytes` use a fixed 512-byte stack array (`[u8; 512]`), guaranteeing constant stack footprint with zero recursion and zero heap allocations regardless of input shape.
-- **Authoritative Clean-Clang Linux Benchmarks (GitHub Actions [`benchmarks.yml` Run `52947963056`](https://github.com/DuhItzAniket/HEME/actions/runs/52947963056), `main` @ `d3d3ec1`, `Intel(R) Xeon(R) 6975P-C`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_neutrophil_rate_guard_check` (`BoundaryRateGuard.check_client` across 4 pre-registered clients): **18.45 ns** median (`18.82 ns` p95, `0.0` allocs/iter) vs. paired `bench_baseline_ratelimit_direct` (**3.15 ns** median, `3.18 ns` p95, `0.0` allocs/iter) — an exact **`+15.29 ns` (`5.85x`)** zero-allocation overhead for HashDoS-safe keyed `std.SecureMap` lookup, client-key validation, and idle-timestamp tracking.
-  - `bench_neutrophil_json_guard_bomb_reject` (128-deep nesting bomb rejected at depth `65`): **132.26 ns** median (`133.01 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
-  - `bench_neutrophil_json_guard_valid` (93-byte realistic nested JSON object): **151.73 ns** median (`155.87 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter).
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -240,20 +257,22 @@ Every perimeter rejection returns a `Copy`, secret-free `NeutrophilError` mapped
 
 Per [THREAT_MODEL_IMMUNE.md](../security/THREAT_MODEL_IMMUNE.md) §4:
 
-- **Structural Pre-Screening Only (Not a Full RFC 8259 Decoder):** `validate_json_complexity` / `validate_json_bytes` enforces O(n) zero-alloc bounds on bytes, depth, tokens, string length, object keys, bracket balance, escape syntax, and unescaped `< 0x20` bytes *before* DOM allocation. Full UTF-16 surrogate-pair decoding, floating-point numeric range checks, and UTF-8 scalar validation remain the responsibility of Blood's `std.json` parser invoked afterward.
+- **Structural Pre-Screening Only (Not a Full RFC 8259 Decoder):** `validate_json_complexity` / `validate_json_bytes` enforces O(n) zero-alloc bounds on bytes, depth, tokens, string length, object keys, bracket balance, escape syntax, and unescaped `< 0x20` bytes *before* DOM allocation. It decodes nothing: building values and checking numeric ranges remain the job of Blood's `std.json` parser invoked afterward. `validate_json_bytes` checks the UTF-8; a `str` is valid UTF-8 already.
 - **Dynamic SQL Identifiers Only (Never Interpolate Values):** `validate_sql_identifier` guards dynamic table/column names only; runtime data values MUST always be bound via parameterized SQL queries (`pkg/sql` `sql"..."`).
-- **Single-Process Rate Limiting & Caller-Supplied `SipKey`:** `BoundaryRateGuard` protects one process instance (distributed fleets require a shared quota backend such as `pkg/redis` / `heme.vascular`). Because `heme.neutrophil` is `caps: []`, callers supply `std.crypto.SipKey` explicitly; production roots MUST generate `SipKey` from OS CSPRNG (`std.sys.Random` or audited `crypto.Crypto`).
+- **Single-Process Rate Limiting & Caller-Supplied `SipKey`:** `BoundaryRateGuard` protects one process instance (a fleet needs a shared quota backend, for example over `pkg/redis`). Because `heme.neutrophil` is `caps: []`, callers supply `std.crypto.SipKey` explicitly; production roots MUST generate `SipKey` from OS CSPRNG (`std.sys.Random` or audited `crypto.Crypto`).
+- **A Full Table Refuses New Clients:** Once `max_clients` keys are tracked and none has refilled, unseen clients fail `ClientRegistryFull`; known clients are unaffected. Each refusal examines at most `RECLAIM_SCAN_PER_CALL` (`64`) entries and the next one continues from there. In a table of `65_536` it can take up to `1_024` unseen requests to find the single free slot. Call `evict_idle`, which scans the whole table, on a timer if that matters.
+- **Choosing the Key:** An IPv6 user usually controls a whole `/64`, so use the `/64` prefix as the key, not the full address. Otherwise one user has 2^64 buckets to spend and can fill the table.
 - **Single-Owner Synchronization:** Concurrent multi-task access to a mutable `BoundaryRateGuard` requires wrapping in `std.sync.Shared<std.sync.Mutex<BoundaryRateGuard>>` at the service layer (or sharding across `SipKey`-partitioned mutexes).
 
 ---
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and **9/9** tests passing (`0` failed, `0` skipped, `0` refused) across ALL four test engines:
-  - `blood test packages/neutrophil` (`9/9`, including `ADV-NEU-01`–`06`, `@budget(max_heap_allocs: 0)`, and 3 `std.Tape` fuzz property tests)
-  - `blood test --engine vm packages/neutrophil` (`9/9`)
-  - `blood test --engine native packages/neutrophil` (`9/9`)
-  - `blood test --guard packages/neutrophil` (`9/9`)
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and all tests passing (`0` failed, `0` skipped, `0` refused):
+  - `blood test packages/neutrophil` (including `ADV-NEU-01`–`06`, `@budget(max_heap_allocs: 0)`, and 3 `std.Tape` fuzz property tests)
+  - `blood test --engine vm packages/neutrophil`
+  - `blood test --engine native packages/neutrophil`
+  - `blood test --guard packages/neutrophil`
 - **External Dependencies:** Reuses official Blood `ratelimit` (`v0.1.0`, `v0.0.28`, `caps: []`) already locked in root [`package.lock`](../../package.lock) with zero manifest/lockfile drift.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.neutrophil` is `0.1.0`; signatures may evolve prior to `1.0`.
 

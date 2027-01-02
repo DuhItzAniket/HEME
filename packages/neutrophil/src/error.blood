@@ -41,6 +41,14 @@ pub const MAX_CLIENTS: u64 = 65_536u64
 /// Maximum allowed byte length of a client key passed to `BoundaryRateGuard`.
 pub const MAX_CLIENT_KEY_BYTES: u64 = 256u64
 
+/// Ceiling for the key length of a guard made with `BoundaryRateGuard.sibling`, which callers use
+/// for composite keys such as tenant plus subject.
+pub const MAX_COMPOSITE_KEY_BYTES: u64 = 384u64
+
+/// Most tracked clients examined for reclamation when an unseen key meets a full `BoundaryRateGuard`.
+/// It caps the work one request can cause, whatever the table size.
+pub const RECLAIM_SCAN_PER_CALL: u64 = 64u64
+
 /// Secret-free, `Copy` error taxonomy returned by `heme.neutrophil` perimeter validators and limiters.
 @derive(Copy, Eq, Show)
 pub enum NeutrophilError {
@@ -98,5 +106,6 @@ pub fn NeutrophilError.code(e: NeutrophilError) -> str {
 /// Converts `e` into a cross-module `heme.core.HemeError`.
 pub fn NeutrophilError.to_heme_error(e: NeutrophilError, move detail: str) -> heme.core.HemeError {
     let code = NeutrophilError.code(e)
-    heme.core.HemeError.from_classified(e, move code, move detail)
+    let out = heme.core.HemeError.from_classified(e, move code, move detail)
+    if e is .RateLimited { retry_after_ns } { out.with_retry_after_ns(retry_after_ns) } else { out }
 }

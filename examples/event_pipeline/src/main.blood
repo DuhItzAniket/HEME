@@ -449,7 +449,7 @@ pub fn run_pipeline_scenario() -> PipelineReport needs { std.sys.Clock, std.task
     let cb = try {
         heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
             window_size: 8u64,
-            min_calls: 4u64,
+            min_calls: 2u64, // enough evidence after one failed and one successful payment attempt
             failure_rate_bps: 5_000u64,
             open_duration_ns: 10_000_000u64,
             half_open_max_probes: 1u64,
@@ -785,7 +785,7 @@ pub fn run_pipeline_scenario() -> PipelineReport needs { std.sys.Clock, std.task
         let cb_snap = std.sync.Shared.with_mutex(shared_cb) { mut b => b.stats() }
         let lim_snap = aimd.stats()
         let sig = try {
-            heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb_snap, lim_snap, 0u64)?
+            heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb_snap, lim_snap, 0u64, std.sys.Clock.now())?
         } catch {
             e => fail make_err("coagulation.signal", "$e")
         }
@@ -1028,6 +1028,7 @@ priv fn wf_status_label(s: heme.workflow.WorkflowStatus) -> str {
         .Completed => "Completed"
         .Compensating => "Compensating"
         .Compensated => "Compensated"
+        .PartiallyCompensated => "PartiallyCompensated"
         .Failed => "Failed"
     }
 }
@@ -1105,7 +1106,9 @@ pub fn format_pipeline_report(r: PipelineReport) -> str {
     let sa_s2 = r.saga_a_replay_step2_execs
     let sa_s3 = r.saga_a_step3_execs
     let sa_steps = r.saga_a_completed_steps
-    out.push_str("[heme.event_pipeline] saga.happy(workflow) status=$sa_st steps=$sa_steps exec_counts=[$sa_s1,$sa_s2,$sa_s3] crash_replay_duplicates=0\n")
+    // Runs of a step beyond its first are duplicates caused by the replay.
+    let sa_dup = heme.core.saturating_sub_u64(sa_s1, 1u64) + heme.core.saturating_sub_u64(sa_s2, 1u64)
+    out.push_str("[heme.event_pipeline] saga.happy(workflow) status=$sa_st steps=$sa_steps exec_counts=[$sa_s1,$sa_s2,$sa_s3] crash_replay_duplicates=$sa_dup\n")
 
     let sb_st = wf_status_label(r.saga_b_status)
     let sb_cnt = r.saga_b_compensated_count

@@ -33,9 +33,31 @@ Single-node circuit breakers and concurrency limiters protect individual call si
 
 ## 3. Installation
 
+<!-- BEGIN GENERATED INSTALL (tools/check_consumers.py --write-docs) -->
+**From your own project.** Pin a HEME commit in `package.blood`, then run `blood pkg lock`. CI installs every HEME library this way from a project outside the repository.
+
+```blood
+Package {
+    name: "my_app"
+    src: "src"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "heme.coagulation", source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", rev: "<40-hex commit SHA>", path: "packages/coagulation" }, caps: [.Clock, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["heme.coagulation", "heme.platelets"], source: .Git { url: "https://github.com/DuhItzAniket/HEME.git", path: "packages/platelets" }, caps: [.Clock, .Scheduler] }
+        Grant { via: ["heme.coagulation", "heme.platelets", "schedule"], source: .Blood, caps: [.Clock] }
+    ]
+}
+```
+
+The `grants` are required: Blood refuses capabilities of indirect dependencies until your root manifest approves them. In a multi-package workspace, put `grants` in `workspace.blood` instead.
+<!-- END GENERATED INSTALL -->
+
 ### Inside the Project HEME Workspace
 
-Add `.Path` dependencies in your member's `package.blood` (Blood uses data-in-Blood manifests, never `Blood.toml`, and has zero `import`/`use` statements):
+In your `package.blood`:
 
 ```blood
 Package {
@@ -45,11 +67,11 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
-        Dep { name: "heme.platelets", source: .Path { path: "../platelets" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "heme.t_reg", source: .Path { path: "../t_reg" } }
-        Dep { name: "heme.coagulation", source: .Path { path: "../coagulation" }, caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
+        Dep { name: "heme.platelets", caps: [.Clock, .Scheduler] }
+        Dep { name: "heme.t_reg" }
+        Dep { name: "heme.coagulation", caps: [.Clock, .Scheduler] }
     ]
     test_deps: []
 }
@@ -66,7 +88,7 @@ Reference symbols anywhere via dot-qualified paths (`heme.coagulation.CascadeCoo
 | **Blood Toolchain** | `anomalyco/blood` `v0.0.28` (`workspace.blood` `toolchain: "0.0.28"`) |
 | **Package Capabilities** | `caps: [.Clock, .Scheduler]`, `test_caps: [.Clock, .Scheduler]` (strictly matching `heme.platelets` dependency ceiling; zero `.Fs`, `.Net`, `.Env`, `.Process`) |
 | **Runtime Dependencies** | [`heme.core`](./core.md), [`heme.plasma`](./plasma.md), [`heme.platelets`](./platelets.md), [`heme.t_reg`](./t_reg.md) |
-| **Test Dependencies** | None (`test_deps: []`) |
+| **Test Dependencies** | Official Blood package `verify` (`caps: []`, test-only) |
 | **Native FFI / `std.Unsafe`** | None (`allow_ffi: false`, zero `ffi:` blocks, zero `std.Unsafe`) |
 | **Supported Hosts** | Linux x86-64/ARM64 (Tier 1), macOS ARM64 (Tier 1), Windows x86-64 |
 
@@ -101,20 +123,21 @@ All public symbols below match live `blood map --docs packages/coagulation` outp
 - **`pub struct CascadeSignal`** (`@derive(Copy, Eq, Show)`):
   - Fields: `error_rate_bps: heme.core.BasisPoints`, `open_breaker_ratio_bps: heme.core.BasisPoints`, `concurrency_utilization_bps: heme.core.BasisPoints`, `consecutive_healthy_probes: u64`.
   - `CascadeSignal.from_metrics(error_rate_bps, open_breaker_ratio_bps, concurrency_utilization_bps, consecutive_healthy_probes) -> CascadeSignal fails { CoagulationError }`
-  - `CascadeSignal.from_breaker_and_limiter(breaker: heme.platelets.BreakerStats, limiter: heme.t_reg.LimiterStats, consecutive_healthy_probes: u64) -> CascadeSignal fails { CoagulationError }`
-  - `CascadeSignal.pressure_bps(sig: CascadeSignal) -> u64`
+  - `CascadeSignal.from_breaker_and_limiter(breaker: heme.platelets.BreakerStats, limiter: heme.t_reg.LimiterStats, consecutive_healthy_probes: u64, now_ns: u64) -> CascadeSignal fails { CoagulationError }` *(`now_ns` on the clock that drives the breaker; see [Signals in a closed loop](#signals-in-a-closed-loop))*
+  - `CascadeSignal.pressure_bps(sig: CascadeSignal) -> u64` *(fault pressure: the larger of error rate and open-breaker ratio, without utilization)*
 
 ### 5.4 Cascade Coordinator & Fallback Runner (`packages/coagulation/src/cascade.blood`)
 
 - **`pub struct CascadeConfig`** (`@derive(Eq, Show)`):
-  - Fields: `deescalate_bps = 750`, `degraded_bps = 1_500`, `shedding_bps = 4_000`, `isolated_bps = 7_500`, `min_dwell_ns = 5_000_000_000`, `healthy_probes_to_recover = 3`, `recovery_step_bps = 2_500`, `allow_critical_when_isolated = false`, `max_incident_history = 256`.
+  - Fields: `deescalate_bps = 750`, `degraded_bps = 1_500`, `shedding_bps = 4_000`, `isolated_bps = 7_500`, `min_dwell_ns = 5_000_000_000`, `healthy_probes_to_recover = 3`, `recovery_step_bps = 2_500`, `allow_critical_when_isolated = false`, `max_incident_history = 256`, `saturation_bps = 9_000`.
   - `CascadeConfig.validate(cfg: CascadeConfig) fails { CoagulationError }`
 - **`pub enum AdmitDecision`** (`@derive(Copy, Eq, Show)`): `Admit`, `AdmitCanary { canary_bps: u64 }`; method `AdmitDecision.is_canary(d) -> bool`.
 - **`pub struct IncidentEvent`** (`@derive(Eq, Show)`): `{ seq, at_ns, from_stage, to_stage, reason_code, correlation_id }`.
 - **`pub struct CascadeCoordinator`**:
   - Constructors: `CascadeCoordinator.new(cfg, initial_now_ns) -> CascadeCoordinator fails { CoagulationError }`, `CascadeCoordinator.with_defaults(initial_now_ns) -> CascadeCoordinator`.
   - Queries: `stage`, `config`, `stage_entered_ns`, `recovery_canary_bps`, `incident_count`, `incident_history(coord) -> [IncidentEvent] from { coord }`, `health_status`, `readiness`.
-  - Evaluation & overrides: `evaluate`, `evaluate_with_correlation`, `evaluate_now` (`needs { std.sys.Clock }`), `evaluate_in_ctx` (`needs { std.sys.Clock, heme.plasma.Ctx }`), `force_isolate`, `reset`.
+  - Evaluation & overrides: `evaluate`, `evaluate_with_correlation`, `evaluate_now` (`needs { std.sys.Clock }`), `evaluate_in_ctx` (`needs { std.sys.Clock, heme.plasma.Ctx }`), `force_isolate`, `release_manual_hold`, `is_manually_held`, `reset`.
+  - `force_isolate` holds `Isolated` against healthy signals until an operator ends it: `release_manual_hold(now_ns)` hands control back and lets traffic ramp up through `Recovering`, `reset` admits all traffic at once.
   - Admission gate: `admit(coord, priority, sample_slot_bps) -> Result<AdmitDecision, CoagulationError>` (`@budget(max_heap_allocs: 0)`).
 - **`@inline execute_with_fallback<T, E: heme.core.ClassifyError>(coord, priority, sample_slot_bps, primary: () -> Result<T, E>, fallback: () -> Result<T, E>) -> Result<T, CoagulationError>`**
 
@@ -127,19 +150,19 @@ All public symbols below match live `blood map --docs packages/coagulation` outp
 ```mermaid
 stateDiagram-v2
     [*] --> Normal
-    Normal --> Degraded: pressure >= degraded_bps
+    Normal --> Degraded: pressure >= degraded_bps OR utilization >= saturation_bps
     Normal --> Shedding: pressure >= shedding_bps
     Normal --> Isolated: pressure >= isolated_bps
     Degraded --> Shedding: pressure >= shedding_bps
     Degraded --> Isolated: pressure >= isolated_bps
     Shedding --> Isolated: pressure >= isolated_bps
-    Degraded --> Recovering: pressure <= deescalate_bps AND dwell >= min_dwell_ns AND probes >= min
+    Degraded --> Recovering: pressure <= deescalate_bps AND utilization < saturation_bps AND dwell >= min_dwell_ns AND probes >= min
     Shedding --> Recovering: pressure <= deescalate_bps AND dwell >= min_dwell_ns AND probes >= min
     Isolated --> Recovering: pressure <= deescalate_bps AND dwell >= min_dwell_ns AND probes >= min
     Recovering --> Recovering: healthy step (canary += recovery_step_bps < 10_000)
     Recovering --> Normal: canary + recovery_step_bps >= 10_000
-    Recovering --> Degraded: fault recurs (pressure >= degraded_bps)
-    Recovering --> Shedding: fault recurs (pressure >= shedding_bps)
+    Recovering --> Degraded: fault recurs while recovering from Degraded (pressure >= degraded_bps)
+    Recovering --> Shedding: fault recurs (pressure >= shedding_bps, or >= degraded_bps when recovering from Shedding or Isolated)
     Recovering --> Isolated: fault recurs (pressure >= isolated_bps)
 ```
 
@@ -152,6 +175,20 @@ stateDiagram-v2
 | `Shedding` | Admit | Admit | **Shed** | **Shed** | `Draining` | `Draining` |
 | `Isolated` | Optional (`allow_critical_when_isolated`) | **Isolated** | **Isolated** | **Isolated** | `Unhealthy` | `NotReady` |
 | `Recovering` | Admit | Admit | Admit (`100%` when recovering from `Degraded`) / Canary (`slot < canary_bps` from `Shedding`/`Isolated`) | Canary (`slot < canary_bps`) | `Degraded` | `Ready` |
+
+### Signals in a Closed Loop
+
+Containment changes the traffic that its own signals are measured on. Three rules keep that loop stable:
+
+- **Only current evidence counts.** A breaker learns only from requests that reach it. Once requests are shed, its stored state stays `Open` and its failure window stays frozen. `from_breaker_and_limiter` therefore reports an `Open` breaker whose cool-down has elapsed (or a `HalfOpen` one) as no fault pressure, and a failure rate only while at least `min_calls` samples arrived since the last idle gap and the newest is younger than the breaker's `open_duration_ns`. The breaker still bounds the probes: if one fails it re-opens, and the next evaluation isolates again.
+- **Busy is not broken.** An adaptive limiter is meant to run close to its limit. Utilization at or above `saturation_bps` sheds `BestEffort` (`Degraded`) and nothing more, and it does not delay a recovery from `Shedding` or `Isolated`.
+- **More pressure never admits more.** While recovering from `Shedding` or `Isolated`, only `canary_bps` of `Normal` traffic is admitted. A fault in the `Degraded` band then goes back to `Shedding`, because `Degraded` would admit all of it.
+
+What the coordinator still needs from you:
+
+- **Probes from outside.** `Isolated` admits nothing (except `Critical` with `allow_critical_when_isolated`), so `consecutive_healthy_probes` must come from a health check that does not pass through `admit`. Without one, isolation lasts until an operator acts.
+- **Regular evaluation.** Call `evaluate` on a timer, not per request: an isolated gateway has no requests to trigger it.
+- **Time.** With default settings a recovery takes at least 20 s after the fault has cleared (one dwell per canary step).
 
 ---
 
@@ -172,6 +209,7 @@ pub fn tick_containment(
         breaker_stats,
         limiter_stats,
         healthy_probes,
+        std.sys.Clock.now(),
     )?
     coord.evaluate_in_ctx(sig)
 }
@@ -204,12 +242,13 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 
 | `CoagulationError` Variant | `code()` | `ErrorClass` | HTTP Status | When Raised |
 |---|---|---|---|---|
-| `InvalidConfig` | `COAG_INVALID_CONFIG` | `InvalidInput` | `400` | Inverted hysteresis thresholds, `isolated_bps > 10_000`, `healthy_probes_to_recover == 0`, `recovery_step_bps == 0` or `> 10_000`, or invalid `max_incident_history` |
+| `InvalidConfig` | `COAG_INVALID_CONFIG` | `InvalidInput` | `400` | Inverted hysteresis thresholds, `isolated_bps > 10_000`, `healthy_probes_to_recover == 0`, `recovery_step_bps == 0` or `> 10_000`, invalid `max_incident_history`, or `saturation_bps == 0` or `> 10_000` |
 | `InvalidSignal` | `COAG_INVALID_SIGNAL` | `InvalidInput` | `400` | Signal basis-point reading `> 10_000` or `sample_slot_bps >= 10_000` |
 | `ShedByPriority { stage, priority }` | `COAG_SHED_BY_PRIORITY` | `Overloaded` | `429` | Request tier shed during `Degraded`, `Shedding`, or outside `Recovering` canary window |
 | `Isolated` | `COAG_ISOLATED` | `Overloaded` | `429` | Coordinator is in `ContainmentStage.Isolated` |
-| `FallbackFailed` | `COAG_FALLBACK_FAILED` | `Transient` | `503` | Fallback returned `.Err`, or admitted primary failed with a non-retryable error inside `execute_with_fallback` |
-| `StageTransitionBlocked` | `COAG_STAGE_TRANSITION_BLOCKED` | `Conflict` | `409` | Explicit transition-blocked taxonomy variant for caller-level state guards |
+| `FallbackFailed` | `COAG_FALLBACK_FAILED` | `Transient` | `503` | The fallback of `execute_with_fallback` returned `.Err` |
+| `PrimaryRejected { class }` | `COAG_PRIMARY_REJECTED` | *(the primary's `class`)* | *(per `class`)* | The admitted primary of `execute_with_fallback` failed with an error that is not retryable; the fallback was not run |
+| `StageTransitionBlocked` | `COAG_STAGE_TRANSITION_BLOCKED` | `Conflict` | `409` | Not returned by this library; for state guards of your own |
 
 ---
 
@@ -218,8 +257,7 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 - **Verified Zero-Allocation Hot Path (`@budget(max_heap_allocs: 0)`):** [`cascade_tests.blood`](../../packages/coagulation/src/cascade_tests.blood) enforces `@budget(max_heap_allocs: 0)` across `CascadeCoordinator.admit` (all 5 containment stages, all 4 priority tiers, canary slot gating, and invalid-slot rejection), `CascadeSignal.pressure_bps`, `ContainmentStage.{severity_rank, health_status, readiness}`, and `PriorityTier.is_at_least`.
 - **Float-Free Saturating Integer Math:** All basis-point ratios, canary ramp increments, dwell elapsed times (`heme.core.elapsed_ns`), and incident sequence numbers use pure saturating `u64` math with zero floating-point drift and zero overflow traps.
 - **Bounded Incident History:** `CascadeCoordinator` caps stored `IncidentEvent` entries strictly at `max_incident_history <= 4_096` via FIFO eviction, preventing unbounded memory growth during prolonged incidents.
-- **Authoritative Clean-Clang Linux Benchmark (GitHub Actions [`benchmarks.yml` Run `52951840503`](https://github.com/DuhItzAniket/HEME/actions/runs/52951840503), `main` @ `cfc1f8c`, `AMD EPYC 9V45 96-Core Processor`, `Ubuntu clang 22.1.2`, `samples = 20`, `-O3` — full 31-benchmark report in [RESULTS.md](../performance/RESULTS.md)):**
-  - `bench_coagulation_admit_hot` (`CascadeCoordinator.admit` in `Recovering` across all 4 priority tiers & canary slots): **1.18 ns** median (`1.45 ns` p95, `0.0` allocs/iter, `0.0` heap B/iter, `0.0` buffer copies/iter, peak RSS `2,592,768` B). *(Note: `CascadeCoordinator.evaluate` has not yet been separately microbenchmarked.)*
+- **Measured times and allocations** for this library are in [RESULTS.md](../performance/RESULTS.md).
 
 ---
 
@@ -227,18 +265,19 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 
 - **Single-Owner Synchronization:** `CascadeCoordinator` is a value/mutable coordinator; sharing one live coordinator across concurrent tasks requires wrapping in `std.sync.Shared<std.sync.Mutex<CascadeCoordinator>>` at the application/service boundary.
 - **Process-Local State:** `heme.coagulation` coordinates containment within a single service instance; fleet-wide synchronized quarantine requires propagating `IncidentEvent` / `CascadeSignal` over a control plane (`heme.cytokine` or distributed store).
-- **Non-Retryable Primary Errors in `execute_with_fallback`:** `execute_with_fallback` deliberately skips `fallback()` when `primary()` returns a non-retryable caller fault (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`) so client validation errors are not masked by stale fallback data. Callers that need to preserve exact `E` payloads on non-retryable faults should call `coord.admit(...)` directly before dispatching `primary()`/`fallback()`.
-- **Deterministic Sampling Slot:** `admit` accepts an explicit `sample_slot_bps: u64` (`0..=9_999`) so it remains 100% pure and deterministic (`0` RNG dependency); callers should derive `sample_slot_bps` from a request hash or monotonic counter modulo `10_000`.
+- **Non-Retryable Primary Errors in `execute_with_fallback`:** `execute_with_fallback` skips `fallback()` and returns `PrimaryRejected { class }` when the error of `primary()` is not retryable. That keeps client faults (`InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `Conflict`) from being masked by stale fallback data, but it also covers `Internal`, `BudgetExceeded` and `Cancelled`. Classify a downstream failure as `Transient`, `Timeout` or `Overloaded` if the fallback should serve it. Callers that need to preserve exact `E` payloads on non-retryable faults should call `coord.admit(...)` directly before dispatching `primary()`/`fallback()`.
+- **Deterministic Sampling Slot:** `admit` accepts an explicit `sample_slot_bps: u64` (`0..=9_999`) so it remains pure and deterministic; callers should derive `sample_slot_bps` from a request hash or monotonic counter modulo `10_000`.
 
 ---
 
 ## 11. Compatibility
 
-- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and full test pass (`0` failed, `0` skipped, `0` refused):
-  - `blood test packages/coagulation` (`10/10`)
-  - `blood test --engine native packages/coagulation` (`10/10`)
-  - `blood test --guard packages/coagulation` (`10/10`)
-  - `blood test --engine vm packages/coagulation/src/cascade_tests.blood` (`8/8` pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
+- **Blood Compiler:** Verified live on `blood 0.0.28 (#905363dd)` with `0` check errors, `0` lint findings (`ok: 0 lint findings`), and all tests passing:
+  - `blood test packages/coagulation`
+  - `blood test --engine native packages/coagulation`
+  - `blood test --guard packages/coagulation`
+  - `blood test --engine vm packages/coagulation` (all but two: the pure deterministic, `@budget(max_heap_allocs: 0)`, and `std.Tape` property tests; the 2 `std.sys.Clock.Test` / `heme.plasma.Ctx.Scoped` service-layer tests in [`coagulation_tests.blood`](../../packages/coagulation/src/coagulation_tests.blood) route natively under `blood test` / `--engine native` / `--guard`).
+- **Model-checked with `pkg/verify`:** [`cascade_model_tests.blood`](../../packages/coagulation/src/cascade_model_tests.blood) drives the real coordinator through every order of signals, operator actions and clock steps. It proves that more pressure never admits more traffic, that traffic returns only after low pressure, dwell time and probes and by at most one canary step, and that every stage recovers once the fault is over and nobody holds it. Limits: one configuration, with values on both sides of every threshold. Where the signals come from (a live breaker and limiter) is covered by the closed-loop tests instead.
 - **Pre-Alpha Notice:** Blood is in `0.x` pre-alpha ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-002`) and `heme.coagulation` is `0.1.0`; signatures may evolve prior to `1.0`.
 
 ---
@@ -258,7 +297,8 @@ Every failure maps cleanly onto `heme.core.ClassifyError` (`ErrorClass.http_stat
 | Symptom / Error | Cause & Fix |
 |---|---|
 | `CoagulationError.InvalidConfig` from `CascadeCoordinator.new` | Verify strict hysteresis ordering `deescalate_bps < degraded_bps < shedding_bps < isolated_bps <= 10_000`, `healthy_probes_to_recover >= 1`, `1 <= recovery_step_bps <= 10_000`, and `1 <= max_incident_history <= 4_096`. |
-| Coordinator stays in `Isolated` or `Shedding` despite healthy signals | Check all three recovery gates: `signal.pressure_bps() <= cfg.deescalate_bps`, `elapsed_ns(stage_entered_ns, now_ns) >= cfg.min_dwell_ns`, AND `signal.consecutive_healthy_probes >= cfg.healthy_probes_to_recover`. |
+| Coordinator stays in `Isolated` or `Shedding` despite healthy signals | Check all three recovery gates: `signal.pressure_bps() <= cfg.deescalate_bps`, `elapsed_ns(stage_entered_ns, now_ns) >= cfg.min_dwell_ns`, AND `signal.consecutive_healthy_probes >= cfg.healthy_probes_to_recover`. Also check `is_manually_held()`: a stage set by `force_isolate` needs `release_manual_hold` or `reset`. |
+| `BestEffort` traffic is shed although nothing fails | The limiter is at least `saturation_bps` full. Raise the limiter's `max_limit` if the downstream can take more, or raise `saturation_bps`. |
 | `CoagulationError.InvalidSignal` from `admit` | `sample_slot_bps` must be in `0..=9_999` (`< 10_000`). Reduce caller hashes via `hash % 10_000u64`. |
 | `blood test --engine vm packages/coagulation` refuses `Clock.Test` / `Ctx.Scoped` tests | Known `blood 0.0.28` VM boundary for stateful `Clock.Test` and `shareable service` layers. Run `blood test packages/coagulation` (auto-routes cleanly), `--engine native`, `--guard`, and `blood test --engine vm packages/coagulation/src/cascade_tests.blood` for pure VM verification. |
 | `blood build --release` fails or warns on Clang `23.1.0..=23.1.6` | Known upstream Clang `-O2`/`-O3` loop-vectorization miscompile ([BLOCKERS.md](../project/BLOCKERS.md) `BLK-001`). Use `--dev` locally or set `BLOOD_CC` to a clean Clang (`<=22.x` or `>=23.1.8`). |

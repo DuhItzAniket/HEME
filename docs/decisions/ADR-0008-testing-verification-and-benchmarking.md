@@ -47,6 +47,29 @@ Project HEME adopts a **Five-Tier Verification & Performance Pyramid** enforced 
 
 ---
 
+## What Is and Isn't Done (2027-01-02)
+
+An audit found several rules above stated as mandatory but never followed. Their state now:
+
+| Rule | State |
+|---|---|
+| `--fuzz` runs in CI | **Done.** Every pull request fuzzes each property test with 300 cases, or 100 seeds for those that need native execution. |
+| `--asan` and `--tsan` on Linux | **Done.** Both run the whole workspace on every pull request. |
+| `pkg/verify` models for `platelets`, `lifecycle`, `workflow`, `coagulation` | **Done**, within the bounds each model states. The last three step the real code and compare it with separately stated rules, so a bug in the code fails the model. See the table below. The `platelets` model is older and weaker: it is a second copy of the breaker's transitions, tied to the code only by the property test beside it. |
+| `std.sim.SimHost` fault injection in integration tests | **Not done.** |
+| p99 latency, throughput and CPU cost per benchmark | **Not done.** `blood bench` reports the spread of batch averages, which hides slow individual calls. |
+
+### The models
+
+| Model | What it runs | Explored | Safety | Liveness |
+|---|---|---|---|---|
+| [`drain_model_tests.blood`](../../packages/lifecycle/src/drain_model_tests.blood) | The atomic steps of `DrainCoordinator`, in every interleaving of an owner, a signal handler, three requests, a waiter and a failure | over 20,000 states | No work runs after `wait_drained` returned `true`; it returns `false` only after a failure or with a slot still taken; the count is exact; waiters are not woken while work runs; a drain request is never forgotten | Once draining, the waiter gets its answer; a requested drain begins |
+| [`supervisor_model_tests.blood`](../../packages/lifecycle/src/supervisor_model_tests.blood) | `RestartBudget.on_exit` after every exit history, and both runners through all 1,296 scripts of four exits, per policy | over 200 states, 7,776 runs | At most `max_restarts` in any window; every backoff, start time and final result is the documented one | A decided restart happens; a crash loop escalates |
+| [`crash_model_tests.blood`](../../tests/workflow_crash/src/crash_model_tests.blood) | A whole durable saga with a crash or an outage at every journal write, three in any order, also an outage and then a crash in one life | over 1,000 states | No effect or undo runs before its intent is stored or after its outcome is; undo is strictly LIFO; what is reported is stored, and is what stands outside | The saga ends, complete or undone |
+| [`cascade_model_tests.blood`](../../packages/coagulation/src/cascade_model_tests.blood) | `CascadeCoordinator` under every order of signals, operator actions and clock steps | over 100 states | More pressure never admits more; traffic returns only after low pressure, dwell time and probes, one canary step at a time; every step starts the dwell time over; a manual hold holds | After the fault, every stage recovers; a full limiter alone never keeps `Normal` traffic out |
+
+The model of `heme.workflow` lives in `tests/workflow_crash`, because it needs a journal layer with state and `packages/workflow` is tested on the VM, which has none. A model proves its rules for its bounds only: see the comment at the top of each file.
+
 ## Alternatives Considered
 
 ### Alternative A: Standard Unit Tests Only (Skip `pkg/verify` Model Checking & VM Determinism)

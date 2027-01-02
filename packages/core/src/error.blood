@@ -239,6 +239,18 @@ pub fn HemeError.from_classified<E: ClassifyError>(err: E, move code: str, move 
     }
 }
 
+/// Returns `e` with `retry_after_ms` set from nanoseconds, rounded up so that nobody retries too
+/// early. `u64.MAX` means that waiting will not help, and sets no hint.
+pub fn HemeError.with_retry_after_ns(move e: HemeError, wait_ns: u64) -> HemeError {
+    e.retry_after_ms = if wait_ns == std.u64.MAX {
+        .None
+    } else {
+        let partial_ms = if wait_ns % 1_000_000u64 > 0u64 { 1u64 } else { 0u64 }
+        .Some(wait_ns / 1_000_000u64 + partial_ms)
+    }
+    e
+}
+
 /// Returns whether `e` is retryable according to its `ErrorClass`.
 pub fn HemeError.is_retryable(e: HemeError) -> bool {
     e.class.is_retryable()

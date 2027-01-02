@@ -326,7 +326,7 @@ test "e2e_chaos scenario 2: cascading outage triggers ejection, coagulation shed
         assert coag.stage() == .Shedding
 
         // Feed real open CircuitBreaker + AimdLimiter snapshot -> escalates to Isolated!
-        let sig_iso = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 0u64)?
+        let sig_iso = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 0u64, std.sys.Clock.now())?
         assert sig_iso.pressure_bps() == 10_000u64
         let _ = coag.evaluate_now(sig_iso)
         assert coag.stage() == .Isolated
@@ -379,7 +379,7 @@ test "e2e_chaos scenario 2: cascading outage triggers ejection, coagulation shed
         assert reg.healthy_count() == 2u64
 
         // Before min_dwell_ns (1s) elapses, healthy probes MUST NOT exit Isolated (hysteresis!)
-        let healthy_sig = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 2u64)?
+        let healthy_sig = heme.coagulation.CascadeSignal.from_breaker_and_limiter(cb.stats(), aimd.stats(), 2u64, std.sys.Clock.now())?
         assert healthy_sig.pressure_bps() == 0u64
         let _ = coag.evaluate_now(healthy_sig)
         assert coag.stage() == .Isolated
@@ -672,7 +672,7 @@ test "e2e_chaos scenario 4: crash-resume workflow replay under QuotaGovernor Ten
         run1.checkpoint_to(mut store)?
         true
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
     }
     let settled = gov.complete_with_actual(move lease1, 20u64)
     assert saved_ok && settled == 20u64
@@ -707,7 +707,7 @@ test "e2e_chaos scenario 4: crash-resume workflow replay under QuotaGovernor Ten
         run2.complete(550u64)?
         true
     } catch {
-        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
+        heme.workflow.WorkflowError.InvalidConfig | heme.workflow.WorkflowError.InvalidWorkflowId | heme.workflow.WorkflowError.InvalidStepName | heme.workflow.WorkflowError.DuplicateStepName | heme.workflow.WorkflowError.StepLimitExceeded { .. } | heme.workflow.WorkflowError.DeadlineExceeded { .. } | heme.workflow.WorkflowError.NonDeterminismDetected { .. } | heme.workflow.WorkflowError.StepFailed { .. } | heme.workflow.WorkflowError.CompensationFailed { .. } | heme.workflow.WorkflowError.JournalCorrupt { .. } | heme.workflow.WorkflowError.JournalConflict { .. } | heme.workflow.WorkflowError.JournalUnavailable { .. } | heme.workflow.WorkflowError.JournalFull { .. } | heme.workflow.WorkflowError.WorkflowAlreadyTerminal { .. } | heme.workflow.WorkflowError.AdmissionRejected { .. } => false
     }
     gov.complete(move lease2)
 

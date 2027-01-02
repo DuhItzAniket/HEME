@@ -370,3 +370,208 @@ test "regression BB-W7-04: expanded sensitive-key coverage and whitespace-only s
     let got = store.validate_required_secret("auth.blank_secret", mut report)
     assert got is .None && report.len() == 1u64
 }
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+priv fn toml_layers(base: str, prod: str) -> Vec<ConfigLayer> {
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.toml_text("base", base))
+    layers.push(ConfigLayer.toml_text("prod", prod))
+    layers
+}
+
+test "CORE-01: the startup summary never prints a password, by key name or by value" {
+    let toml_src = "[database]\nurl = \"postgres://app:hunter2@db/prod\"\nconn = \"host=db password=hunter2\"\n[cache]\nurl = \"redis://cache:6379\"\n"
+    let dotenv_src = "DATABASE_URL=postgres://app:hunter2@db/prod\nREDIS_URL=redis://:hunter2@cache:6379\nDB_PWD=hunter2\nSMTP_PASS=hunter2\nPGP_KEY=hunter2\nCONNECTION_STRING=hunter2\n"
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.toml_text("a.toml", toml_src))
+    layers.push(ConfigLayer.dotenv_text(".env", dotenv_src))
+    let s = ConfigStore.from_layers(test_sip_key(), layers)?
+
+    let summary = s.render_redacted_summary()
+    assert !str_contains(summary, "hunter2")
+    assert str_contains(summary, "database.url = <REDACTED> (source: toml:a.toml)")
+    assert str_contains(summary, "REDIS_URL = <REDACTED> (source: dotenv:.env)")
+    assert str_contains(summary, "cache.url = redis://cache:6379 (source: toml:a.toml)")
+
+    // Names are refused as plaintext; a URL is masked in the summary but stays readable.
+    let denied: [str; 4] = ["DB_PWD", "SMTP_PASS", "PGP_KEY", "CONNECTION_STRING"]
+    for i in 0u64..4u64 {
+        assert (try s.get_str(denied[i])) is .Err(.SecretKeyPlaintextDenied { .. })
+        assert s.require_secret(denied[i])?.expose() == "hunter2"
+    }
+    assert s.require_str("database.url")? == "postgres://app:hunter2@db/prod"
+}
+
+test "CORE-01/CORE-05: secret_keys and public_keys override the name heuristic" {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("vendor.blob", "hunter2"))
+    pairs.push(("vendor.list.0", "hunter2"))
+    pairs.push(("vendor_name", "acme"))
+    pairs.push(("oauth.token_url", "https://id.example.com/token"))
+    pairs.push(("token.mirror", "redis://:hunter2@h"))
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move pairs))
+    let s = ConfigStore.from_layers_with_options(test_sip_key(), layers, ConfigOptions {
+        secret_keys: ["vendor.blob", "vendor.list"],
+        public_keys: ["oauth.token_url", "token.mirror"],
+    })?
+    assert s.is_secret_key("vendor.blob") && s.is_secret_key("vendor.list.0")
+    assert !s.is_secret_key("vendor.blobs") && !s.is_secret_key("vendor_name")
+    assert (try s.get_str("vendor.blob")) is .Err(.SecretKeyPlaintextDenied { .. })
+    assert (try s.get_str("vendor.list.0")) is .Err(.SecretKeyPlaintextDenied { .. })
+    assert s.require_str("oauth.token_url")? == "https://id.example.com/token"
+    // `public_keys` names exact keys, not prefixes.
+    assert s.is_secret_key("oauth.token_url.old")
+    // Declaring a key public does not expose a credential found inside its value.
+    let summary = s.render_redacted_summary()
+    assert !str_contains(summary, "hunter2")
+    assert str_contains(summary, "oauth.token_url = https://id.example.com/token")
+
+    let clash = try ConfigStore.from_layers_with_options(test_sip_key(), Vec.new<ConfigLayer>(), ConfigOptions {
+        secret_keys: ["a"],
+        public_keys: ["b", "a"],
+    })
+    assert clash is .Err(.InvalidConfig { .. })
+}
+
+test "CORE-05: ordinary AI and session settings are readable through typed getters" {
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.toml_text("a", "[ai]\nmax_tokens = 4096\nsession_ttl = \"30m\"\ntokenizer = \"bpe\"\n[cache]\nprivate_ttl = \"5s\"\n[net]\nallow_private = false\n"))
+    let s = ConfigStore.from_layers(test_sip_key(), layers)?
+    assert s.require_u64_in_range("ai.max_tokens", 1u64, 100_000u64)? == 4096u64
+    assert s.require_duration_ns("ai.session_ttl")? == 1_800_000_000_000u64
+    assert s.require_duration_ns("cache.private_ttl")? == 5_000_000_000u64
+    assert s.require_str("ai.tokenizer")? == "bpe"
+    assert !s.require_bool("net.allow_private")?
+    assert str_contains(s.render_redacted_summary(), "ai.max_tokens = 4096")
+}
+
+test "CORE-03: bound environment variables and .env lines override nested TOML keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("app.toml", "[server]\nport = 8080\nhost = \"toml\"\n[db]\nmax_conns = 5\n")?
+        std.sys.write_text(".env", "APP_SERVER_PORT=1111\nAPP_SERVER_HOST=dotenv\nSERVER_HOST=unprefixed\nAPP_OTHER=x\n")?
+        std.sys.Env.Test.set("APP_SERVER_PORT", "3333")
+        std.sys.Env.Test.set("APP_DB_MAX_CONNS", "50")
+        std.sys.Env.Test.set("APP_REGION", "eu")
+        let spec = FileLoadSpec {
+            toml_path: .Some("app.toml"),
+            dotenv_path: .Some(".env"),
+            env_prefix: "APP_",
+            env_keys: ["REGION"],
+            env_bindings: [
+                ("SERVER_PORT", "server.port"),
+                ("SERVER_HOST", "server.host"),
+                ("DB_MAX_CONNS", "db.max_conns"),
+                ("UNSET", "server.unset"),
+            ],
+        }
+        let s = ConfigStore.load_from_files_and_env(test_sip_key(), spec)?
+        // env beats .env beats TOML, on the same key.
+        assert s.require_u64_in_range("server.port", 1u64, 65_535u64)? == 3333u64
+        assert s.source_of("server.port") == .Some("env")
+        assert s.require_str("server.host")? == "dotenv"
+        assert s.source_of("server.host") == .Some("dotenv:.env")
+        assert s.require_u64_in_range("db.max_conns", 1u64, 100u64)? == 50u64
+        // A bound variable is stored only under its key; everything else keeps its own name.
+        assert !s.contains("APP_SERVER_PORT") && !s.contains("server.unset")
+        assert s.require_str("SERVER_HOST")? == "unprefixed"
+        assert s.require_str("APP_OTHER")? == "x" && s.require_str("REGION")? == "eu"
+
+        // Bindings alone are enough to read the environment, and blank ones are refused.
+        let only = ConfigStore.load_from_files_and_env(test_sip_key(), FileLoadSpec { env_bindings: [("APP_REGION", "region")] })?
+        assert only.require_str("region")? == "eu" && only.len() == 1u64
+        let bad = try ConfigStore.load_from_files_and_env(test_sip_key(), FileLoadSpec { env_bindings: [("", "region")] })
+        assert bad is .Err(.InvalidConfig { .. })
+    }
+}
+
+test "CORE-07: a later layer replaces the shape of an earlier value, and tables still merge" {
+    let base = "nodes = [\"a\", \"b\", \"c\"]\nlist = \"x\"\nallow = [\"10.0.0.0/8\"]\npeers = [\"p\"]\n[t]\na = 1\n[m]\nkeep = 1\nover = 2\n[deep.er]\nx = 1\n"
+    let prod = "nodes = \"solo\"\nlist = [\"y\"]\nallow = []\nt = \"scalar\"\ndeep = 7\n[peers]\nprimary = \"q\"\n[m]\nover = 3\nnew = 4\n"
+    let s = ConfigStore.from_layers(test_sip_key(), toml_layers(base, prod))?
+    assert s.require_str("nodes")? == "solo" && !s.contains("nodes.0") && !s.contains("nodes.2")
+    assert s.array_len("nodes") == .None
+    assert !s.contains("list") && s.require_str("list.0")? == "y" && s.array_len("list") == .Some(1u64)
+    assert s.require_str("t")? == "scalar" && !s.contains("t.a")
+    assert s.require_str("deep")? == "7" && !s.contains("deep.er.x")
+    assert s.require_str("peers.primary")? == "q" && !s.contains("peers.0") && s.array_len("peers") == .None
+    // Tables merge key by key.
+    assert s.require_str("m.keep")? == "1" && s.require_str("m.over")? == "3" && s.require_str("m.new")? == "4"
+    assert s.len() == s.keys().len()
+
+    // An explicitly empty array differs from a missing one.
+    assert s.array_len("allow") == .Some(0u64) && !s.contains("allow") && !s.contains("allow.0")
+    assert s.array_len("deny") == .None
+    assert str_contains(s.render_redacted_summary(), "allow = [] (source: toml:prod)")
+}
+
+test "CORE-07: an empty table, single elements, and siblings in one layer resolve as documented" {
+    let s = ConfigStore.from_layers(test_sip_key(), toml_layers("a = 1\nb = [1, 2]\nc = [1, 2]\nab = 9\n", "[a]\n[b]\n"))?
+    assert !s.contains("a") && s.array_len("b") == .None && !s.contains("b.1")
+    assert s.array_len("c") == .Some(2u64) && s.require_str("ab")? == "9"
+
+    let d = Vec.new<(str, str)>()
+    d.push(("x", "parent"))
+    d.push(("x.y", "child"))
+    d.push(("flat.0", "f0"))
+    d.push(("flat.1", "f1"))
+    let e = Vec.new<(str, str)>()
+    e.push(("nodes.1", "patched"))
+    e.push(("nodes.2", "added"))
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults(move d))
+    layers.push(ConfigLayer.toml_text("t", "nodes = [\"n0\", \"n1\"]\nempty = [[], []]\n"))
+    layers.push(ConfigLayer.env_map(move e))
+    let p = ConfigStore.from_layers(test_sip_key(), layers)?
+    // One layer may hold both a parent and a child; only *later* layers replace shapes.
+    assert p.contains("x") && p.contains("x.y")
+    assert p.require_str("nodes.0")? == "n0" && p.require_str("nodes.1")? == "patched"
+    assert p.array_len("nodes") == .Some(3u64) && p.array_len("flat") == .Some(2u64)
+    assert p.array_len("empty") == .Some(2u64) && p.array_len("empty.1") == .Some(0u64)
+}
+
+test "SPEC-04: durations are accepted up to exactly MAX_DURATION_NS in every unit" {
+    assert MAX_DURATION_NS == 31_536_000_000_000_000u64
+    let at: [str; 6] = ["8760h", "525600m", "31536000s", "31536000000ms", "31536000000000us", "31536000000000000ns"]
+    let over: [str; 6] = ["8761h", "525601m", "31536001s", "31536000001ms", "31536000000001us", "31536000000000001ns"]
+    for i in 0u64..6u64 {
+        assert parse_duration_ns(at[i]) == .Some(MAX_DURATION_NS)
+        assert parse_duration_ns(over[i]) == .None
+    }
+}
+
+test "CORE-03: binding a secret environment variable to an innocent key keeps the value secret" {
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.dotenv_text(".env", "APP_DB_PASSWORD=hunter2\nAPP_TOKEN_URL=https://idp.test\n"))
+    let store = ConfigStore.from_layers_with_options(test_sip_key(), layers, ConfigOptions {
+        env_prefix: "APP_",
+        env_bindings: [("DB_PASSWORD", "db.login"), ("TOKEN_URL", "idp.url")],
+        public_keys: ["idp.url"],
+    })?
+    assert !str_contains(store.render_redacted_summary(), "hunter2")
+    assert (try store.get_str("db.login")) is .Err(.SecretKeyPlaintextDenied { .. })
+    assert store.require_secret("db.login")?.expose() == "hunter2"
+    assert store.require_str("idp.url")? == "https://idp.test"
+}
+
+test "CORE-07: every layer, not only the first, keeps its own parents, children, and elements" {
+    let pairs = Vec.new<(str, str)>()
+    pairs.push(("x", "parent"))
+    pairs.push(("x.y", "child"))
+    pairs.push(("z.y", "child"))
+    pairs.push(("z", "parent"))
+    pairs.push(("nodes.01", "not an index"))
+    let layers = Vec.new<ConfigLayer>()
+    layers.push(ConfigLayer.defaults([("x.old", "1"), ("z.old", "1")]))
+    layers.push(ConfigLayer.toml_text("t", "nodes = [\"a\", \"b\"]\npeers = [\"p\"]\n\"peers.label\" = \"l\"\n"))
+    layers.push(ConfigLayer.env_map(move pairs))
+    let s = ConfigStore.from_layers(test_sip_key(), layers)?
+    assert s.contains("x") && s.contains("x.y") && !s.contains("x.old")
+    assert s.contains("z") && s.contains("z.y") && !s.contains("z.old")
+    assert s.require_str("peers.0")? == "p" && s.require_str("peers.label")? == "l"
+    // `01` is a table key, so it replaces the array instead of adding to it.
+    assert s.array_len("nodes") == .None && !s.contains("nodes.0") && s.contains("nodes.01")
+}

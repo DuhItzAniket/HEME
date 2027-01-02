@@ -42,7 +42,8 @@ pub struct PoolStats {
 pub struct ReclamationPool {
     priv entries: std.SecureMap<str, ResourceRecord>
     priv max_resources: u64
-    priv sweep_cursor: u64
+    /// Entries still to examine in the current sweep pass; `0` starts a new pass from the top.
+    priv sweep_left: u64
     priv active_count: u64
     priv quarantined_count: u64
     priv total_registered: u64
@@ -63,7 +64,7 @@ pub fn ReclamationPool.new(
     ReclamationPool {
         entries: heme.core.secure_map_with_key<str, ResourceRecord>(sip_key),
         max_resources,
-        sweep_cursor: 0u64,
+        sweep_left: 0u64,
         active_count: 0u64,
         quarantined_count: 0u64,
         total_registered: 0u64,
@@ -78,7 +79,7 @@ pub fn ReclamationPool.with_defaults(sip_key: std.crypto.SipKey) -> ReclamationP
     ReclamationPool {
         entries: heme.core.secure_map_with_key<str, ResourceRecord>(sip_key),
         max_resources: DEFAULT_MAX_TRACKED_RESOURCES,
-        sweep_cursor: 0u64,
+        sweep_left: 0u64,
         active_count: 0u64,
         quarantined_count: 0u64,
         total_registered: 0u64,
@@ -250,19 +251,20 @@ pub fn ReclamationPool.release(mut pool: ReclamationPool, id: str) -> Option<Res
                 pool.total_quarantined_reclaimed = pool.total_quarantined_reclaimed + 1u64
             }
             pool.total_reclaimed = pool.total_reclaimed + 1u64
-            if pool.entries.is_empty() {
-                pool.sweep_cursor = 0u64
-            }
             .Some(rec.state)
         }
     }
 }
 
-/// Scans at most `max_batch` entries starting from the internal round-robin cursor, reclaiming
-/// every scanned handle whose `now_ns >= expires_at_ns`.
+/// Examines at most `max_batch` entries, continuing where the previous sweep stopped, and reclaims
+/// every examined handle whose `now_ns >= expires_at_ns`.
 ///
-/// Bounding each pass to `max_batch` prevents GC-style stop-the-world pauses while ensuring
-/// every tracked resource is visited within `ceil(len / max_batch)` consecutive sweeps.
+/// Coverage: `max_batch >= len` examines everything. Otherwise sweeps run in passes over the pool.
+/// A pass that starts with `n` entries examines at most `n`, no matter how many handles are
+/// registered or released meanwhile, and a handle is examined at the latest in the pass after the
+/// one that is under way. An expired handle is therefore reclaimed within
+/// `2 * ceil(max_resources / max_batch)` sweeps under any churn, and a pool that is already expired
+/// when a pass begins drains in `ceil(n / max_batch)` sweeps.
 pub fn ReclamationPool.sweep_expired(
     mut pool: ReclamationPool,
     now_ns: u64,
@@ -279,54 +281,46 @@ pub fn ReclamationPool.sweep_expired(
         }
     }
 
+    // `SecureMap.remove` moves the last entry into the hole, and new entries are appended. The
+    // pass walks down from the top, so the entry that lands in a hole either was examined earlier
+    // in this pass or is newer than it. Moving on to the next lower index is then always right, and
+    // since every step lowers the index, arrivals cannot keep a pass from ending.
     let to_scan = if max_batch < n { max_batch } else { n }
-    let start = pool.sweep_cursor % n
-    let expired_keys: Vec<str> = Vec.new()
-
-    let keys = pool.entries.keys_view()
-    let vals = pool.entries.values_view()
-    for step in 0u64..to_scan {
-        let idx = (start + step) % n
-        if now_ns >= vals[idx].expires_at_ns {
-            expired_keys.push(keys[idx].clone())
-        }
-    }
-
+    let left = if to_scan == n || pool.sweep_left > n { 0u64 } else { pool.sweep_left }
+    let scanned = 0u64
     let reclaimed = 0u64
     let quarantined_reclaimed = 0u64
-    for i in 0u64..expired_keys.len() {
-        match pool.entries.remove(expired_keys[i].clone()) {
-            .Some(rec) => {
-                reclaimed = reclaimed + 1u64
-                if rec.state == .Active {
-                    pool.active_count = pool.active_count - 1u64
-                } else if rec.state == .Quarantined {
-                    pool.quarantined_count = pool.quarantined_count - 1u64
-                    quarantined_reclaimed = quarantined_reclaimed + 1u64
-                }
-            }
-            .None => ()
+    while scanned < to_scan {
+        if left == 0u64 {
+            left = pool.entries.len()
+            if left == 0u64 { break }
         }
+        let idx = left - 1u64
+        scanned = scanned + 1u64
+        if now_ns >= pool.entries.values_view()[idx].expires_at_ns {
+            match pool.entries.remove(pool.entries.keys_view()[idx].clone()) {
+                .Some(rec) => {
+                    reclaimed = reclaimed + 1u64
+                    if rec.state == .Active {
+                        pool.active_count = pool.active_count - 1u64
+                    } else if rec.state == .Quarantined {
+                        pool.quarantined_count = pool.quarantined_count - 1u64
+                        quarantined_reclaimed = quarantined_reclaimed + 1u64
+                    }
+                }
+                .None => ()
+            }
+        }
+        left = idx
     }
-
+    pool.sweep_left = left
     pool.total_reclaimed = pool.total_reclaimed + reclaimed
     pool.total_quarantined_reclaimed = pool.total_quarantined_reclaimed + quarantined_reclaimed
 
-    let remaining = pool.entries.len()
-    if remaining == 0u64 {
-        pool.sweep_cursor = 0u64
-    } else if reclaimed == 0u64 {
-        pool.sweep_cursor = (start + to_scan) % remaining
-    } else {
-        // `SecureMap.remove` swaps tail elements into deleted slots; keep cursor at `start`
-        // (clamped into `0..remaining`) so swapped-in tail entries are never skipped.
-        pool.sweep_cursor = start % remaining
-    }
-
     SweepReport {
-        scanned: to_scan,
+        scanned,
         reclaimed,
         quarantined_reclaimed,
-        remaining,
+        remaining: pool.entries.len(),
     }
 }

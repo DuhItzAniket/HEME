@@ -1,0 +1,168 @@
+/// Measures HEME under load: shared objects at 1 to 8 threads and HTTP over loopback, each beside
+/// plain Blood. Prints readable tables while it runs and the Markdown for RESULTS.md at the end.
+///
+/// ```text
+/// load            about 45 seconds
+/// load --quick    a few seconds, to see that everything works; its figures mean nothing
+/// ```
+///
+/// Blood must be able to run 8 threads at once; on a machine with fewer CPUs set `BLOOD_THREADS=8`.
+/// Exit code 1 means a check failed (a lost permit, a failed request, threads that never overlapped),
+/// 2 that the run could not start. What is measured and what is not:
+/// `docs/performance/BENCHMARK_METHODOLOGY.md`.
+namespace heme.load_bench
+
+pub const THREADS: [u64; 4] = [1u64, 2u64, 4u64, 8u64]
+pub const CONNECTIONS: [u64; 3] = [1u64, 4u64, 8u64]
+priv const MOST_THREADS: u64 = 8u64
+
+/// How long each run lasts.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub object_ns: u64 = 500_000_000u64
+    pub http_ns: u64 = 2_000_000_000u64
+    pub calibrate_ns: u64 = 10_000_000u64
+}
+
+pub fn Plan.quick() -> Plan {
+    Plan { object_ns: 20_000_000u64, http_ns: 100_000_000u64, calibrate_ns: 2_000_000u64 }
+}
+
+/// `.None` if the arguments make no sense.
+pub fn parse_args(args: Vec<str>) -> Option<Plan> {
+    if args.is_empty() {
+        .Some(Plan {})
+    } else if args.len() == 1u64 && args[0u64] == "--quick" {
+        .Some(Plan.quick())
+    } else {
+        .None
+    }
+}
+
+/// The CPU time of a run, spread over everything it did, warm-up included.
+priv fn cpu_per_op(before: Option<u64>, after: Option<u64>, ops: u64) -> Option<f64> {
+    match (before, after) {
+        (.Some(a), .Some(b)) => if b > a && ops > 0u64 { .Some((b - a).to_f64() / ops.to_f64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Batch sizes for a subject and its counterpart. Close ones are made equal, so that their
+/// percentiles can be compared.
+pub fn pair_batches(plain: u64, heme: u64) -> (u64, u64) {
+    let larger = std.num.max(plain, heme)
+    if larger <= std.num.min(plain, heme) * 4u64 { (larger, larger) } else { (plain, heme) }
+}
+
+priv fn op_ns(s: Subject, heme: bool, plan: Plan) -> f64
+    needs { std.sys.Clock, std.tasks.Tasks } fails { SetupFailed } {
+    let m = run_subject(s, heme, 1u64, MAX_BATCH, plan.calibrate_ns)?.measured
+    if m.timed_ops == 0u64 { 0.0 } else { m.wall_ns.to_f64() / m.timed_ops.to_f64() }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+/// Prints `row` and its problems, and adds it to `rows`.
+priv fn keep(mut rows: Vec<Row>, mut problems: Vec<str>, move row: Row, unit: Unit) needs { std.sys.Stdio } {
+    say(text_line(cells(row, unit)))
+    let threads = row.run.measured.threads
+    for i in 0u64..row.run.problems.len() {
+        let what = row.run.problems[i]
+        let label = row.label
+        let line = "$label, $threads threads: $what"
+        say("  FAILED: $line")
+        problems.push(line)
+    }
+    rows.push(move row)
+}
+
+priv fn run_all(plan: Plan) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { SetupFailed } {
+    let timer = Timer.measure()
+    let machine = Machine.read()
+    let cpu = machine.cpu
+    let cores = machine.logical_cpus
+    let problems: Vec<str> = []
+    let cost = short_number(timer.cost_hundredths.to_f64() / 100.0)
+    let step = timer.step_ns
+    say("CPU: $cpu, $cores logical CPUs")
+    say("Timer: one reading costs $cost ns, smallest step $step ns. Not subtracted below.")
+    say("Times are per operation. Short operations are timed in batches: a percentile is then that of")
+    say("batch averages, and one slow operation shows in full only under 'longest batch'.\n")
+
+    let objects: Vec<Row> = []
+    let object_head = header("object", "threads", .Nanos)
+    say(text_line(object_head))
+    for i in 0u64..SUBJECTS.len() {
+        let s = SUBJECTS[i]
+        let (plain, ours) = pair_batches(
+            batch_for(timer, op_ns(s, false, plan)?),
+            batch_for(timer, op_ns(s, true, plan)?),
+        )
+        for k in 0u64..THREADS.len() {
+            for heme in [false, true] {
+                let before = process_cpu_ns()
+                let run = run_subject(s, heme, THREADS[k], if heme { ours } else { plain }, plan.object_ns)?
+                let cpu_ns_per_op = cpu_per_op(before, process_cpu_ns(), run.measured.all_ops)
+                keep(mut objects, mut problems, Row { label: s.label(heme), heme, run: move run, cpu_ns_per_op }, .Nanos)
+            }
+        }
+    }
+
+    say("")
+    let servers: Vec<Row> = []
+    let http_head = header("server", "conns", .Micros)
+    say(text_line(http_head))
+    for k in 0u64..CONNECTIONS.len() {
+        for i in 0u64..SERVERS.len() {
+            let server = SERVERS[i]
+            let before = process_cpu_ns()
+            let run = run_http(server, CONNECTIONS[k], plan.http_ns)?
+            let cpu_ns_per_op = cpu_per_op(before, process_cpu_ns(), run.measured.all_ops)
+            keep(mut servers, mut problems, Row { label: server.label(), heme: !(server is .Blood), run: move run, cpu_ns_per_op }, .Micros)
+        }
+    }
+
+    let object_table = markdown_table(object_head, objects, .Nanos)
+    let http_table = markdown_table(http_head, servers, .Micros)
+    say("\n## Markdown for docs/performance/RESULTS.md\n")
+    say("| | |\n|---|---|\n| CPU | $cpu |\n| Logical CPUs | $cores |\n| Timer | $cost ns per reading, $step ns steps |\n")
+    say("Rows with more threads than logical CPUs also contain the time a thread waits for a CPU. For HTTP the client needs a thread per connection as well.\n")
+    say("### Shared objects\n\n$object_table")
+    say("### HTTP over loopback\n\n$http_table")
+    let n = problems.len()
+    if n > 0u64 {
+        std.sys.Stdio.eprintln("load: $n checks failed")
+        return 1u8
+    }
+    say("All checks passed.")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let plan = match parse_args(std.os.args()) {
+            .Some(p) => p
+            .None => {
+                std.sys.Stdio.eprintln("usage: load [--quick]")
+                return 2u8
+            }
+        }
+        let width = std.tasks.Tasks.width()
+        if width < MOST_THREADS {
+            std.sys.Stdio.eprintln("load: Blood runs only $width threads at once here, $MOST_THREADS are needed: set BLOOD_THREADS=$MOST_THREADS")
+            return 2u8
+        }
+        try {
+            run_all(plan)?
+        } catch {
+            SetupFailed { what } => {
+                std.sys.Stdio.eprintln("load: $what")
+                2u8
+            }
+        }
+    }
+}

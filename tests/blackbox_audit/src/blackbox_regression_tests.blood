@@ -113,14 +113,11 @@ test "BB-01/CORE-18/CORE-28/BB-09/BB-15: observability UTF-8 logfmt, quoting, de
         std.Show.show(i, mut s)
         m.record_security_denial(s)?
     }
-    let stage_capped = match try m.record_security_denial("stage-overflow") {
-        .Ok(_) => false
-        .Err(heme.observability.ObsError.StageLimitExceeded { max }) => {
-            max == heme.observability.MAX_SECURITY_STAGES
-        }
-        .Err(_) => false
-    }
-    assert stage_capped
+    // The excess is counted under the reserved `other` series: no new series, no lost denial.
+    m.record_security_denial("stage-overflow")?
+    assert m.snapshot().security_denials_total == heme.observability.MAX_SECURITY_STAGES + 1u64
+    let prom = m.render_prometheus()
+    assert !std.text.contains(prom, "stage-overflow") && std.text.contains(prom, "stage=\"other\"} 2")
 }
 
 // ---------------------------------------------------------------------------
@@ -311,6 +308,7 @@ priv layer ProxyPolicyAuditApp(key: std.crypto.SipKey, trust: bool): http.App {
     fn handle(mut req: http.Request) -> http.Response {
         let res = match try heme.capillary.extract_request_context_with_policy(
             req,
+            "192.0.2.1",
             key,
             1_000_000_000u64,
             2_000_000_000u64,
@@ -359,16 +357,17 @@ test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live
     eps.register(heme.chemokine.EndpointConfig.new("be-1", "10.0.0.1:443", "z1", 100u64)?)?
     let lcfg = heme.t_reg.AimdConfig.new(1u64, 8u64, 16u64, heme.core.BasisPoints.new(8_000u64)?, 50_000_000u64)?
     let lim = heme.t_reg.AimdLimiter.new(lcfg)?
-    let brk = heme.platelets.CircuitBreaker.new(heme.platelets.BreakerConfig {
+    let brk = heme.platelets.BreakerConfig {
         window_size: 8u64,
         min_calls: 2u64,
         failure_rate_bps: 5_000u64,
         open_duration_ns: 10_000_000_000u64,
         half_open_max_probes: 1u64,
         half_open_successes_to_close: 1u64,
-    })?
+    }
     let cascade = heme.coagulation.CascadeCoordinator.with_defaults(0u64)
-    let _ = cascade.force_isolate(1_000u64, .None)
+    // A fault, not force_isolate: an operator's isolation no longer ends by itself (RESIL-19).
+    let _ = cascade.evaluate(heme.coagulation.CascadeSignal.from_metrics(10_000u64, 0u64, 0u64, 0u64)?, 1_000u64)
     let ok_sig = heme.coagulation.CascadeSignal.from_metrics(0u64, 0u64, 0u64, 4u64)?
     let _ = cascade.evaluate(ok_sig, 10_000_000_000u64)
     assert cascade.stage() == .Recovering
@@ -380,7 +379,7 @@ test "CORE-04/BB-05/CORE-22/CORE-D4: capillary Recovering canary admission, live
         move net,
         move eps,
         move lim,
-        move brk,
+        brk,
         move cascade,
     )?
 
@@ -423,7 +422,9 @@ test "CORE-05/BB-08/CORE-24/CORE-D3: t_reg Vegas full contraction, probe decay b
     veg.complete_ok(move base_l, 1_000_000u64)?
     assert veg.min_rtt_ns() == 1_000_000u64
 
-    for _ in 0u64..50u64 {
+    // Four windows of 4 samples: a spike this long is congestion. If it stays, the limiter checks at
+    // its concurrency floor whether the path itself became slower (RESIL-04, heme.t_reg tests).
+    for _ in 0u64..16u64 {
         let l = veg.acquire()?
         veg.complete_ok(move l, 10_000_000_000u64)?
     }
@@ -828,13 +829,13 @@ test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/repla
     let zero_opts = heme.memory.PutOptions.working()?.with_tokens(0u64)
     let floor_rejected = match try store.put("tenant-a", "k1", "hello world payload", move zero_opts, 100u64) {
         .Ok(_) => false
-        .Err(heme.memory.MemoryError.InvalidConfig) => true
+        .Err(heme.memory.MemoryError.TokenEstimateTooLow { .. }) => true
         .Err(_) => false
     }
     let sec_opts = heme.memory.PutOptions.working()?
     let secret_rejected = match try store.put("tenant-a", "jwt_secret", "demo-val", move sec_opts, 100u64) {
         .Ok(_) => false
-        .Err(heme.memory.MemoryError.InvalidKey) => true
+        .Err(heme.memory.MemoryError.SensitiveKey) => true
         .Err(_) => false
     }
     assert floor_rejected && secret_rejected
@@ -963,7 +964,8 @@ test "SEC-09..14/SEC-22..24/BB-11: memory floor & cleanup, antibody revoke/repla
         mut wf_run,
         || {
             tick = tick + 1u64
-            if tick == 1u64 { 200u64 } else { 600u64 }
+            // Turn 0 reads the clock before and after the model call; the deadline passes after that.
+            if tick <= 2u64 { 200u64 } else { 600u64 }
         },
         |turn, _tr| {
             if turn == 0u64 {
@@ -1066,6 +1068,41 @@ test "Wave7-config: secret-key plaintext denial, redacted summary, precedence & 
     assert report_failed
 }
 
+test "CORE-02: plasma, observability, memory, and config share one secret-key table" {
+    let key = audit_sip_key()
+    let canary = "LEAK_CANARY_7731"
+    let secret = heme.test.SecurityVectors.sensitive_keys()
+    let public = heme.test.SecurityVectors.public_keys()
+
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0u64..secret.len() { pairs.push((secret[i].clone(), canary.clone())) }
+    for i in 0u64..public.len() { pairs.push((public[i].clone(), "plain")) }
+    let layers: Vec<heme.config.ConfigLayer> = Vec.new<heme.config.ConfigLayer>()
+    layers.push(heme.config.ConfigLayer.defaults(move pairs))
+    let store = heme.config.ConfigStore.from_layers(key, layers)?
+    assert !std.text.contains(store.render_redacted_summary(), canary)
+
+    let baggage = heme.plasma.Baggage.new(key)
+    let event = heme.observability.StructuredEvent.new(.Info, "audit", 1u64)?
+    for i in 0u64..secret.len() {
+        assert (try store.get_str(secret[i])) is .Err(.SecretKeyPlaintextDenied { .. })
+        assert (try baggage.put(secret[i], canary)) is .Err(.SensitiveKeyRejected)
+        assert heme.memory.is_sensitive_memory_key(secret[i])
+        event.with_field(secret[i], canary)?
+    }
+    assert baggage.is_empty() && event.redacted_count() == secret.len()
+    assert !std.text.contains(event.render_logfmt(), canary)
+
+    let readable = heme.observability.StructuredEvent.new(.Info, "audit", 1u64)?
+    for i in 0u64..public.len() {
+        assert store.require_str(public[i])? == "plain"
+        baggage.put(public[i], "plain")?
+        assert !heme.memory.is_sensitive_memory_key(public[i])
+        readable.with_field(public[i], "plain")?
+    }
+    assert readable.redacted_count() == 0u64
+}
+
 // ---------------------------------------------------------------------------
 // 12. Wave 7: heme.vascular (full SSRF corpus blocking, failover & drain guard)
 // ---------------------------------------------------------------------------
@@ -1096,16 +1133,12 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
     let cfg = heme.vascular.VascularConfig {
         max_attempts: 3u64,
         preferred_zone: "us-east",
-        pool_max_size: 16u64,
-        pool_max_per_endpoint: 4u64,
-        pool_idle_ttl_ns: 60_000_000_000u64,
-        pool_max_lifetime_ns: 300_000_000_000u64,
+        max_in_flight_per_endpoint: 4u64,
         default_timeout_ns: 5_000_000_000u64,
         propagate_baggage: true,
         max_response_bytes: 65_536u64,
     }
-    let client = heme.vascular.VascularClient.new(
-        key,
+    let client_owner = heme.vascular.VascularClient.new(
         cfg,
         move net_scope,
         move endpoints,
@@ -1113,6 +1146,8 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
         move limiter,
         move cascade,
     )?
+    defer { let _ = client_owner.close() }
+    let client = client_owner.handle()
 
     // EVERY URL in heme.test.SecurityVectors.ssrf_urls() (15/15) MUST fail closed with SsrfBlocked
     let ssrf_urls = heme.test.SecurityVectors.ssrf_urls()
@@ -1130,63 +1165,60 @@ test "Wave7-vascular: blocks all SecurityVectors SSRF URLs, fails over on 503 & 
     client.register_endpoint("primary-east", "https://primary.orders.example", "us-east", 100u64)?
     client.register_endpoint("backup-west", "https://backup.orders.example", "us-west", 100u64)?
 
-    let crlf_blocked = match try client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders\r\nX-Inject: 1"),
-        .None,
-        .None,
-        .None,
-        1_000u64,
-        |_ep, _u, _h, _b, _t| .Ok(heme.vascular.TransportOutput { status: 200u16 }),
-    ) {
-        .Ok(_) => false
-        .Err(heme.vascular.VascularError.InvalidRequest { .. }) => true
-        .Err(_) => false
-    }
-    assert crlf_blocked
+    provide { std.sys.Clock.Test } {
+        let crlf_blocked = match try client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders\r\nX-Inject: 1"),
+            .None,
+            .None,
+            .None,
+            |_ep, _u, _h, _b, _t| .Ok(heme.vascular.TransportOutput { status: 200u16 }),
+        ) {
+            .Ok(_) => false
+            .Err(heme.vascular.VascularError.InvalidRequest { .. }) => true
+            .Err(_) => false
+        }
+        assert crlf_blocked
 
-    let resp = client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders").with_query("limit=5"),
-        .None,
-        .None,
-        .None,
-        2_000u64,
-        |ep, _u, _h, _b, _t| {
-            if ep == "primary-east" {
-                .Ok(heme.vascular.TransportOutput { status: 503u16, latency_ns: 1_000_000u64 })
-            } else {
-                .Ok(heme.vascular.TransportOutput {
-                    status: 200u16,
-                    body: std.bytes.of_str("backup-ok"),
-                    latency_ns: 1_000_000u64,
-                })
-            }
-        },
-    )?
-    assert resp.status == 200u16 && resp.endpoint_id == "backup-west" && resp.attempts == 2u64
+        let resp = client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders").with_query("limit=5"),
+            .None,
+            .None,
+            .None,
+            |ep, _u, _h, _b, _t| {
+                if ep == "primary-east" {
+                    .Ok(heme.vascular.TransportOutput { status: 503u16 })
+                } else {
+                    .Ok(heme.vascular.TransportOutput {
+                        status: 200u16,
+                        body: std.bytes.of_str("backup-ok"),
+                    })
+                }
+            },
+        )?
+        assert resp.status == 200u16 && resp.endpoint_id == "backup-west" && resp.attempts == 2u64
 
-    // DrainCoordinator in Draining MUST reject outbound calls before touching transport
-    let drain = heme.lifecycle.DrainCoordinator.new()
-    drain.mark_starting()?
-    drain.mark_ready()?
-    drain.begin_drain()?
-    let transport_called = false
-    let drain_rejected = match try client.execute_with_transport(
-        heme.vascular.OutboundRequest.get("/v1/orders"),
-        .None,
-        .Some(drain),
-        .None,
-        3_000u64,
-        |_ep, _u, _h, _b, _t| {
-            transport_called = true
-            .Ok(heme.vascular.TransportOutput { status: 200u16 })
-        },
-    ) {
-        .Ok(_) => false
-        .Err(heme.vascular.VascularError.Draining) => true
-        .Err(_) => false
+        // DrainCoordinator in Draining MUST reject outbound calls before touching transport
+        let drain = heme.lifecycle.DrainCoordinator.new()
+        drain.mark_starting()?
+        drain.mark_ready()?
+        drain.begin_drain()?
+        let transport_called = false
+        let drain_rejected = match try client.execute_with_transport(
+            heme.vascular.OutboundRequest.get("/v1/orders"),
+            .None,
+            .Some(drain),
+            .None,
+            |_ep, _u, _h, _b, _t| {
+                transport_called = true
+                .Ok(heme.vascular.TransportOutput { status: 200u16 })
+            },
+        ) {
+            .Ok(_) => false
+            .Err(heme.vascular.VascularError.Draining) => true
+            .Err(_) => false
+        }
+        assert drain_rejected && !transport_called
     }
-    assert drain_rejected && !transport_called
-    let _ = client.close_pool()
 }
 
 // ---------------------------------------------------------------------------

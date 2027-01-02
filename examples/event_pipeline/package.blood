@@ -17,7 +17,7 @@ Package {
         Dep { name: "heme.capabilities", source: .Path { path: "../../packages/capabilities" } }
         Dep { name: "heme.lifecycle", source: .Path { path: "../../packages/lifecycle" }, caps: [.Clock, .Process, .Scheduler] }
         Dep { name: "heme.platelets", source: .Path { path: "../../packages/platelets" }, caps: [.Clock, .Scheduler] }
-        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" } }
+        Dep { name: "heme.cytokine", source: .Path { path: "../../packages/cytokine" }, caps: [.Scheduler] }
         Dep { name: "heme.chemokine", source: .Path { path: "../../packages/chemokine" } }
         Dep { name: "heme.t_reg", source: .Path { path: "../../packages/t_reg" } }
         Dep { name: "heme.immune", source: .Path { path: "../../packages/immune" } }

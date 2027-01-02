@@ -2,9 +2,53 @@
 /// (`namespace heme.vascular`).
 ///
 /// Engineering summary: wraps outbound URL SSRF enforcement, graceful-drain rejection, cascade
-/// priority shedding, AIMD concurrency limits, circuit-breaker/bulkhead/pool saturation, and
+/// priority shedding, AIMD concurrency limits, circuit-breaker/bulkhead/per-endpoint saturation, and
 /// upstream HTTP transport failures into a single classified `VascularError`.
 namespace heme.vascular
+
+/// Most bytes of a failed answer's body that an error keeps (64 KiB).
+pub const MAX_FAILED_BODY_BYTES: u64 = 65_536u64
+
+/// Longest wait taken from an upstream's `Retry-After` (1 hour). A longer one is shortened to this, so
+/// that no upstream can stop its callers for days.
+pub const MAX_RETRY_AFTER_NS: u64 = 3_600_000_000_000u64
+
+/// The last HTTP answer of a call that failed: status 408, 425, 429 or 5xx.
+///
+/// Headers and body come from outside and may hold secrets, such as a session cookie or an echoed
+/// key. `Show` therefore prints only their number, and no error message contains them.
+@derive(Eq)
+pub struct FailedAnswer {
+    pub endpoint_id: str
+    pub status: u16
+    /// Every response header in wire order, as in `OutboundResponse.headers`.
+    pub headers: Vec<(str, str)>
+    /// At most `MAX_FAILED_BODY_BYTES` from the start of the body. Empty if the body was longer than
+    /// `VascularConfig.max_response_bytes`, because the HTTP layer then keeps none of it.
+    pub body: Vec<u8>
+    /// The body was longer than `body`.
+    pub body_truncated: bool
+    /// The wait asked for with `Retry-After`, counted from when the answer came, and at most
+    /// `MAX_RETRY_AFTER_NS`. `.None` if the header is missing or unusable.
+    pub retry_after_ns: Option<u64>
+}
+
+impl std.Show for FailedAnswer {
+    fn show(x: Self, mut s: str) {
+        s.push("FailedAnswer{endpoint_id=${x.endpoint_id}, status=${x.status}, headers=<${x.headers.len()}>, ")
+        s.push("body=<${x.body.len()} bytes>, body_truncated=${x.body_truncated}, retry_after_ns=${x.retry_after_ns}}")
+    }
+}
+
+/// The first value of header `name`, ignoring case.
+pub fn FailedAnswer.header(a: FailedAnswer, name: str) -> Option<str> {
+    for i in 0u64..a.headers.len() {
+        if std.text.eq_ignore_ascii_case(a.headers[i].0, name) {
+            return .Some(a.headers[i].1.clone())
+        }
+    }
+    .None
+}
 
 /// Typed error returned by `heme.vascular` outbound transport configuration and execution.
 @derive(Eq, Show)
@@ -17,12 +61,15 @@ pub enum VascularError {
     ShedByCascade { priority: str }
     ConcurrencyLimited
     BulkheadRejected { code: str }
-    PoolExhausted { endpoint: str }
+    EndpointSaturated { endpoint: str }
     NoHealthyEndpoints
     CircuitOpen { endpoint: str }
-    UpstreamFailed { endpoint: str, status: u16, class: heme.core.ErrorClass, message: str }
+    /// The only attempt was answered with a failure status. `answer` has its headers and body.
+    UpstreamFailed { endpoint: str, status: u16, class: heme.core.ErrorClass, message: str, answer: FailedAnswer }
     TransportFailed { endpoint: str, class: heme.core.ErrorClass, message: str }
-    AllAttemptsExhausted { attempts: u64, last_class: heme.core.ErrorClass, last_message: str }
+    /// Several attempts failed. `last_answer` is the last HTTP answer among them; it is from an earlier
+    /// attempt if the last one got none, and `.None` if none of them did.
+    AllAttemptsExhausted { attempts: u64, last_class: heme.core.ErrorClass, last_message: str, last_answer: Option<FailedAnswer> }
 }
 
 /// Stable machine-readable error code for structured telemetry and HTTP/RPC error mapping.
@@ -36,12 +83,36 @@ pub fn VascularError.code(err: VascularError) -> str {
         .ShedByCascade { .. } => "VASC_SHED_BY_CASCADE"
         .ConcurrencyLimited => "VASC_CONCURRENCY_LIMITED"
         .BulkheadRejected { code } => code.clone()
-        .PoolExhausted { .. } => "VASC_POOL_EXHAUSTED"
+        .EndpointSaturated { .. } => "VASC_ENDPOINT_SATURATED"
         .NoHealthyEndpoints => "VASC_NO_HEALTHY_ENDPOINTS"
         .CircuitOpen { .. } => "VASC_CIRCUIT_OPEN"
         .UpstreamFailed { .. } => "VASC_UPSTREAM_FAILED"
         .TransportFailed { .. } => "VASC_TRANSPORT_FAILED"
         .AllAttemptsExhausted { .. } => "VASC_ALL_ATTEMPTS_EXHAUSTED"
+    }
+}
+
+/// The last HTTP answer of the failed call, if it got one.
+pub fn VascularError.failed_answer(err: VascularError) -> Option<view FailedAnswer> from { err } {
+    match err {
+        .UpstreamFailed { answer, .. } => .Some(answer)
+        .AllAttemptsExhausted { last_answer: .Some(answer), .. } => .Some(answer)
+        _ => .None
+    }
+}
+
+/// How long the upstream asked callers to wait before they try again (see
+/// `FailedAnswer.retry_after_ns`). Given even if the error's class is not retryable, as for a 500. `.None` if a later attempt failed for a reason that waiting does not
+/// cure, such as a rejected certificate.
+pub fn VascularError.retry_after_ns(err: VascularError) -> Option<u64> {
+    let class = heme.core.ClassifyError.error_class(err)
+    match err.failed_answer() {
+        .Some(answer) => if class.is_retryable() || class == classify_http_status(answer.status) {
+            answer.retry_after_ns
+        } else {
+            .None
+        }
+        .None => .None
     }
 }
 
@@ -54,7 +125,7 @@ impl heme.core.ClassifyError for VascularError {
             .ShedByCascade { .. }
             | .ConcurrencyLimited
             | .BulkheadRejected { .. }
-            | .PoolExhausted { .. } => .Overloaded
+            | .EndpointSaturated { .. } => .Overloaded
             .Draining
             | .NoHealthyEndpoints
             | .CircuitOpen { .. } => .Transient
@@ -74,7 +145,7 @@ impl heme.core.ClassifyError for VascularError {
             | .ShedByCascade { .. }
             | .ConcurrencyLimited
             | .BulkheadRejected { .. }
-            | .PoolExhausted { .. } => .Local
+            | .EndpointSaturated { .. } => .Local
             .DeadlineExceeded
             | .NoHealthyEndpoints
             | .CircuitOpen { .. }
@@ -85,7 +156,8 @@ impl heme.core.ClassifyError for VascularError {
     }
 }
 
-/// Converts `err` into a canonical `heme.core.HemeError`.
+/// Converts `err` into a canonical `heme.core.HemeError`, with the upstream's `Retry-After` as the retry
+/// hint. Nothing else of the upstream's answer is passed on.
 pub fn VascularError.to_heme_error(err: VascularError) -> heme.core.HemeError {
     let code = VascularError.code(err)
     let msg = match err {
@@ -93,16 +165,20 @@ pub fn VascularError.to_heme_error(err: VascularError) -> heme.core.HemeError {
         .InvalidRequest { reason } => reason.clone()
         .SsrfBlocked { reason } => reason.clone()
         .Draining => "outbound client is draining; new requests rejected"
-        .DeadlineExceeded => "outbound request deadline already exceeded"
+        .DeadlineExceeded => "outbound request deadline exceeded"
         .ShedByCascade { priority } => "outbound request shed by cascade containment (priority=$priority)"
         .ConcurrencyLimited => "outbound AIMD concurrency limit reached"
         .BulkheadRejected { code: c } => "outbound bulkhead rejected request ($c)"
-        .PoolExhausted { endpoint } => "outbound connection pool exhausted for endpoint $endpoint"
+        .EndpointSaturated { endpoint } => "outbound concurrency limit reached for endpoint $endpoint"
         .NoHealthyEndpoints => "no healthy outbound endpoints available"
         .CircuitOpen { endpoint } => "circuit breaker open for endpoint $endpoint"
         .UpstreamFailed { endpoint, status, message, .. } => "upstream $endpoint returned status $status: $message"
         .TransportFailed { endpoint, message, .. } => "transport failure on endpoint $endpoint: $message"
         .AllAttemptsExhausted { attempts, last_message, .. } => "all $attempts outbound attempts failed: $last_message"
     }
-    heme.core.HemeError.from_classified(err, code, msg)
+    let out = heme.core.HemeError.from_classified(err, code, msg)
+    match err.retry_after_ns() {
+        .Some(wait_ns) => out.with_retry_after_ns(wait_ns)
+        .None => out
+    }
 }

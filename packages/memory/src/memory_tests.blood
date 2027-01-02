@@ -59,7 +59,7 @@ priv fn hot_lookup_and_stats(store: MemoryStore, tenant_id: str, key: str, now_n
         let entry = store.get_view(tenant_id, key, now_ns)?
         entry.token_estimate + entry.byte_footprint()
     } catch {
-        MemoryError.InvalidConfig | MemoryError.InvalidTenant | MemoryError.InvalidKey | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } | MemoryError.TenantLimitExceeded { .. } | MemoryError.NamespaceFull { .. } | MemoryError.NotFound | MemoryError.Expired { .. } | MemoryError.CrossTenantDenied => 0u64
+        MemoryError.InvalidConfig | MemoryError.InvalidTenant | MemoryError.InvalidKey | MemoryError.SensitiveKey | MemoryError.TokenEstimateTooLow { .. } | MemoryError.InsufficientImportance { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } | MemoryError.TenantLimitExceeded { .. } | MemoryError.NamespaceFull { .. } | MemoryError.NotFound | MemoryError.Expired { .. } | MemoryError.CrossTenantDenied => 0u64
     }
     stats_ok + store_tot + view_ok
 }
@@ -605,7 +605,7 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
                     store.put(tid, k, val, move final_opts, now_ns)?
                     true
                 } catch {
-                    MemoryError.InvalidConfig | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    MemoryError.InvalidConfig | MemoryError.InsufficientImportance { .. } | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
                     _ => ?
                 }
             } else {
@@ -614,7 +614,7 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
                     store.put_redacted(tid, k, std.Redacted.new(sec), move final_opts, now_ns)?
                     true
                 } catch {
-                    MemoryError.InvalidConfig | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
+                    MemoryError.InvalidConfig | MemoryError.InsufficientImportance { .. } | MemoryError.TenantLimitExceeded { .. } | MemoryError.EntryTooLarge { .. } | MemoryError.TokenBudgetExceeded { .. } => false
                     _ => ?
                 }
             }
@@ -667,22 +667,22 @@ test "property: arbitrary multi-tenant ops preserve byte/token/entry/window boun
 test "SEC-11a: with_tokens(0) and under-reported token estimates below byte floor are rejected fail-closed" {
     let store = MemoryStore.with_defaults(mem_sip_key())
 
-    // with_tokens(0) MUST fail InvalidConfig (cannot pack megabytes into a 100-token window!)
+    // with_tokens(0) MUST fail (cannot pack megabytes into a 100-token window!)
     let zero_tok_rejected = try {
         store.put("t1", "k1", "some non-empty payload text", PutOptions.working()?.with_tokens(0u64), 100u64)?
         false
     } catch {
-        MemoryError.InvalidConfig => true
+        MemoryError.TokenEstimateTooLow { .. } => true
         _ => ?
     }
     assert zero_tok_rejected
 
-    // Under-reported token estimate (1 token for 40 bytes -> floor is ceil(42/4) = 11) MUST fail InvalidConfig
+    // Under-reported token estimate (1 token for 40 bytes -> floor is ceil(40/16) = 3) MUST fail
     let under_tok_rejected = try {
         store.put("t1", "k1", "0123456789012345678901234567890123456789", PutOptions.working()?.with_tokens(1u64), 100u64)?
         false
     } catch {
-        MemoryError.InvalidConfig => true
+        MemoryError.TokenEstimateTooLow { .. } => true
         _ => ?
     }
     assert under_tok_rejected
@@ -736,7 +736,7 @@ test "SEC-23: plaintext put rejects sensitive keys, ctx delete/clear enforces te
             store.put("t1", bad_k, "secret-value", PutOptions.working()?, 100u64)?
             false
         } catch {
-            MemoryError.InvalidKey => true
+            MemoryError.SensitiveKey => true
             _ => ?
         }
         assert rej
@@ -786,4 +786,130 @@ test "SEC-23: plaintext put rejects sensitive keys, ctx delete/clear enforces te
     for i in 1u64..64u64 {
         assert w.items[i - 1u64].importance_bps.raw() >= w.items[i].importance_bps.raw()
     }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Independent audit regressions (AI-25, AI-26, AI-32, SPEC-04)
+// ---------------------------------------------------------------------------
+
+test "AI-25: with_tokens accepts accurate tokenizer counts and refuses only impossible ones" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+    let text = "international representatives acknowledged extraordinary responsibilities"
+    for tokens in [estimate_tokens(text), 8u64, 5u64] {
+        store.put("t1", "note", text, PutOptions.working()?.with_tokens(tokens), 1u64)?
+        match store.tenant_stats("t1") {
+            .Some(st) => assert st.total_tokens == tokens
+            .None => assert false
+        }
+    }
+    // 73 bytes cannot be 4 tokens, and nothing is ever 0 tokens.
+    assert text.len() == 73u64
+    assert (try store.put("t1", "note", text, PutOptions.working()?.with_tokens(4u64), 1u64))
+        == .Err(.TokenEstimateTooLow { min: 5u64, given: 4u64 })
+    assert (try store.put("t1", "empty", "", PutOptions.working()?.with_tokens(0u64), 1u64))
+        == .Err(.TokenEstimateTooLow { min: 1u64, given: 0u64 })
+    assert MemoryError.TokenEstimateTooLow { min: 1u64, given: 0u64 }.code() == "MEMORY_TOKEN_ESTIMATE_TOO_LOW"
+}
+
+test "AI-26: ordinary agent keys are accepted and credential names are refused by whole word" {
+    let store = MemoryStore.with_defaults(mem_sip_key())
+    for ordinary in [
+        "session_summary", "token_usage", "tokens_used", "user.session.42.notes", "tokenizer_choice",
+        "password_reset_ticket_status", "cookies_preference", "session.1.summary", "author_name",
+        "keyboard_layout", "sessionNotes", "api_docs", "key_findings", "notes", "2026",
+        "max_tokens", "session_2_summary", "password_policies", "secrete_rate", "v2", "1",
+    ] {
+        assert !is_sensitive_memory_key(ordinary)
+        store.put("t1", ordinary, "v", PutOptions.working()?, 1u64)?
+    }
+    for credential in [
+        "password", "db.password", "DB_PASSWORD", "github_token", "github-token-2", "token.v3", "apiKey",
+        "openai_api_key", "APIKey", "apikey", "accessToken", "access_token_old", "client_secret", "jwt_secret",
+        "authorization", "aws:credentials", "sessionId", "session_cookie", "privateKeyPem", "cookie", "bearer",
+        "password1", "db_password2", "token2", "apiKey2", "secret_1", "api_keys", "accessTokens", "private-keys",
+        "jwts", "AWSSecretText", "dbpassword", "githubtoken", "openaiapikey2", "myclientsecret",
+        // Too ambiguous to read as harmless; the caller says so with `allowing_sensitive_key`.
+        "tokens", "secretary_contact", "api_keynote", "session_data", "password_old", "token_summary",
+    ] {
+        assert is_sensitive_memory_key(credential)
+        assert (try store.put("t1", credential, "v", PutOptions.working()?, 1u64)) == .Err(.SensitiveKey)
+    }
+    // Callers may ask about text that could never be a key.
+    assert !is_sensitive_memory_key("") && !is_sensitive_memory_key("caf\u{E9}") && is_sensitive_memory_key("\u{E9}token")
+    // Stating that the value is not a secret lets it through; a secret still goes in redacted.
+    store.put("t1", "password", "policy: 12+ characters", PutOptions.working()?.allowing_sensitive_key(), 1u64)?
+    store.put_redacted("t1", "github_token", std.Redacted.new("ghx"), PutOptions.working()?, 1u64)?
+}
+
+test "AI-32: LowestImportance refuses a write rather than evict something more important" {
+    let cfg = MemoryConfig.new(2u64, 2u64, 1_024u64, 256u64, 256u64, .LowestImportance)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+    store.put("t1", "sum1", "core", PutOptions.new(.Summary, 10_000u64)?, 1u64)?
+    store.put("t1", "sum2", "core", PutOptions.new(.Summary, 7_000u64)?, 2u64)?
+    let before = store.tenant_stats("t1")
+    assert (try store.put("t1", "junk", "noise", PutOptions.new(.Working, 6_999u64)?, 3u64))
+        == .Err(.InsufficientImportance { incoming_bps: 6_999u64, needed_bps: 7_000u64 })
+    assert store.tenant_stats("t1") == before
+
+    // Equal importance may replace the older entry, and a key may always replace itself.
+    store.put("t1", "peer", "new", PutOptions.new(.Working, 7_000u64)?, 4u64)?
+    assert (try store.get_view("t1", "sum2", 4u64)) is .Err(.NotFound)
+    store.put("t1", "sum1", "demoted", PutOptions.new(.Working, 1u64)?, 5u64)?
+
+    // When several entries must go, the most important of them decides, and none go on refusal.
+    let tight = MemoryConfig.new(2u64, 8u64, 24u64, 256u64, 24u64, .LowestImportance)?
+    let packed = MemoryStore.new(mem_sip_key(), tight)?
+    packed.put("t1", "a", "1234567", PutOptions.new(.Working, 100u64)?, 1u64)?
+    packed.put("t1", "b", "1234567", PutOptions.new(.Working, 5_000u64)?, 2u64)?
+    packed.put("t1", "c", "1234567", PutOptions.new(.Working, 9_000u64)?, 3u64)?
+    assert (try packed.put("t1", "d", "123456789012345", PutOptions.new(.Working, 4_000u64)?, 4u64))
+        == .Err(.InsufficientImportance { incoming_bps: 4_000u64, needed_bps: 5_000u64 })
+    assert packed.get_view("t1", "a", 4u64)?.key == "a"
+    packed.put("t1", "d", "123456789012345", PutOptions.new(.Working, 5_000u64)?, 5u64)?
+    match packed.tenant_stats("t1") {
+        .Some(st) => assert st.entry_count == 2u64 && st.total_evictions == 2u64 && st.total_bytes == 24u64
+        .None => assert false
+    }
+}
+
+test "AI-32: a tenant whose entries have all expired makes room for a new tenant" {
+    let cfg = MemoryConfig.new(2u64, 4u64, 1_024u64, 256u64, 256u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+    store.put("t1", "k", "v", PutOptions.working()?.with_expires_at(10u64), 1u64)?
+    store.put("t2", "k", "v", PutOptions.working()?.with_expires_at(20u64), 1u64)?
+    store.put("t2", "keep", "v", PutOptions.working()?, 1u64)?
+    assert (try store.put("t3", "k", "v", PutOptions.working()?, 9u64)) == .Err(.TenantLimitExceeded { max_tenants: 2u64 })
+
+    store.put("t3", "k", "v", PutOptions.working()?, 1_000u64)?
+    assert !store.has_tenant("t1") && store.has_tenant("t2") && store.has_tenant("t3")
+    assert store.store_stats().total_expirations == 1u64
+    // `t2` still holds an entry that never expires, so the store is full again.
+    assert (try store.put("t4", "k", "v", PutOptions.working()?, 1_000u64)) == .Err(.TenantLimitExceeded { max_tenants: 2u64 })
+
+    // Once that entry is gone, what is left of `t2` has expired.
+    assert store.delete("t2", "keep")?
+    store.put("t4", "k", "v", PutOptions.working()?, 1_000u64)?
+    assert !store.has_tenant("t2")
+}
+
+test "a tenant is kept until its latest entry expires, whatever order they were written in" {
+    let cfg = MemoryConfig.new(1u64, 4u64, 1_024u64, 256u64, 256u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+    store.put("t1", "late", "v", PutOptions.working()?.with_expires_at(20u64), 1u64)?
+    store.put("t1", "early", "v", PutOptions.working()?.with_expires_at(10u64), 2u64)?
+    assert (try store.put("t2", "k", "v", PutOptions.working()?, 15u64)) == .Err(.TenantLimitExceeded { max_tenants: 1u64 })
+    assert store.get_view("t1", "late", 15u64)?.key == "late"
+}
+
+test "SPEC-04: put_strict accepts exactly max_bytes_per_tenant and refuses one more byte" {
+    let cfg = MemoryConfig.new(1u64, 8u64, 32u64, 256u64, 32u64, .Lru)?
+    let store = MemoryStore.new(mem_sip_key(), cfg)?
+    store.put_strict("t1", "a", "123456789012345", PutOptions.working()?, 1u64)?
+    store.put_strict("t1", "b", "123456789012345", PutOptions.working()?, 1u64)?
+    match store.tenant_stats("t1") {
+        .Some(st) => assert st.total_bytes == 32u64
+        .None => assert false
+    }
+    assert (try store.put_strict("t1", "b", "1234567890123456", PutOptions.working()?, 1u64))
+        == .Err(.EntryTooLarge { max: 32u64, actual: 33u64 })
 }

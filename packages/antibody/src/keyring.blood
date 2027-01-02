@@ -132,7 +132,7 @@ pub fn KeyRing.is_revoked(ring: KeyRing, kid: str) -> bool {
 
 /// Registers a new active verifying key under `kid`.
 /// Fails closed if `kid` is malformed (`InvalidConfig`), `key` is already wiped (`InvalidConfig`),
-/// `kid` already exists (`InvalidConfig`; use `rotate_key` to replace), or `ring.len() >= max_keys`
+/// `key` is a small-order or non-canonical Ed25519 public key (`InvalidConfig`), `kid` already exists (`InvalidConfig`; use `rotate_key` to replace), or `ring.len() >= max_keys`
 /// (`KeyRingFull`).
 pub fn KeyRing.add_key(
     mut ring: KeyRing,
@@ -146,7 +146,7 @@ pub fn KeyRing.add_key(
         AntibodyError.UnknownKey => false
         _ => ?
     }
-    if !valid_kid || key.is_wiped() {
+    if !valid_kid || key.is_wiped() || !is_strong_verifying_key(key) {
         fail AntibodyError.InvalidConfig
     }
     if ring.entries.contains_str(kid) {
@@ -160,7 +160,8 @@ pub fn KeyRing.add_key(
 }
 
 /// Rotates an active `kid` to `new_key`, wiping any previous key material in place. If `kid`
-/// was not yet present, inserts it subject to `max_keys` (`KeyRingFull`).
+/// was not yet present, inserts it subject to `max_keys` (`KeyRingFull`). `new_key` must pass the
+/// same checks as in `add_key`; on failure the previous key stays in place.
 ///
 /// Fails closed with `AntibodyError.KeyRevoked` if `kid` is already revoked — revoked `kid`
 /// tombstones are NEVER silently resurrected by JWKS rotation (issue a new `kid` or explicitly
@@ -177,7 +178,7 @@ pub fn KeyRing.rotate_key(
         AntibodyError.UnknownKey => false
         _ => ?
     }
-    if !valid_kid || new_key.is_wiped() {
+    if !valid_kid || new_key.is_wiped() || !is_strong_verifying_key(new_key) {
         fail AntibodyError.InvalidConfig
     }
     match ring.entries.index_of_str_opt(kid) {
@@ -348,6 +349,39 @@ pub fn ReplayCache.check_and_record(
                 }
             }
             cache.entries.insert(jti.clone(), exp_secs)
+        }
+    }
+}
+
+/// Records `jti` as revoked until `until_secs`, whether or not it was seen before; an entry that
+/// already lasts longer is left alone. Does nothing if `until_secs` has passed.
+/// Fails `InvalidClaims` for a malformed `jti` and `ReplayCacheFull` when no slot can be freed: in
+/// that case the token is NOT revoked, so the caller must act on the error.
+pub fn ReplayCache.revoke(
+    mut cache: ReplayCache,
+    jti: str,
+    until_secs: u64,
+    now_secs: u64,
+) fails { AntibodyError } {
+    validate_jti(jti)?
+    if now_secs >= until_secs {
+        return
+    }
+    match cache.entries.index_of_str_opt(jti) {
+        .Some(idx) => {
+            let vals = cache.entries.values_view_mut()
+            if vals[idx] < until_secs {
+                vals[idx] = until_secs
+            }
+        }
+        .None => {
+            if cache.entries.len() >= cache.max_entries {
+                let _ = cache.sweep_expired(now_secs)
+                if cache.entries.len() >= cache.max_entries {
+                    fail AntibodyError.ReplayCacheFull { max_entries: cache.max_entries }
+                }
+            }
+            cache.entries.insert(jti.clone(), until_secs)
         }
     }
 }

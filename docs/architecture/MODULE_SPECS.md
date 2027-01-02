@@ -1,6 +1,6 @@
 # Project HEME — Module Engineering Specifications
 
-> **Status:** Phase 1 Normative Module Contracts (`2026-12-31`)  
+> **Status:** Phase 1 design record (`2026-12-31`), **not a description of the current code**. It was written before implementation and the libraries have since changed: names, limits, dependencies, `caps`, and some whole features differ. Examples: `heme.observability` has no OTLP bootstrap or `flush()`, `MAX_BAGGAGE_ENTRIES` is 64, and `FsScope` has no `allow_symlinks`. Read [docs/packages](../packages/README.md) for what exists; read this file for why it was planned.  
 > **Target Compiler:** `anomalyco/blood` `v0.0.28` (all manifests, namespaces, types, effects, and method signatures strictly verified against live `v0.0.28` syntax — zero `import`/`use`, zero `let mut`, zero `dyn Trait`, zero Rule 15 stored capturing closures)  
 > **Parent Architecture:** [ARCHITECTURE.md](../../ARCHITECTURE.md) | **Dependency Graph:** [DEPENDENCY_GRAPH.md](./DEPENDENCY_GRAPH.md) | **Naming Governance:** [NAMING_RATIONALE.md](../biology/NAMING_RATIONALE.md)
 
@@ -169,7 +169,7 @@ Package {
     caps: []
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -292,7 +292,7 @@ Package {
     caps: []
     test_caps: [.Fs, .Net, .Clock]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
+        Dep { name: "heme.core" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -439,8 +439,8 @@ Package {
     caps: [.Clock, .Process, .Scheduler]
     test_caps: [.Clock, .Process, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
@@ -618,8 +618,8 @@ Package {
     caps: [.Clock, .Scheduler]
     test_caps: [.Clock, .Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "ratelimit", source: .Blood, caps: [] }
     ]
@@ -848,7 +848,7 @@ All Phase 4 packages build strictly atop verified Phase 3 foundations and Blood'
 | **`heme.observability`** | Integrate / Extend (Phase 3/4) | Plain technical | `heme.core`, `heme.plasma`, `pkg/log`, `pkg/metrics`, `pkg/otel`, `pkg/otel/http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` (`false`) | One-call telemetry bootstrap correlating `heme.plasma.Ctx` with `std.Log`, Prometheus `metrics.Registry`, and OTLP export; standard RED + resilience + security + GenAI metric schemas; exposes explicit `flush()` invoked by application roots during `heme.lifecycle` drain (no `heme.lifecycle` dependency inside `heme.observability`). *(Pure `caps: []` metrics/span schema helpers stay separate from OTLP network export where needed.)* |
 | **`heme.test`** | Integrate / Extend (Phase 3/4, `test_deps`) | Plain technical | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.platelets`, `pkg/verify` | `[.Clock, .Fs, .Net, .Scheduler]` (`false`, test-only) | Reusable deterministic test layers (`ChaosLayer` fault/latency injector, `RecordingLog`, `MockClock` helpers, pre-built `pkg/verify` invariant harnesses) designed for `blood test --engine vm`. |
 | **`heme.rbc`** | Build (Phase 4A) | Erythrocytes (`#01`): high-throughput payload carriers | `heme.core`, `heme.plasma` | `[]` (`false`) | Typed `Envelope<T>` (correlation ID, schema version, content-type, deadline, trace context) + bounded length-prefixed/NDJSON streaming frame readers/writers reusing `std.json` and `std.bind` (`@derive(bind.Pack)`). Never rewrites JSON/CBOR/Proto codecs. |
-| **`heme.cytokine`** | Build (Phase 4A) | Cytokines (`#32`): typed intercellular signaling | `heme.core`, `heme.plasma` | `[]` (`test_caps: [.Scheduler]`, `false`) | Bounded, typed in-process event bus (`pub shareable service CytokineBus<E>`) delivering fan-out via `std.sync.Channel<E>` subscriptions (compatible with Rule 15 — zero stored closures!), configurable overflow (`Block`/`DropOldest`/`DropNewest`/`DeadLetter`), and storm caps. |
+| **`heme.cytokine`** | Build (Phase 4A) | Cytokines (`#32`): typed intercellular signaling | `heme.core`, `heme.plasma` | `[.Scheduler]` (`test_caps: [.Scheduler]`, `false`) | Bounded, typed in-process event bus (`pub shareable service CytokineBus<E>`) delivering fan-out via `std.sync.Channel<E>` subscriptions (compatible with Rule 15 — zero stored closures!), configurable overflow (`Block`/`DropOldest`/`DropNewest`/`DeadLetter`), and storm caps. |
 | **`heme.chemokine`** | Build (Phase 4A) | Chemokines (`#33`): directional chemotaxis / load gradients | `heme.core` | `[]` (`false`) | Pure algorithmic endpoint selection: Power-of-Two-Choices (P2C), EWMA latency weighting, consistent-hash rings (`std.SecureMap`/SipHash), and health-weighted routing plugging `pkg/grpc`'s missing LB and `heme.ai`'s multi-provider failover. |
 | **`heme.vascular`** | Integrate / Extend (Phase 4A) | Synthesized bidirectional trunk transport (replaces `arteries`/`veins`) | `heme.core`, `heme.plasma`, `heme.lifecycle`, `heme.platelets`, `heme.capabilities`, `pkg/pool`, `pkg/http`, `pkg/grpc`, `pkg/redis`, `pkg/tls` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (`false`; roots wire `tls.awslc`) | Managed bidirectional connection pools wrapping `pkg/pool` + `heme.lifecycle` drain + `heme.capabilities.NetScope` SSRF checks + mandatory prod `tls.Tls` policy for `pkg/grpc`, `pkg/redis`, and custom conduits. |
 | **`heme.capillary`** | Integrate / Extend (Phase 4A) | Capillaries (`#36`): microvascular edge exchange | `heme.core`, `heme.plasma`, `heme.capabilities`, `heme.platelets`, `heme.immune`, `heme.complement`, `pkg/http`, `pkg/jsonrpc`, `pkg/grpc` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` (`false`) | Unified zero-cost edge adapter & `service`/`layer` middleware spine connecting `pkg/http` (`http.App`), `pkg/jsonrpc` (stdio/HTTP/WS bindings), and `pkg/grpc` (missing interceptors) to `plasma`, `platelets`, `immune`, and `complement` (with `antibody` credential verification composed at the application root). |

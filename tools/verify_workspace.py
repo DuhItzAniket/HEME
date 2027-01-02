@@ -11,6 +11,7 @@ proper stateful Blood lexer (closing regex/string/char-literal/multiline bypasse
   3. Zero `ffi:` blocks, zero non-`false` `allow_ffi` / `allow_callbacks`, and zero
      `trust: .Compiler` on library packages (`packages/*`) across both `deps` and
      `test_deps` (fail-closed expression checking, catching `(true)` etc.).
+     Library packages also never use a `.Path` source: Blood refuses it in a fetched package.
   4. Acyclic member dependency DAG and strict capability monotonicity across ALL
      dependency kinds (`.Path`, `.Blood`, `.Git`, workspace) and `test_deps`.
   5. Token-level production `.blood` code scanning (whitespace/newline/comment-proof,
@@ -908,6 +909,12 @@ def parse_package(root: Path, pkg_dir: Path, errors: List[str]) -> Optional[Pack
                 f"{rel_dir}/package.blood: library package must not declare elevated 'trust' (ADR-0006)"
             )
         for dep in deps + test_deps:
+            if dep.source_kind == "path":
+                errors.append(
+                    f"{rel_dir}/package.blood: library package must not use a .Path source for dep "
+                    f"'{dep.name}'; write Dep {{ name: \"{dep.name}\" }}. Blood refuses .Path inside a "
+                    "fetched package, so nobody outside this repository could install it (ADR-0001)"
+                )
             if dep.allow_ffi:
                 errors.append(
                     f"{rel_dir}/package.blood: library package must not enable 'allow_ffi' on dep '{dep.name}' (ADR-0006)"

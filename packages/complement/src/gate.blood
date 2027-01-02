@@ -19,6 +19,11 @@ pub struct GateConfig {
     pub escalate_on_ingress_violation: bool = true
     pub escalate_on_rate_limit: bool = false
     pub escalate_on_authz_denial: bool = true
+    /// Also limits each authenticated principal (tenant plus subject), so that changing `client_key`
+    /// does not buy more requests. Turn it off, or widen it with
+    /// `SecurityGate.with_principal_rate_per_second`, if many clients share one principal, such as an
+    /// "anonymous" subject or a service account.
+    pub limit_principal_rate: bool = true
 }
 
 /// Validates `cfg`, rejecting out-of-range header bounds or invalid `JsonGuardConfig`.
@@ -120,15 +125,66 @@ pub struct GateStats {
 
 /// Fail-closed multi-stage security orchestrator uniting `QuarantineTable` (`heme.macrophage`),
 /// `JsonGuardConfig` + `BoundaryRateGuard` (`heme.neutrophil`), and `PolicyEngine` (`heme.immune`).
+///
+/// Client keys and principals have separate tables. With one shared table, a user whose subject is
+/// spelled like someone else's `client_key` could get that client banned.
 pub struct SecurityGate {
     priv cfg: GateConfig
-    priv quarantine: heme.macrophage.QuarantineTable
-    priv rate_guard: heme.neutrophil.BoundaryRateGuard
+    priv client_quarantine: heme.macrophage.QuarantineTable
+    /// Keyed by `principal_key` (tenant plus subject), or `*:subject` for a seeded ban.
+    priv principal_quarantine: heme.macrophage.QuarantineTable
+    priv has_seeded_records: bool
+    priv client_rate: heme.neutrophil.BoundaryRateGuard
+    /// Keyed by `principal_key`.
+    priv principal_rate: heme.neutrophil.BoundaryRateGuard
     priv policy: heme.immune.PolicyEngine
     priv stats: GateStats
 }
 
+/// Longest `principal_key`: `t128:` + tenant + `:` + subject.
+priv const MAX_PRINCIPAL_KEY_BYTES: u64 = 262u64
+
+/// Prefix of records that were in the table passed to `SecurityGate.new`; they cover every tenant.
+priv const SEED_PREFIX: str = "*:"
+
+/// Unambiguous table key for an authenticated principal: `t<tenant length>:<tenant>:<subject>`, or
+/// `-:<subject>` without a tenant. Equal subjects in two tenants get different keys.
+/// `.None` for a principal that fails validation; authorization always denies those.
+priv fn principal_key(p: heme.plasma.PrincipalRef) -> Option<str> {
+    let valid = try {
+        p.validate()?
+        true
+    } catch {
+        heme.plasma.PlasmaError.InvalidPrincipal | heme.plasma.PlasmaError.BaggageEntryLimitExceeded { .. } | heme.plasma.PlasmaError.BaggageByteLimitExceeded { .. } | heme.plasma.PlasmaError.KeyTooLong { .. } | heme.plasma.PlasmaError.ValueTooLong { .. } | heme.plasma.PlasmaError.InvalidKey | heme.plasma.PlasmaError.SensitiveKeyRejected | heme.plasma.PlasmaError.InvalidValue | heme.plasma.PlasmaError.DeadlineWidened { .. } | heme.plasma.PlasmaError.InvalidTraceparent | heme.plasma.PlasmaError.InvalidBaggageHeader => false
+    }
+    if !valid {
+        return .None
+    }
+    match p.tenant {
+        .Some(t) => .Some("t${t.len()}:$t:${p.subject}")
+        .None => .Some("-:${p.subject}")
+    }
+}
+
+/// Borrows the subject part of a `principal_key` or seeded key.
+priv fn subject_of_key(key: str) -> view str from { key } {
+    if key.byte(0u64) != 't' {
+        return key[2u64..key.len()]
+    }
+    let pos = 1u64
+    let tenant_len = 0u64
+    while key.byte(pos) != ':' {
+        tenant_len = tenant_len * 10u64 + (key.byte(pos) - '0').to_u64()
+        pos = pos + 1u64
+    }
+    key[(pos + tenant_len + 2u64)..key.len()]
+}
+
 /// Constructs a `SecurityGate` after validating `cfg`.
+///
+/// `quarantine` and `rate_guard` supply the limits and SipHash key for both kinds of key: the gate
+/// creates a second table and a second guard with the same settings for principals. Records that
+/// `quarantine` already holds keep applying both as client keys and as subjects, in any tenant.
 pub fn SecurityGate.new(
     cfg: GateConfig,
     move quarantine: heme.macrophage.QuarantineTable,
@@ -136,10 +192,29 @@ pub fn SecurityGate.new(
     move policy: heme.immune.PolicyEngine,
 ) -> SecurityGate fails { ComplementError } {
     cfg.validate()?
+    let principal_quarantine = try {
+        quarantine.sibling(SEED_PREFIX, MAX_PRINCIPAL_KEY_BYTES)?
+    } catch {
+        e => {
+            let code = heme.macrophage.MacrophageError.code(e)
+            fail ComplementError.InvalidConfig { reason: code }
+        }
+    }
+    let principal_rate = try {
+        rate_guard.sibling(MAX_PRINCIPAL_KEY_BYTES)?
+    } catch {
+        e => {
+            let code = heme.neutrophil.NeutrophilError.code(e)
+            fail ComplementError.InvalidConfig { reason: code }
+        }
+    }
     SecurityGate {
         cfg,
-        quarantine: move quarantine,
-        rate_guard: move rate_guard,
+        has_seeded_records: !quarantine.is_empty(),
+        client_quarantine: move quarantine,
+        principal_quarantine: move principal_quarantine,
+        client_rate: move rate_guard,
+        principal_rate: move principal_rate,
         policy: move policy,
         stats: GateStats {
             total_evaluated: 0u64,
@@ -153,39 +228,124 @@ pub fn SecurityGate.new(
     }
 }
 
+/// Returns `gate` with its own limits for principals, replacing the ones copied from `rate_guard`.
+/// Call it while building the gate: it starts with empty buckets.
+pub fn SecurityGate.with_principal_rate_per_second(
+    move gate: SecurityGate,
+    tokens_per_sec: u64,
+    burst: u64,
+    max_principals: u64,
+) -> SecurityGate fails { ComplementError } {
+    gate.principal_rate = try {
+        gate.client_rate.sibling_per_second(tokens_per_sec, burst, max_principals, MAX_PRINCIPAL_KEY_BYTES)?
+    } catch {
+        e => {
+            let code = heme.neutrophil.NeutrophilError.code(e)
+            fail ComplementError.InvalidConfig { reason: code }
+        }
+    }
+    gate
+}
+
 pub fn SecurityGate.config(gate: SecurityGate) -> GateConfig { gate.cfg }
 pub fn SecurityGate.stats(gate: SecurityGate) -> GateStats { gate.stats }
 
-/// Hot-path check returning `true` iff `subject` is actively quarantined at `now_ns`
-/// (strictly zero heap allocations).
-pub fn SecurityGate.is_quarantined(gate: SecurityGate, subject: str, now_ns: u64) -> bool {
-    gate.quarantine.is_quarantined(subject, now_ns)
+/// Returns `true` iff `key` is actively quarantined at `now_ns`, either as a client key or as the
+/// subject of a principal in any tenant. Zero heap allocations. The client lookup is O(1); the
+/// subject search is O(tracked principals), so this is for operators and tests. `evaluate` does not
+/// use it.
+pub fn SecurityGate.is_quarantined(gate: SecurityGate, key: str, now_ns: u64) -> bool {
+    gate.quarantine_status(key, now_ns).is_quarantined()
 }
 
-/// Returns the detailed `QuarantineStatus` of `subject` at `now_ns` with zero heap allocations.
+/// The more severe of two statuses: a ban over none, the later expiry, then the higher strike count.
+priv fn worse_status(
+    a: heme.macrophage.QuarantineStatus,
+    b: heme.macrophage.QuarantineStatus,
+) -> heme.macrophage.QuarantineStatus {
+    match (a, b) {
+        (.Quarantined { expires_at_ns: x, .. }, .Quarantined { expires_at_ns: y, .. }) => if y > x { b } else { a }
+        (.Quarantined { .. }, .Clear { .. }) => a
+        (.Clear { .. }, .Quarantined { .. }) => b
+        (.Clear { strikes: x }, .Clear { strikes: y }) => if y > x { b } else { a }
+    }
+}
+
+/// Returns the most severe `QuarantineStatus` of `key` as a client key or as a subject in any tenant.
+/// Same cost as `is_quarantined`. For one exact principal use `principal_status`.
 pub fn SecurityGate.quarantine_status(
     gate: SecurityGate,
+    key: str,
+    now_ns: u64,
+) -> heme.macrophage.QuarantineStatus {
+    let worst = gate.client_quarantine.status_of(key, now_ns)
+    let keys = gate.principal_quarantine.keys_view()
+    for i in 0u64..keys.len() {
+        if subject_of_key(keys[i]) == key {
+            worst = worse_status(worst, gate.principal_quarantine.status_of(keys[i], now_ns))
+        }
+    }
+    worst
+}
+
+/// Returns the status of exactly this tenant and subject, including a ban that was seeded for the
+/// subject in all tenants. O(1) lookups. An invalid principal is `Clear { strikes: 0 }`.
+pub fn SecurityGate.principal_status(
+    gate: SecurityGate,
+    principal: heme.plasma.PrincipalRef,
+    now_ns: u64,
+) -> heme.macrophage.QuarantineStatus {
+    match principal_key(principal) {
+        .Some(key) => principal_status_by_key(gate, key, principal.subject, now_ns)
+        .None => .Clear { strikes: 0u64 }
+    }
+}
+
+priv fn principal_status_by_key(
+    gate: SecurityGate,
+    key: str,
     subject: str,
     now_ns: u64,
 ) -> heme.macrophage.QuarantineStatus {
-    gate.quarantine.status_of(subject, now_ns)
+    let own = gate.principal_quarantine.status_of(key, now_ns)
+    if !gate.has_seeded_records {
+        return own
+    }
+    worse_status(own, gate.principal_quarantine.status_of("${SEED_PREFIX}$subject", now_ns))
 }
 
-/// Administratively releases `subject` from the underlying `QuarantineTable`.
-pub fn SecurityGate.release_quarantine(mut gate: SecurityGate, subject: str) -> bool {
-    gate.quarantine.release(subject)
+/// Administratively releases `key` as a client key and as a subject in every tenant. Returns `true`
+/// iff any record existed.
+pub fn SecurityGate.release_quarantine(mut gate: SecurityGate, key: str) -> bool {
+    let found = gate.client_quarantine.release(key)
+    let matching: Vec<str> = Vec.new()
+    let keys = gate.principal_quarantine.keys_view()
+    for i in 0u64..keys.len() {
+        if subject_of_key(keys[i]) == key {
+            matching.push(keys[i].clone())
+        }
+    }
+    for i in 0u64..matching.len() {
+        if gate.principal_quarantine.release(matching[i]) {
+            found = true
+        }
+    }
+    found
 }
 
-/// Reclaims expired quarantine entries and idle rate-limit client buckets, returning
-/// `(quarantines_reclaimed, rate_clients_reclaimed)`.
+/// Reclaims expired quarantine records and idle rate-limit buckets of both kinds, returning
+/// `(quarantine_records_reclaimed, rate_buckets_reclaimed)`. A client and its principal have one
+/// record each, so one offender can count twice.
 pub fn SecurityGate.sweep_expired(
     mut gate: SecurityGate,
     now_ns: u64,
     idle_rate_ttl_ns: u64,
 ) -> (u64, u64) {
-    let q_swept = gate.quarantine.sweep_expired(now_ns)
-    let r_swept = gate.rate_guard.evict_idle(now_ns, idle_rate_ttl_ns)
-    (q_swept, r_swept)
+    let q_clients = gate.client_quarantine.sweep_expired(now_ns)
+    let q_principals = gate.principal_quarantine.sweep_expired(now_ns)
+    let r_clients = gate.client_rate.evict_idle(now_ns, idle_rate_ttl_ns)
+    let r_principals = gate.principal_rate.evict_idle(now_ns, idle_rate_ttl_ns)
+    (q_clients + q_principals, r_clients + r_principals)
 }
 
 @derive(Copy)
@@ -195,19 +355,17 @@ priv struct StrikeOutcome {
     table_full_max: u64
 }
 
-priv fn record_strike_subject(
-    mut gate: SecurityGate,
-    subject: str,
+priv fn record_strike(
+    mut table: heme.macrophage.QuarantineTable,
+    key: str,
     reason_code: str,
     now_ns: u64,
 ) -> StrikeOutcome {
     try {
-        match gate.quarantine.record_violation(subject, reason_code, now_ns)? {
+        match table.record_violation(key, reason_code, now_ns)? {
             .Clear { strikes } => StrikeOutcome { escalated: false, strikes, table_full_max: 0u64 }
-            .Quarantined { strikes, .. } => {
-                gate.stats.escalations_triggered = gate.stats.escalations_triggered + 1u64
-                StrikeOutcome { escalated: true, strikes, table_full_max: 0u64 }
-            }
+            // Stage 1 let this key through, so it was not banned before: this strike started the ban.
+            .Quarantined { strikes, .. } => StrikeOutcome { escalated: true, strikes, table_full_max: 0u64 }
         }
     } catch {
         heme.macrophage.MacrophageError.QuarantineTableFull { max } => StrikeOutcome {
@@ -227,41 +385,54 @@ priv fn record_strike_if_enabled(
     mut gate: SecurityGate,
     enabled: bool,
     client_key: str,
-    principal_subject: str,
+    principal: Option<str>,
     reason_code: str,
     now_ns: u64,
 ) -> StrikeOutcome {
     if !enabled {
-        let strikes = match gate.quarantine.status_of(client_key, now_ns) {
+        let strikes = match gate.client_quarantine.status_of(client_key, now_ns) {
             .Clear { strikes } => strikes
             .Quarantined { strikes, .. } => strikes
         }
         return StrikeOutcome { escalated: false, strikes, table_full_max: 0u64 }
     }
-    let primary = record_strike_subject(mut gate, client_key, reason_code, now_ns)
-    if primary.table_full_max > 0u64 {
-        return primary
+    // The principal comes first because it is authenticated and harder to change than `client_key`.
+    // Both strikes are always attempted: a client table filled with throwaway keys must not keep a
+    // known offender from being banned.
+    let by_principal = match principal {
+        .Some(key) => record_strike(mut gate.principal_quarantine, key, reason_code, now_ns)
+        .None => StrikeOutcome { escalated: false, strikes: 0u64, table_full_max: 0u64 }
     }
-    // Also record strike against `principal.subject` when distinct & valid so rotating `client_key`
-    // cannot evade quarantine escalation (SEC-08).
-    if principal_subject != client_key {
-        let subj_valid = try {
-            heme.macrophage.validate_key(principal_subject)?
-            true
-        } catch {
-            heme.macrophage.MacrophageError.InvalidKey | heme.macrophage.MacrophageError.InvalidConfig | heme.macrophage.MacrophageError.InvalidReason | heme.macrophage.MacrophageError.InvalidTtl | heme.macrophage.MacrophageError.DuplicateResource | heme.macrophage.MacrophageError.ResourceNotFound | heme.macrophage.MacrophageError.ResourceQuarantined | heme.macrophage.MacrophageError.ResourceExpired | heme.macrophage.MacrophageError.PoolFull { .. } | heme.macrophage.MacrophageError.QuarantineTableFull { .. } => false
-        }
-        if subj_valid {
-            let secondary = record_strike_subject(mut gate, principal_subject, reason_code, now_ns)
-            if secondary.table_full_max > 0u64 {
-                return secondary
-            }
-            if secondary.escalated && !primary.escalated {
-                return secondary
-            }
-        }
+    let by_client = record_strike(mut gate.client_quarantine, client_key, reason_code, now_ns)
+    if by_principal.escalated || by_client.escalated {
+        gate.stats.escalations_triggered = gate.stats.escalations_triggered + 1u64
+        return if by_client.escalated { by_client } else { by_principal }
     }
-    primary
+    if by_client.table_full_max > 0u64 {
+        return by_client
+    }
+    if by_principal.table_full_max > 0u64 {
+        return by_principal
+    }
+    by_client
+}
+
+/// Debits the client's bucket and then, if configured, the principal's. Both must have a token. The
+/// client's token is spent even if the principal turns out to be limited.
+priv fn check_rates(
+    mut gate: SecurityGate,
+    client_key: str,
+    principal: Option<str>,
+    now_ns: u64,
+) -> heme.neutrophil.RateDecision fails { heme.neutrophil.NeutrophilError } {
+    let by_client = gate.client_rate.check_client(client_key, now_ns)?
+    if !by_client.is_allowed() || !gate.cfg.limit_principal_rate {
+        return by_client
+    }
+    match principal {
+        .Some(key) => gate.principal_rate.check_client(key, now_ns)?
+        .None => by_client
+    }
 }
 
 priv struct IngressFailure {
@@ -345,9 +516,9 @@ priv fn evaluate_core(
         }
     }
 
-    // Stage 1: QuarantineCheck — O(1) zero-downstream-work check on BOTH `client_key` AND
-    // `principal.subject` (SEC-08).
-    match gate.quarantine.status_of(req.client_key, now_ns) {
+    // Stage 1: QuarantineCheck — O(1) zero-downstream-work check on BOTH `client_key` AND the
+    // authenticated principal (SEC-08).
+    match gate.client_quarantine.status_of(req.client_key, now_ns) {
         .Quarantined { strikes, expires_at_ns, .. } => {
             gate.stats.blocked_quarantined = gate.stats.blocked_quarantined + 1u64
             return EvalWithClass {
@@ -366,8 +537,9 @@ priv fn evaluate_core(
         }
         .Clear { .. } => ()
     }
-    if req.principal.subject != req.client_key {
-        match gate.quarantine.status_of(req.principal.subject, now_ns) {
+    let principal = principal_key(req.principal)
+    if principal is .Some(pkey) {
+        match principal_status_by_key(gate, pkey, req.principal.subject, now_ns) {
             .Quarantined { strikes, expires_at_ns, .. } => {
                 gate.stats.blocked_quarantined = gate.stats.blocked_quarantined + 1u64
                 return EvalWithClass {
@@ -390,7 +562,7 @@ priv fn evaluate_core(
 
     // Stage 2: O(1) RateLimit BEFORE O(n) header/JSON scanning (SEC-08 CPU DoS defense).
     let rl_check = try {
-        let dec = gate.rate_guard.check_client(req.client_key, now_ns)?
+        let dec = check_rates(mut gate, req.client_key, principal, now_ns)?
         Result<heme.neutrophil.RateDecision, heme.neutrophil.NeutrophilError>.Ok(dec)
     } catch {
         e => Result<heme.neutrophil.RateDecision, heme.neutrophil.NeutrophilError>.Err(e)
@@ -402,7 +574,7 @@ priv fn evaluate_core(
                 mut gate,
                 gate.cfg.escalate_on_rate_limit,
                 req.client_key,
-                req.principal.subject,
+                principal,
                 "NEUTROPHIL_RATE_LIMITED",
                 now_ns,
             )
@@ -469,7 +641,7 @@ priv fn evaluate_core(
                 mut gate,
                 gate.cfg.escalate_on_ingress_violation,
                 req.client_key,
-                req.principal.subject,
+                principal,
                 fail_info.code,
                 now_ns,
             )
@@ -534,7 +706,7 @@ priv fn evaluate_core(
     match auth_res {
         .Ok(matched_rule) => {
             gate.stats.total_allowed = gate.stats.total_allowed + 1u64
-            let strikes_now = match gate.quarantine.status_of(req.client_key, now_ns) {
+            let strikes_now = match gate.client_quarantine.status_of(req.client_key, now_ns) {
                 .Clear { strikes } => strikes
                 .Quarantined { strikes, .. } => strikes
             }
@@ -559,7 +731,7 @@ priv fn evaluate_core(
                 mut gate,
                 gate.cfg.escalate_on_authz_denial,
                 req.client_key,
-                req.principal.subject,
+                principal,
                 imm_code,
                 now_ns,
             )

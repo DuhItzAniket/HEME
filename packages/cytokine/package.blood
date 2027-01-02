@@ -6,7 +6,7 @@
 /// with explicit backpressure policies (`FailFast`, `DropNewest`, `DropOldest`), storm-cap
 /// subscriber bounds (`max_subscribers`), `heme.plasma.Ctx` correlation propagation
 /// (`EventEnvelope<E>`), and cancellation-safe timed receives (`recv_timeout`) — with zero
-/// stored capturing closures (`ADR-0002`), zero host capabilities (`caps: []`), zero FFI,
+/// stored capturing closures (`ADR-0002`), one host capability (`caps: [.Scheduler]`, for `publish_timeout`/`recv_timeout`), zero FFI,
 /// and zero `std.Unsafe`.
 ///
 /// Biological rationale (`ADR-0005` / `NAMING_RATIONALE.md` #32): cytokines coordinate
@@ -16,11 +16,11 @@ Package {
     name: "heme.cytokine"
     version: "0.1.0"
     src: "src"
-    caps: []
+    caps: [.Scheduler]
     test_caps: [.Scheduler]
     deps: [
-        Dep { name: "heme.core", source: .Path { path: "../core" } }
-        Dep { name: "heme.plasma", source: .Path { path: "../plasma" } }
+        Dep { name: "heme.core" }
+        Dep { name: "heme.plasma" }
     ]
     test_deps: []
 }

@@ -1,0 +1,18 @@
+/// Separate-process crash test for `heme.workflow` + `heme.workflow_fs`: a five-step saga whose
+/// process is killed at every step boundary and inside every step, then restarted.
+Package {
+    name: "heme.workflow_crash"
+    version: "0.1.0"
+    src: "src"
+    entry: "heme.workflow_crash.main"
+    caps: [.Fs, .Env, .Process, .Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "heme.core" }
+        Dep { name: "heme.workflow" }
+        Dep { name: "heme.workflow_fs", caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}
