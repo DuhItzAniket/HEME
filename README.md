@@ -15,11 +15,11 @@
 **HEME** is a set of 27 libraries for building reliable services and AI agents in the [Blood programming language](https://blood-lang.org/): circuit breakers, rate and concurrency limits, authorization, durable workflows, HTTP and LLM clients, and the context that ties them together. Take one or take several. They are written in Blood only, with no FFI, and each declares exactly which host capabilities it can use.
 
 > [!WARNING]
-> **Early and unreleased.** HEME targets Blood `0.0.28`, which is itself pre-alpha and changes between releases. Nothing is tagged, interfaces still break, and no outside party has reviewed the code. Don't put it in front of production traffic yet. [SECURITY.md](./SECURITY.md) lists the known limits.
+> **Early software.** The first version is [`v0.1.0`](https://github.com/DuhItzAniket/HEME/releases/tag/v0.1.0), a pre-release. HEME targets Blood `0.0.28`, which is itself pre-alpha and changes between releases. Interfaces still break, and no outside party has reviewed the code. Don't put it in front of production traffic yet. [SECURITY.md](./SECURITY.md) lists the known limits.
 
 ## Use a library in your project
 
-Pin a commit and name the library you want. This is a complete program that stops calling a backend that is down:
+Name the library you want and pin it to a commit. Blood takes the full SHA; the one of each version is on the [releases page](https://github.com/DuhItzAniket/HEME/releases). This is a complete program that stops calling a backend that is down:
 
 ```blood
 Package {
@@ -144,18 +144,18 @@ blood build --dev heme.event_pipeline.main -o target/event_pipeline && ./target/
 
 ## Performance
 
-Most in-memory checks take nanoseconds to about two microseconds. Medians on an AMD EPYC 9V74 with one thread:
+Most in-memory checks take nanoseconds to about two microseconds. Medians on an AMD EPYC 9V45 with one thread:
 
 | What a call pays for | Time | Allocations |
 |---|---:|---:|
-| Concurrency limit (AIMD), acquire and release | 2.1 ns | 0 |
-| Closed circuit breaker, allow and record | 2.7 ns | 0 |
-| Per-client rate limit | 20 ns | 0 |
-| Authorization decision | 108 ns | 0 |
-| Every check of the security gate | 595 ns | 2 |
-| Every check before an agent's tool call | 1.9 µs | 16 |
+| Concurrency limit (AIMD), acquire and release | 1.0 ns | 0 |
+| Closed circuit breaker, allow and record | 1.5 ns | 0 |
+| Per-client rate limit | 13 ns | 0 |
+| Authorization decision | 63 ns | 0 |
+| Every check of the security gate | 411 ns | 2 |
+| Every check before an agent's tool call | 1.5 µs | 16 |
 
-These are microbenchmarks without contention; tail latency and HTTP throughput have not been measured. [RESULTS.md](./docs/performance/RESULTS.md) has all 43, the baselines, and what they don't show.
+Under load on the same 4-CPU machine, `heme.capillary` with its security gate answered 145,000 HTTP requests per second over loopback on 4 connections, 99% of them within 52 µs. Objects shared between threads slow down as threads compete for them. [RESULTS.md](./docs/performance/RESULTS.md) has every figure, the plain-Blood baselines, and what they don't show.
 
 ## Work on HEME
 
