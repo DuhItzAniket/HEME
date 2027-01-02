@@ -47,8 +47,9 @@ def manifest(leaf: str) -> tuple[str, str]:
     return name, caps
 
 
-def public_type(leaf: str, name: str) -> str:
-    """Pick a non-generic public struct or enum so the consumer really resolves the namespace."""
+def public_item(leaf: str, name: str) -> tuple[str, str]:
+    """Pick a public type, or else a function: ("type" | "fn", qualified name)."""
+    function = None
     for path in sorted((ROOT / "packages" / leaf / "src").rglob("*.blood")):
         if path.name.endswith(("_tests.blood", "_spec.blood")) or path.name == "tests.blood":
             continue
@@ -58,8 +59,11 @@ def public_type(leaf: str, name: str) -> str:
             continue
         found = re.search(r"^pub (?:struct|enum) (\w+) \{", text, re.M)
         if found:
-            return f"{name}.{found.group(1)}"
-    raise RuntimeError(f"{name}: no public type found")
+            return "type", f"{name}.{found.group(1)}"
+        function = function or re.search(r"^pub fn (\w+)\(", text, re.M)
+    if function:
+        return "fn", f"{name}.{function.group(1)}"
+    raise RuntimeError(f"{name}: no public type or function found")
 
 
 def project_manifest(leaves: list[str], url: str, rev: str, grants: list[str]) -> str:
@@ -111,8 +115,10 @@ def check_one(leaf: str, url: str, rev: str, base: Path, env: dict[str, str]) ->
     name, _ = manifest(leaf)
     proj = base / leaf
     (proj / "src").mkdir(parents=True)
+    kind, item = public_item(leaf, name)
+    parameter = f"_value: {item}" if kind == "type" else ""
     (proj / "src" / "lib.blood").write_text(
-        f"namespace my_app\n\n/// Proves `{name}` resolves.\npub fn accepts(_value: {public_type(leaf, name)}) -> bool {{\n    true\n}}\n",
+        f"namespace my_app\n\n/// Proves `{name}` resolves.\npub fn accepts({parameter}) -> bool {{\n    true\n}}\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -120,6 +126,9 @@ def check_one(leaf: str, url: str, rev: str, base: Path, env: dict[str, str]) ->
     if code != 0:
         return leaf, False, f"blood pkg lock: exit code {code}\n{out.strip()}", grants
     code, out = run(["blood", "--db", str(proj / "db"), "check"], proj, env)
+    if code == 0 and kind == "fn":
+        # A function that needs an effect cannot be stored, so ask Blood to resolve its name instead.
+        code, out = run(["blood", "--db", str(proj / "db"), "show", item], proj, env)
     return leaf, code == 0, f"blood check: exit code {code}\n{out.strip()}", grants
 
 
